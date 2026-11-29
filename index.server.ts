@@ -1,0 +1,355 @@
+import type { PaseoApi } from "@getpaseo/client";
+import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { cleanupStalePatchFiles, defaultPatchDir } from "./server/dsh-patch.ts";
+import { DshOrchestrator } from "./server/engine.ts";
+import { LocalDaemonClient } from "./server/local-daemon.ts";
+import { createManagedDshProvider } from "./server/managed-provider.ts";
+import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache } from "./server/models.ts";
+import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, shouldInjectOrchestrator } from "./server/prompt.ts";
+import { SettingsGate } from "./server/settings-gate.ts";
+import { StateStore } from "./server/state-store.ts";
+import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
+import { clearBreaker, getSnapshot, statusUpdates } from "./shared/contracts.ts";
+import { orchestratorSettings, type OrchestratorSettingsValues } from "./shared/settings.ts";
+
+export interface ServerContributionOptions {
+  createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
+  recoveryDelaysMs?: readonly number[];
+  notifyRetryDelaysMs?: readonly number[];
+  closeDelayMs?: number;
+}
+
+const RECOVERY_DELAYS: readonly number[] = [1_500, 5_000, 15_000, 30_000, 60_000];
+const RECOVERY_TIMEOUT_MS = 15_000;
+
+export function createServerContribution(options?: ServerContributionOptions) {
+  return function contribute(server: PluginServerContext) {
+    const store = new StateStore();
+    const catalog = new ModelCatalogCache(30_000);
+    const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
+    const proxy = new LocalUpstreamProxy();
+    const patchDir = defaultPatchDir(store.filePath);
+    const recoveryDelays = options?.recoveryDelaysMs ?? RECOVERY_DELAYS;
+    const closeDelayMs = options?.closeDelayMs ?? 5_000;
+    const activePatchFiles = new Set<string>();
+    const subscribers = new Set<() => void>();
+    let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+    let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+    let recoveryDueAt: number | undefined;
+    let recoveryInFlight = false;
+    let recoveryAttempts = 0;
+    let startupFull = false;
+    let activeSignature = "";
+    let initialized = false;
+    let disposed = false;
+    let syncRecovery: (opts?: { enableStartupFull?: boolean; resetAttempts?: boolean }) => void = () => {};
+
+    void cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles, maxMtimeMs: Date.now() }).catch(() => undefined);
+    server.registerProvider?.(createManagedDshProvider({ proxy, patchDir, activePatchFiles }));
+
+    const notifySubscribers = () => {
+      if (disposed || notifyTimer || !subscribers.size) return;
+      notifyTimer = setTimeout(() => {
+        notifyTimer = undefined;
+        for (const emit of subscribers) emit();
+      }, 150);
+      notifyTimer.unref?.();
+    };
+
+    const engine = new DshOrchestrator({
+      store,
+      catalog,
+      daemon,
+      managedProviderId: MANAGED_DSH_PROVIDER_ID,
+      ...(options?.notifyRetryDelaysMs ? { notifyRetryDelaysMs: options.notifyRetryDelaysMs } : {}),
+      onChanged: () => {
+        notifySubscribers();
+        syncRecovery();
+      },
+    });
+
+    const settingsGate = new SettingsGate({
+      handle: server.registerSettings(orchestratorSettings),
+      isDisposed: () => disposed,
+    });
+
+    const clearRecoveryTimer = () => {
+      if (recoveryTimer) clearTimeout(recoveryTimer);
+      recoveryTimer = undefined;
+      recoveryDueAt = undefined;
+    };
+
+    const nextDelay = (attempt: number): number => recoveryDelays[Math.min(Math.max(0, attempt), Math.max(0, recoveryDelays.length - 1))] ?? 60_000;
+
+    const scheduleAt = (dueAt: number) => {
+      if (disposed || recoveryInFlight) return;
+      const now = Date.now();
+      const effectiveDueAt = Math.max(now + 50, Math.ceil(dueAt));
+      if (recoveryTimer && recoveryDueAt !== undefined && recoveryDueAt <= effectiveDueAt) return;
+      clearRecoveryTimer();
+      recoveryDueAt = effectiveDueAt;
+      recoveryTimer = setTimeout(() => {
+        recoveryTimer = undefined;
+        recoveryDueAt = undefined;
+        void runRecoveryPass();
+      }, effectiveDueAt - now);
+      recoveryTimer.unref?.();
+    };
+
+    const scheduleWatchdog = (nowMs: number): boolean => {
+      if (disposed || recoveryInFlight) return false;
+      const wakeAt = engine.nextWakeAt({ nowMs, allowFailover: settingsGate.isReady() });
+      if (wakeAt === null) return false;
+      scheduleAt(wakeAt);
+      return true;
+    };
+
+    const currentSignature = (nowMs: number): string =>
+      engine.recoveryWorkSignature({ includeAllRunning: startupFull && settingsGate.isReady(), allowFailover: settingsGate.isReady(), nowMs });
+
+    /** The only recovery scheduler: driven by a stable signature plus `engine.nextWakeAt()`. */
+    syncRecovery = (opts?: { enableStartupFull?: boolean; resetAttempts?: boolean }) => {
+      if (disposed || !initialized) return;
+      if (opts?.enableStartupFull) startupFull = settingsGate.isReady();
+      const nowMs = Date.now();
+      const signature = currentSignature(nowMs);
+      if (!signature) {
+        clearRecoveryTimer();
+        recoveryAttempts = 0;
+        activeSignature = "";
+        startupFull = false;
+        scheduleWatchdog(nowMs);
+        return;
+      }
+      if (opts?.resetAttempts || signature !== activeSignature) {
+        activeSignature = signature;
+        recoveryAttempts = 0;
+      }
+      const delay = nextDelay(recoveryAttempts);
+      recoveryAttempts += 1;
+      scheduleAt(nowMs + delay);
+    };
+
+    const runRecoveryPass = async (): Promise<void> => {
+      if (disposed || recoveryInFlight) return;
+      if (!currentSignature(Date.now())) {
+        syncRecovery();
+        return;
+      }
+      recoveryInFlight = true;
+      const hadStartupFull = startupFull && settingsGate.isReady();
+      try {
+        await daemon.withPaseoApi(
+          (paseo: PaseoApi, signal: AbortSignal) =>
+            engine.reconcile(paseo, settingsGate.values, { force: true, allowFailover: settingsGate.isReady(), signal }),
+          { timeoutMs: RECOVERY_TIMEOUT_MS },
+        );
+        // One successful startup sweep is enough: keeping this flag on would re-poll every healthy
+        // long-running job every 60s and rewrite the state file for no new information.
+        if (hadStartupFull) startupFull = false;
+      } catch (error) {
+        if (!disposed) console.warn("[dsh-orchestrator] Background recovery pass failed:", error);
+      } finally {
+        recoveryInFlight = false;
+      }
+      if (!disposed) syncRecovery();
+    };
+
+    const stopSettingsWatch = settingsGate.subscribe(({ becameReady }) => {
+      notifySubscribers();
+      if (becameReady) syncRecovery({ enableStartupFull: true, resetAttempts: true });
+    });
+
+    const readyPromise = Promise.all([store.load(), settingsGate.refresh()])
+      .then(async () => {
+        if (disposed) return;
+        initialized = true;
+        syncRecovery({ enableStartupFull: true, resetAttempts: true });
+      })
+      .catch((error) => console.error("[dsh-orchestrator] Initialization error:", error));
+
+    /** Shared tool gate: initialized, not disposed, settings ready, plugin enabled. */
+    const runGatedTool = async <T>(action: (latest: OrchestratorSettingsValues) => Promise<T>) => {
+      await readyPromise;
+      const disposedResult = { text: JSON.stringify({ status: "failed", message: "dsh-orchestrator 插件已停用，请由你直接处理当前任务。" }) };
+      if (disposed) return disposedResult;
+      const latestState = await settingsGate.refresh();
+      if (disposed) return disposedResult;
+      if (latestState.status !== "ready") {
+        const invalid = {
+          status: "invalid_settings" as const,
+          error: latestState.error,
+          message: latestState.error
+            ? `DSH 调度设置无效（${latestState.error}），无法按当前配置安全派发任务，请前往插件设置修复配置或由你直接处理当前任务。`
+            : "DSH 调度设置尚未就绪，暂不按默认权限派发任务，请稍后重试或由你直接处理当前任务。",
+        };
+        return { text: JSON.stringify(invalid), structuredContent: invalid };
+      }
+      if (!latestState.values.enabled) return { text: JSON.stringify({ status: "disabled", message: "DSH 智能调度已在设置中暂停，请由你直接处理当前任务。" }) };
+      const result = await action(latestState.values);
+      return { text: JSON.stringify(result), structuredContent: result };
+    };
+
+    const dispatchTool = (settings: OrchestratorSettingsValues) =>
+      defineAgentTool({
+        name: "dsh_dispatch",
+        title: "委托任务给 DSH (DeepSeek)",
+        description: buildDispatchToolDescription(settings),
+        input: z.object({
+          title: z.string().trim().min(1).max(120).describe("简短任务标题（4~20字）"),
+          prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
+          cwd: z.string().trim().min(1).optional().describe("可选工作目录，省略则继承当前会话目录"),
+          workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
+        }),
+        execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
+      });
+
+    const followupTool = (settings: OrchestratorSettingsValues) =>
+      defineAgentTool({
+        name: "dsh_followup",
+        title: "DSH 子任务验收返工",
+        description: buildFollowupToolDescription(settings),
+        input: z.object({
+          jobId: z.string().trim().min(1).describe("原 DSH 任务的 jobId（见完成回调正文）"),
+          prompt: z.string().trim().min(1).max(100_000).describe("具体的验收反馈、偏差说明或需要补充验证的要求"),
+        }),
+        execute: (input, context) => runGatedTool((latest) => engine.followupJob(input, context, latest)),
+      });
+
+    const statusTool = () =>
+      defineAgentTool({
+        name: "dsh_pool_status",
+        title: "查看 DSH 供应商熔断池状态",
+        description: "查看当前目标 DeepSeek 模型的各供应商健康/熔断状态、下次重置时间与近期调度记录。",
+        input: z.object({ refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录") }),
+        execute: (input, context) => runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels, cwd: context.agent.cwd })),
+      });
+
+    const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+      await readyPromise;
+      if (disposed || !settingsGate.isReady()) return;
+      const settings = settingsGate.values;
+      if (!shouldInjectOrchestrator(request, settings)) return;
+      return {
+        ...request,
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings)],
+        tools: [...request.tools, dispatchTool(settings), followupTool(settings), statusTool()],
+      };
+    });
+
+    const stopCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
+      await readyPromise;
+      if (disposed) return;
+      const result = settingsGate.isReady() ? await engine.handleBeforeAgentCreate(request, context.paseo, settingsGate.values) : undefined;
+      if (!disposed) syncRecovery();
+      return result;
+    });
+
+    const stopTurnAfterHook = server.addHook("agent.turn.after", async (payload, context) => {
+      await readyPromise;
+      if (disposed) return;
+      await engine.handleTurnAfter(payload, context, settingsGate.values, { allowFailover: settingsGate.isReady() });
+      if (!disposed) syncRecovery();
+    });
+
+    const stopArchiveHook = server.addHook("agent.archive.after", async ({ agent }, context) => {
+      await readyPromise;
+      if (disposed) return;
+      await engine.handleAgentArchiveAfter(agent, context.paseo);
+      if (!disposed) syncRecovery();
+    });
+
+    const stopCloseHook = server.addHook("agent.close.after", async ({ agent }, context) => {
+      await readyPromise;
+      if (disposed) return;
+      engine.handleAgentCloseAfter(agent, context.paseo, () => settingsGate.values, closeDelayMs, { allowFailover: () => settingsGate.isReady() });
+      if (!disposed) syncRecovery();
+    });
+
+    server.handle(getSnapshot, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const settings = (await settingsGate.refresh()).values;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return engine.buildSnapshot(context.paseo, settings, { refreshModels: input.refreshModels });
+    });
+
+    server.handle(clearBreaker, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const settings = (await settingsGate.refresh()).values;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return engine.clearBreaker(context.paseo, settings, input.modelId);
+    });
+
+    server.handle(statusUpdates, async (_input, context) => {
+      await readyPromise;
+      if (disposed || context.signal.aborted) return;
+      let closed = false;
+      let inFlight = false;
+      let queued = false;
+
+      const pushCurrent = async (): Promise<void> => {
+        if (closed || disposed || context.signal.aborted) return;
+        if (inFlight) {
+          queued = true;
+          return;
+        }
+        inFlight = true;
+        try {
+          do {
+            queued = false;
+            const settings = (await settingsGate.refresh()).values;
+            if (closed || disposed || context.signal.aborted) return;
+            const snapshot = await engine.buildSnapshot(context.paseo, settings);
+            if (closed || disposed || context.signal.aborted) return;
+            await context.push(snapshot);
+          } while (queued && !closed && !disposed && !context.signal.aborted);
+        } catch (error) {
+          if (!closed && !disposed && !context.signal.aborted) console.error("[dsh-orchestrator] Failed to push status update:", error);
+        } finally {
+          inFlight = false;
+        }
+      };
+
+      const listener = () => void pushCurrent();
+      subscribers.add(listener);
+      const onAbort = () => {
+        closed = true;
+        subscribers.delete(listener);
+      };
+      context.signal.addEventListener("abort", onAbort, { once: true });
+      await pushCurrent();
+      await new Promise<void>((resolveWait) => {
+        if (context.signal.aborted) return resolveWait();
+        context.signal.addEventListener("abort", () => resolveWait(), { once: true });
+      });
+      closed = true;
+      subscribers.delete(listener);
+    });
+
+    return async () => {
+      disposed = true;
+      clearRecoveryTimer();
+      if (notifyTimer) {
+        clearTimeout(notifyTimer);
+        notifyTimer = undefined;
+      }
+      subscribers.clear();
+      stopSettingsWatch();
+      stopOpenHook();
+      stopCreateHook();
+      stopTurnAfterHook();
+      stopArchiveHook();
+      stopCloseHook();
+      await engine.dispose();
+      await proxy.close().catch(() => undefined);
+      await Promise.allSettled([cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles }), daemon.dispose()]);
+    };
+  };
+}
+
+export default function contribute(server: PluginServerContext) {
+  return createServerContribution()(server);
+}

@@ -1,0 +1,130 @@
+import type { OrchestratorSettingsValues } from "../shared/settings.ts";
+import { isDshProvider } from "./models.ts";
+
+export interface AgentOpenFilterInput {
+  provider: string;
+  background: boolean;
+  purpose: string;
+  labels?: Readonly<Record<string, unknown>> | null;
+}
+
+/**
+ * Injects orchestration instructions only into user-facing root sessions. DSH workers, background
+ * agents, history opens, and nested subagents must never receive a second orchestration prompt.
+ */
+export function shouldInjectOrchestrator(
+  request: AgentOpenFilterInput,
+  settings: Pick<OrchestratorSettingsValues, "enabled">,
+): boolean {
+  if (!settings.enabled) return false;
+  if (isDshProvider(request.provider)) return false;
+  if (request.background || request.purpose !== "interactive") return false;
+  if (request.labels?.["dsh-orchestrator.role"] === "worker") return false;
+
+  const parentLabel = request.labels?.["paseo.parent-agent-id"];
+  return !(typeof parentLabel === "string" && parentLabel.trim().length > 0);
+}
+
+export function buildDispatchToolDescription(settings: OrchestratorSettingsValues): string {
+  const permission = settings.autoAccept ? "自动批准权限 (auto_accept)" : "按默认权限流确认";
+  return (
+    `将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH（DeepSeek ${settings.targetModel}）子代理以节省主会话额度。` +
+    `插件会按健康度选源、锁定 thinkingOptionId=${settings.thinkingOptionId}（${permission}），在 429 限流或配额耗尽时自动切源；` +
+    "可用 dsh_pool_status 查看各源冷却与最早恢复时间，全源耗尽会返回 all_exhausted 并附 <nextResetAt>。" +
+    "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
+  );
+}
+
+export function buildFollowupToolDescription(settings: OrchestratorSettingsValues): string {
+  return (
+    `对已结束的 DSH 任务（传入 jobId）发起验收返工或微调，优先复用原子代理上下文继续执行，` +
+    `同时保留插件的自动切源、熔断保护（目标模型 ${settings.targetModel}）与完成回调。` +
+    "建议同一任务最多返工 1~2 轮；若仍不达标或明显超出其能力，请由主会话直接接手。"
+  );
+}
+
+export function buildCompletionNotificationBody(params: {
+  title: string;
+  jobId: string;
+  childAgentId: string;
+  supplier: string;
+  attempts: number;
+  followupCount?: number;
+  summary: string;
+  reconciled?: boolean;
+}): string {
+  const followupCount = params.followupCount ?? 0;
+  const header = [
+    params.reconciled ? "对账补偿" : "",
+    `任务：${params.title}`,
+    `jobId：${params.jobId}`,
+    `子代理：${params.childAgentId}`,
+    `供应商：${params.supplier}`,
+    `尝试次数：${params.attempts}`,
+    followupCount > 0 ? `返工轮次：${followupCount}` : "",
+  ].filter(Boolean);
+
+  const summary = params.summary
+    ? `\n--- 子代理输出摘要 ---\n${params.summary}`
+    : "\n（未在时间线中找到文本摘要，可按需读取该子代理输出或检查工作区变更。）";
+
+  const acceptance =
+    followupCount >= 2
+      ? `\n[验收提示] 该任务已返工 ${followupCount} 轮（jobId: ${params.jobId}）。请务必核查真实文件改动（如 git diff）与测试证据；若仍不满足要求，建议由主会话直接接手完成，不再继续追加返工。`
+      : `\n[验收提示] 请核查真实文件改动（如 git diff）或测试命令结果后再向用户交付；若有明确偏差，可调用 dsh_followup(jobId="${params.jobId}") 复用原上下文返工（建议最多 1~2 轮），超出其能力则由主会话直接接手。`;
+
+  return `[dsh-orchestrator] DSH 子任务已完成（${header.join(" | ")}）。${summary}${acceptance}`;
+}
+
+interface DelegationTier {
+  title: string;
+  direct: string;
+  delegate: string;
+  readThreshold: string;
+  smallEdit: string;
+}
+
+const TIERS: Record<string, DelegationTier> = {
+  cost_first: {
+    title: "省额度优先",
+    direct:
+      "纯问答/架构讨论/方案评审；只需读 1~2 个文件即可答复的问题；单文件约 10~15 行以内的确定性小改；需要向用户追问澄清的回合。",
+    delegate:
+      "涉及读取 ≥ 3 个文件或跨目录检索、多文件或中等以上功能实现/重构/常规 bug 修复、编写并运行测试、批处理修改、多路不冲突并行调研。",
+    readThreshold: "≥ 3 个文件",
+    smallEdit: "单文件约 10~15 行以内确定性小改",
+  },
+  balanced: {
+    title: "均衡",
+    direct:
+      "纯问答/架构讨论/方案评审；只需读 1~4 个文件即可定位的问题；单文件约 30~50 行以内的确定性修改；需要向用户追问澄清的回合。",
+    delegate:
+      "预计读取 ≥ 5 个文件或跨目录检索、多文件功能实现/重构/常规排障、编写与运行单元测试、批处理改动、多路并行摸底。",
+    readThreshold: "≥ 5 个文件",
+    smallEdit: "单文件约 30~50 行以内确定性修改",
+  },
+  heavy_only: {
+    title: "仅重型拆分",
+    direct:
+      "问答讨论、只读 1~4 个文件的常规排查、单文件中小幅修改（约 30~50 行以内）及需向用户澄清的问题。",
+    delegate:
+      "需要先独立规划/拆解，且子任务耗上下文或耗工具轮次：大范围代码库审计（≥ 5 个文件）、独立模块开发与重构、编写并跑通测试套件、批处理修改、多路互不冲突并行调研。",
+    readThreshold: "≥ 5 个文件",
+    smallEdit: "单文件约 30~50 行以内修改",
+  },
+};
+
+export function buildOrchestratorPrompt(settings: OrchestratorSettingsValues): string {
+  const tier = TIERS[settings.delegationMode] ?? TIERS.cost_first!;
+  const permission = settings.autoAccept ? "自动批准权限" : "按默认权限确认";
+
+  return [
+    `【DSH 多 Agent 协作规范（当前模式：${tier.title}）】`,
+    `1. 分工原则：主会话模型能力强但额度有限、单价高；DSH（${settings.targetModel}）是低成本执行代理。目标是在保证正确性的前提下，把耗上下文、耗工具轮次的调研与执行尽量委托出去，主会话专注理解意图、架构规划、验收把关与疑难兜底。`,
+    `2. 触发分界线：\n   - 主会话直接做：${tier.direct}\n   - 默认优先委托 \`dsh_dispatch\`（实际工具名如 \`mcp_paseo_dsh_dispatch\`）：${tier.delegate}`,
+    "3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 `dsh_dispatch`，不要用消耗主会话额度的内置 `invoke_subagent`（`research`/`self`）；后者只留给生图或确实需要主会话强推理的特殊子任务。",
+    `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
+    `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；功能偏差或测试未过，调用 \`dsh_followup\`（实际工具名如 \`mcp_paseo_dsh_followup\`，传入 \`jobId\`）复用原上下文返工（同一任务建议最多 1~2 轮）；反复改不对或超出其能力时，立即由主会话直接接手。`,
+    `6. 池状态与全耗尽止损：\n   - \`dsh_pool_status\`：查看目标模型各供应商的健康度、熔断冷却、探测租约与最早恢复时间（nextResetAt）；派发前或收到限流/耗尽信号时先查，不要盲目重试。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以锁定 \`thinkingOptionId=${settings.thinkingOptionId}\`、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦返回 \`status: "all_exhausted"\` 或收到全耗尽通知，响应会给出 \`<nextResetAt>\`：在提示的 <nextResetAt> 之前禁止重试，到达该时间后允许重新尝试一次；仍失败则由主会话自行接手，不得反复派发。`,
+  ].join("\n");
+}

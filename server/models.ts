@@ -1,0 +1,288 @@
+import { resolve } from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+
+export interface RawProviderModel {
+  id: string;
+  label?: string | null;
+  description?: string | null;
+  isDefault?: boolean;
+  metadata?: Record<string, unknown> | null;
+  thinkingOptions?: readonly { id: string; label?: string | null }[];
+}
+
+export const DSH_PROVIDER_ID = "dsh";
+export const MANAGED_DSH_PROVIDER_ID = "dsh-managed";
+
+export function isDshProvider(provider: string | null | undefined): boolean {
+  if (typeof provider !== "string") return false;
+  return [DSH_PROVIDER_ID, MANAGED_DSH_PROVIDER_ID].some((id) => provider === id || provider.startsWith(`${id}/`));
+}
+
+export interface DshModelCandidate {
+  modelId: string;
+  supplier: string;
+  modelName: string;
+  label: string;
+  thinkingOptionIds: string[];
+}
+
+/** Keeps the requested thinking level when supported, else falls back to high/max/first. */
+export function resolveThinkingOptionForCandidate(requested: string, candidate?: Pick<DshModelCandidate, "supplier" | "modelName" | "thinkingOptionIds">): string {
+  const supported = candidate?.thinkingOptionIds;
+  if (!supported?.length || supported.includes(requested)) return requested;
+  const fallback = ["high", "max"].find((preferred) => supported.includes(preferred)) ?? supported.find((id) => id.trim());
+  if (!fallback) return requested;
+  console.warn(`[dsh-orchestrator] Model ${candidate!.supplier}/${candidate!.modelName} does not list thinkingOptionId="${requested}", falling back to "${fallback}".`);
+  return fallback;
+}
+
+export function parseDshModelEntry(entry: RawProviderModel): DshModelCandidate {
+  const modelId = entry.id;
+  let supplier = "";
+  let modelName = "";
+  try {
+    const parsed: unknown = JSON.parse(modelId);
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      supplier = parsed[0].trim();
+      modelName = parsed[1].trim();
+    }
+  } catch {
+    // Plain model ids are expected; metadata or the label supplies the supplier.
+  }
+  if (!supplier) {
+    const group = entry.metadata?.group;
+    supplier = typeof group === "string" && group.trim() ? group.trim() : "default";
+  }
+  if (!modelName) modelName = (typeof entry.label === "string" && entry.label.trim()) || modelId;
+  const thinkingOptionIds = Array.isArray(entry.thinkingOptions)
+    ? entry.thinkingOptions.map((option) => option.id).filter((id): id is string => typeof id === "string")
+    : [];
+  return { modelId, supplier, modelName, label: (typeof entry.label === "string" && entry.label.trim()) || modelName, thinkingOptionIds };
+}
+
+export function parseSupplierPriority(csv: string): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const part of csv.split(/[\s,，]+/)) {
+    const clean = part.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    ordered.push(clean);
+  }
+  return ordered;
+}
+
+/** Exact trimmed match first; only a miss falls back to case-insensitive matching. */
+export function filterMatchingCandidates(rawModels: readonly RawProviderModel[], targetModel: string, supplierPriorityCsv = ""): DshModelCandidate[] {
+  const target = targetModel.trim();
+  if (!target) return [];
+  const targetLower = target.toLowerCase();
+  const exact: DshModelCandidate[] = [];
+  const folded: DshModelCandidate[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawModels) {
+    if (!raw || typeof raw.id !== "string" || seen.has(raw.id)) continue;
+    const candidate = parseDshModelEntry(raw);
+    if (candidate.modelName === target) exact.push(candidate);
+    else if (candidate.modelName.toLowerCase() === targetLower) folded.push(candidate);
+    else continue;
+    seen.add(raw.id);
+  }
+  const matched = exact.length > 0 ? exact : folded;
+  const priority = parseSupplierPriority(supplierPriorityCsv);
+  if (!priority.length) return matched;
+  const rank = new Map<string, number>();
+  priority.forEach((supplier, index) => {
+    const key = supplier.toLowerCase();
+    if (!rank.has(key)) rank.set(key, index);
+  });
+  return matched
+    .map((candidate, originalIndex) => ({ candidate, originalIndex, rank: rank.get(candidate.supplier.toLowerCase()) ?? Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.originalIndex - b.originalIndex))
+    .map((entry) => entry.candidate);
+}
+
+export interface CatalogFetchResult {
+  models: RawProviderModel[];
+  providerId: string;
+  error: string | null;
+}
+
+export interface CatalogFetchOptions {
+  cwd?: string;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+interface CatalogBucket {
+  cached: RawProviderModel[];
+  providerId: string;
+  fetchedAt: number;
+  lastError: string | null;
+  inFlight: Promise<CatalogFetchResult> | null;
+  inFlightForce: boolean;
+  lastAccessedAt: number;
+}
+
+const DEFAULT_BUCKET_KEY = "__default__";
+const MAX_BUCKETS = 32;
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_FORCE_REFRESH_TIMEOUT_MS = 25_000;
+
+function bucketKey(cwd?: string): string {
+  const trimmed = typeof cwd === "string" ? cwd.trim() : "";
+  if (!trimmed) return DEFAULT_BUCKET_KEY;
+  const resolved = resolve(trimmed);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+const abortError = (): Error => Object.assign(new Error("模型目录查询已中止"), { name: "AbortError", code: "ABORT_ERR" });
+const timeoutError = (timeoutMs: number): Error => Object.assign(new Error(`模型目录查询超时（${timeoutMs}ms）`), { name: "TimeoutError", code: "ETIMEDOUT" });
+
+/** Races only this caller's wait; the shared in-flight fetch keeps running untouched. */
+async function waitForCaller<T>(promise: Promise<T>, signal?: AbortSignal, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  if (signal?.aborted) throw abortError();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const racers: Promise<T>[] = [promise];
+    if (timeoutMs > 0) racers.push(new Promise<T>((_resolve, reject) => { timer = setTimeout(() => reject(timeoutError(timeoutMs)), timeoutMs); }));
+    if (signal) racers.push(new Promise<T>((_resolve, reject) => { onAbort = () => reject(abortError()); signal.addEventListener("abort", onAbort, { once: true }); }));
+    return await Promise.race(racers);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Per-cwd catalog with last-known-good protection. A successful empty page never erases a
+ * non-empty cache, and every caller waits on the shared fetch with its own timeout/abort budget.
+ */
+export class ModelCatalogCache {
+  readonly #ttlMs: number;
+  readonly #providerId: string;
+  readonly #fallbackProviderId: string | null;
+  readonly #buckets = new Map<string, CatalogBucket>();
+  #accessSeq = 0;
+
+  constructor(ttlMs = 30_000, options?: { providerId?: string; fallbackProviderId?: string | null }) {
+    this.#ttlMs = ttlMs;
+    this.#providerId = options?.providerId ?? MANAGED_DSH_PROVIDER_ID;
+    this.#fallbackProviderId = options?.fallbackProviderId !== undefined
+      ? options.fallbackProviderId
+      : this.#providerId === MANAGED_DSH_PROVIDER_ID ? DSH_PROVIDER_ID : null;
+  }
+
+  #trimIdleBuckets(protectedKey?: string): void {
+    while (this.#buckets.size > MAX_BUCKETS) {
+      let evictKey: string | null = null;
+      let oldest = Number.POSITIVE_INFINITY;
+      for (const protectDefault of [true, false]) {
+        for (const [key, bucket] of this.#buckets) {
+          if (key === protectedKey || bucket.inFlight !== null || (protectDefault && key === DEFAULT_BUCKET_KEY)) continue;
+          if (bucket.lastAccessedAt < oldest) {
+            oldest = bucket.lastAccessedAt;
+            evictKey = key;
+          }
+        }
+        if (evictKey) break;
+      }
+      if (!evictKey) break;
+      this.#buckets.delete(evictKey);
+    }
+  }
+
+  #bucket(cwd?: string): CatalogBucket {
+    const key = bucketKey(cwd);
+    const existing = this.#buckets.get(key);
+    if (existing) {
+      existing.lastAccessedAt = ++this.#accessSeq;
+      return existing;
+    }
+    const created: CatalogBucket = { cached: [], providerId: this.#providerId, fetchedAt: 0, lastError: null, inFlight: null, inFlightForce: false, lastAccessedAt: ++this.#accessSeq };
+    this.#buckets.set(key, created);
+    this.#trimIdleBuckets(key);
+    return created;
+  }
+
+  peek(cwd?: string): { models: RawProviderModel[]; providerId: string; fetchedAt: number; error: string | null } {
+    const bucket = this.#buckets.get(bucketKey(cwd));
+    if (!bucket) return { models: [], providerId: this.#providerId, fetchedAt: 0, error: null };
+    return { models: [...bucket.cached], providerId: bucket.providerId, fetchedAt: bucket.fetchedAt, error: bucket.lastError };
+  }
+
+  async getModels(paseo: PaseoApi, options?: CatalogFetchOptions): Promise<CatalogFetchResult> {
+    const key = bucketKey(options?.cwd);
+    const bucket = this.#bucket(options?.cwd);
+    const timeoutMs = options?.timeoutMs ?? (options?.forceRefresh ? DEFAULT_FORCE_REFRESH_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+    const signal = options?.signal;
+
+    if (options?.forceRefresh && bucket.inFlight && !bucket.inFlightForce) {
+      // A force refresh still lets an already-running non-forced fetch settle, but never kills it.
+      await waitForCaller(bucket.inFlight, signal, timeoutMs).catch((error: unknown) => {
+        if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+      });
+    }
+    if (!options?.forceRefresh && bucket.cached.length > 0 && Date.now() - bucket.fetchedAt < this.#ttlMs) {
+      return { models: [...bucket.cached], providerId: bucket.providerId, error: bucket.lastError };
+    }
+
+    if (!bucket.inFlight) {
+      const force = Boolean(options?.forceRefresh);
+      const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
+      bucket.inFlightForce = force;
+      bucket.inFlight = (async (): Promise<CatalogFetchResult> => {
+        const query = async (providerId: string): Promise<{ list: RawProviderModel[]; error: string | null }> => {
+          try {
+            if (force) await paseo.providers.refresh?.({ providers: [providerId as never], ...(cwd ? { cwd } : {}) }).catch(() => undefined);
+            const result = await paseo.providers.listModels(providerId, cwd ? { cwd } : undefined);
+            return {
+              list: Array.isArray(result?.models) ? (result.models as RawProviderModel[]) : [],
+              error: typeof result?.error === "string" && result.error.trim() ? result.error.trim() : null,
+            };
+          } catch (error) {
+            return { list: [], error: error instanceof Error ? error.message : String(error) };
+          }
+        };
+        try {
+          let chosen = await query(this.#providerId);
+          let chosenProviderId = this.#providerId;
+          if (chosen.list.length === 0 && this.#fallbackProviderId && this.#fallbackProviderId !== this.#providerId
+            && (!chosen.error || /unknown provider|not found|not registered|unavailable/i.test(chosen.error))) {
+            const fallback = await query(this.#fallbackProviderId);
+            if (fallback.list.length > 0) {
+              chosen = fallback;
+              chosenProviderId = this.#fallbackProviderId;
+            }
+          }
+          if (chosen.list.length === 0) {
+            if (chosen.error) {
+              bucket.lastError = chosen.error;
+              if (bucket.cached.length === 0) bucket.providerId = chosenProviderId;
+            } else if (bucket.cached.length > 0) {
+              // A successful empty page must never erase a non-empty last-known-good catalog.
+              bucket.lastError = `模型目录返回空列表，已保留上次成功缓存的 ${bucket.cached.length} 个模型`;
+            } else {
+              bucket.lastError = null;
+              bucket.providerId = chosenProviderId;
+            }
+            return { models: [...bucket.cached], providerId: bucket.providerId, error: bucket.lastError };
+          }
+          bucket.cached = chosen.list;
+          bucket.providerId = chosenProviderId;
+          bucket.fetchedAt = Date.now();
+          bucket.lastError = null;
+          return { models: [...bucket.cached], providerId: bucket.providerId, error: null };
+        } finally {
+          bucket.inFlight = null;
+          bucket.inFlightForce = false;
+          this.#trimIdleBuckets(key);
+        }
+      })();
+    }
+    return waitForCaller(bucket.inFlight, signal, timeoutMs);
+  }
+}

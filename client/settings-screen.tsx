@@ -1,0 +1,744 @@
+import { useRpc, useSettings, useSubscription, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import {
+  SettingsAction,
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  useToast,
+  type SettingsInputHandle,
+} from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Text, View } from "react-native";
+import { clearBreaker, getSnapshot, statusUpdates, type JobSummary, type Snapshot, type SupplierStatus } from "../shared/contracts";
+import { QUOTA_RESET_POLICY } from "../shared/reset-policy";
+import { DEFAULT_SETTINGS, orchestratorSettings, type DelegationMode, type ThinkingLevel } from "../shared/settings";
+
+const SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
+
+const DELEGATION_MODE_OPTIONS: readonly { label: string; value: DelegationMode }[] = [
+  { label: "省额度优先（推荐）", value: "cost_first" },
+  { label: "均衡模式", value: "balanced" },
+  { label: "仅重型拆分", value: "heavy_only" },
+];
+
+function delegationModeHint(mode: DelegationMode): string {
+  switch (mode) {
+    case "cost_first":
+      return "仅问答或单文件约10~15行小改自己秒做；涉及≥3个文件摸底、中等及以上改代码或跑测试默认交给 DSH 省主额度";
+    case "balanced":
+      return "单文件约30~50行以内或读1~4个文件由主会话直接处理；多文件实现、重构、测试与≥5个文件摸底委托 DSH";
+    case "heavy_only":
+      return "仅对大范围审计、独立模块开发、批处理改动及多路并行任务触发 DSH 拆单";
+  }
+}
+
+const THINKING_OPTIONS: readonly { label: string; value: ThinkingLevel }[] = [
+  { label: "Max（最高推理）", value: "max" },
+  { label: "High（强推理，推荐）", value: "high" },
+  { label: "Low（轻度）", value: "low" },
+];
+
+function formatTime(ts: number | null): string {
+  if (!ts) return "未知";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "未知";
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function supplierStateLabel(item: SupplierStatus): string {
+  if (item.state === "open") {
+    if (item.tripKind === "rate_limit") {
+      return `短时限流 · 预计 ${formatTime(item.resetAt)} 恢复`;
+    }
+    if (item.tripKind === "supplier_unavailable") {
+      return `不可用冷却中 · 预计 ${formatTime(item.resetAt)} 恢复`;
+    }
+    return `已熔断 · 下次恢复 ${formatTime(item.resetAt)}`;
+  }
+  if (item.state === "half-open") {
+    return item.probeInFlightJobId ? "试探恢复中（探测任务运行中）" : "待试探恢复（下次调用将试探）";
+  }
+  return item.lastSuccessAt ? `正常 · 最近成功 ${formatTime(item.lastSuccessAt)}` : "正常";
+}
+
+function supplierHint(item: SupplierStatus): string {
+  if (item.state === "closed" && !item.lastError && item.tripCount === 0) {
+    return `模型名：${item.modelName}`;
+  }
+  const parts: string[] = [`模型名：${item.modelName}`];
+  if (item.tripCount > 0) parts.push(`累计熔断 ${item.tripCount} 次`);
+  if (item.lastError) parts.push(`最近错误：${item.lastError.slice(0, 120)}`);
+  return parts.join(" · ");
+}
+
+function jobStatusLabel(job: JobSummary): string {
+  switch (job.status) {
+    case "running":
+      return "运行中";
+    case "completed":
+      return "已完成";
+    case "all_exhausted":
+      return "全源耗尽·已交回主代理";
+    case "canceled":
+      return "已取消";
+    case "failed":
+    default:
+      return "失败";
+  }
+}
+
+export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
+  const toast = useToast();
+  const settings = useSettings(orchestratorSettings);
+  const readSnapshot = useRpc(getSnapshot);
+  const invokeClearBreaker = useRpc(clearBreaker);
+
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [snapshotStatus, setSnapshotStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
+
+  const modelInputRef = useRef<SettingsInputHandle>(null);
+  const priorityInputRef = useRef<SettingsInputHandle>(null);
+  const hasSnapshotRef = useRef(false);
+  type DraftValue = string | null;
+  const [draftModel, setDraftModel] = useState<DraftValue>(null);
+  const [draftPriority, setDraftPriority] = useState<DraftValue>(null);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applySnapshot = useCallback((next: Snapshot) => {
+    if (!mountedRef.current) return;
+    hasSnapshotRef.current = true;
+    setSnapshotStatus("ready");
+    setSnapshotError(null);
+    setSnapshot((prev) => (prev && next.updatedAt < prev.updatedAt ? prev : next));
+  }, []);
+
+  const [subscriptionEpoch, setSubscriptionEpoch] = useState(0);
+  const autoReconnectAttemptsRef = useRef(0);
+  const subscriptionInput = useMemo(
+    () => (subscriptionEpoch === 0 ? {} : { reconnectSeq: subscriptionEpoch }),
+    [subscriptionEpoch],
+  );
+
+  const subscription = useSubscription(statusUpdates, subscriptionInput, applySnapshot);
+  const subscriptionDisconnected = subscription.status === "closed" || subscription.status === "error";
+
+  const triggerSubscriptionReconnect = useCallback(() => {
+    autoReconnectAttemptsRef.current = 0;
+    setSubscriptionEpoch((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (subscription.status === "live") {
+      autoReconnectAttemptsRef.current = 0;
+      return;
+    }
+    if (settings.status !== "ready") return;
+    if (subscription.status !== "closed" && subscription.status !== "error") return;
+    if (autoReconnectAttemptsRef.current >= SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS.length) return;
+    const delayMs = SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS[autoReconnectAttemptsRef.current]!;
+    const timer = setTimeout(() => {
+      autoReconnectAttemptsRef.current += 1;
+      setSubscriptionEpoch((n) => n + 1);
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [settings.status, subscription.status, subscriptionEpoch]);
+
+  useEffect(() => {
+    if (settings.status !== "ready") return;
+    let active = true;
+    if (!hasSnapshotRef.current) {
+      setSnapshotStatus("loading");
+      setSnapshotError(null);
+    }
+    void readSnapshot({})
+      .then((res) => {
+        if (active) applySnapshot(res);
+      })
+      .catch((err) => {
+        if (!active || !mountedRef.current) return;
+        if (!hasSnapshotRef.current) {
+          setSnapshotStatus("error");
+          setSnapshotError(err instanceof Error ? err.message : "读取供应商实时状态失败");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [settings.status, readSnapshot, applySnapshot]);
+
+  const syncedModelValue = settings.status === "ready" ? settings.values.targetModel : "";
+  const syncedPriorityValue = settings.status === "ready" ? settings.values.supplierPriority : "";
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setDraftModel(syncedModelValue);
+      modelInputRef.current?.replaceText(syncedModelValue);
+    }
+  }, [settings.status, syncedModelValue]);
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setDraftPriority(syncedPriorityValue);
+      priorityInputRef.current?.replaceText(syncedPriorityValue);
+    }
+  }, [settings.status, syncedPriorityValue]);
+
+  const color = theme.colors.foreground;
+  const muted = theme.colors.foregroundMuted;
+
+  const openCount = useMemo(
+    () => (snapshot?.suppliers ?? []).filter((s) => s.state === "open").length,
+    [snapshot],
+  );
+  const halfOpenCount = useMemo(
+    () => (snapshot?.suppliers ?? []).filter((s) => s.state === "half-open").length,
+    [snapshot],
+  );
+  const trippedCount = openCount + halfOpenCount;
+
+  const currentThinking = settings.status === "ready" ? settings.values.thinkingOptionId : "high";
+  const thinkingOptions = useMemo(() => {
+    if (THINKING_OPTIONS.some((opt) => opt.value === currentThinking)) {
+      return [...THINKING_OPTIONS];
+    }
+    return [
+      ...THINKING_OPTIONS,
+      { label: `${currentThinking}（当前模型可能不支持）`, value: currentThinking },
+    ];
+  }, [currentThinking]);
+
+  if (settings.status === "loading") {
+    return <Text style={{ color }}>正在读取 DSH 智能调度设置…</Text>;
+  }
+
+  if (settings.status !== "ready") {
+    return (
+      <View style={{ gap: 16 }}>
+        <Text style={{ color }}>暂时无法读取 DSH 智能调度设置，原有配置会保留。</Text>
+        <SettingsAction
+          label="重新读取"
+          actionLabel="重试"
+          onPress={() => {
+            void settings.reload();
+          }}
+        />
+        {settings.status === "invalid" && (
+          <SettingsAction
+            label="恢复默认设置"
+            hint="替换当前无法解析的设置文档"
+            actionLabel="恢复默认"
+            onPress={() => {
+              void settings.reset();
+            }}
+          />
+        )}
+      </View>
+    );
+  }
+
+  const values = settings.values;
+  const disabled = settings.saving || !values.enabled;
+
+  const handleRefreshCatalog = async (options?: { silent?: boolean }) => {
+    if (busyAction) return;
+    if (subscriptionDisconnected) {
+      triggerSubscriptionReconnect();
+    }
+    setBusyAction(true);
+    if (!hasSnapshotRef.current) {
+      setSnapshotStatus("loading");
+      setSnapshotError(null);
+    }
+    try {
+      const next = await readSnapshot({ refreshModels: true });
+      if (!mountedRef.current) return;
+      applySnapshot(next);
+      if (!options?.silent) {
+        if (next.discoveryError) {
+          if (next.suppliers.length > 0) {
+            toast.show(
+              `刷新模型目录失败（${next.discoveryError}），当前继续显示上次缓存的 ${next.suppliers.length} 个供应商`,
+              { variant: "warning" },
+            );
+          } else {
+            toast.error(`刷新模型目录失败：${next.discoveryError}`);
+          }
+        } else {
+          toast.show(`已刷新模型目录（匹配 ${next.suppliers.length} 个供应商）`, { variant: "success" });
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const message = err instanceof Error ? err.message : "刷新供应商列表失败";
+      if (!hasSnapshotRef.current) {
+        setSnapshotStatus("error");
+        setSnapshotError(message);
+      }
+      toast.error(message);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(false);
+      }
+    }
+  };
+
+  const handleClearBreaker = async (modelId?: string, supplierLabel?: string) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      const next = await invokeClearBreaker(modelId ? { modelId } : {});
+      if (!mountedRef.current) return;
+      applySnapshot(next);
+      toast.show(
+        supplierLabel ? `已清除 ${supplierLabel} 的熔断状态` : "已清除全部供应商熔断状态",
+        { variant: "success" },
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.error(err instanceof Error ? err.message : "清除熔断状态失败");
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(false);
+      }
+    }
+  };
+
+  const handleSaveTargetModel = async () => {
+    const candidate = (draftModel ?? values.targetModel).trim();
+    if (!candidate) {
+      toast.error("目标模型名不能为空");
+      return;
+    }
+    const ok = await settings.save({ ...values, targetModel: candidate }, settings.revision);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setDraftModel(candidate);
+      modelInputRef.current?.replaceText(candidate);
+      toast.show(`已切换目标模型为 ${candidate}`, { variant: "success" });
+      void readSnapshot({ refreshModels: true })
+        .then((next) => {
+          if (!mountedRef.current) return;
+          applySnapshot(next);
+          if (next.discoveryError) {
+            toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
+          }
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
+        });
+    }
+  };
+
+  const handleSavePriority = async () => {
+    const nextPriority = (draftPriority ?? values.supplierPriority).trim();
+    const ok = await settings.save({ ...values, supplierPriority: nextPriority }, settings.revision);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setDraftPriority(nextPriority);
+      priorityInputRef.current?.replaceText(nextPriority);
+      toast.show("已更新供应商优先级", { variant: "success" });
+      void readSnapshot({}).then(applySnapshot).catch(() => undefined);
+    }
+  };
+
+  const handleResetDefaults = async () => {
+    const ok = await settings.reset();
+    if (!mountedRef.current) return;
+    if (ok) {
+      setDraftModel(DEFAULT_SETTINGS.targetModel);
+      modelInputRef.current?.replaceText(DEFAULT_SETTINGS.targetModel);
+      setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
+      priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
+      toast.show("已恢复默认设置", { variant: "success" });
+      void readSnapshot({ refreshModels: true })
+        .then((next) => {
+          if (!mountedRef.current) return;
+          applySnapshot(next);
+          if (next.discoveryError) {
+            toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
+          }
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
+        });
+    }
+  };
+
+  const suppliers = snapshot?.suppliers ?? [];
+  const supplierCounts = new Map<string, number>();
+  for (const s of suppliers) {
+    supplierCounts.set(s.supplier, (supplierCounts.get(s.supplier) ?? 0) + 1);
+  }
+  const recentJobs = (snapshot?.recentJobs ?? []).slice(0, 5);
+
+  return (
+    <View style={{ gap: 24, paddingBottom: 24 }}>
+      <Text style={{ color: muted }}>
+        {`自动为主会话注入 DSH（DeepSeek）智能规划与委托能力：强制锁死推理强度、默认批准权限、按供应商健康度自动切源并在额度耗尽时熔断至次月（${QUOTA_RESET_POLICY.shortLabel}），全耗尽后立即交回主代理自行完成。`}
+      </Text>
+
+      <SettingsCard>
+        <SettingsSwitch
+          testID="dsh-orchestrator-enabled"
+          label="启用 DSH 自动调度"
+          hint="开启后，所有主会话将自动加载调度规范并挂载 dsh_dispatch 工具"
+          value={values.enabled}
+          onValueChange={(enabled) => {
+            void settings.save({ ...values, enabled }, settings.revision);
+          }}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      {settings.saveError && (
+        <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>
+          设置保存失败：{settings.saveError}
+        </Text>
+      )}
+
+      <SettingsSection
+        title="供应商熔断状态"
+        info={
+          <Text style={{ color: muted }}>
+            {snapshotStatus === "ready" && snapshot
+              ? `${
+                  openCount > 0
+                    ? `当前目标：${snapshot.targetModel} · 最早自动恢复：${formatTime(snapshot.nextResetAt)}${halfOpenCount > 0 ? `（另有 ${halfOpenCount} 个待试探）` : ""}`
+                    : halfOpenCount > 0
+                      ? `当前目标：${snapshot.targetModel} · ${halfOpenCount} 个供应商待试探恢复（${QUOTA_RESET_POLICY.shortLabel}）`
+                      : `当前目标：${snapshot.targetModel} · ${QUOTA_RESET_POLICY.shortLabel}`
+                }${subscriptionDisconnected ? " · 实时推送已断开（显示可能滞后）" : ""}`
+              : snapshotStatus === "error"
+                ? "实时熔断状态读取失败，请点击重试"
+                : "正在加载实时熔断状态…"}
+          </Text>
+        }
+      >
+        <SettingsCard>
+          {subscriptionDisconnected && (
+            <View>
+              <SettingsRow
+                testID="dsh-subscription-disconnected"
+                label="实时状态订阅已断开"
+                hint={
+                  subscription.status === "error"
+                    ? `实时推送连接异常：${subscription.error.message}，当前列表可能滞后`
+                    : "实时状态推送流已关闭，当前列表可能滞后，请点击重新连接或刷新"
+                }
+              >
+                <Text style={{ color: theme.colors.statusWarning }}>已断开</Text>
+              </SettingsRow>
+              <SettingsAction
+                testID="dsh-reconnect-subscription"
+                label="重新建立实时订阅"
+                hint="重新订阅服务端实时推送并同步最新熔断快照"
+                actionLabel="重新连接"
+                onPress={() => {
+                  triggerSubscriptionReconnect();
+                  void handleRefreshCatalog({ silent: true });
+                }}
+                disabled={busyAction}
+              />
+            </View>
+          )}
+          {snapshot?.discoveryError && (
+            <SettingsRow
+              label="模型目录读取提示"
+              hint={snapshot.discoveryError}
+            >
+              <Text style={{ color: theme.colors.statusWarning }}>待重试</Text>
+            </SettingsRow>
+          )}
+          {snapshot?.persistenceError && (
+            <SettingsRow
+              testID="dsh-persistence-degraded"
+              label="状态持久化故障：已阻止新任务派发"
+              hint={snapshot.persistenceError}
+            >
+              <Text style={{ color: theme.colors.statusDanger, fontWeight: "600" }}>写保护降级</Text>
+            </SettingsRow>
+          )}
+          {typeof snapshot?.failedNotificationCount === "number" && snapshot.failedNotificationCount > 0 && (
+            <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>
+              已有 {snapshot.failedNotificationCount} 条父代理终态通知进入死信，请检查父会话是否仍可接收消息。
+            </Text>
+          )}
+          {snapshotStatus === "loading" && !snapshot ? (
+            <SettingsRow
+              testID="dsh-suppliers-loading"
+              label="正在加载供应商熔断状态…"
+              hint={`目标模型：${values.targetModel}`}
+            />
+          ) : snapshotStatus === "error" && !snapshot ? (
+            <View>
+              <SettingsRow
+                testID="dsh-suppliers-error"
+                label="供应商熔断状态读取失败"
+                error={snapshotError ?? "无法获取实时供应商状态"}
+              />
+              <SettingsAction
+                testID="dsh-retry-snapshot"
+                label="重新读取实时状态"
+                actionLabel="重试"
+                onPress={() => {
+                  void handleRefreshCatalog();
+                }}
+                disabled={busyAction}
+              />
+            </View>
+          ) : suppliers.length === 0 ? (
+            <SettingsRow
+              label={`未发现匹配模型 ${values.targetModel} 的供应商`}
+              hint="请确认 CC Switch / DSH 已配置对应模型，或点击下方刷新供应商列表"
+            />
+          ) : (
+            suppliers.map((item, index) => {
+              const badgeColor =
+                item.state === "open"
+                  ? theme.colors.statusDanger
+                  : item.state === "half-open"
+                    ? theme.colors.statusWarning
+                    : theme.colors.statusSuccess;
+              const testSuffix =
+                (supplierCounts.get(item.supplier) ?? 0) > 1
+                  ? `${item.supplier}-${index + 1}`
+                  : item.supplier;
+              return (
+                <View key={item.modelId}>
+                  <SettingsRow
+                    testID={`dsh-supplier-${testSuffix}`}
+                    label={item.supplier}
+                    hint={supplierHint(item)}
+                  >
+                    <Text style={{ color: badgeColor, fontWeight: "600" }}>
+                      {supplierStateLabel(item)}
+                    </Text>
+                  </SettingsRow>
+                  {item.state !== "closed" && (
+                    <SettingsAction
+                      testID={`dsh-clear-${testSuffix}`}
+                      label={`恢复 ${item.supplier} 路由资格`}
+                      hint="手动清除该供应商熔断并立即允许接收后续任务"
+                      actionLabel="清除熔断"
+                      onPress={() => {
+                        void handleClearBreaker(item.modelId, item.supplier);
+                      }}
+                      disabled={busyAction}
+                    />
+                  )}
+                </View>
+              );
+            })
+          )}
+          <SettingsAction
+            testID="dsh-clear-all-breakers"
+            label="清除全部熔断状态"
+            hint={
+              snapshotStatus !== "ready" || !snapshot
+                ? snapshotStatus === "error"
+                  ? "快照读取失败，清除后将自动尝试刷新"
+                  : "正在读取各供应商状态…"
+                : trippedCount > 0
+                  ? `当前共有 ${trippedCount} 个供应商处于熔断或待试探状态`
+                  : "当前所有已发现供应商均处于正常状态"
+            }
+            actionLabel="全部清除"
+            onPress={() => {
+              void handleClearBreaker(undefined);
+            }}
+            disabled={busyAction}
+          />
+          <SettingsAction
+            testID="dsh-refresh-models"
+            label="刷新 DSH 供应商列表"
+            hint="向 DSH 重新拉取最新模型与供应商清单"
+            actionLabel="立即刷新"
+            onPress={() => {
+              void handleRefreshCatalog();
+            }}
+            disabled={busyAction}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="模型与执行约束">
+        <SettingsCard>
+          <SettingsSelect
+            testID="dsh-delegation-mode"
+            label="任务委派策略"
+            hint={delegationModeHint(values.delegationMode)}
+            value={values.delegationMode}
+            options={DELEGATION_MODE_OPTIONS}
+            onValueChange={(delegationMode) => {
+              void settings.save({ ...values, delegationMode }, settings.revision);
+            }}
+            disabled={disabled}
+          />
+          <SettingsInput
+            ref={modelInputRef}
+            testID="dsh-target-model-input"
+            label="目标模型名"
+            hint="严格按模型名匹配 DSH 中的所有供应商，不降级到同名基础版（默认 deepseek-v4.1-flash-1017）"
+            initialValue={values.targetModel}
+            onChangeText={setDraftModel}
+            placeholder="deepseek-v4.1-flash-1017"
+            disabled={disabled}
+          />
+          <SettingsAction
+            testID="dsh-save-target-model"
+            label="保存目标模型名"
+            hint={`当前生效：${values.targetModel}`}
+            actionLabel="保存"
+            onPress={() => {
+              void handleSaveTargetModel();
+            }}
+            disabled={disabled || (draftModel ?? values.targetModel).trim() === values.targetModel}
+          />
+          <SettingsSelect
+            testID="dsh-thinking-level"
+            label="强制推理强度"
+            hint="所有经插件派发的 DSH 子代理将锁定此推理档位"
+            value={values.thinkingOptionId}
+            options={thinkingOptions}
+            onValueChange={(thinkingOptionId) => {
+              void settings.save({ ...values, thinkingOptionId }, settings.revision);
+            }}
+            disabled={disabled}
+          />
+          <SettingsSwitch
+            testID="dsh-auto-accept"
+            label="自动批准子代理权限 (auto_accept)"
+            hint="开启后，派发给 DSH 的子代理自动批准文件读写与命令执行请求"
+            value={values.autoAccept}
+            onValueChange={(autoAccept) => {
+              void settings.save({ ...values, autoAccept }, settings.revision);
+            }}
+            disabled={disabled}
+          />
+          <SettingsSwitch
+            testID="dsh-enforce-manual"
+            label="手动新建 DeepSeek 会话也锁定推理强度"
+            hint="直接在界面新建 DeepSeek 模型的 DSH 会话时，自动把推理强度设为上方档位"
+            value={values.enforceManualDeepSeekHigh}
+            onValueChange={(enforceManualDeepSeekHigh) => {
+              void settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
+            }}
+            disabled={disabled}
+          />
+          <SettingsInput
+            ref={priorityInputRef}
+            testID="dsh-supplier-priority-input"
+            label="供应商优先级（可选）"
+            hint="英文逗号分隔供应商名，例如 supplier-a,supplier-b；留空则按 DSH 默认顺序"
+            initialValue={values.supplierPriority}
+            onChangeText={setDraftPriority}
+            placeholder="supplier-a, supplier-b"
+            disabled={disabled}
+          />
+          <SettingsAction
+            testID="dsh-save-priority"
+            label="保存供应商优先级"
+            hint={values.supplierPriority ? `当前排序：${values.supplierPriority}` : "当前按 DSH 列表顺序"}
+            actionLabel="保存"
+            onPress={() => {
+              void handleSavePriority();
+            }}
+            disabled={disabled || (draftPriority ?? values.supplierPriority).trim() === values.supplierPriority}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="最近调度记录">
+        <SettingsCard>
+          {snapshotStatus === "loading" && !snapshot ? (
+            <SettingsRow
+              testID="dsh-jobs-loading"
+              label="正在加载最近调度记录…"
+              hint="正在从插件后台读取调度历史"
+            />
+          ) : snapshotStatus === "error" && !snapshot ? (
+            <View>
+              <SettingsRow
+                testID="dsh-jobs-error"
+                label="最近调度记录加载失败"
+                error={snapshotError ?? "无法获取调度记录"}
+              />
+              <SettingsAction
+                testID="dsh-retry-jobs-snapshot"
+                label="重新读取调度记录"
+                actionLabel="重试"
+                onPress={() => {
+                  void handleRefreshCatalog();
+                }}
+                disabled={busyAction}
+              />
+            </View>
+          ) : recentJobs.length === 0 ? (
+            <SettingsRow label="暂无调度记录" hint="主代理调用 dsh_dispatch 派发任务后，会在此显示历史状态" />
+          ) : (
+            recentJobs.map((job) => (
+              <View key={job.jobId}>
+                <SettingsRow
+                  label={job.title}
+                  hint={`供应商：${job.triedSuppliers.join(" -> ") || job.supplier} · 尝试 ${job.attempts} 次${(job.followupCount ?? 0) > 0 ? ` · 返工 ${job.followupCount} 轮` : ""} · ${formatTime(job.updatedAt)}${job.lastError ? ` · ${job.lastError.slice(0, 80)}` : ""}`}
+                >
+                  <Text
+                    style={{
+                      color:
+                        job.status === "completed"
+                          ? theme.colors.statusSuccess
+                          : job.status === "all_exhausted" || job.status === "failed"
+                            ? theme.colors.statusDanger
+                            : theme.colors.statusWarning,
+                    }}
+                  >
+                    {jobStatusLabel(job)}
+                  </Text>
+                </SettingsRow>
+                {job.notificationFailedAt !== null && job.notificationFailedAt !== undefined && (
+                  <Text style={{ color: theme.colors.statusDanger }}>
+                    父代理终态通知死信（{formatTime(job.notificationFailedAt)}）
+                    {job.notificationError ? `：${job.notificationError.slice(0, 120)}` : ""}
+                  </Text>
+                )}
+              </View>
+            ))
+          )}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsAction
+        testID="dsh-reset-defaults"
+        label="恢复默认设置"
+        hint={`委派策略恢复为省额度优先，目标模型恢复为 deepseek-v4.1-flash-1017，推理强度恢复 high，开启 auto_accept，额度耗尽后按${QUOTA_RESET_POLICY.label}自动重置`}
+        actionLabel="恢复默认"
+        onPress={() => {
+          void handleResetDefaults();
+        }}
+        disabled={settings.saving}
+      />
+    </View>
+  );
+}

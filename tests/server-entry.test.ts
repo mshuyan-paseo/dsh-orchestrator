@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createServerContribution } from "../index.server.ts";
+import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { FakePaseo, waitFor } from "./helpers.ts";
+
+type Handler = (...args: any[]) => any;
+
+function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
+  let settingsState:
+    | { status: "ready"; revision: string; values: OrchestratorSettingsValues }
+    | { status: "invalid"; revision: string; error: string } = {
+    status: "ready",
+    revision: "1",
+    values: { ...initial },
+  };
+  const hooks = new Map<string, Handler>();
+  const rpcs = new Map<string, Handler>();
+  const subscriptions = new Map<string, Handler>();
+  const cleanups: Array<() => void> = [];
+  let provider: unknown;
+
+  const server = {
+    registerSettings: () => ({
+      read: async () => settingsState,
+      subscribe: (listener: (state: typeof settingsState) => void) => {
+        cleanups.push(() => undefined);
+        return () => undefined;
+      },
+    }),
+    addHook: (name: string, handler: Handler) => {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle: (contract: { name: string; event?: unknown }, handler: Handler) => {
+      if (contract.event) subscriptions.set(contract.name, handler);
+      else rpcs.set(contract.name, handler);
+    },
+    registerProvider: (value: unknown) => {
+      provider = value;
+    },
+  } as unknown as PluginServerContext;
+
+  return {
+    server,
+    hooks,
+    rpcs,
+    subscriptions,
+    cleanups,
+    getProvider: () => provider,
+    setReady(values: Partial<OrchestratorSettingsValues>) {
+      settingsState = { status: "ready", revision: String(Date.now()), values: { ...DEFAULT_SETTINGS, ...values } };
+    },
+    setInvalid(error: string) {
+      settingsState = { status: "invalid", revision: String(Date.now()), error };
+    },
+  };
+}
+
+const parentAgent = {
+  id: "parent-1",
+  workspaceId: null,
+  parentAgentId: null,
+  provider: "claude",
+  cwd: process.cwd(),
+  title: "Parent",
+  background: false,
+  metadata: {},
+};
+
+function openRequest() {
+  return {
+    agentId: "parent-1",
+    workspaceId: null,
+    provider: "claude",
+    cwd: process.cwd(),
+    reason: "create",
+    purpose: "interactive",
+    title: "Parent",
+    background: false,
+    labels: {},
+    metadata: {},
+    tools: [],
+    env: {},
+    mcpServers: {},
+  };
+}
+
+test("entry registers tools with validation, injects the prompt and exposes snapshots", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    disposed = false;
+    calls = 0;
+    signals: AbortSignal[] = [];
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      this.calls += 1;
+      const controller = new AbortController();
+      this.signals.push(controller.signal);
+      return fn(api, controller.signal);
+    }
+    async dispose(): Promise<void> {
+      this.disposed = true;
+    }
+  }
+  const daemon = new EntryDaemon();
+  const fake = fakeServer();
+
+  // Seed a spawning job that startup recovery must bind and whose old child must be archived.
+  const now = Date.now();
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        seeded: {
+          jobId: "seeded",
+          title: "seeded",
+          prompt: "seeded prompt",
+          originalPrompt: "seeded prompt",
+          followupHistory: [],
+          followupCount: 0,
+          parentAgentId: "parent-1",
+          workspaceId: null,
+          cwd: process.cwd(),
+          targetModel: "deepseek-v4.1-flash-1017",
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now - 1_000,
+          phase: {
+            kind: "spawning",
+            reason: "failover",
+            replacingChildId: "old-child",
+            attempt: {
+              providerId: "dsh-managed",
+              modelId,
+              supplier: "tp1",
+              promptMessageId: "dsh-orch:prompt:seeded:1",
+              attempt: 1,
+              breakerTripCount: 0,
+              isProbe: false,
+              startedAt: now,
+            },
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  paseo.addAgent({
+    id: "recovered-child",
+    status: "running",
+    updatedAt: new Date().toISOString(),
+    labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": "seeded", "dsh-orchestrator.attempt": "1" },
+    metadata: { "dsh-orchestrator.jobId": "seeded", "dsh-orchestrator.attempt": "1" },
+  });
+  paseo.addAgent({ id: "old-child", status: "idle" });
+
+  const contribute = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10, 20],
+    closeDelayMs: 10,
+  });
+  const cleanup = contribute(fake.server);
+
+  try {
+    const opened = (await fake.hooks.get("agent.open.before")!({ request: openRequest() }, { paseo: api, signal: new AbortController().signal })) as {
+      tools: Array<{ name: string; input: { safeParse: (value: unknown) => { success: boolean } }; execute: Handler }>;
+      appendSystemPrompt: string[];
+    };
+    assert.deepEqual(opened.tools.map((tool) => tool.name), ["dsh_dispatch", "dsh_followup", "dsh_pool_status"]);
+    assert.match(opened.appendSystemPrompt.at(-1) ?? "", /DSH 多 Agent 协作规范/);
+
+    const dispatch = opened.tools[0]!;
+    assert.equal(dispatch.input.safeParse({ title: "", prompt: "x" }).success, false);
+    assert.equal(dispatch.input.safeParse({ title: "ok", prompt: "" }).success, false);
+    assert.equal(dispatch.input.safeParse({ title: "ok", prompt: "x".repeat(100_001) }).success, false);
+    assert.equal(dispatch.input.safeParse({ title: "ok", prompt: "do work" }).success, true);
+
+    const dispatched = (await dispatch.execute({ title: "task", prompt: "do work" }, { agent: parentAgent, paseo: api, signal: new AbortController().signal })) as {
+      structuredContent: { status: string; jobId: string; agentId: string };
+    };
+    assert.equal(dispatched.structuredContent.status, "dispatched");
+    const jobId = dispatched.structuredContent.jobId;
+
+    const status = (await opened.tools[2]!.execute({}, { agent: parentAgent, paseo: api, signal: new AbortController().signal })) as {
+      structuredContent: { targetModel: string; suppliers: unknown[] };
+    };
+    assert.equal(status.structuredContent.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.ok(status.structuredContent.suppliers.length >= 1);
+
+    const snapshot = await fake.rpcs.get("dsh-orchestrator.snapshot")!({}, { paseo: api });
+    assert.equal((snapshot as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+
+    const cleared = await fake.rpcs.get("dsh-orchestrator.clear-breaker")!({}, { paseo: api });
+    assert.equal((cleared as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+
+    // Startup recovery is driven by the single scheduler and passes a real signal through withPaseoApi.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.ok(daemon.calls >= 1);
+    assert.ok(daemon.signals.every((signal) => signal instanceof AbortSignal));
+    assert.ok(paseo.archives.includes("old-child"));
+
+    fake.setInvalid("bad config");
+    const invalid = (await dispatch.execute({ title: "task", prompt: "do work" }, { agent: parentAgent, paseo: api, signal: new AbortController().signal })) as {
+      structuredContent: { status: string; error: string | null };
+    };
+    assert.equal(invalid.structuredContent.status, "invalid_settings");
+    assert.equal(invalid.structuredContent.error, "bad config");
+
+    fake.setReady({ enabled: false });
+    const disabled = (await dispatch.execute({ title: "task", prompt: "do work" }, { agent: parentAgent, paseo: api, signal: new AbortController().signal })) as {
+      text: string;
+    };
+    assert.equal(JSON.parse(disabled.text).status, "disabled");
+
+    assert.equal((fake.getProvider() as { id: string }).id, "dsh-managed");
+  } finally {
+    await cleanup();
+    assert.equal(daemon.disposed, true);
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("entry status subscription pushes snapshots and releases on abort", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-sub-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(
+    fake.server,
+  );
+  const controller = new AbortController();
+  const events: unknown[] = [];
+  try {
+    const subscription = fake.subscriptions.get("dsh-orchestrator.updates")!(
+      {},
+      {
+        paseo: api,
+        push: async (event: unknown) => {
+          events.push(event);
+        },
+        signal: controller.signal,
+      } as never,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    await subscription;
+    assert.ok(events.length >= 1);
+    assert.equal((events[0] as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("startup full reconcile resets after one pass and does not re-poll a healthy running job", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-startup-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  paseo.models = [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    calls = 0;
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      this.calls += 1;
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+  const daemon = new EntryDaemon();
+  const now = Date.now();
+  const jobId = "healthy-running";
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        [jobId]: {
+          jobId,
+          title: "healthy running",
+          prompt: "long task",
+          originalPrompt: "long task",
+          followupHistory: [],
+          followupCount: 0,
+          parentAgentId: "parent-1",
+          workspaceId: null,
+          cwd: process.cwd(),
+          targetModel: "deepseek-v4.1-flash-1017",
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: "healthy-child", providerId: "dsh-managed", modelId, supplier: "tp1" },
+            activeAttempt: {
+              providerId: "dsh-managed",
+              modelId,
+              supplier: "tp1",
+              promptMessageId: `dsh-orch:prompt:${jobId}:1`,
+              attempt: 1,
+              breakerTripCount: 0,
+              isProbe: false,
+              startedAt: now,
+            },
+            resumeMessageId: null,
+            afterSeq: null,
+            priorTurnIds: [],
+            pendingTimelineCheck: false,
+            recheckAt: null,
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.addAgent({
+    id: "healthy-child",
+    status: "running",
+    activeTurn: { turnId: "healthy-turn" },
+    updatedAt: new Date(now).toISOString(),
+    labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId, "dsh-orchestrator.attempt": "1" },
+    metadata: { "dsh-orchestrator.jobId": jobId, "dsh-orchestrator.attempt": "1" },
+  });
+  const fake = fakeServer();
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10, 10],
+  })(fake.server);
+
+  try {
+    await waitFor(() => daemon.calls >= 1);
+    // Leave room for a buggy scheduler to re-arm at 10ms cadence before sampling.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const settledCalls = daemon.calls;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.ok(settledCalls >= 1);
+    assert.equal(daemon.calls, settledCalls);
+
+    const written = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as {
+      jobs: Record<string, { phase: { kind: string } }>;
+    };
+    assert.equal(written.jobs[jobId]?.phase.kind, "running");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});

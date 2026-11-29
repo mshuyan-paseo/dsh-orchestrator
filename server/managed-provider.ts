@@ -1,0 +1,807 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
+import { runAcpProvider, type AcpTransformer, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
+import type {
+  ProviderCatalog,
+  ProviderConfigChanges,
+  ProviderConfigState,
+  ProviderConnectRequest,
+  ProviderConnection,
+  ProviderEvent,
+  ProviderInput,
+  ProviderLaunch,
+  ProviderOptionControl,
+  ProviderRegistration,
+} from "@getpaseo/plugin/server/provider";
+import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
+import {
+  buildSessionPatchOverlay,
+  cleanupPatchFile,
+  defaultPatchDir,
+  normalizePatchPathKey,
+  resolveSessionPatchFilePath,
+} from "./dsh-patch.ts";
+import {
+  canonicalCodeForFailureKind,
+  formatHttpFailureTag,
+  type StructuredUpstreamFailure,
+} from "./errors.ts";
+import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
+import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
+
+export { DSH_LAUNCHER_SOURCE };
+
+export interface ManagedDshProviderOptions {
+  proxy: LocalUpstreamProxy;
+  dshHome?: string;
+  patchDir?: string;
+  launcherPath?: string;
+  activePatchFiles?: Set<string>;
+  createBaseProvider?: (opts: RunAcpProviderOptions) => ProviderRegistration;
+}
+
+interface ManagedSessionState {
+  routeToken: string;
+  patchFilePath: string | null;
+  activeSupplier: string;
+  autoAccept: boolean;
+  lastConfig: ProviderConfigState | null;
+  activeTurnId: string | null;
+  lastTurnErrorText: string;
+}
+
+interface PendingConfigUpdate {
+  sessionId: string;
+  pendingAutoAccept?: boolean;
+  pendingSupplier?: string;
+}
+
+const AUTO_ACCEPT_KEY = "auto_accept";
+
+// Windows `dsh.cmd --profile acp` cold-start handshake can take ~10s, right at the SDK default limit.
+export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 30_000;
+
+const AUTO_ACCEPT_CONTROL: ProviderOptionControl = {
+  type: "toggle",
+  key: AUTO_ACCEPT_KEY,
+  label: "Auto accept",
+  description: "Approve tool requests without asking.",
+  defaultValue: false,
+};
+
+function supplierFromModelId(modelId: unknown): string {
+  if (typeof modelId !== "string" || !modelId.trim()) return "";
+  return parseDshModelEntry({ id: modelId }).supplier;
+}
+
+function nonEmptyEnvValue(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function stripKey(
+  record: Readonly<Record<string, unknown>> | undefined,
+  keyToStrip: string,
+): Record<string, unknown> | undefined {
+  if (!record || !Object.hasOwn(record, keyToStrip)) {
+    return record ? { ...record } : undefined;
+  }
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === keyToStrip) continue;
+    next[key] = value;
+  }
+  return next;
+}
+
+function stripOptionalRecordKey<T extends Readonly<Record<string, unknown>>>(
+  record: T | undefined,
+  keyToStrip: string,
+): T | undefined {
+  if (!record) return undefined;
+  const stripped = stripKey(record, keyToStrip);
+  if (!stripped || Object.keys(stripped).length === 0) return undefined;
+  return stripped as T;
+}
+
+function extractAutoAcceptValue(
+  providerOptions: Readonly<Record<string, unknown>> | undefined,
+  settings: Readonly<Record<string, unknown>> | undefined,
+): boolean | undefined {
+  if (providerOptions && Object.hasOwn(providerOptions, AUTO_ACCEPT_KEY)) {
+    return providerOptions[AUTO_ACCEPT_KEY] === true;
+  }
+  if (settings && Object.hasOwn(settings, AUTO_ACCEPT_KEY)) {
+    return settings[AUTO_ACCEPT_KEY] === true;
+  }
+  return undefined;
+}
+
+function sanitizeModelMetadata(
+  modelId: string,
+  metadata: ProviderCatalog["models"][number]["metadata"],
+): ProviderCatalog["models"][number]["metadata"] {
+  if (metadata && typeof metadata.group === "string" && metadata.group.trim()) {
+    return metadata;
+  }
+  try {
+    const parsed: unknown = JSON.parse(modelId);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length >= 2 &&
+      typeof parsed[0] === "string" &&
+      parsed[0].trim()
+    ) {
+      return { ...(metadata ?? {}), group: parsed[0].trim() };
+    }
+  } catch {
+    // Keep metadata unchanged when modelId is not a JSON tuple.
+  }
+  return metadata;
+}
+
+function sanitizeProviderModel(
+  model: ProviderCatalog["models"][number],
+): ProviderCatalog["models"][number] {
+  const { thinkingOptions, defaultThinkingOptionId, metadata, ...rest } = model;
+  const nextThinkingOptions = thinkingOptions?.filter((opt) => opt.id.length > 0);
+  const nextDefaultThinking =
+    typeof defaultThinkingOptionId === "string" && defaultThinkingOptionId.length > 0
+      ? defaultThinkingOptionId
+      : undefined;
+  const nextMetadata = sanitizeModelMetadata(model.id, metadata);
+  return {
+    ...rest,
+    ...(nextThinkingOptions !== undefined ? { thinkingOptions: nextThinkingOptions } : {}),
+    ...(nextDefaultThinking !== undefined ? { defaultThinkingOptionId: nextDefaultThinking } : {}),
+    ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
+  };
+}
+
+export function sanitizeProviderCatalog(catalog: ProviderCatalog): ProviderCatalog {
+  const { models, thinkingOptions, defaultThinkingOption, ...rest } = catalog;
+  const nextThinkingOptions = thinkingOptions?.filter((opt) => opt.id.length > 0);
+  const nextDefaultThinking =
+    typeof defaultThinkingOption === "string" && defaultThinkingOption.length > 0
+      ? defaultThinkingOption
+      : undefined;
+  return {
+    ...rest,
+    models: models.map(sanitizeProviderModel),
+    ...(nextThinkingOptions !== undefined ? { thinkingOptions: nextThinkingOptions } : {}),
+    ...(nextDefaultThinking !== undefined ? { defaultThinkingOption: nextDefaultThinking } : {}),
+  };
+}
+
+export function sanitizeConfigState(config: ProviderConfigState): ProviderConfigState {
+  const { models, thinkingOptions, thinkingOption, ...rest } = config;
+  const nextThinkingOption =
+    typeof thinkingOption === "string" && thinkingOption.length > 0 ? thinkingOption : undefined;
+  return {
+    ...rest,
+    models: models.map(sanitizeProviderModel),
+    thinkingOptions: thinkingOptions.filter((opt) => opt.id.length > 0),
+    ...(nextThinkingOption !== undefined ? { thinkingOption: nextThinkingOption } : {}),
+  };
+}
+
+function enrichConfigState(config: ProviderConfigState, autoAccept: boolean): ProviderConfigState {
+  const sanitized = sanitizeConfigState(config);
+  const existingControls = sanitized.controls ?? [];
+  const hasAutoAcceptControl = existingControls.some((ctrl) => ctrl.key === AUTO_ACCEPT_KEY);
+  const controls: readonly ProviderOptionControl[] = hasAutoAcceptControl
+    ? existingControls.map((ctrl) =>
+        ctrl.key === AUTO_ACCEPT_KEY && ctrl.type === "toggle" ? { ...AUTO_ACCEPT_CONTROL, label: ctrl.label } : ctrl,
+      )
+    : [...existingControls, AUTO_ACCEPT_CONTROL];
+  return {
+    ...sanitized,
+    controls,
+    providerOptions: {
+      ...(sanitized.providerOptions ?? {}),
+      [AUTO_ACCEPT_KEY]: autoAccept,
+    },
+  };
+}
+
+function buildDiagnosticPayload(failure: SessionUpstreamFailure): string {
+  return JSON.stringify({
+    httpStatus: failure.httpStatus,
+    rawCode: failure.rawCode,
+    rawType: failure.rawType,
+    retryAfterMs: failure.retryAfterMs,
+    requestId: failure.requestId,
+    supplier: failure.supplier,
+    fromStream: failure.fromStream,
+  });
+}
+
+function buildStructuredProviderError(
+  failure: SessionUpstreamFailure,
+  fallbackText?: string | null,
+): { message: string; code: string; diagnostic: string } {
+  const canonicalCode = canonicalCodeForFailureKind(failure.failureKind);
+  const tag = formatHttpFailureTag(failure);
+  const baseMessage = fallbackText?.trim() || failure.rawMessage || `HTTP ${failure.httpStatus}`;
+  const enrichedMessage = baseMessage.startsWith("[HTTP ") ? baseMessage : `${tag} ${baseMessage}`;
+  return {
+    message: enrichedMessage,
+    code: canonicalCode,
+    diagnostic: buildDiagnosticPayload(failure),
+  };
+}
+
+function defaultEnvSnapshot(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string") {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+/**
+ * Official Paseo ACP provider wrapper (`dsh-managed`) that:
+ * 1. Launches `dsh --profile acp --patch <perSessionOverlay>` via generated launcher, routing HTTP traffic through `LocalUpstreamProxy` without mutating user config or CC Switch files.
+ * 2. Translates `auto_accept` in wrapper code (since `dsh-acp` has no native modes or `auto_accept` config option).
+ * 3. Serves as the sole authoritative error boundary: emits deterministic `turnId` (via `runAcpProvider`), canonical `ProviderError.code` + persistent `[HTTP ... retryAfter=Ns]` tags, and converts unrecovered disguised failures into `session.turn (failed)`.
+ */
+export function createManagedDshProvider(options: ManagedDshProviderOptions): ProviderRegistration {
+  const resolvedPatchDir = options.patchDir ?? defaultPatchDir();
+  const useManagedLauncherFile = !options.launcherPath;
+  const launcherPath = options.launcherPath ?? join(resolvedPatchDir, "dsh-launcher.mjs");
+  const activePatchFiles = options.activePatchFiles ?? new Set<string>();
+  const createBase = options.createBaseProvider ?? runAcpProvider;
+
+  const dshAcpTransformer: AcpTransformer = {
+    discover(catalog) {
+      return sanitizeProviderCatalog(catalog);
+    },
+    config(state) {
+      return sanitizeConfigState(state);
+    },
+    async configure(change, context) {
+      if (change.target === "thinking" && (change.value === null || change.value === "")) {
+        await context.apply({ target: "thinking", value: "" });
+        return "handled";
+      }
+      return "pass";
+    },
+  };
+
+  const baseProvider = createBase({
+    id: MANAGED_DSH_PROVIDER_ID,
+    label: "DeepSeek Harness (Managed)",
+    description:
+      "Managed DeepSeek Harness over ACP with per-session HTTP telemetry and deterministic turn IDs (dsh-orchestrator)",
+    command: ["dsh", "--profile", "acp"],
+    acpOptions: {
+      perModelThinkingOptions: true,
+      startupTimeoutMs: MANAGED_DSH_STARTUP_TIMEOUT_MS,
+    },
+    transformers: [dshAcpTransformer],
+  });
+
+  return {
+    id: MANAGED_DSH_PROVIDER_ID,
+    label: baseProvider.label,
+    description: baseProvider.description,
+    command: ["dsh", "--profile", "acp"],
+    async status({ launch }) {
+      if (!launch) {
+        return { available: false, diagnostic: "dsh CLI not found on PATH." };
+      }
+      try {
+        await execCommand(launch.command, ["--version"], {
+          env: launch.env,
+          timeout: 5_000,
+          maxBuffer: 8192,
+        });
+        return { available: true };
+      } catch (err) {
+        return {
+          available: false,
+          diagnostic: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async connect(request: ProviderConnectRequest): Promise<ProviderConnection> {
+      if (useManagedLauncherFile) {
+        await ensureLauncherFile(launcherPath);
+      }
+      const baseCmd = request.launch?.command ?? "dsh";
+      const baseArgs = request.launch?.args ?? ["--profile", "acp"];
+      const baseEnv = request.launch?.env ?? defaultEnvSnapshot();
+      const isElectronHost = Boolean(process.versions.electron);
+      const wrappedEnv: Record<string, string> = { ...baseEnv };
+      if (isElectronHost) {
+        if (wrappedEnv.ELECTRON_RUN_AS_NODE === undefined) {
+          wrappedEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
+        }
+        wrappedEnv.ELECTRON_RUN_AS_NODE = "1";
+      }
+      const wrappedLaunch: ProviderLaunch = {
+        command: process.execPath,
+        args: [launcherPath, baseCmd, ...baseArgs],
+        env: wrappedEnv,
+      };
+
+      const inner = await baseProvider.connect({
+        ...request,
+        launch: wrappedLaunch,
+      });
+
+      const sessions = new Map<string, ManagedSessionState>();
+      const pendingOpenRequests = new Map<string, string>();
+      const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
+      const listeners = new Set<(event: ProviderEvent) => void>();
+      let closed = false;
+
+      const emitToAll = (event: ProviderEvent) => {
+        for (const listener of Array.from(listeners)) {
+          listener(event);
+        }
+      };
+
+      const clearPendingForSession = (sessionId: string) => {
+        for (const [reqId, sid] of pendingOpenRequests) {
+          if (sid === sessionId) {
+            pendingOpenRequests.delete(reqId);
+          }
+        }
+        for (const [reqId, entry] of pendingConfigRequests) {
+          if (entry.sessionId === sessionId) {
+            pendingConfigRequests.delete(reqId);
+          }
+        }
+      };
+
+      const cleanupSession = async (sessionId: string) => {
+        clearPendingForSession(sessionId);
+        const session = sessions.get(sessionId);
+        if (!session) return;
+        sessions.delete(sessionId);
+        options.proxy.unregisterSessionRoutes(session.routeToken);
+        options.proxy.clearSessionFailures(sessionId);
+        if (session.patchFilePath) {
+          activePatchFiles.delete(normalizePatchPathKey(session.patchFilePath));
+        }
+        await cleanupPatchFile(session.patchFilePath);
+      };
+
+      const resetSessionTurnState = (session: ManagedSessionState | undefined) => {
+        if (!session) return;
+        session.activeTurnId = null;
+        session.lastTurnErrorText = "";
+      };
+
+      const unsubscribeInner = inner.onEvent((event) => {
+        if (closed) return;
+
+        if (event.type === "catalog") {
+          emitToAll({
+            ...event,
+            catalog: sanitizeProviderCatalog(event.catalog),
+          });
+          return;
+        }
+
+        if (event.type === "session.opened" || event.type === "session.ready") {
+          if (event.requestId) {
+            pendingOpenRequests.delete(event.requestId);
+          }
+          for (const [reqId, sid] of pendingOpenRequests) {
+            if (sid === event.sessionId) {
+              pendingOpenRequests.delete(reqId);
+            }
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "timeline.item") {
+          const session = sessions.get(event.sessionId);
+          if (session) {
+            if (
+              event.item.type === "assistant_message" &&
+              "text" in event.item &&
+              typeof event.item.text === "string"
+            ) {
+              const trimmed = event.item.text.trim();
+              if (trimmed.startsWith("[System Error]")) {
+                session.lastTurnErrorText = trimmed.slice(0, 500);
+              }
+            } else if (
+              event.item.type === "error" &&
+              "message" in event.item &&
+              typeof event.item.message === "string" &&
+              event.item.message.trim()
+            ) {
+              session.lastTurnErrorText = event.item.message.trim().slice(0, 500);
+            }
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "session.config") {
+          const session = sessions.get(event.sessionId);
+          if (session) {
+            const supplier = supplierFromModelId(event.config.model);
+            if (supplier) {
+              session.activeSupplier = supplier;
+            }
+            const enriched = enrichConfigState(event.config, session.autoAccept);
+            session.lastConfig = enriched;
+            emitToAll({
+              ...event,
+              config: enriched,
+            });
+            return;
+          }
+          emitToAll({
+            ...event,
+            config: sanitizeConfigState(event.config),
+          });
+          return;
+        }
+
+        if (event.type === "session.permission") {
+          const session = sessions.get(event.sessionId);
+          if (session?.autoAccept) {
+            const actions = event.request.actions ?? [];
+            const allowAction =
+              actions.find((action) => action.id === "allow-once" && action.behavior === "allow") ??
+              actions.find((action) => action.behavior === "allow");
+            if (allowAction) {
+              void Promise.resolve()
+                .then(() =>
+                  inner.send({
+                    type: "session.permission",
+                    sessionId: event.sessionId,
+                    permissionId: event.request.id,
+                    response: {
+                      behavior: "allow",
+                      selectedActionId: allowAction.id,
+                    },
+                  }),
+                )
+                .catch((err) => {
+                  console.warn(
+                    "[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt:",
+                    err,
+                  );
+                  if (!closed && sessions.has(event.sessionId)) {
+                    emitToAll(event);
+                  }
+                });
+              return;
+            }
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "session.turn") {
+          const session = sessions.get(event.sessionId);
+          if (event.state === "started") {
+            options.proxy.clearSessionFailures(event.sessionId);
+            if (session) {
+              session.activeTurnId = event.turnId;
+              session.lastTurnErrorText = "";
+            }
+            emitToAll(event);
+            return;
+          }
+
+          if (event.state === "canceled") {
+            options.proxy.clearSessionFailures(event.sessionId);
+            resetSessionTurnState(session);
+            emitToAll(event);
+            return;
+          }
+
+          if (event.state === "failed") {
+            const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
+            const lastErrText = session?.lastTurnErrorText ?? "";
+            resetSessionTurnState(session);
+            if (structured) {
+              emitToAll({
+                ...event,
+                error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText),
+              });
+              return;
+            }
+            emitToAll(event);
+            return;
+          }
+
+          if (event.state === "completed") {
+            const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
+            const lastErrText = session?.lastTurnErrorText ?? "";
+            resetSessionTurnState(session);
+            if (structured) {
+              emitToAll({
+                type: "session.turn",
+                sessionId: event.sessionId,
+                turnId: event.turnId,
+                state: "failed",
+                error: buildStructuredProviderError(structured, lastErrText),
+              });
+              return;
+            }
+            emitToAll(event);
+            return;
+          }
+        }
+
+        if (event.type === "request.completed") {
+          pendingOpenRequests.delete(event.requestId);
+          const pendingCfg = pendingConfigRequests.get(event.requestId);
+          if (pendingCfg) {
+            pendingConfigRequests.delete(event.requestId);
+            const session = sessions.get(pendingCfg.sessionId);
+            if (session) {
+              if (pendingCfg.pendingSupplier) {
+                session.activeSupplier = pendingCfg.pendingSupplier;
+              }
+              if (pendingCfg.pendingAutoAccept !== undefined) {
+                session.autoAccept = pendingCfg.pendingAutoAccept;
+                if (session.lastConfig) {
+                  const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
+                  session.lastConfig = enriched;
+                  emitToAll({
+                    type: "session.config",
+                    sessionId: pendingCfg.sessionId,
+                    config: enriched,
+                  });
+                }
+              }
+            }
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "request.failed") {
+          pendingConfigRequests.delete(event.requestId);
+          const failedOpenSessionId = pendingOpenRequests.get(event.requestId);
+          if (failedOpenSessionId) {
+            pendingOpenRequests.delete(event.requestId);
+            void cleanupSession(failedOpenSessionId);
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "session.runtime_failed") {
+          const session = sessions.get(event.sessionId);
+          const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
+          const lastErrText = session?.lastTurnErrorText ?? "";
+          resetSessionTurnState(session);
+          void cleanupSession(event.sessionId);
+          if (structured) {
+            emitToAll({
+              ...event,
+              error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText),
+            });
+            return;
+          }
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "session.closed") {
+          void cleanupSession(event.sessionId);
+          emitToAll(event);
+          return;
+        }
+
+        emitToAll(event);
+      });
+
+      return {
+        version: inner.version,
+        capabilities: inner.capabilities,
+        async send(input: ProviderInput): Promise<void> {
+          if (closed) {
+            throw new Error("Managed DSH provider connection is closed.");
+          }
+
+          if (input.type === "session.open") {
+            if (sessions.has(input.sessionId)) {
+              await inner.send(input);
+              return;
+            }
+            const autoAccept =
+              extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false;
+            const strippedSettings = (stripKey(input.config.settings, AUTO_ACCEPT_KEY) ?? {}) as typeof input.config.settings;
+            const strippedProviderOptions = stripOptionalRecordKey(
+              input.config.providerOptions,
+              AUTO_ACCEPT_KEY,
+            );
+            const initialSupplier = supplierFromModelId(input.config.model);
+
+            const { baseUrl } = await options.proxy.ensureStarted();
+            const routeToken = randomUUID();
+            const reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
+            const reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
+            activePatchFiles.add(reservedPatchKey);
+
+            const effectiveDshHome =
+              nonEmptyEnvValue(options.dshHome) ??
+              nonEmptyEnvValue(input.config.env.DSH_HOME) ??
+              nonEmptyEnvValue(baseEnv.DSH_HOME);
+
+            let overlay: Awaited<ReturnType<typeof buildSessionPatchOverlay>>;
+            try {
+              overlay = await buildSessionPatchOverlay({
+                routeToken,
+                proxyBaseUrl: baseUrl,
+                dshHome: effectiveDshHome,
+                patchDir: resolvedPatchDir,
+              });
+            } catch (err) {
+              activePatchFiles.delete(reservedPatchKey);
+              throw err;
+            }
+            if (!overlay.patchFilePath) {
+              activePatchFiles.delete(reservedPatchKey);
+            }
+
+            const nextEnv: Record<string, string> = { ...input.config.env };
+            if (isElectronHost) {
+              if (
+                baseEnv.ELECTRON_RUN_AS_NODE === undefined &&
+                input.config.env.ELECTRON_RUN_AS_NODE === undefined
+              ) {
+                nextEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
+              }
+              nextEnv.ELECTRON_RUN_AS_NODE = "1";
+            }
+            if (overlay.patchFilePath && overlay.routes.size > 0) {
+              options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
+              nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+            }
+
+            sessions.set(input.sessionId, {
+              routeToken,
+              patchFilePath: overlay.patchFilePath,
+              activeSupplier: initialSupplier,
+              autoAccept,
+              lastConfig: null,
+              activeTurnId: null,
+              lastTurnErrorText: "",
+            });
+            pendingOpenRequests.set(input.requestId, input.sessionId);
+
+            try {
+              const { thinkingOption, ...restConfig } = input.config;
+              await inner.send({
+                ...input,
+                config: {
+                  ...restConfig,
+                  ...(typeof thinkingOption === "string" && thinkingOption.length > 0
+                    ? { thinkingOption }
+                    : {}),
+                  env: nextEnv,
+                  settings: strippedSettings,
+                  ...(strippedProviderOptions !== undefined
+                    ? { providerOptions: strippedProviderOptions }
+                    : {}),
+                },
+              });
+            } catch (err) {
+              pendingOpenRequests.delete(input.requestId);
+              await cleanupSession(input.sessionId);
+              throw err;
+            }
+            return;
+          }
+
+          if (input.type === "session.configure") {
+            const session = sessions.get(input.sessionId);
+            const nextAutoAccept = extractAutoAcceptValue(
+              input.changes.providerOptions,
+              input.changes.settings,
+            );
+            const strippedProviderOptions = stripOptionalRecordKey(
+              input.changes.providerOptions,
+              AUTO_ACCEPT_KEY,
+            );
+            const strippedSettings = stripOptionalRecordKey(input.changes.settings, AUTO_ACCEPT_KEY);
+            const normalizedThinkingOption =
+              input.changes.thinkingOption === "" ? null : input.changes.thinkingOption;
+
+            const strippedChanges: ProviderConfigChanges = {
+              ...(input.changes.model !== undefined ? { model: input.changes.model } : {}),
+              ...(input.changes.mode !== undefined ? { mode: input.changes.mode } : {}),
+              ...(normalizedThinkingOption !== undefined
+                ? { thinkingOption: normalizedThinkingOption }
+                : {}),
+              ...(strippedProviderOptions !== undefined
+                ? { providerOptions: strippedProviderOptions as ProviderConfigChanges["providerOptions"] }
+                : {}),
+              ...(strippedSettings !== undefined
+                ? { settings: strippedSettings as ProviderConfigChanges["settings"] }
+                : {}),
+            };
+
+            const hasOtherChanges =
+              strippedChanges.model !== undefined ||
+              strippedChanges.mode !== undefined ||
+              strippedChanges.thinkingOption !== undefined ||
+              strippedChanges.providerOptions !== undefined ||
+              strippedChanges.settings !== undefined;
+
+            if (!hasOtherChanges) {
+              if (session && nextAutoAccept !== undefined) {
+                session.autoAccept = nextAutoAccept;
+                if (session.lastConfig) {
+                  const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
+                  session.lastConfig = enriched;
+                  emitToAll({
+                    type: "session.config",
+                    sessionId: input.sessionId,
+                    config: enriched,
+                  });
+                }
+              }
+              emitToAll({
+                type: "request.completed",
+                requestId: input.requestId,
+              });
+              return;
+            }
+
+            const pendingSupplier =
+              typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
+            if (session && (nextAutoAccept !== undefined || pendingSupplier)) {
+              pendingConfigRequests.set(input.requestId, {
+                sessionId: input.sessionId,
+                ...(nextAutoAccept !== undefined ? { pendingAutoAccept: nextAutoAccept } : {}),
+                ...(pendingSupplier ? { pendingSupplier } : {}),
+              });
+            }
+
+            try {
+              await inner.send({
+                ...input,
+                changes: strippedChanges,
+              });
+            } catch (err) {
+              pendingConfigRequests.delete(input.requestId);
+              throw err;
+            }
+            return;
+          }
+
+          await inner.send(input);
+        },
+        onEvent(listener: (event: ProviderEvent) => void): () => void {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        async close(): Promise<void> {
+          if (closed) return;
+          closed = true;
+          unsubscribeInner();
+          listeners.clear();
+          pendingOpenRequests.clear();
+          pendingConfigRequests.clear();
+          const activeSessionIds = Array.from(sessions.keys());
+          try {
+            await inner.close();
+          } finally {
+            await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
+          }
+        },
+      };
+    },
+  };
+}

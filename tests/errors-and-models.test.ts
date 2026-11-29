@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  classifyStructuredUpstreamFailure,
+  classifySupplierFailure,
+  extractRetryAfterMsFromText,
+  formatHttpFailureTag,
+  inspectAttemptTimeline,
+  isUncertainTransportError,
+  parsePersistedHttpFailureTag,
+  parseRetryAfterMs,
+  summarizeTimeline,
+} from "../server/errors.ts";
+import { ModelCatalogCache, filterMatchingCandidates } from "../server/models.ts";
+import {
+  buildDispatchToolDescription,
+  buildFollowupToolDescription,
+  buildOrchestratorPrompt,
+  shouldInjectOrchestrator,
+} from "../server/prompt.ts";
+import { DEFAULT_SETTINGS } from "../shared/settings.ts";
+
+test("structured failure classification covers auth, 5xx, ambiguous and hard quota", () => {
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 401, rawMessage: "invalid_api_key" }), "supplier_unavailable");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 503, rawMessage: "overloaded" }), "supplier_unavailable");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 403, rawMessage: "permission denied" }), "supplier_unavailable");
+  assert.equal(
+    classifyStructuredUpstreamFailure({ httpStatus: 429, rawCode: "resource_exhausted", rawMessage: "please retry in 10 seconds" }),
+    "rate_limit_burst",
+  );
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 429, rawMessage: "insufficient_quota" }), "quota_exhausted");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 402, rawMessage: "payment required" }), "quota_exhausted");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 400, rawMessage: "not a quota error" }), "none");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 400, rawMessage: "context_length_exceeded" }), "none");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 500, rawMessage: "temporary upstream incident" }), "supplier_unavailable");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 500, rawMessage: "quota service degraded" }), "none");
+});
+
+test("legacy text classification still distinguishes hard quota from short bursts", () => {
+  assert.equal(classifySupplierFailure({ message: "AllocationQuota.FreeTierOnly" }), "quota_exhausted");
+  assert.equal(classifySupplierFailure({ message: "rate limit exceeded, try again in 5 seconds" }), "rate_limit_burst");
+  assert.equal(classifySupplierFailure({ message: "Throttling.RateQuota" }), "rate_limit_burst");
+  assert.equal(classifySupplierFailure({ message: "model_not_found" }), "supplier_unavailable");
+  assert.equal(classifySupplierFailure({ message: "maximum context length exceeded" }), "none");
+  assert.equal(classifySupplierFailure({ code: "ETIMEDOUT", message: "fetch failed" }), "none");
+  assert.equal(isUncertainTransportError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), true);
+  assert.equal(isUncertainTransportError(new Error("invalid request")), false);
+});
+
+test("Retry-After parsing and persisted HTTP tag round-trip", () => {
+  assert.equal(parseRetryAfterMs("12"), 12_000);
+  assert.equal(parseRetryAfterMs("0"), null);
+  const future = new Date(1_700_000_060_000).toUTCString();
+  assert.equal(parseRetryAfterMs(future, 1_700_000_000_000), 60_000);
+  const tag = formatHttpFailureTag({
+    httpStatus: 429,
+    rawCode: "Throttling.RateQuota",
+    rawType: null,
+    retryAfterMs: 75_000,
+    fromStream: true,
+    failureKind: "rate_limit_burst",
+  });
+  assert.equal(tag, "[HTTP 429 Throttling.RateQuota retryAfter=75s stream]");
+  const parsed = parsePersistedHttpFailureTag(`${tag} upstream burst`);
+  assert.deepEqual(parsed, {
+    httpStatus: 429,
+    rawCode: "Throttling.RateQuota",
+    retryAfterMs: 75_000,
+    fromStream: true,
+    rawMessage: "upstream burst",
+  });
+  assert.equal(extractRetryAfterMsFromText(`prefix ${tag}`), 75_000);
+});
+
+test("catalog cache preserves last-known-good data on an empty page and clears errors on recovery", async () => {
+  let models: Array<{ id: string; label: string }> = [{ id: "m1", label: "m1" }];
+  let error: string | null = null;
+  const paseo = {
+    providers: {
+      listModels: async () => ({ models, error }),
+      refresh: async () => undefined,
+    },
+  } as never;
+  const cache = new ModelCatalogCache(0);
+
+  assert.deepEqual((await cache.getModels(paseo)).models.map((model) => model.id), ["m1"]);
+  models = [];
+  const empty = await cache.getModels(paseo, { forceRefresh: true });
+  assert.equal(empty.models.length, 1);
+  assert.match(empty.error ?? "", /保留上次成功缓存/);
+
+  models = [{ id: "m2", label: "m2" }];
+  const recovered = await cache.getModels(paseo, { forceRefresh: true });
+  assert.deepEqual(recovered.models.map((model) => model.id), ["m2"]);
+  assert.equal(recovered.error, null);
+  assert.equal(cache.peek().models[0]?.id, "m2");
+});
+
+test("per-caller abort and timeout never kill the shared in-flight catalog fetch", async () => {
+  let release!: (value: { models: Array<{ id: string; label: string }>; error: null }) => void;
+  const pending = new Promise<{ models: Array<{ id: string; label: string }>; error: null }>((resolve) => {
+    release = resolve;
+  });
+  const paseo = {
+    providers: {
+      listModels: () => pending,
+      refresh: async () => undefined,
+    },
+  } as never;
+  const cache = new ModelCatalogCache(0);
+  const controller = new AbortController();
+  const abortedCaller = cache.getModels(paseo, { signal: controller.signal });
+  const timeoutCaller = cache.getModels(paseo, { timeoutMs: 20 });
+  const survivor = cache.getModels(paseo, { timeoutMs: 2_000 });
+
+  controller.abort();
+  await assert.rejects(abortedCaller, (error: unknown) => (error as Error).name === "AbortError");
+  await assert.rejects(timeoutCaller, (error: unknown) => (error as Error).name === "TimeoutError");
+
+  release({ models: [{ id: "m1", label: "m1" }], error: null });
+  assert.deepEqual((await survivor).models.map((model) => model.id), ["m1"]);
+});
+
+test("candidate matching is trimmed, case-insensitive on fallback, and priority ordered", () => {
+  const raw = [
+    { id: "m-a", label: "DeepSeek-V4", metadata: { group: "slow" } },
+    { id: "m-b", label: "deepseek-v4", metadata: { group: "fast" } },
+    { id: "m-c", label: "deepseek-v4", metadata: { group: "mid" } },
+  ];
+  const exact = filterMatchingCandidates(raw, "DeepSeek-V4", "mid,fast");
+  assert.deepEqual(exact.map((candidate) => candidate.supplier), ["slow"]);
+  const prioritized = filterMatchingCandidates(raw, "deepseek-v4", "mid,fast");
+  assert.deepEqual(prioritized.map((candidate) => candidate.supplier), ["mid", "fast"]);
+  const folded = filterMatchingCandidates(raw, " DEEPSEEK-V4 ", "");
+  assert.equal(folded.length, 3);
+});
+
+test("timeline slice falls back to the widened tail when an initial anchor scrolls out", async () => {
+  const entries = Array.from({ length: 80 }, (_, index) => ({
+    turnId: null,
+    seqEnd: index + 1,
+    item: { type: "assistant_message", text: `part-${index}` },
+  }));
+  const paseo = {
+    agents: {
+      ref: () => ({ timeline: { refetch: async () => ({ entries }) } }),
+    },
+  } as never;
+  const job = {
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "child", providerId: "p", modelId: "m", supplier: "s" },
+      activeAttempt: { promptMessageId: "anchor-scrolled-out", attempt: 1 },
+      resumeMessageId: null,
+      afterSeq: null,
+      priorTurnIds: [],
+    },
+  };
+  const inspection = await inspectAttemptTimeline(paseo, "child", job);
+  assert.ok(inspection);
+  assert.equal(inspection?.scopedEntries.length, 80);
+  assert.equal(inspection?.judgment, "completed");
+});
+
+test("timeline slice defers instead of treating 80 old entries as a resumed turn", async () => {
+  const entries = Array.from({ length: 80 }, (_, index) => ({
+    turnId: null,
+    seqEnd: index + 1,
+    item: { type: "assistant_message", text: `old-part-${index}` },
+  }));
+  const paseo = {
+    agents: { ref: () => ({ timeline: { refetch: async () => ({ entries }) } }) },
+  } as never;
+  const job = {
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "child", providerId: "p", modelId: "m", supplier: "s" },
+      activeAttempt: { promptMessageId: "anchor-scrolled-out", attempt: 2 },
+      resumeMessageId: "resume-missing-anchor",
+      afterSeq: null,
+      priorTurnIds: [],
+    },
+  };
+  const inspection = await inspectAttemptTimeline(paseo, "child", job);
+  assert.ok(inspection);
+  assert.equal(inspection?.scopedEntries.length, 0);
+  assert.equal(inspection?.judgment, "defer");
+});
+
+test("timeline summary keeps the earlier head without a cut marker", () => {
+  const earlier = `EARLY_HEAD_SENTINEL${"x".repeat(600)}`;
+  const entries = [
+    { turnId: "t1", item: { type: "assistant_message", text: earlier } },
+    { turnId: "t1", item: { type: "assistant_message", text: "FINAL_ANSWER" } },
+  ];
+  const summary = summarizeTimeline(entries, "t1", 120);
+  assert.match(summary, /^EARLY_HEAD_SENTINEL/);
+  assert.doesNotMatch(summary, /前文已截断/);
+  assert.match(summary, /FINAL_ANSWER$/);
+});
+
+test("prompt injection is limited to root interactive non-DSH sessions", () => {
+  const settings = { enabled: true };
+  assert.equal(shouldInjectOrchestrator({ provider: "claude", background: false, purpose: "interactive", labels: {} }, settings), true);
+  assert.equal(shouldInjectOrchestrator({ provider: "dsh-managed/model", background: false, purpose: "interactive", labels: {} }, settings), false);
+  assert.equal(shouldInjectOrchestrator({ provider: "claude", background: true, purpose: "interactive", labels: {} }, settings), false);
+  assert.equal(shouldInjectOrchestrator({ provider: "claude", background: false, purpose: "history", labels: {} }, settings), false);
+  assert.equal(
+    shouldInjectOrchestrator({ provider: "claude", background: false, purpose: "interactive", labels: { "dsh-orchestrator.role": "worker" } }, settings),
+    false,
+  );
+  assert.equal(
+    shouldInjectOrchestrator({ provider: "claude", background: false, purpose: "interactive", labels: { "paseo.parent-agent-id": "p1" } }, settings),
+    false,
+  );
+});
+
+test("orchestrator prompt carries tiers, reset anchor and pool status guidance", () => {
+  const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
+  assert.match(prompt, /省额度优先/);
+  assert.match(prompt, /dsh_pool_status/);
+  assert.match(prompt, /<nextResetAt>/);
+  assert.match(prompt, /主会话/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=/);
+  assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
+});

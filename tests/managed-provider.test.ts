@@ -1,0 +1,881 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
+import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
+import { quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
+import { createManagedDshProvider, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
+import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+
+const execFileAsync = promisify(execFile);
+
+test("createManagedDshProvider strips auto_accept, auto-approves permissions, injects HTTP error codes, and cleans up", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-provider-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    const acpDir = join(dshHome, "profiles", "acp");
+    const patchDir = join(dir, "patches");
+    await mkdir(acpDir, { recursive: true });
+    await writeFile(
+      join(acpDir, "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      supplier-a:\n        baseURL: https://up1.invalid/v1\n      supplier-b:\n        baseURL: https://up2.invalid/v1\n`,
+      "utf8",
+    );
+
+    const sentToInner: ProviderInput[] = [];
+    const innerListeners = new Set<(e: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const l of innerListeners) l(event);
+    };
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DeepSeek Harness (Managed)",
+        connect: async (req: ProviderConnectRequest): Promise<ProviderConnection> => {
+          assert.equal(req.launch?.command, process.execPath);
+          assert.ok(req.launch?.args[0]?.endsWith("dsh-launcher.mjs"));
+          return {
+            version: 1,
+            capabilities: ["prompt.message", "session.configure", "permission"],
+            send: async (input: ProviderInput) => {
+              sentToInner.push(input);
+            },
+            onEvent: (listener) => {
+              innerListeners.add(listener);
+              return () => innerListeners.delete(listener);
+            },
+            close: async () => undefined,
+          };
+        },
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // 1. session.open strips auto_accept from settings and providerOptions and injects DSH_ORCH_PATCH_FILE
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open",
+      sessionId: "sess-1",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        settings: { auto_accept: true },
+        providerOptions: { auto_accept: true, otherFlag: "keep" },
+        persist: true,
+      },
+    });
+    const forwardedOpen = sentToInner[0]!;
+    assert.equal(forwardedOpen.type, "session.open");
+    if (forwardedOpen.type !== "session.open") return;
+    assert.equal(Object.hasOwn(forwardedOpen.config.settings, "auto_accept"), false);
+    assert.equal(Object.hasOwn(forwardedOpen.config.providerOptions ?? {}, "auto_accept"), false);
+    assert.equal(forwardedOpen.config.providerOptions?.otherFlag, "keep");
+    assert.ok(forwardedOpen.config.env.DSH_ORCH_PATCH_FILE?.endsWith(".yml"));
+
+    // 2. session.config adds auto_accept control with active value
+    emitInner({
+      type: "session.config",
+      sessionId: "sess-1",
+      config: {
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        models: [],
+        modes: [],
+        thinkingOptions: [],
+        controls: [],
+        providerOptions: {},
+      },
+    });
+    const cfgEvent = received.find((e) => e.type === "session.config");
+    assert.ok(cfgEvent && cfgEvent.type === "session.config");
+    assert.equal(cfgEvent.config.providerOptions?.auto_accept, true);
+    assert.ok(cfgEvent.config.controls?.some((c) => c.key === "auto_accept"));
+
+    // 3. session.permission is auto-approved with allow-once when autoAccept === true and hidden from listeners
+    const beforePermCount = received.length;
+    emitInner({
+      type: "session.permission",
+      sessionId: "sess-1",
+      request: {
+        id: "perm-1",
+        name: "shell",
+        kind: "tool",
+        actions: [
+          { id: "allow-once", label: "Allow once", behavior: "allow" },
+          { id: "reject", label: "Reject", behavior: "deny" },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(received.length, beforePermCount);
+    const permReply = sentToInner.find((i) => i.type === "session.permission");
+    assert.ok(permReply && permReply.type === "session.permission");
+    assert.equal(permReply.response.behavior, "allow");
+    assert.equal(permReply.response.selectedActionId, "allow-once");
+
+    // 4. session.configure({ providerOptions: { auto_accept: false } }) resolves locally without touching inner ACP
+    const sentCountBeforeCfg = sentToInner.length;
+    await conn.send({
+      type: "session.configure",
+      requestId: "req-cfg-aa",
+      sessionId: "sess-1",
+      changes: { providerOptions: { auto_accept: false } },
+    });
+    assert.equal(sentToInner.length, sentCountBeforeCfg);
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "req-cfg-aa"));
+
+    // Subsequent permission now forwards to Paseo UI
+    emitInner({
+      type: "session.permission",
+      sessionId: "sess-1",
+      request: {
+        id: "perm-2",
+        name: "shell",
+        kind: "tool",
+        actions: [{ id: "allow-once", label: "Allow", behavior: "allow" }],
+      },
+    });
+    assert.ok(received.some((e) => e.type === "session.permission" && e.request.id === "perm-2"));
+
+    // 5. Turn failure enriches ProviderError with canonical code and records turn telemetry via proxy
+    // Seed failure via actual proxy request to registered route
+    const patchUrl = `http://127.0.0.1:${proxy.port}`;
+    assert.ok(patchUrl);
+    // Simulate a structured failure captured on sess-1 / supplier-b after switching model in place
+    await conn.send({
+      type: "session.configure",
+      requestId: "req-model",
+      sessionId: "sess-1",
+      changes: { model: '["supplier-b","deepseek-v4.1-flash-1017"]' },
+    });
+    emitInner({ type: "request.completed", requestId: "req-model" });
+    // Trigger an unknown route/error? Better: directly verify proxy turn enrichment via record -> emitInner using a real failed response
+    const { baseUrl } = await proxy.ensureStarted();
+    const failingUpstream = await import("node:http").then(async ({ createServer }) => {
+      const srv = createServer((req, res) => {
+        req.resume();
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "240" });
+        res.end(JSON.stringify({ error: { code: "Throttling.RateQuota", message: "Burst capped" } }));
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      return srv;
+    });
+    try {
+      const upPort = (failingUpstream.address() as { port: number }).port;
+      proxy.registerSessionRoutes("manual-tok", "sess-1", new Map([["supplier-b", `http://127.0.0.1:${upPort}`]]));
+      await fetch(`${baseUrl}/s/manual-tok/supplier-b/v1/chat/completions`, { method: "POST", body: "{}" });
+    } finally {
+      await new Promise<void>((r) => failingUpstream.close(() => r()));
+    }
+
+    emitInner({
+      type: "session.turn",
+      sessionId: "sess-1",
+      turnId: "acp:msg-1",
+      state: "failed",
+      error: { message: "turn failed: generic -32603" },
+    });
+
+    const failedTurn = received.find((e) => e.type === "session.turn" && e.state === "failed");
+    assert.ok(failedTurn && failedTurn.type === "session.turn");
+    assert.equal(failedTurn.error?.code, "dsh_rate_limit_burst");
+    assert.match(failedTurn.error?.message ?? "", /^\[HTTP 429 Throttling\.RateQuota retryAfter=240s\]/);
+
+    // 5b. Disguised session.turn(completed) with unrecovered HTTP 402 is converted to session.turn(failed);
+    // whereas genuine HTTP 200 retry recovery clears the failure and stays completed.
+    let srv402Mode: "402" | "200" = "402";
+    const srv402 = await import("node:http").then(async ({ createServer }) => {
+      const srv = createServer((req, res) => {
+        req.resume();
+        if (srv402Mode === "200") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"ok":true}');
+          return;
+        }
+        res.writeHead(402, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "AllocationQuota", message: "Quota exhausted" } }));
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      return srv;
+    });
+    try {
+      const upPort = (srv402.address() as { port: number }).port;
+      proxy.registerSessionRoutes("manual-tok", "sess-1", new Map([["supplier-b", `http://127.0.0.1:${upPort}`]]));
+      emitInner({ type: "session.turn", sessionId: "sess-1", turnId: "acp:msg-2", state: "started" });
+      await (await fetch(`${baseUrl}/s/manual-tok/supplier-b/v1/chat/completions`, { method: "POST", body: "{}" })).text();
+      emitInner({
+        type: "timeline.item",
+        sessionId: "sess-1",
+        item: { type: "assistant_message", id: "m-err", text: "[System Error] Quota out" },
+      });
+      emitInner({ type: "session.turn", sessionId: "sess-1", turnId: "acp:msg-2", state: "completed" });
+
+      const convertedFail = received.find(
+        (e) => e.type === "session.turn" && e.turnId === "acp:msg-2" && e.state !== "started",
+      );
+      assert.ok(convertedFail && convertedFail.type === "session.turn");
+      assert.equal(convertedFail.state, "failed");
+      assert.equal(convertedFail.error?.code, "dsh_quota_exhausted");
+      assert.match(convertedFail.error?.message ?? "", /^\[HTTP 402 AllocationQuota\] \[System Error\] Quota out$/);
+
+      // Now simulate internal retry recovery: initial 402 followed by clean HTTP 200 before assistant reply
+      emitInner({ type: "session.turn", sessionId: "sess-1", turnId: "acp:msg-3", state: "started" });
+      srv402Mode = "402";
+      await (await fetch(`${baseUrl}/s/manual-tok/supplier-b/v1/chat/completions`, { method: "POST", body: "{}" })).text();
+      srv402Mode = "200";
+      await (await fetch(`${baseUrl}/s/manual-tok/supplier-b/v1/chat/completions`, { method: "POST", body: "{}" })).text();
+      emitInner({
+        type: "timeline.item",
+        sessionId: "sess-1",
+        item: { type: "assistant_message", id: "m-ok", text: "Recovered and done." },
+      });
+      emitInner({ type: "session.turn", sessionId: "sess-1", turnId: "acp:msg-3", state: "completed" });
+      const recoveredTurn = received.find(
+        (e) => e.type === "session.turn" && e.turnId === "acp:msg-3" && e.state !== "started",
+      );
+      assert.ok(recoveredTurn && recoveredTurn.type === "session.turn");
+      assert.equal(recoveredTurn.state, "completed");
+    } finally {
+      await new Promise<void>((r) => srv402.close(() => r()));
+    }
+
+    // 6. session.close waits for session.closed before deleting patch file
+    const patchFilePath = forwardedOpen.config.env.DSH_ORCH_PATCH_FILE!;
+    await conn.send({ type: "session.close", requestId: "req-close", sessionId: "sess-1" });
+    assert.ok(await readFile(patchFilePath, "utf8"));
+    emitInner({ type: "session.closed", sessionId: "sess-1" });
+    await new Promise((r) => setTimeout(r, 20));
+    await assert.rejects(() => readFile(patchFilePath, "utf8"));
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("DSH_LAUNCHER_SOURCE passes node --check, strips Electron env, and quotes Windows spaces/(x86)/&/Chinese paths without ^ corruption", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-sync-"));
+  try {
+    const launcherPath = join(dir, "dsh-launcher.mjs");
+    const targetScript = join(dir, "echo-env.mjs");
+    await writeFile(launcherPath, DSH_LAUNCHER_SOURCE, "utf8");
+    await writeFile(
+      targetScript,
+      `process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), electron: process.env.ELECTRON_RUN_AS_NODE ?? null, stripFlag: process.env.DSH_ORCH_STRIP_ELECTRON_ENV ?? null, patchEnv: process.env.DSH_ORCH_PATCH_FILE ?? null }));\n`,
+      "utf8",
+    );
+
+    await execFileAsync(process.execPath, ["--check", launcherPath]);
+
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [launcherPath, process.execPath, targetScript, "--profile", "acp"],
+      {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          DSH_ORCH_STRIP_ELECTRON_ENV: "1",
+          DSH_ORCH_PATCH_FILE: join(dir, "overlay.yaml"),
+        },
+      },
+    );
+    assert.equal(stderr.includes("DEP0190"), false);
+    const parsed = JSON.parse(stdout) as {
+      argv: string[];
+      electron: string | null;
+      stripFlag: string | null;
+      patchEnv: string | null;
+    };
+    assert.deepEqual(parsed.argv, ["--profile", "acp", "--patch", join(dir, "overlay.yaml")]);
+    assert.equal(parsed.electron, null);
+    assert.equal(parsed.stripFlag, null);
+    assert.equal(parsed.patchEnv, null);
+
+    if (process.platform === "win32") {
+      assert.equal(quoteWindowsCmdArg("C:\\Program Files (x86)\\R&D\\dsh.cmd"), '"C:\\Program Files (x86)\\R&D\\dsh.cmd"');
+      assert.equal(quoteWindowsCmdArg("C:\\Program Files (x86)\\R&D\\").includes("^"), false);
+
+      const specialDir = join(dir, "Program Files (x86) & 测试");
+      await mkdir(specialDir, { recursive: true });
+      const cmdPath = join(specialDir, "dsh & wrapper (x86).cmd");
+      const argProbe = join(dir, "arg-probe.mjs");
+      const patchSpecial = join(specialDir, "patch (1) & 2.yml");
+      await writeFile(argProbe, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+      await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${argProbe}" %*\r\n`, "utf8");
+      const cmdRes = await execFileAsync(
+        process.execPath,
+        [launcherPath, cmdPath, "--profile", "acp"],
+        {
+          env: {
+            ...process.env,
+            DSH_ORCH_PATCH_FILE: patchSpecial,
+          },
+        },
+      );
+      assert.equal(cmdRes.stderr.includes("DEP0190"), false);
+      assert.deepEqual(JSON.parse(cmdRes.stdout), ["--profile", "acp", "--patch", patchSpecial]);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createManagedDshProvider filters empty thinking option IDs, preserves group metadata, and delegates default clearing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-thinking-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      supplier-a:\n        baseURL: https://up1.invalid/v1\n`,
+      "utf8",
+    );
+
+    const sentToInner: ProviderInput[] = [];
+    const innerListeners = new Set<(e: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const l of innerListeners) l(event);
+    };
+    let capturedOptions: RunAcpProviderOptions | undefined;
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      createBaseProvider: (opts) => {
+        capturedOptions = opts;
+        return {
+          id: "dsh-managed",
+          label: "DeepSeek Harness (Managed)",
+          connect: async (): Promise<ProviderConnection> => ({
+            version: 1,
+            capabilities: ["prompt.message", "session.configure", "permission"],
+            send: async (input: ProviderInput) => {
+              sentToInner.push(input);
+            },
+            onEvent: (listener) => {
+              innerListeners.add(listener);
+              return () => innerListeners.delete(listener);
+            },
+            close: async () => undefined,
+          }),
+        };
+      },
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((e) => received.push(e));
+
+    // 1. catalog filters out id === "", omits empty defaults, and populates metadata.group
+    emitInner({
+      type: "catalog",
+      requestId: "req-cat",
+      catalog: {
+        modes: [],
+        defaultThinkingOption: "",
+        thinkingOptions: [
+          { id: "", label: "Provider default", isDefault: true },
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+          { id: "max", label: "Max" },
+        ],
+        models: [
+          {
+            id: '["supplier-a","deepseek-v4.1-flash-1017"]',
+            label: "deepseek-v4.1-flash-1017",
+            defaultThinkingOptionId: "",
+            thinkingOptions: [
+              { id: "", label: "Provider default", isDefault: true },
+              { id: "low", label: "Low" },
+              { id: "high", label: "High" },
+              { id: "max", label: "Max" },
+            ],
+          },
+        ],
+      },
+    });
+
+    const catEvent = received.find((e) => e.type === "catalog");
+    assert.ok(catEvent && catEvent.type === "catalog");
+    assert.deepEqual(
+      catEvent.catalog.thinkingOptions?.map((o) => o.id),
+      ["low", "high", "max"],
+    );
+    assert.equal(Object.hasOwn(catEvent.catalog, "defaultThinkingOption"), false);
+    assert.deepEqual(
+      catEvent.catalog.models[0]?.thinkingOptions?.map((o) => o.id),
+      ["low", "high", "max"],
+    );
+    assert.equal(Object.hasOwn(catEvent.catalog.models[0] ?? {}, "defaultThinkingOptionId"), false);
+    assert.deepEqual(catEvent.catalog.models[0]?.metadata, { group: "supplier-a" });
+
+    // 2. session.config filters out id === "" and omits empty thinkingOption
+    emitInner({
+      type: "session.config",
+      sessionId: "sess-orphan",
+      config: {
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        thinkingOption: "",
+        modes: [],
+        thinkingOptions: [
+          { id: "", label: "Provider default", isDefault: true },
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+          { id: "max", label: "Max" },
+        ],
+        models: [
+          {
+            id: '["supplier-a","deepseek-v4.1-flash-1017"]',
+            label: "deepseek-v4.1-flash-1017",
+            defaultThinkingOptionId: "",
+            thinkingOptions: [
+              { id: "", label: "Provider default", isDefault: true },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+      },
+    });
+
+    const cfgEvent = received.find((e) => e.type === "session.config");
+    assert.ok(cfgEvent && cfgEvent.type === "session.config");
+    assert.deepEqual(
+      cfgEvent.config.thinkingOptions.map((o) => o.id),
+      ["low", "high", "max"],
+    );
+    assert.equal(Object.hasOwn(cfgEvent.config, "thinkingOption"), false);
+    assert.deepEqual(cfgEvent.config.models[0]?.metadata, { group: "supplier-a" });
+
+    // 4. session.open with thinkingOption: "" omits thinkingOption and cleans up on session.closed
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open",
+      sessionId: "sess-1",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        thinkingOption: "",
+        settings: {},
+        persist: true,
+      },
+    });
+
+    const openInput = sentToInner.find((e) => e.type === "session.open");
+    assert.ok(openInput && openInput.type === "session.open");
+    assert.equal(Object.hasOwn(openInput.config, "thinkingOption"), false);
+
+    // 4. session.configure with thinkingOption: "" maps to null, and transformer.configure handles clearing
+    await conn.send({
+      type: "session.configure",
+      requestId: "req-cfg-clear",
+      sessionId: "sess-1",
+      changes: { thinkingOption: "" },
+    });
+    const cfgInput = sentToInner.find((e) => e.type === "session.configure");
+    assert.ok(cfgInput && cfgInput.type === "session.configure");
+    assert.equal(cfgInput.changes.thinkingOption, null);
+
+    const transformer = capturedOptions?.transformers?.[0];
+    assert.ok(transformer?.configure);
+    const applied: Array<{ target: string; value: string | null }> = [];
+    const fakeContext = {
+      sessionId: "sess-1",
+      config: { read: async () => ({}), set: async () => undefined },
+      request: async () => null,
+      catalog: () => ({ models: [], modes: [] }),
+      apply: async (change: { target: string; value: string | null }) => {
+        applied.push(change);
+      },
+    };
+    assert.equal(
+      await transformer.configure({ target: "thinking", value: null }, fakeContext as never),
+      "handled",
+    );
+    assert.equal(
+      await transformer.configure({ target: "thinking", value: "" }, fakeContext as never),
+      "handled",
+    );
+    assert.equal(
+      await transformer.configure({ target: "thinking", value: "high" }, fakeContext as never),
+      "pass",
+    );
+    assert.deepEqual(applied, [
+      { target: "thinking", value: "" },
+      { target: "thinking", value: "" },
+    ]);
+
+    await conn.send({ type: "session.close", requestId: "req-close", sessionId: "sess-1" });
+    emitInner({ type: "session.closed", sessionId: "sess-1" });
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createManagedDshProvider protects duplicate session.open, cleans up on session.runtime_failed with HTTP error, and honors env DSH_HOME", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-lifecycle-"));
+  const proxy = new LocalUpstreamProxy();
+  const mockHttp = await import("node:http").then(async ({ createServer }) => {
+    const srv = createServer((req, res) => {
+      req.resume();
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "150" });
+      res.end(JSON.stringify({ error: { code: "Throttling.RateQuota", message: "Burst during crash" } }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    return srv;
+  });
+
+  try {
+    const mockPort = (mockHttp.address() as { port: number }).port;
+    const sessionDshHome = join(dir, "session-dsh-home");
+    const baseDshHome = join(dir, "base-dsh-home");
+    const patchDir = join(dir, "patches");
+
+    await mkdir(join(sessionDshHome, "profiles", "acp"), { recursive: true });
+    await mkdir(join(baseDshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(sessionDshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      sessup:\n        baseURL: http://127.0.0.1:${mockPort}/v1\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(baseDshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      baseup:\n        baseURL: https://base.invalid/v1\n`,
+      "utf8",
+    );
+
+    const { readdir } = await import("node:fs/promises");
+    const sentToInner: ProviderInput[] = [];
+    const innerListeners = new Set<(event: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const l of innerListeners) l(event);
+    };
+
+    const provider = createManagedDshProvider({
+      proxy,
+      patchDir,
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        description: "desc",
+        command: ["dsh"],
+        status: async () => ({ available: true }),
+        connect: async (): Promise<ProviderConnection> => ({
+          version: 1,
+          capabilities: ["prompt.message", "session.configure", "permission"],
+          async send(input: ProviderInput) {
+            sentToInner.push(input);
+          },
+          onEvent(listener) {
+            innerListeners.add(listener);
+            return () => innerListeners.delete(listener);
+          },
+          async close() {
+            innerListeners.clear();
+          },
+        }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: { DSH_HOME: baseDshHome } },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // 1. Open sess-env with session-level DSH_HOME overriding baseEnv.DSH_HOME
+    await conn.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "sess-env",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: { DSH_HOME: sessionDshHome },
+        mcpServers: {},
+        model: '["sessup","deepseek-v4.1-flash-1017"]',
+        settings: {},
+        persist: true,
+      },
+    });
+    emitInner({
+      type: "session.opened",
+      requestId: "open-1",
+      sessionId: "sess-env",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    emitInner({ type: "session.ready", requestId: "open-1", sessionId: "sess-env" });
+
+    const open1 = sentToInner[0];
+    assert.ok(open1 && open1.type === "session.open");
+    const patch1 = open1.config.env.DSH_ORCH_PATCH_FILE;
+    assert.ok(patch1);
+    const patchJson1 = JSON.parse(await readFile(patch1, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const rewrittenUrl = patchJson1[0]?.config?.providers?.sessup?.baseURL ?? "";
+    assert.match(rewrittenUrl, /\/s\/.*\/sessup$/);
+    assert.equal(patchJson1[0]?.config?.providers?.baseup, undefined);
+
+    // 2. Duplicate session.open for active sess-env forwards transparently & request.failed leaves live route/patch intact
+    await conn.send({
+      type: "session.open",
+      requestId: "open-dup",
+      sessionId: "sess-env",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: { DSH_HOME: sessionDshHome },
+        mcpServers: {},
+        settings: {},
+        persist: true,
+      },
+    });
+    assert.equal(sentToInner.length, 2);
+    const dupForward = sentToInner[1];
+    assert.ok(dupForward && dupForward.type === "session.open");
+    assert.equal(dupForward.requestId, "open-dup");
+    assert.equal(dupForward.config.env.DSH_ORCH_PATCH_FILE, undefined);
+    assert.equal((await readdir(patchDir)).filter((f) => f.endsWith(".yml")).length, 1);
+
+    emitInner({
+      type: "request.failed",
+      requestId: "open-dup",
+      error: { message: "Session already exists" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(await readFile(patch1, "utf8"));
+    const liveReqAfterDupFail = await fetch(`${rewrittenUrl}/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(liveReqAfterDupFail.status, 429);
+    await liveReqAfterDupFail.text();
+
+    // 3. session.runtime_failed enriches error with pending HTTP failure BEFORE deleting route & patch file
+    emitInner({
+      type: "session.runtime_failed",
+      sessionId: "sess-env",
+      error: { message: "Child ACP exited unexpectedly" },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const runtimeFailed = received.find((e) => e.type === "session.runtime_failed");
+    assert.ok(runtimeFailed && runtimeFailed.type === "session.runtime_failed");
+    assert.equal(runtimeFailed.error.code, "dsh_rate_limit_burst");
+    assert.match(runtimeFailed.error.message, /^\[HTTP 429 Throttling\.RateQuota retryAfter=150s\]/);
+    await assert.rejects(() => readFile(patch1, "utf8"));
+    const afterCrashRes = await fetch(`${rewrittenUrl}/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(afterCrashRes.status, 404);
+    await afterCrashRes.text();
+
+    // 4. Omitting session env.DSH_HOME falls back to launch baseEnv.DSH_HOME
+    await conn.send({
+      type: "session.open",
+      requestId: "open-base",
+      sessionId: "sess-base",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        persist: true,
+      },
+    });
+    const openBase = sentToInner.find((e) => e.type === "session.open" && e.sessionId === "sess-base");
+    assert.ok(openBase && openBase.type === "session.open" && openBase.config.env.DSH_ORCH_PATCH_FILE);
+    const patchJsonBase = JSON.parse(await readFile(openBase.config.env.DSH_ORCH_PATCH_FILE, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    assert.match(patchJsonBase[0]?.config?.providers?.baseup?.baseURL ?? "", /\/s\/.*\/baseup$/);
+
+    emitInner({ type: "session.closed", sessionId: "sess-base" });
+    await conn.close();
+  } finally {
+    mockHttp.closeAllConnections?.();
+    await new Promise<void>((r) => mockHttp.close(() => r()));
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createManagedDshProvider turns unrecovered HTTP 503 completed turn into failed and keeps 503->200 recovery completed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-503-"));
+  const proxy = new LocalUpstreamProxy();
+  let mode: "503" | "200" = "503";
+  const upstream = await import("node:http").then(async ({ createServer }) => {
+    const srv = createServer((req, res) => {
+      req.resume();
+      if (mode === "200") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Service overloaded: quota check unreachable" } }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    return srv;
+  });
+
+  try {
+    const upPort = (upstream.address() as { port: number }).port;
+    const dshHome = join(dir, ".dsh");
+    const acpDir = join(dshHome, "profiles", "acp");
+    const patchDir = join(dir, "patches");
+    await mkdir(acpDir, { recursive: true });
+    await writeFile(
+      join(acpDir, "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      tp503:\n        baseURL: http://127.0.0.1:${upPort}/v1\n`,
+      "utf8",
+    );
+
+    const innerListeners = new Set<(event: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const l of innerListeners) l(event);
+    };
+    let patchFilePath = "";
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        description: "desc",
+        command: ["dsh"],
+        status: async () => ({ available: true }),
+        connect: async (): Promise<ProviderConnection> => ({
+          version: 1,
+          capabilities: ["prompt.message", "session.configure", "permission"],
+          async send(input: ProviderInput) {
+            if (input.type === "session.open") {
+              patchFilePath = input.config.env.DSH_ORCH_PATCH_FILE ?? "";
+            }
+          },
+          onEvent(listener) {
+            innerListeners.add(listener);
+            return () => innerListeners.delete(listener);
+          },
+          async close() {
+            innerListeners.clear();
+          },
+        }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-503",
+      sessionId: "sess-503",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["tp503","deepseek-v4.1-flash-1017"]',
+        settings: {},
+        persist: true,
+      },
+    });
+    emitInner({
+      type: "session.opened",
+      requestId: "open-503",
+      sessionId: "sess-503",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    emitInner({ type: "session.ready", requestId: "open-503", sessionId: "sess-503" });
+
+    const patchJson = JSON.parse(await readFile(patchFilePath, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const proxyTarget = patchJson[0]?.config?.providers?.tp503?.baseURL ?? "";
+    assert.ok(proxyTarget);
+
+    // 1. Unrecovered 503 disguised as completed turn must become failed with dsh_non_quota_error + [HTTP 503]
+    emitInner({ type: "session.turn", sessionId: "sess-503", turnId: "t-503-fail", state: "started" });
+    mode = "503";
+    await (await fetch(`${proxyTarget}/chat/completions`, { method: "POST", body: "{}" })).text();
+    emitInner({ type: "session.turn", sessionId: "sess-503", turnId: "t-503-fail", state: "completed" });
+
+    const disguised503 = received.find(
+      (e) => e.type === "session.turn" && e.turnId === "t-503-fail" && e.state !== "started",
+    );
+    assert.ok(disguised503 && disguised503.type === "session.turn");
+    assert.equal(disguised503.state, "failed");
+    assert.equal(disguised503.error?.code, "dsh_non_quota_error");
+    assert.match(disguised503.error?.message ?? "", /^\[HTTP 503\]/);
+
+    // 2. 503 followed by internal retry HTTP 200 clears proxy failure and stays completed
+    emitInner({ type: "session.turn", sessionId: "sess-503", turnId: "t-503-ok", state: "started" });
+    mode = "503";
+    await (await fetch(`${proxyTarget}/chat/completions`, { method: "POST", body: "{}" })).text();
+    mode = "200";
+    await (await fetch(`${proxyTarget}/chat/completions`, { method: "POST", body: "{}" })).text();
+    emitInner({
+      type: "timeline.item",
+      sessionId: "sess-503",
+      item: { type: "assistant_message", id: "msg-ok", text: "Recovered OK" },
+    });
+    emitInner({ type: "session.turn", sessionId: "sess-503", turnId: "t-503-ok", state: "completed" });
+
+    const recovered503 = received.find(
+      (e) => e.type === "session.turn" && e.turnId === "t-503-ok" && e.state !== "started",
+    );
+    assert.ok(recovered503 && recovered503.type === "session.turn");
+    assert.equal(recovered503.state, "completed");
+
+    emitInner({ type: "session.closed", sessionId: "sess-503" });
+    await conn.close();
+  } finally {
+    upstream.closeAllConnections?.();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

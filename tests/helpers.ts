@@ -1,0 +1,281 @@
+import type { PaseoApi } from "@getpaseo/client";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DshOrchestrator } from "../server/engine.ts";
+import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
+import { StateStore, type ManagedJob } from "../server/state-store.ts";
+import type { TimelineLikeEntry } from "../server/timeline.ts";
+import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+
+export interface FakeAgentState {
+  id: string;
+  status: "idle" | "running" | "error" | "closed";
+  activeTurn: { turnId: string } | null;
+  archivedAt: string | null;
+  lastError: string;
+  updatedAt: string;
+  metadata: Record<string, unknown>;
+  labels: Record<string, string>;
+  timeline: TimelineLikeEntry[];
+}
+
+export interface RecordedSend {
+  agentId: string;
+  text: string;
+  options?: Record<string, unknown>;
+}
+
+export class FakePaseo {
+  models: RawProviderModel[] = [];
+  catalogError: string | null = null;
+  readonly agents = new Map<string, FakeAgentState>();
+  readonly created: Array<Record<string, unknown>> = [];
+  readonly workspaceCreated: Array<Record<string, unknown>> = [];
+  readonly sends: RecordedSend[] = [];
+  readonly archives: string[] = [];
+  readonly workspaceDirectories = new Map<string, string>();
+  spawnGate: Promise<void> | null = null;
+  spawnError: Error | null = null;
+  private sequence = 0;
+
+  addAgent(partial: Partial<FakeAgentState> & { id: string }): FakeAgentState {
+    const state: FakeAgentState = {
+      status: "idle",
+      activeTurn: null,
+      archivedAt: null,
+      lastError: "",
+      updatedAt: new Date().toISOString(),
+      metadata: {},
+      labels: {},
+      timeline: [],
+      ...partial,
+    };
+    this.agents.set(state.id, state);
+    return state;
+  }
+
+  ref(agentId: string) {
+    const state = this.requireAgent(agentId);
+    return {
+      id: agentId,
+      refresh: async () => ({ agent: state, project: null }),
+      send: async (text: string, options?: Record<string, unknown>) => {
+        this.sends.push({ agentId, text, ...(options ? { options } : {}) });
+        state.updatedAt = new Date().toISOString();
+      },
+      archive: async () => {
+        state.archivedAt = new Date().toISOString();
+        state.status = "closed";
+        this.archives.push(agentId);
+        return { archivedAt: state.archivedAt };
+      },
+      timeline: {
+        refetch: async () => ({ entries: [...state.timeline] }),
+      },
+    };
+  }
+
+  private requireAgent(agentId: string): FakeAgentState {
+    const state = this.agents.get(agentId);
+    if (!state) throw new Error(`unknown agent ${agentId}`);
+    return state;
+  }
+
+  readonly agentsApi = {
+    ref: (agentId: string) => this.ref(agentId),
+    create: async (options: Record<string, unknown>) => {
+      this.created.push(options);
+      if (this.spawnError) throw this.spawnError;
+      if (this.spawnGate) await this.spawnGate;
+      const id = `agent-${++this.sequence}`;
+      this.addAgent({ id, status: "running", metadata: (options.metadata as Record<string, unknown>) ?? {}, labels: (options.labels as Record<string, string>) ?? {} });
+      return this.ref(id);
+    },
+    list: async (options?: { filter?: { labels?: Record<string, string> } }) => {
+      const labels = options?.filter?.labels ?? {};
+      const entries = [...this.agents.values()]
+        .filter((agent) => Object.entries(labels).every(([key, value]) => agent.labels[key] === value))
+        .map((agent) => ({
+          agent: {
+            id: agent.id,
+            updatedAt: agent.updatedAt,
+            labels: agent.labels,
+            metadata: agent.metadata,
+          },
+        }));
+      return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+    },
+  };
+
+  readonly workspacesApi = {
+    ref: (workspaceId: string) => ({
+      id: workspaceId,
+      directory: this.workspaceDirectories.get(workspaceId) ?? null,
+      refresh: async () => {
+        const directory = this.workspaceDirectories.get(workspaceId);
+        return directory ? { id: workspaceId, workspaceDirectory: directory } : null;
+      },
+      agents: {
+        create: async (options: Record<string, unknown>) => {
+          this.workspaceCreated.push(options);
+          if (this.spawnError) throw this.spawnError;
+          const id = `agent-${++this.sequence}`;
+          this.addAgent({ id, status: "running", metadata: (options.metadata as Record<string, unknown>) ?? {}, labels: (options.labels as Record<string, string>) ?? {} });
+          return this.ref(id);
+        },
+      },
+    }),
+  };
+
+  readonly providersApi = {
+    listModels: async () => ({ models: this.models, error: this.catalogError }),
+    refresh: async () => undefined,
+  };
+
+  asApi(): PaseoApi {
+    return {
+      agents: this.agentsApi,
+      workspaces: this.workspacesApi,
+      providers: this.providersApi,
+      dispose: async () => undefined,
+    } as unknown as PaseoApi;
+  }
+}
+
+export class FakeDaemon {
+  readonly switched: Array<{ agentId: string; modelId: string; thinkingOptionId: string }> = [];
+  failSwitch = false;
+  onSwitch?: (modelId: string) => Promise<void> | void;
+  disposed = false;
+
+  async switchAgentModelInPlace(agentId: string, modelId: string, thinkingOptionId: string): Promise<void> {
+    if (this.failSwitch) throw new Error("switch failed");
+    this.switched.push({ agentId, modelId, thinkingOptionId });
+    await this.onSwitch?.(modelId);
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+  }
+}
+
+export interface EngineHarness {
+  engine: DshOrchestrator;
+  store: StateStore;
+  paseo: FakePaseo;
+  daemon: FakeDaemon;
+  dir: string;
+  settings: OrchestratorSettingsValues;
+  api: PaseoApi;
+  cleanup: () => Promise<void>;
+}
+
+export type WithPaseoApi = <T>(
+  run: (api: PaseoApi, signal: AbortSignal) => Promise<T>,
+  options?: { timeoutMs?: number },
+) => Promise<T>;
+
+export interface FakeDaemon {
+  /** Optional so the default harness keeps exercising the pure fallback-handle path. */
+  withPaseoApi?: WithPaseoApi;
+}
+
+export async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+export async function waitForJob(
+  store: StateStore,
+  predicate: (job: ManagedJob) => boolean,
+  timeoutMs = 2_000,
+): Promise<ManagedJob> {
+  let found: ManagedJob | undefined;
+  await waitFor(() => {
+    found = store.listJobs().find(predicate);
+    return found !== undefined;
+  }, timeoutMs);
+  return found!;
+}
+
+export async function createEngineHarness(
+  options: {
+    models?: RawProviderModel[];
+    settings?: Partial<OrchestratorSettingsValues>;
+    now?: () => number;
+    onChanged?: () => void;
+    spawnGate?: Promise<void>;
+    notifyRetryDelaysMs?: readonly number[];
+    withPaseoApi?: WithPaseoApi;
+  } = {},
+): Promise<EngineHarness> {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-engine-test-"));
+  const store = new StateStore(join(dir, "state.json"));
+  await store.load();
+  const paseo = new FakePaseo();
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.models =
+    options.models ??
+    [
+      { id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
+      { id: '["tp2","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
+    ];
+  paseo.spawnGate = options.spawnGate ?? null;
+  const daemon = new FakeDaemon();
+  if (options.withPaseoApi) daemon.withPaseoApi = options.withPaseoApi;
+  const catalog = new ModelCatalogCache(0);
+  const settings: OrchestratorSettingsValues = { ...DEFAULT_SETTINGS, ...options.settings };
+  const engine = new DshOrchestrator({
+    store,
+    catalog,
+    daemon: daemon as never,
+    now: options.now ?? (() => Date.now()),
+    randomId: (() => `job-${Math.random().toString(36).slice(2, 10)}`),
+    ...(options.onChanged ? { onChanged: options.onChanged } : {}),
+    notifyRetryDelaysMs: options.notifyRetryDelaysMs ?? [5, 5],
+    rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+  });
+
+  return {
+    engine,
+    store,
+    paseo,
+    daemon,
+    dir,
+    settings,
+    api: paseo.asApi(),
+    cleanup: async () => {
+      await engine.dispose();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+export function toolContext(paseo: FakePaseo, overrides: Record<string, unknown> = {}, signal?: AbortSignal) {
+  return {
+    agent: {
+      id: "parent-1",
+      workspaceId: null,
+      parentAgentId: null,
+      provider: "claude",
+      cwd: process.cwd(),
+      title: "Parent",
+      background: false,
+      metadata: {},
+      ...overrides,
+    },
+    paseo: paseo.asApi(),
+    signal: signal ?? new AbortController().signal,
+  } as never;
+}
+
+export function assistantTimeline(promptMessageId: string, text = "done"): TimelineLikeEntry[] {
+  return [
+    { turnId: "turn-1", seqEnd: 1, item: { type: "user_message", messageId: promptMessageId } },
+    { turnId: "turn-1", seqEnd: 2, item: { type: "assistant_message", text } },
+  ];
+}

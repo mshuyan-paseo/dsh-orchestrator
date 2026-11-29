@@ -1,0 +1,1369 @@
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { AddressInfo } from "node:net";
+import type { PaseoApi } from "@getpaseo/client";
+import { DshOrchestrator } from "../server/engine.ts";
+import { createManagedDshProvider } from "../server/managed-provider.ts";
+import { ModelCatalogCache } from "../server/models.ts";
+import { ACTIVE_JOB_WATCHDOG_MS, DEFAULT_PROBE_LEASE_TTL_MS, QUOTA_RESET_POLICY, StateStore, type ManagedJob } from "../server/state-store.ts";
+import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { DEFAULT_SETTINGS } from "../shared/settings.ts";
+import {
+  FakeDaemon,
+  FakePaseo,
+  assistantTimeline,
+  createEngineHarness,
+  toolContext,
+  waitFor,
+  waitForJob,
+  type FakeAgentState,
+} from "./helpers.ts";
+
+function hookAgent(state: FakeAgentState) {
+  return {
+    id: state.id,
+    workspaceId: null,
+    parentAgentId: "parent-1",
+    provider: "dsh-managed/deepseek-v4.1-flash-1017",
+    cwd: process.cwd(),
+    title: "worker",
+    background: false,
+    metadata: state.metadata as never,
+  };
+}
+
+/** Wraps a live API so only the parent notification send rejects with a stale-handle error. */
+function parentSendFailingApi(paseo: FakePaseo, onAttempt: () => void): PaseoApi {
+  const base = paseo.asApi() as unknown as { agents: { ref: (id: string) => Record<string, unknown> } };
+  const baseRef = base.agents.ref.bind(base.agents);
+  return {
+    ...(base as unknown as Record<string, unknown>),
+    agents: {
+      ...(base.agents as unknown as Record<string, unknown>),
+      ref: (agentId: string) => {
+        const handle = baseRef(agentId);
+        if (agentId !== "parent-1") return handle;
+        return {
+          ...handle,
+          send: async () => {
+            onAttempt();
+            throw new Error("stale handle closed by host");
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+}
+
+function makeTerminalJob(jobId: string, overrides: Partial<ManagedJob> = {}): ManagedJob {
+  const now = Date.now();
+  return {
+    jobId,
+    title: jobId,
+    prompt: "original prompt",
+    originalPrompt: "original prompt",
+    followupHistory: [],
+    followupCount: 0,
+    parentAgentId: "parent-1",
+    workspaceId: null,
+    cwd: process.cwd(),
+    targetModel: DEFAULT_SETTINGS.targetModel,
+    attempts: 1,
+    triedModelIds: ['["tp1","deepseek-v4.1-flash-1017"]'],
+    triedSuppliers: ["tp1"],
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+    phase: {
+      kind: "terminal",
+      status: "completed",
+      runtime: { childAgentId: "child-terminal", providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1" },
+      finishedAt: now,
+      notification: null,
+      notificationFailedAt: null,
+      notificationError: null,
+    },
+    ...overrides,
+  };
+}
+
+async function startUpstream(onRequest: () => void): Promise<{ server: Server; url: string }> {
+  const server = createServer((request, response) => {
+    request.resume();
+    onRequest();
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"ok":true}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return { server, url: `http://127.0.0.1:${port}/v1` };
+}
+
+test("dispatch uses workspace-root creation for the root and cwd creation for a verified subdirectory", async () => {
+  const harness = await createEngineHarness();
+  const root = await mkdtemp(join(tmpdir(), "dsh-ws-root-"));
+  const sub = join(root, "packages", "child");
+  await mkdir(sub, { recursive: true });
+  try {
+    harness.paseo.workspaceDirectories.set("ws-1", root);
+    const rootResult = await harness.engine.dispatchJob(
+      { title: "root", prompt: "do root" },
+      toolContext(harness.paseo, { workspaceId: "ws-1", cwd: root }),
+      harness.settings,
+    );
+    assert.equal(rootResult.status, "dispatched");
+    assert.equal(harness.paseo.workspaceCreated.length, 1);
+    assert.equal(harness.paseo.created.length, 0);
+
+    const subResult = await harness.engine.dispatchJob(
+      { title: "sub", prompt: "do sub", cwd: sub },
+      toolContext(harness.paseo, { workspaceId: "ws-1", cwd: root }),
+      harness.settings,
+    );
+    assert.equal(subResult.status, "dispatched");
+    assert.equal(harness.paseo.workspaceCreated.length, 1);
+    assert.equal(harness.paseo.created.length, 1);
+    assert.equal(harness.paseo.created[0]?.cwd, sub);
+  } finally {
+    await harness.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatch rejects recursion, cross-workspace requests and out-of-root cwd", async () => {
+  const harness = await createEngineHarness();
+  const root = await mkdtemp(join(tmpdir(), "dsh-ws-safe-"));
+  const outside = await mkdtemp(join(tmpdir(), "dsh-ws-outside-"));
+  try {
+    harness.paseo.workspaceDirectories.set("ws-1", root);
+    assert.equal(
+      (await harness.engine.dispatchJob({ title: "r", prompt: "p" }, toolContext(harness.paseo, { parentAgentId: "ancestor" }), harness.settings)).status,
+      "rejected",
+    );
+    assert.equal(
+      (
+        await harness.engine.dispatchJob(
+          { title: "r", prompt: "p", workspaceId: "ws-2" },
+          toolContext(harness.paseo, { workspaceId: "ws-1", cwd: root }),
+          harness.settings,
+        )
+      ).status,
+      "rejected",
+    );
+    assert.equal(
+      (
+        await harness.engine.dispatchJob(
+          { title: "r", prompt: "p", cwd: outside },
+          toolContext(harness.paseo, { workspaceId: "ws-1", cwd: root }),
+          harness.settings,
+        )
+      ).status,
+      "rejected",
+    );
+    assert.equal(harness.paseo.created.length, 0);
+  } finally {
+    await harness.cleanup();
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("a 429 turn failure trips the source, switches model in place and retries the next supplier", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const result = await harness.engine.dispatchJob(
+      { title: "failover", prompt: "original task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(result.status, "dispatched");
+    const job = harness.store.getJob(result.jobId)!;
+    assert.equal(job.phase.kind, "running");
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+
+    await harness.engine.handleTurnAfter(
+      {
+        agent: hookAgent(child),
+        turnId: "turn-2",
+        outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } },
+      },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+
+    const updated = harness.store.getJob(result.jobId)!;
+    assert.equal(updated.phase.kind, "running");
+    if (updated.phase.kind === "running") {
+      assert.equal(updated.phase.runtime.supplier, "tp2");
+      assert.equal(updated.phase.runtime.modelId, '["tp2","deepseek-v4.1-flash-1017"]');
+      assert.match(updated.phase.resumeMessageId ?? "", /^dsh-orch:resume:/);
+    }
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.modelId, '["tp2","deepseek-v4.1-flash-1017"]');
+    assert.ok(harness.paseo.sends.some((send) => send.agentId === childId && /备用供应商/.test(send.text)));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("half-open probes are claimed once, report probe_in_flight, and can be reclaimed after lease expiry", async () => {
+  const now = Date.now();
+  const harness = await createEngineHarness({
+    models: [{ id: '["tp1","deepseek-v4.1-flash-1017"]', metadata: { group: "tp1" } }],
+  });
+  try {
+    harness.store.current.breakers['["tp1","deepseek-v4.1-flash-1017"]'] = {
+      modelId: '["tp1","deepseek-v4.1-flash-1017"]',
+      supplier: "tp1",
+      modelName: "deepseek-v4.1-flash-1017",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+
+    const first = await harness.engine.dispatchJob({ title: "probe", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(first.status, "dispatched");
+    assert.equal(first.status === "dispatched" ? first.isProbe : false, true);
+
+    const second = await harness.engine.dispatchJob({ title: "probe", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(second.status, "probe_in_flight");
+
+    harness.store.current.breakers['["tp1","deepseek-v4.1-flash-1017"]']!.probeLeaseExpiresAt = Date.now() - 1;
+    const third = await harness.engine.dispatchJob({ title: "probe", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(third.status, "dispatched");
+    assert.equal(third.status === "dispatched" ? third.isProbe : false, true);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("six in-flight jobs are allowed per parent and the seventh is rate limited", async () => {
+  let releaseSpawn!: () => void;
+  const spawnGate = new Promise<void>((resolve) => {
+    releaseSpawn = resolve;
+  });
+  const harness = await createEngineHarness({ spawnGate });
+  try {
+    const calls = Array.from({ length: 7 }, (_, index) =>
+      harness.engine.dispatchJob(
+        { title: `job-${index}`, prompt: `prompt-${index}` },
+        toolContext(harness.paseo),
+        harness.settings,
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseSpawn();
+    const results = await Promise.all(calls);
+    assert.equal(results.filter((result) => result.status === "dispatched").length, 6);
+    assert.equal(results.filter((result) => result.status === "rate_limited").length, 1);
+    assert.equal(harness.store.listJobs().filter((job) => job.phase.kind === "running").length, 6);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("terminal write-ahead failure rolls the job back and a later reconcile completes it", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "write-ahead", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "final answer");
+    const modelId = job.phase.kind === "running" ? job.phase.activeAttempt.modelId : "";
+    harness.store.current.breakers[modelId] = {
+      modelId,
+      supplier: "tp1",
+      modelName: DEFAULT_SETTINGS.targetModel,
+      state: "open",
+      tripKind: "rate_limit",
+      trippedAt: Date.now() - 1_000,
+      resetAt: Date.now() + 120_000,
+      lastError: "burst",
+      tripCount: 0,
+      consecutiveBurstTrips: 1,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+
+    const originalSave = harness.store.save.bind(harness.store);
+    let failTerminalOnce = true;
+    (harness.store as unknown as { save: typeof harness.store.save }).save = async (...args) => {
+      const current = harness.store.getJob(jobId);
+      if (failTerminalOnce && current?.phase.kind === "terminal") {
+        failTerminalOnce = false;
+        throw new Error("disk full");
+      }
+      return originalSave(...args);
+    };
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const rolledBack = harness.store.getJob(jobId)!;
+    assert.equal(rolledBack.phase.kind, "running");
+    if (rolledBack.phase.kind === "running") {
+      assert.equal(rolledBack.phase.pendingTimelineCheck, true);
+      assert.ok((rolledBack.phase.recheckAt ?? 0) > Date.now() - 1_000);
+    }
+    // recordSuccess closed the breaker before the failed save; CAS must restore the pre-save open entry.
+    assert.equal(harness.store.current.breakers[modelId]?.state, "open");
+    assert.equal(harness.store.current.breakers[modelId]?.tripKind, "rate_limit");
+
+    (harness.store as unknown as { save: typeof harness.store.save }).save = originalSave;
+    child.status = "idle";
+    child.activeTurn = null;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const completed = harness.store.getJob(jobId)!;
+    assert.equal(completed.phase.kind, "terminal");
+    if (completed.phase.kind === "terminal") assert.equal(completed.phase.status, "completed");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("clearBreaker and dispatch stay stable under Promise.all", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const [snapshot, dispatched] = await Promise.all([
+      harness.engine.clearBreaker(harness.api, harness.settings),
+      harness.engine.dispatchJob({ title: "concurrent", prompt: "p" }, toolContext(harness.paseo), harness.settings),
+    ]);
+    assert.equal(snapshot.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(dispatched.status, "dispatched");
+    assert.equal(harness.store.listJobs().length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("completion delivers one idempotent notification and followup reuses the same child", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "notify", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const completed = harness.store.getJob(jobId)!;
+    assert.equal(completed.phase.kind, "terminal");
+    const notification = harness.paseo.sends.find((send) => send.agentId === "parent-1");
+    assert.ok(notification);
+    assert.match(String(notification?.options?.messageId), new RegExp(`^dsh-orch:terminal:${jobId}:r0:completed$`));
+
+    child.status = "idle";
+    child.activeTurn = null;
+    const followup = await harness.engine.followupJob({ jobId, prompt: "please fix the remaining issue" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(followup.status, "dispatched");
+    assert.equal(followup.status === "dispatched" ? followup.followupCount : 0, 1);
+    assert.equal(followup.status === "dispatched" ? followup.reusedChild : false, true);
+    assert.equal(harness.store.getJob(jobId)?.followupCount, 1);
+    assert.ok(harness.paseo.sends.some((send) => send.agentId === childId && /验收返工/.test(send.text)));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a late turn event from the replaced child cannot settle the new child", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "late", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(job.phase.kind, "running");
+    const oldChild = harness.paseo.addAgent({
+      id: "old-child",
+      status: "idle",
+      metadata: { "dsh-orchestrator.jobId": dispatched.jobId },
+    });
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(oldChild), turnId: "late-turn", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const current = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(current.phase.kind, "running");
+    assert.equal(harness.daemon.switched.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("an early turn event during spawn is re-checked after binding and can complete the job", async () => {
+  let releaseSpawn!: () => void;
+  const spawnGate = new Promise<void>((resolve) => {
+    releaseSpawn = resolve;
+  });
+  const harness = await createEngineHarness({ spawnGate });
+  try {
+    const dispatchPromise = harness.engine.dispatchJob({ title: "early", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    let jobId = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const candidate = harness.store.listJobs().find((job) => job.phase.kind === "spawning");
+      if (candidate) {
+        jobId = candidate.jobId;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(jobId);
+
+    const earlyAgent = harness.paseo.addAgent({
+      id: "early-child",
+      status: "idle",
+      metadata: { "dsh-orchestrator.jobId": jobId },
+    });
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+
+    releaseSpawn();
+    const dispatched = await dispatchPromise;
+    assert.equal(dispatched.status, "dispatched");
+    const bound = harness.store.getJob(jobId)!;
+    assert.equal(bound.phase.kind, "running");
+    if (bound.phase.kind === "running") {
+      assert.equal(bound.phase.pendingTimelineCheck, true);
+      assert.ok((bound.phase.recheckAt ?? 0) > Date.now());
+    }
+
+    const child = harness.paseo.agents.get(dispatched.status === "dispatched" ? dispatched.agentId : "")!;
+    child.status = "idle";
+    child.activeTurn = null;
+    child.timeline = assistantTimeline(bound.phase.kind === "running" ? bound.phase.activeAttempt.promptMessageId : "", "early recovered");
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+  } finally {
+    releaseSpawn();
+    await harness.cleanup();
+  }
+});
+
+test("buildSnapshot nextResetAt scopes to targetModel open breakers and ignores expired or unrelated models", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const now = Date.now();
+    const rateModelId = '["tp1","deepseek-v4.1-flash-1017"]';
+    const quotaModelId = '["tp2","deepseek-v4.1-flash-1017"]';
+    const expiredModelId = '["tp3","deepseek-v4.1-flash-1017"]';
+    const otherModelId = '["tp4","deepseek-chat"]';
+
+    harness.paseo.models = [
+      { id: rateModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
+      { id: quotaModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
+      { id: expiredModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp3" } },
+      { id: otherModelId, label: "deepseek-chat", metadata: { group: "tp4" } },
+    ];
+
+    const rateReset = now + 120_000;
+    const quotaReset = QUOTA_RESET_POLICY.nextResetAt(now);
+    const otherEarlierReset = now + 30_000;
+    const baseEntry = {
+      state: "open" as const,
+      trippedAt: now - 10_000,
+      lastError: "err",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+
+    harness.store.current.breakers[otherModelId] = {
+      ...baseEntry, modelId: otherModelId, supplier: "tp4", modelName: "deepseek-chat",
+      tripKind: "quota", resetAt: otherEarlierReset,
+    };
+    harness.store.current.breakers[expiredModelId] = {
+      ...baseEntry, modelId: expiredModelId, supplier: "tp3", modelName: "deepseek-v4.1-flash-1017",
+      tripKind: "rate_limit", resetAt: now - 1_000,
+    };
+    harness.store.current.breakers[rateModelId] = {
+      ...baseEntry, modelId: rateModelId, supplier: "tp1", modelName: "deepseek-v4.1-flash-1017",
+      tripKind: "rate_limit", resetAt: rateReset, consecutiveBurstTrips: 1,
+    };
+    harness.store.current.breakers[quotaModelId] = {
+      ...baseEntry, modelId: quotaModelId, supplier: "tp2", modelName: "deepseek-v4.1-flash-1017",
+      tripKind: "quota", resetAt: quotaReset,
+    };
+
+    // Returns earliest open targetModel resetAt (rate_limit), ignoring otherModelId and expired half-open entry.
+    const snap1 = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap1.nextResetAt, rateReset);
+
+    // Clearing the short rate_limit exposes the active quota breaker's monthly resetAt.
+    delete harness.store.current.breakers[rateModelId];
+    const snap2 = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap2.nextResetAt, quotaReset);
+
+    // Clearing all targetModel open breakers falls back to QUOTA_RESET_POLICY.nextResetAt(now).
+    delete harness.store.current.breakers[quotaModelId];
+    const beforeFallback = Date.now();
+    const snap3 = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap3.nextResetAt, QUOTA_RESET_POLICY.nextResetAt(beforeFallback));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("followup is rate limited at six in-flight jobs and never pollutes the original job on exhaustion", async () => {
+  const harness = await createEngineHarness();
+  try {
+    for (let index = 0; index < 6; index += 1) {
+      const result = await harness.engine.dispatchJob({ title: `inflight-${index}`, prompt: "p" }, toolContext(harness.paseo), harness.settings);
+      assert.equal(result.status, "dispatched");
+    }
+    const terminal = makeTerminalJob("terminal-followup");
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+    const limited = await harness.engine.followupJob({ jobId: terminal.jobId, prompt: "fix" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(limited.status, "rate_limited");
+  } finally {
+    await harness.cleanup();
+  }
+
+  const exhaustedHarness = await createEngineHarness();
+  try {
+    const terminal = makeTerminalJob("exhausted-followup");
+    exhaustedHarness.store.upsertJob(terminal);
+    const now = Date.now();
+    for (const modelId of ['["tp1","deepseek-v4.1-flash-1017"]', '["tp2","deepseek-v4.1-flash-1017"]']) {
+      exhaustedHarness.store.current.breakers[modelId] = {
+        modelId,
+        supplier: modelId.includes("tp2") ? "tp2" : "tp1",
+        modelName: "deepseek-v4.1-flash-1017",
+        state: "open",
+        tripKind: "quota",
+        trippedAt: now - 1_000,
+        resetAt: now + 120_000,
+        lastError: "quota",
+        tripCount: 1,
+        consecutiveBurstTrips: 0,
+        probeInFlightJobId: null,
+        probeLeaseExpiresAt: null,
+        lastSuccessAt: null,
+      };
+    }
+    await exhaustedHarness.store.save();
+    const exhausted = await exhaustedHarness.engine.followupJob({ jobId: terminal.jobId, prompt: "fix" }, toolContext(exhaustedHarness.paseo), exhaustedHarness.settings);
+    assert.equal(exhausted.status, "all_exhausted");
+    const unchanged = exhaustedHarness.store.getJob(terminal.jobId)!;
+    assert.equal(unchanged.followupCount, 0);
+    assert.equal(unchanged.prompt, "original prompt");
+    assert.deepEqual(unchanged.followupHistory, []);
+  } finally {
+    await exhaustedHarness.cleanup();
+  }
+});
+
+test("followup failure rolls back the original prompt/counter", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const terminal = makeTerminalJob("failed-followup");
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle", archivedAt: new Date().toISOString() });
+    harness.paseo.spawnError = new Error("definite spawn rejection");
+
+    await assert.rejects(
+      () => harness.engine.followupJob({ jobId: terminal.jobId, prompt: "fix this" }, toolContext(harness.paseo), harness.settings),
+      /definite spawn rejection/,
+    );
+    const unchanged = harness.store.getJob(terminal.jobId)!;
+    assert.equal(unchanged.followupCount, 0);
+    assert.equal(unchanged.prompt, "original prompt");
+    assert.deepEqual(unchanged.followupHistory, []);
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("recheckAt silences recovery and full reconcile delivers each notification once", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const running = makeTerminalJob("recheck-job");
+    running.phase = {
+      kind: "running",
+      runtime: { childAgentId: "child-recheck", providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1" },
+      activeAttempt: { providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: Date.now() },
+      resumeMessageId: null,
+      afterSeq: null,
+      priorTurnIds: [],
+      pendingTimelineCheck: true,
+      recheckAt: Date.now() + 10_000,
+    };
+    running.updatedAt = Date.now();
+    harness.store.upsertJob(running);
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }), "");
+
+    const notifyJob = makeTerminalJob("notify-once");
+    notifyJob.phase = {
+      kind: "terminal",
+      status: "completed",
+      runtime: notifyJob.phase.kind === "terminal" ? notifyJob.phase.runtime : null,
+      finishedAt: Date.now(),
+      notification: {
+        parentAgentId: "parent-1",
+        sourceAgentId: "child-terminal",
+        text: "notify once",
+        messageId: "msg-once",
+        attempts: 0,
+        lastAttemptAt: null,
+        lastError: null,
+      },
+      notificationFailedAt: null,
+      notificationError: null,
+    };
+    harness.store.upsertJob(notifyJob);
+    await harness.store.save();
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true });
+    const first = harness.paseo.sends.filter((send) => send.options?.messageId === "msg-once").length;
+    assert.equal(first, 1);
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true });
+    const second = harness.paseo.sends.filter((send) => send.options?.messageId === "msg-once").length;
+    assert.equal(second, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("real LocalUpstreamProxy routes the post-failover request to the second supplier", async () => {
+  let tp1Hits = 0;
+  let tp2Hits = 0;
+  const tp1 = await startUpstream(() => {
+    tp1Hits += 1;
+  });
+  const tp2 = await startUpstream(() => {
+    tp2Hits += 1;
+  });
+  const proxy = new LocalUpstreamProxy();
+  const harness = await createEngineHarness();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok", "session-1", new Map([
+      ["tp1", tp1.url],
+      ["tp2", tp2.url],
+    ]));
+
+    // The real managed provider is constructed against the same real proxy.
+    const provider = createManagedDshProvider({
+      proxy,
+      patchDir: join(harness.dir, "patches"),
+      createBaseProvider: (() => ({ id: "dsh-managed", label: "x", description: "x", command: [] })) as never,
+    });
+    assert.equal(provider.id, "dsh-managed");
+
+    harness.daemon.onSwitch = async (modelId) => {
+      const supplier = modelId.includes("tp2") ? "tp2" : "tp1";
+      const response = await fetch(`${baseUrl}/s/tok/${supplier}/chat/completions`, { method: "POST", body: "{}" });
+      await response.text();
+    };
+
+    const dispatched = await harness.engine.dispatchJob({ title: "cross", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-x", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    assert.equal(tp1Hits, 0);
+    assert.equal(tp2Hits, 1);
+  } finally {
+    await harness.cleanup();
+    await proxy.close();
+    await new Promise<void>((resolve) => tp1.server.close(() => resolve()));
+    await new Promise<void>((resolve) => tp2.server.close(() => resolve()));
+  }
+});
+
+test("buildSnapshot and failover fall back to LKG cache when forceRefresh times out", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-catalog-timeout-"));
+  const store = new StateStore(join(dir, "state.json"));
+  await store.load();
+  const paseo = new FakePaseo();
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.models = [
+    { id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
+    { id: '["tp2","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
+  ];
+  const daemon = new FakeDaemon();
+  const catalog = new ModelCatalogCache(0);
+  const originalGetModels = catalog.getModels.bind(catalog);
+  catalog.getModels = async (api, options) => {
+    if (options?.forceRefresh) {
+      throw Object.assign(new Error("模型目录查询超时（25000ms）"), { name: "TimeoutError", code: "ETIMEDOUT" });
+    }
+    return originalGetModels(api, options);
+  };
+
+  const engine = new DshOrchestrator({ store, catalog, daemon: daemon as never });
+  try {
+    const api = paseo.asApi();
+    const dispatched = await engine.dispatchJob({ title: "lkg", prompt: "task" }, toolContext(paseo), DEFAULT_SETTINGS);
+    assert.equal(dispatched.status, "dispatched");
+
+    const snapshot = await engine.buildSnapshot(api, DEFAULT_SETTINGS, { refreshModels: true, cwd: process.cwd() });
+    assert.equal(snapshot.suppliers.length, 2);
+    assert.match(snapshot.discoveryError ?? "", /超时/);
+
+    const job = store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = paseo.agents.get(childId)!;
+    await engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-lkg", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: api, signal: new AbortController().signal },
+      DEFAULT_SETTINGS,
+    );
+
+    const switched = store.getJob(dispatched.jobId)!;
+    assert.equal(switched.phase.kind, "running");
+    if (switched.phase.kind === "running") {
+      assert.equal(switched.phase.runtime.supplier, "tp2");
+    }
+  } finally {
+    await engine.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("non-persistent closed child converges immediately and future recheckAt resists watchdog", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "non-persist", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+
+    // Even past the 3m watchdog, an active future recheckAt must hold off signature spin and own nextWakeAt.
+    if (job.phase.kind === "running") {
+      job.phase.recheckAt = currentNow + 30_000;
+      job.updatedAt = currentNow - 5 * 60_000;
+    }
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true, nowMs: currentNow }), "");
+    assert.equal(harness.engine.nextWakeAt({ allowFailover: true, nowMs: currentNow }), currentNow + 30_000);
+
+    child.status = "closed";
+    child.activeTurn = null;
+    child.updatedAt = new Date(currentNow - 40_000).toISOString();
+    child.lastError = "";
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        handle.timeline.refetch = async () => {
+          throw new Error("Provider does not support session.persistence");
+        };
+      }
+      return handle;
+    };
+
+    currentNow += 31_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const settled = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "failed");
+      assert.match(settled.lastError ?? "", /session\.persistence/);
+    }
+    assert.ok(harness.paseo.sends.some((s) => s.agentId === "parent-1" && /历史不可恢复/.test(s.text)));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("closed child with temporary unreadable timeline converges after two minutes", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "unreadable-cap", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "closed";
+    child.activeTurn = null;
+    child.updatedAt = new Date(currentNow).toISOString();
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        handle.timeline.refetch = async () => {
+          throw new Error("transient transport glitch");
+        };
+      }
+      return handle;
+    };
+
+    currentNow += 130_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const settled = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "failed");
+      assert.match(settled.lastError ?? "", /连续不可读超过 2 分钟/);
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("half-open probe lease stays held across in-place send rejection into replacement and releases on cancel", async () => {
+  const now = 1_795_844_000_000;
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const harness = await createEngineHarness({
+    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+    now: () => now,
+  });
+  try {
+    harness.store.current.breakers[modelId] = {
+      modelId, supplier: "tp1", modelName: "deepseek-v4.1-flash-1017", state: "open",
+      tripKind: "quota", trippedAt: now - 10_000, resetAt: now - 1, lastError: "quota",
+      tripCount: 1, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+    };
+
+    const seed = makeTerminalJob("probe-followup-job");
+    harness.store.upsertJob(seed);
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle" });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-terminal") {
+        handle.send = async () => { throw new Error("agent rejected message"); };
+      }
+      return handle;
+    };
+
+    let releaseSpawn!: () => void;
+    harness.paseo.spawnGate = new Promise<void>((resolve) => { releaseSpawn = resolve; });
+    const followupPromise = harness.engine.followupJob(
+      { jobId: seed.jobId, prompt: "retry work" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // While replacement is spawning, the probe lease must still belong to this job.
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, seed.jobId);
+    const concurrent = await harness.engine.dispatchJob({ title: "competing", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(concurrent.status, "probe_in_flight");
+
+    releaseSpawn();
+    const followed = await followupPromise;
+    assert.equal(followed.status, "dispatched");
+    assert.equal(followed.status === "dispatched" ? followed.isProbe : false, true);
+
+    // Cancel path during replacement must release the probe lease immediately.
+    harness.store.releaseProbe(modelId, seed.jobId);
+    const cancelSeed = makeTerminalJob("probe-cancel-job");
+    harness.store.upsertJob(cancelSeed);
+    harness.paseo.addAgent({ id: "child-cancel", status: "idle", archivedAt: new Date(now).toISOString() });
+    if (cancelSeed.phase.kind === "terminal" && cancelSeed.phase.runtime) {
+      cancelSeed.phase.runtime.childAgentId = "child-cancel";
+    }
+    const abortController = new AbortController();
+    harness.paseo.spawnGate = new Promise<void>((_resolve, reject) => {
+      abortController.signal.addEventListener(
+        "abort",
+        () => reject(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" })),
+        { once: true },
+      );
+    });
+    const canceledPromise = harness.engine.followupJob(
+      { jobId: cancelSeed.jobId, prompt: "cancel me" },
+      toolContext(harness.paseo, {}, abortController.signal),
+      harness.settings,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    abortController.abort();
+    const canceledResult = await canceledPromise;
+    assert.equal(canceledResult.status, "canceled");
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, null);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("active running job past watchdog defers next recheck by a full watchdog window", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "long-active", prompt: "work" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const initialUpdatedAt = job.updatedAt;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "running";
+    child.activeTurn = { turnId: "active-1" };
+
+    currentNow += ACTIVE_JOB_WATCHDOG_MS + 10_000;
+    assert.notEqual(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true, nowMs: currentNow }), "");
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const deferred = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(deferred.phase.kind, "running");
+    assert.equal(deferred.updatedAt, initialUpdatedAt);
+    if (deferred.phase.kind === "running") {
+      assert.equal(deferred.phase.recheckAt, currentNow + ACTIVE_JOB_WATCHDOG_MS);
+    }
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true, nowMs: currentNow }), "");
+    assert.equal(harness.engine.nextWakeAt({ allowFailover: true, nowMs: currentNow }), currentNow + ACTIVE_JOB_WATCHDOG_MS);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatch releases a half-open probe immediately when the spawn is canceled or uncertain", async () => {
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const now = Date.now();
+  const harness = await createEngineHarness({
+    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+  });
+  const seedProbe = () => {
+    harness.store.current.breakers[modelId] = {
+      modelId,
+      supplier: "tp1",
+      modelName: "deepseek-v4.1-flash-1017",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+  };
+  try {
+    // Cancellation while the create RPC is still in flight.
+    seedProbe();
+    const controller = new AbortController();
+    const spawnGate = new Promise<void>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => reject(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" })),
+        { once: true },
+      );
+    });
+    // The create RPC may not have attached its `await` yet when the job record appears;
+    // keep the rejection handled until it does.
+    spawnGate.catch(() => undefined);
+    harness.paseo.spawnGate = spawnGate;
+    const canceledPromise = harness.engine.dispatchJob(
+      { title: "abort-probe", prompt: "p" },
+      toolContext(harness.paseo, {}, controller.signal),
+      harness.settings,
+    );
+    const spawning = await waitForJob(harness.store, (job) => job.phase.kind === "spawning");
+    await waitFor(() => harness.paseo.created.length >= 1);
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, spawning.jobId);
+    controller.abort();
+    const canceled = await canceledPromise;
+    assert.equal(canceled.status, "canceled");
+    assert.equal(canceled.status === "canceled" ? canceled.archivePending : false, true);
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, null);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, null);
+    assert.equal(harness.store.getJob(spawning.jobId)?.phase.kind, "canceling");
+
+    // An uncertain transport error keeps a canceling record and must release immediately too.
+    seedProbe();
+    harness.paseo.spawnGate = null;
+    harness.paseo.spawnError = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    await assert.rejects(
+      () => harness.engine.dispatchJob({ title: "uncertain-probe", prompt: "p" }, toolContext(harness.paseo), harness.settings),
+      /socket hang up/,
+    );
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, null);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, null);
+    const retained = harness.store.listJobs().find((job) => job.lastError?.includes("socket hang up"));
+    assert.equal(retained?.phase.kind, "canceling");
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("terminating a runtime-less canceling job releases every probe owned by its jobId", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "cancel-no-runtime";
+    const modelId = '["tp9","deepseek-v4.1-flash-1017"]';
+    harness.store.current.breakers[modelId] = {
+      modelId,
+      supplier: "tp9",
+      modelName: "deepseek-v4.1-flash-1017",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: jobId,
+      probeLeaseExpiresAt: now + 60_000,
+      lastSuccessAt: null,
+    };
+    const seed = makeTerminalJob(jobId, {
+      phase: { kind: "canceling", childAgentId: null, runtime: null, pendingArchiveChildIds: [], recheckAt: now + 1_000 },
+    });
+    seed.triedModelIds = [];
+    seed.triedSuppliers = [];
+    harness.store.upsertJob(seed);
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, null);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, null);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a failed terminal save restores a jobId-only probe lease via CAS rollback", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "cancel-rollback";
+    const modelId = '["tp9","deepseek-v4.1-flash-1017"]';
+    const lease = now + DEFAULT_PROBE_LEASE_TTL_MS;
+    harness.store.current.breakers[modelId] = {
+      modelId,
+      supplier: "tp9",
+      modelName: "deepseek-v4.1-flash-1017",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: jobId,
+      probeLeaseExpiresAt: lease,
+      lastSuccessAt: null,
+    };
+    const seed = makeTerminalJob(jobId, {
+      phase: { kind: "canceling", childAgentId: null, runtime: null, pendingArchiveChildIds: [], recheckAt: now + 1_000 },
+    });
+    seed.triedModelIds = [];
+    seed.triedSuppliers = [];
+    harness.store.upsertJob(seed);
+
+    const originalSave = harness.store.save.bind(harness.store);
+    let failTerminalOnce = true;
+    (harness.store as unknown as { save: typeof harness.store.save }).save = async (...args) => {
+      const current = harness.store.getJob(jobId);
+      if (failTerminalOnce && current?.phase.kind === "terminal") {
+        failTerminalOnce = false;
+        throw new Error("disk full");
+      }
+      return originalSave(...args);
+    };
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const rolledBack = harness.store.getJob(jobId)!;
+    assert.equal(rolledBack.phase.kind, "canceling");
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, jobId);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, lease);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a single unreadable snapshot never kills an active job past six minutes", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "unreadable-once", prompt: "work" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "running";
+    child.activeTurn = { turnId: "active-1" };
+    // Make the id-scoped recovery scan unable to find it: only the streak rule protects it now.
+    child.labels = {};
+    child.metadata = {};
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) handle.refresh = async () => { throw new Error("transient unreadable"); };
+      return handle;
+    };
+
+    currentNow += 6 * 60_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const still = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(still.phase.kind, "running");
+    if (still.phase.kind === "running") assert.equal(still.phase.recheckAt, currentNow + 30_000);
+    assert.equal(harness.paseo.sends.some((send) => send.agentId === "parent-1"), false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("five unreadable minutes with an incomplete child scan still defers", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "unreadable-scan", prompt: "work" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "running";
+    child.activeTurn = { turnId: "active-2" };
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) handle.refresh = async () => { throw new Error("transient unreadable"); };
+      return handle;
+    };
+
+    // Start the continuous-unreadable clock at t0.
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    assert.equal(harness.store.getJob(dispatched.jobId)?.phase.kind, "running");
+
+    currentNow += 5 * 60_000;
+    harness.paseo.agentsApi.list = async () => {
+      throw new Error("agents.list unavailable");
+    };
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const still = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(still.phase.kind, "running");
+    if (still.phase.kind === "running") assert.equal(still.phase.recheckAt, currentNow + 30_000);
+    assert.equal(harness.paseo.sends.some((send) => send.agentId === "parent-1"), false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("five unreadable minutes with a complete empty scan terminates as failed", async () => {
+  let currentNow = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "unreadable-gone", prompt: "work" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "running";
+    child.activeTurn = { turnId: "active-3" };
+    child.labels = {};
+    child.metadata = {};
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) handle.refresh = async () => { throw new Error("transient unreadable"); };
+      return handle;
+    };
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    assert.equal(harness.store.getJob(dispatched.jobId)?.phase.kind, "running");
+
+    currentNow += 5 * 60_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId });
+    const settled = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "failed");
+      assert.match(settled.lastError ?? "", /连续不可读/);
+    }
+    assert.ok(harness.paseo.sends.some((send) => send.agentId === "parent-1" && /DSH 子任务丢失/.test(send.text)));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("notification retry prefers a fresh withPaseoApi handle and stays silent while the local timer is armed", async () => {
+  const harness = await createEngineHarness({ notifyRetryDelaysMs: [150] });
+  try {
+    let staleSends = 0;
+    const staleApi = parentSendFailingApi(harness.paseo, () => { staleSends += 1; });
+    let freshCalls = 0;
+    const freshApi = harness.paseo.asApi();
+    harness.daemon.withPaseoApi = async (run) => {
+      freshCalls += 1;
+      return run(freshApi, new AbortController().signal);
+    };
+
+    const dispatched = await harness.engine.dispatchJob({ title: "notify-fresh", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: staleApi, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const terminal = harness.store.getJob(jobId)!;
+    assert.equal(terminal.phase.kind, "terminal");
+    let messageId = "";
+    if (terminal.phase.kind === "terminal") {
+      assert.equal(terminal.phase.notification?.attempts, 1);
+      messageId = terminal.phase.notification?.messageId ?? "";
+    }
+    assert.equal(staleSends, 1);
+    // While the local retry timer is armed, neither the recovery signature nor a full reconcile
+    // may race it on the stale handle.
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }), "");
+    const sendsBefore = harness.paseo.sends.length;
+    await harness.engine.reconcile(harness.paseo.asApi(), harness.settings, { force: true });
+    assert.equal(harness.paseo.sends.length, sendsBefore);
+
+    await waitFor(() => {
+      const current = harness.store.getJob(jobId);
+      return current?.phase.kind === "terminal" && !current.phase.notification;
+    });
+    assert.equal(freshCalls, 1);
+    assert.equal(staleSends, 1);
+    assert.equal(harness.paseo.sends.filter((send) => send.options?.messageId === messageId).length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("exhausted local notification backoff yields a stable attempts-free recovery signature", async () => {
+  let onChangedCount = 0;
+  const harness = await createEngineHarness({
+    notifyRetryDelaysMs: [80],
+    onChanged: () => {
+      onChangedCount += 1;
+    },
+  });
+  try {
+    let failingSends = 0;
+    const failingApi = parentSendFailingApi(harness.paseo, () => { failingSends += 1; });
+    harness.daemon.withPaseoApi = async (run) => run(failingApi, new AbortController().signal);
+
+    const dispatched = await harness.engine.dispatchJob({ title: "notify-exhausted", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: failingApi, signal: new AbortController().signal },
+      harness.settings,
+    );
+    assert.equal(failingSends, 1);
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }), "");
+    const changedAfterTerminate = onChangedCount;
+
+    await waitFor(() => {
+      const current = harness.store.getJob(jobId);
+      return current?.phase.kind === "terminal" && current.phase.notification?.attempts === 2;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(failingSends, 2);
+    // The local queue is exhausted, so the engine hands the long tail back to the outer scheduler.
+    assert.ok(onChangedCount > changedAfterTerminate);
+
+    const signature = harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true });
+    assert.ok(signature.includes(`${jobId}|terminal`));
+    assert.equal(signature.includes("|terminal|"), false);
+    const stable = signature;
+    const current = harness.store.getJob(jobId)!;
+    if (current.phase.kind === "terminal" && current.phase.notification) current.phase.notification.attempts = 9;
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }), stable);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("active half-open probe past the watchdog renews its lease by a full TTL", async () => {
+  let currentNow = 1_795_844_000_000;
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const harness = await createEngineHarness({
+    now: () => currentNow,
+    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+  });
+  try {
+    harness.store.current.breakers[modelId] = {
+      modelId,
+      supplier: "tp1",
+      modelName: "deepseek-v4.1-flash-1017",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: currentNow - 10_000,
+      resetAt: currentNow - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+
+    const dispatched = await harness.engine.dispatchJob({ title: "probe-renew", prompt: "work" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    assert.equal(dispatched.status === "dispatched" ? dispatched.isProbe : false, true);
+    const jobId = dispatched.jobId;
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, jobId);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, currentNow + DEFAULT_PROBE_LEASE_TTL_MS);
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "running";
+    child.activeTurn = { turnId: "probe-active" };
+
+    currentNow += ACTIVE_JOB_WATCHDOG_MS + 10_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    assert.equal(harness.store.getJob(jobId)?.phase.kind, "running");
+    assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, jobId);
+    assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, currentNow + DEFAULT_PROBE_LEASE_TTL_MS);
+  } finally {
+    await harness.cleanup();
+  }
+});

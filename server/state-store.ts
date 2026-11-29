@@ -1,0 +1,620 @@
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
+import {
+  QUOTA_RESET_POLICY,
+  QUOTA_RESET_POLICY_ID,
+  computeNextMonthlyResetAt,
+  type QuotaResetPolicy,
+  type QuotaResetPolicyId,
+} from "../shared/reset-policy.ts";
+import type { FailureKind } from "./errors.ts";
+import {
+  emptyState,
+  sanitizeBreakerEntry,
+  sanitizeJob,
+  type BreakerEntry,
+  type JobPhase,
+  type ManagedJob,
+  type PersistedState,
+} from "./state-codec.ts";
+
+export * from "./state-codec.ts";
+export {
+  QUOTA_RESET_POLICY,
+  QUOTA_RESET_POLICY_ID,
+  computeNextMonthlyResetAt,
+  type QuotaResetPolicy,
+  type QuotaResetPolicyId,
+};
+
+export const DEFAULT_PROBE_LEASE_TTL_MS = 10 * 60_000;
+export const ACTIVE_JOB_WATCHDOG_MS = 3 * 60_000;
+export const MAX_RETAINED_TERMINAL_JOBS = 40;
+export const RATE_LIMIT_COOLDOWN_MS = 2 * 60_000;
+export const RATE_LIMIT_BACKOFF_SCHEDULE_MS: readonly number[] = [
+  2 * 60_000,
+  5 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+];
+export const MIN_RETRY_AFTER_COOLDOWN_MS = 30_000;
+export const MAX_RETRY_AFTER_COOLDOWN_MS = 30 * 60_000;
+
+export function computeBurstCooldownMs(consecutiveBursts: number, retryAfterMs?: number | null): number {
+  const index = Math.min(Math.max(1, Math.floor(consecutiveBursts)) - 1, RATE_LIMIT_BACKOFF_SCHEDULE_MS.length - 1);
+  const scheduled = RATE_LIMIT_BACKOFF_SCHEDULE_MS[index] ?? RATE_LIMIT_COOLDOWN_MS;
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    const clamped = Math.max(MIN_RETRY_AFTER_COOLDOWN_MS, Math.min(Math.round(retryAfterMs), MAX_RETRY_AFTER_COOLDOWN_MS));
+    return consecutiveBursts <= 1 ? clamped : Math.max(clamped, scheduled);
+  }
+  return scheduled;
+}
+
+export function defaultStateFilePath(): string {
+  const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  return join(home, "plugin-data", "dsh-orchestrator", "state.json");
+}
+
+/**
+ * Bug fix: a historical null lease must not live forever. The fallback baseline is deterministic,
+ * so a reload or a wall-clock change cannot silently extend a probe claim.
+ */
+export function isProbeLeaseActive(
+  entry: (Pick<BreakerEntry, "probeInFlightJobId" | "probeLeaseExpiresAt"> & { trippedAt?: number | null; resetAt?: number | null }) | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!entry || entry.probeInFlightJobId === null) return false;
+  if (typeof entry.probeLeaseExpiresAt === "number") return nowMs < entry.probeLeaseExpiresAt;
+  const fallbackExpiry = Math.max(entry.trippedAt ?? 0, entry.resetAt ?? 0);
+  return fallbackExpiry > 0 && nowMs < fallbackExpiry + DEFAULT_PROBE_LEASE_TTL_MS;
+}
+
+const activeAttemptOf = (job: ManagedJob) =>
+  job.phase.kind === "spawning" ? job.phase.attempt : job.phase.kind === "running" ? job.phase.activeAttempt : null;
+const runtimeOf = (job: ManagedJob) => (job.phase.kind === "spawning" ? null : job.phase.runtime);
+const describeError = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const isRetryableFsError = (error: unknown): boolean => ["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException | null)?.code ?? "");
+const sameEntry = (a: BreakerEntry | undefined, b: BreakerEntry | undefined): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+export function jobProbeModelIds(job: ManagedJob): string[] {
+  const ids = new Set<string>();
+  const attempt = activeAttemptOf(job);
+  const runtime = runtimeOf(job);
+  if (attempt?.modelId) ids.add(attempt.modelId);
+  if (runtime?.modelId) ids.add(runtime.modelId);
+  return [...ids];
+}
+
+export function isJobProtectedFromPrune(job: ManagedJob): boolean {
+  return job.phase.kind !== "terminal" || (job.phase.notification !== null && job.phase.notificationFailedAt === null);
+}
+
+/** Protects non-terminal jobs and pending notifications; keeps at most 40 unpinned terminal jobs. */
+export function pruneStateJobs(state: PersistedState): void {
+  const entries = Object.values(state.jobs);
+  if (entries.length <= MAX_RETAINED_TERMINAL_JOBS) return;
+  const keep = new Set<string>();
+  let retained = 0;
+  for (const job of entries.sort((a, b) => b.updatedAt - a.updatedAt)) {
+    if (isJobProtectedFromPrune(job) || retained < MAX_RETAINED_TERMINAL_JOBS) {
+      keep.add(job.jobId);
+      if (!isJobProtectedFromPrune(job)) retained += 1;
+    }
+  }
+  for (const jobId of Object.keys(state.jobs)) if (!keep.has(jobId)) delete state.jobs[jobId];
+}
+
+function resetEntry(entry: BreakerEntry): void {
+  Object.assign(entry, {
+    state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null,
+    consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null,
+  });
+}
+
+export interface StateStoreOptions {
+  readFile?: (path: string, encoding: "utf8") => Promise<string>;
+  /** Test seam: lets a test hold the atomic write open and interleave concurrent mutations. */
+  writeFile?: (path: string, data: string, encoding: "utf8") => Promise<void>;
+  retryDelaysMs?: readonly number[];
+}
+
+const DEFAULT_FS_RETRY_DELAYS_MS: readonly number[] = [40, 100, 200];
+
+/**
+ * Single owner of the persisted snapshot. Writes are serialized and cloned inside the queue, so
+ * concurrent mutations are never lost. `saveBreakerMutation` CAS-syncs only keys not re-tripped
+ * while the file write was in flight.
+ */
+export class StateStore {
+  readonly filePath: string;
+  readonly #readFile: (path: string, encoding: "utf8") => Promise<string>;
+  readonly #writeFile: (path: string, data: string, encoding: "utf8") => Promise<void>;
+  readonly #retryDelaysMs: readonly number[];
+  #state: PersistedState = emptyState();
+  #writeQueue: Promise<void> = Promise.resolve();
+  #tmpSeq = 0;
+  #generation = 0;
+  #disposed = false;
+  #loadBlockedError: string | null = null;
+  #runtimeWriteDegradedError: string | null = null;
+  #consecutiveWriteFailures = 0;
+
+  constructor(filePath = defaultStateFilePath(), options?: StateStoreOptions) {
+    this.filePath = filePath;
+    this.#readFile = options?.readFile ?? ((path, encoding) => readFile(path, encoding));
+    this.#writeFile = options?.writeFile ?? ((path, data, encoding) => writeFile(path, data, encoding));
+    this.#retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_FS_RETRY_DELAYS_MS;
+  }
+
+  get current(): PersistedState { return this.#state; }
+  get loadBlockedError(): string | null { return this.#loadBlockedError; }
+  get runtimeWriteDegradedError(): string | null { return this.#runtimeWriteDegradedError; }
+  get persistenceError(): string | null { return this.#loadBlockedError ?? this.#runtimeWriteDegradedError; }
+  get isDegraded(): boolean { return this.#loadBlockedError !== null || this.#runtimeWriteDegradedError !== null; }
+
+  async #quarantine(raw: string, error: unknown): Promise<void> {
+    const backup = `${this.filePath}.corrupt-${Date.now()}-${++this.#tmpSeq}.bak`;
+    try {
+      await mkdir(dirname(this.filePath), { recursive: true });
+      await this.#writeFile(backup, raw, "utf8");
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${backup}; running in write-protected degraded mode`;
+    } catch (backupError) {
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${describeError(backupError)}`;
+    }
+    console.warn("[dsh-orchestrator] Failed to load state file, enabling write protection:", error);
+  }
+
+  /** Fail-closed load: root corruption is quarantined and blocks writes until an explicit reload. */
+  async load(): Promise<PersistedState> {
+    this.#generation += 1;
+    let raw: string;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        raw = await this.#readFile(this.filePath, "utf8");
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT") {
+          this.#state = emptyState();
+          this.#loadBlockedError = null;
+          this.#runtimeWriteDegradedError = null;
+          this.#consecutiveWriteFailures = 0;
+          return this.#state;
+        }
+        if (isRetryableFsError(error) && attempt < this.#retryDelaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
+          continue;
+        }
+        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${describeError(error)}`;
+        this.#state = emptyState();
+        console.warn("[dsh-orchestrator] Failed to read state file, enabling write protection:", error);
+        return this.#state;
+      }
+    }
+
+    try {
+      if (!raw.trim()) throw new Error("State file is empty");
+      const root = raw.replace(/^\uFEFF/, "");
+      const parsed: unknown = JSON.parse(root);
+      const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+      if (!record || record.version !== 1) throw new Error("State file root must be a version 1 JSON object");
+      const breakerRaw = record.breakers && typeof record.breakers === "object" && !Array.isArray(record.breakers) ? (record.breakers as Record<string, unknown>) : null;
+      const jobsRaw = record.jobs && typeof record.jobs === "object" && !Array.isArray(record.jobs) ? (record.jobs as Record<string, unknown>) : null;
+      if (!breakerRaw || !jobsRaw) throw new Error("State file breakers/jobs must be JSON objects");
+
+      const next = emptyState();
+      let corrupted = false;
+      for (const [key, value] of Object.entries(breakerRaw)) {
+        const entry = sanitizeBreakerEntry(value);
+        if (entry) next.breakers[key] = entry;
+        else corrupted = true;
+      }
+      for (const [key, value] of Object.entries(jobsRaw)) {
+        const job = sanitizeJob(value);
+        if (job) next.jobs[key] = job;
+        else corrupted = true;
+      }
+      if (corrupted) throw new Error("State file contained structurally invalid or dropped entries");
+
+      const loadedPolicy = typeof record.quotaResetPolicy === "string" ? record.quotaResetPolicy : null;
+      let migratedQuotaBreakers = 0;
+      if (loadedPolicy !== QUOTA_RESET_POLICY.id) {
+        for (const entry of Object.values(next.breakers)) {
+          if (entry.state !== "open" || entry.tripKind !== "quota" || entry.trippedAt === null) continue;
+          const nextResetAt = QUOTA_RESET_POLICY.nextResetAt(entry.trippedAt);
+          if (entry.resetAt !== nextResetAt) {
+            entry.resetAt = nextResetAt;
+            migratedQuotaBreakers += 1;
+          }
+        }
+      }
+      next.quotaResetPolicy = QUOTA_RESET_POLICY.id;
+
+      // Historical null leases normalize from a deterministic baseline, never `Date.now()`.
+      for (const entry of Object.values(next.breakers)) {
+        const probeJob = entry.probeInFlightJobId ? next.jobs[entry.probeInFlightJobId] : undefined;
+        if (!probeJob || probeJob.phase.kind === "terminal" || !jobProbeModelIds(probeJob).includes(entry.modelId)) {
+          entry.probeInFlightJobId = null;
+          entry.probeLeaseExpiresAt = null;
+        } else if (entry.probeLeaseExpiresAt === null) {
+          entry.probeLeaseExpiresAt = Math.max(probeJob.updatedAt, entry.trippedAt ?? 0, entry.resetAt ?? 0) + DEFAULT_PROBE_LEASE_TTL_MS;
+        }
+      }
+      this.#state = next;
+      this.#loadBlockedError = null;
+      this.#runtimeWriteDegradedError = null;
+      this.#consecutiveWriteFailures = 0;
+      if (migratedQuotaBreakers > 0) {
+        await this.save().catch((saveError) => {
+          console.warn("[dsh-orchestrator] Failed to persist migrated quota reset state:", saveError);
+        });
+      }
+    } catch (error) {
+      await this.#quarantine(raw, error);
+      this.#state = emptyState();
+    }
+    return this.#state;
+  }
+
+  #assertWritable(generation: number, allowRetry = false): void {
+    if (this.#disposed) throw new Error("StateStore write aborted: store has been disposed.");
+    if (this.#generation !== generation) throw new Error("StateStore write aborted: state generation changed.");
+    if (this.#loadBlockedError) throw new Error(this.#loadBlockedError);
+    if (this.#runtimeWriteDegradedError && !allowRetry) throw new Error(this.#runtimeWriteDegradedError);
+  }
+
+  #noteWriteFailure(error: unknown): void {
+    const message = describeError(error);
+    if (/write aborted:/.test(message)) return;
+    this.#consecutiveWriteFailures += 1;
+    if (this.#consecutiveWriteFailures >= 3) {
+      this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${message}`;
+    }
+  }
+
+  async #writeSnapshot(snapshot: PersistedState, generation: number, allowRetry = false): Promise<void> {
+    pruneStateJobs(snapshot);
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${++this.#tmpSeq}.tmp`;
+    await mkdir(dirname(this.filePath), { recursive: true });
+    try {
+      await this.#writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8");
+      this.#assertWritable(generation, allowRetry);
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await rename(tmp, this.filePath);
+          break;
+        } catch (error) {
+          if (!isRetryableFsError(error) || attempt >= this.#retryDelaysMs.length) throw error;
+          await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
+        }
+      }
+      this.#assertWritable(generation, allowRetry);
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  #enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.#writeQueue.then(run, run);
+    this.#writeQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  #preflight(allowRetry?: boolean): void {
+    if (this.#loadBlockedError) throw new Error(this.#loadBlockedError);
+    if (this.#disposed) throw new Error("StateStore has been disposed.");
+    if (this.#runtimeWriteDegradedError && !allowRetry) throw new Error(this.#runtimeWriteDegradedError);
+  }
+
+  async save(_nowMs = Date.now(), opts?: { allowRuntimeDegradedRetry?: boolean }): Promise<void> {
+    this.#preflight(opts?.allowRuntimeDegradedRetry);
+    const generation = this.#generation;
+    return this.#enqueue(async () => {
+      this.#assertWritable(generation, opts?.allowRuntimeDegradedRetry);
+      try {
+        await this.#writeSnapshot(structuredClone(this.#state), generation, opts?.allowRuntimeDegradedRetry);
+        pruneStateJobs(this.#state);
+        this.#consecutiveWriteFailures = 0;
+        this.#runtimeWriteDegradedError = null;
+      } catch (error) {
+        this.#noteWriteFailure(error);
+        throw error;
+      }
+    });
+  }
+
+  /** Persists a breaker-only draft, then CAS-syncs keys not mutated during the write. */
+  async saveBreakerMutation(mutator: (draft: Record<string, BreakerEntry>) => void, opts?: { allowRuntimeDegradedRetry?: boolean }): Promise<void> {
+    this.#preflight(opts?.allowRuntimeDegradedRetry);
+    const generation = this.#generation;
+    return this.#enqueue(async () => {
+      this.#assertWritable(generation, opts?.allowRuntimeDegradedRetry);
+      try {
+        const original = structuredClone(this.#state);
+        const draft = structuredClone(original.breakers);
+        mutator(draft);
+        await this.#writeSnapshot({ version: 1, quotaResetPolicy: QUOTA_RESET_POLICY.id, breakers: draft, jobs: original.jobs }, generation, opts?.allowRuntimeDegradedRetry);
+        for (const key of new Set([...Object.keys(original.breakers), ...Object.keys(draft)])) {
+          if (!sameEntry(this.#state.breakers[key], original.breakers[key])) continue;
+          if (draft[key]) this.#state.breakers[key] = draft[key]!;
+          else delete this.#state.breakers[key];
+        }
+        pruneStateJobs(this.#state);
+        this.#consecutiveWriteFailures = 0;
+        this.#runtimeWriteDegradedError = null;
+      } catch (error) {
+        this.#noteWriteFailure(error);
+        throw error;
+      }
+    });
+  }
+
+  async flush(): Promise<void> { await this.#writeQueue; }
+  dispose(): void { this.#disposed = true; this.#generation += 1; }
+
+  effectiveState(modelId: string, nowMs = Date.now()): "closed" | "open" | "half-open" {
+    const entry = this.#state.breakers[modelId];
+    if (!entry || entry.state === "closed") return "closed";
+    return entry.resetAt === null || nowMs >= entry.resetAt ? "half-open" : "open";
+  }
+
+  #ensureEntry(candidate: Pick<BreakerEntry, "modelId" | "supplier" | "modelName">): BreakerEntry {
+    const existing = this.#state.breakers[candidate.modelId];
+    if (existing) {
+      existing.supplier = candidate.supplier;
+      existing.modelName = candidate.modelName;
+      return existing;
+    }
+    const created: BreakerEntry = {
+      ...candidate, state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null,
+      tripCount: 0, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+    };
+    this.#state.breakers[candidate.modelId] = created;
+    return created;
+  }
+
+  selectCandidate<T extends { modelId: string }>(
+    candidates: readonly T[],
+    excluded: ReadonlySet<string>,
+    nowMs = Date.now(),
+    options?: { allowHalfOpen?: boolean },
+  ): { candidate: T; isProbe: boolean } | null {
+    for (const candidate of candidates) {
+      if (!excluded.has(candidate.modelId) && this.effectiveState(candidate.modelId, nowMs) === "closed") return { candidate, isProbe: false };
+    }
+    if (options?.allowHalfOpen === false) return null;
+    for (const candidate of candidates) {
+      if (excluded.has(candidate.modelId) || this.effectiveState(candidate.modelId, nowMs) !== "half-open") continue;
+      if (!isProbeLeaseActive(this.#state.breakers[candidate.modelId], nowMs)) return { candidate, isProbe: true };
+    }
+    return null;
+  }
+
+  claimProbe(candidate: Pick<BreakerEntry, "modelId" | "supplier" | "modelName">, jobId: string, nowMs = Date.now(), ttlMs = DEFAULT_PROBE_LEASE_TTL_MS): boolean {
+    if (this.effectiveState(candidate.modelId, nowMs) !== "half-open") return false;
+    const entry = this.#ensureEntry(candidate);
+    if (isProbeLeaseActive(entry, nowMs) && entry.probeInFlightJobId !== jobId) return false;
+    entry.probeInFlightJobId = jobId;
+    entry.probeLeaseExpiresAt = nowMs + (Number.isFinite(ttlMs) ? Math.max(0, Math.floor(ttlMs)) : DEFAULT_PROBE_LEASE_TTL_MS);
+    return true;
+  }
+
+  releaseProbe(modelId: string, jobId: string): boolean {
+    const entry = this.#state.breakers[modelId];
+    if (!entry || entry.probeInFlightJobId !== jobId) return false;
+    entry.probeInFlightJobId = null;
+    entry.probeLeaseExpiresAt = null;
+    return true;
+  }
+
+  /** Extends a live probe lease only while it still belongs to the same job. */
+  renewProbe(modelId: string, jobId: string, nowMs = Date.now(), ttlMs = DEFAULT_PROBE_LEASE_TTL_MS): boolean {
+    const entry = this.#state.breakers[modelId];
+    if (!entry || entry.probeInFlightJobId !== jobId) return false;
+    entry.probeLeaseExpiresAt = nowMs + (Number.isFinite(ttlMs) ? Math.max(0, Math.floor(ttlMs)) : DEFAULT_PROBE_LEASE_TTL_MS);
+    return true;
+  }
+
+  reclaimExpiredProbes(nowMs = Date.now()): number {
+    let reclaimed = 0;
+    for (const entry of Object.values(this.#state.breakers)) {
+      if (!isProbeLeaseActive(entry, nowMs)) {
+        // Nothing active: also clears a historical null lease whose deterministic baseline expired.
+        if (entry.probeInFlightJobId !== null) {
+          entry.probeInFlightJobId = null;
+          entry.probeLeaseExpiresAt = null;
+          reclaimed += 1;
+        }
+        continue;
+      }
+    }
+    return reclaimed;
+  }
+
+  /**
+   * Releases every probe claimed by `job.jobId`, not just the models named by the current phase.
+   * A canceling job has no runtime/attempt, so an id-scoped sweep is the only complete fallback.
+   */
+  releaseAllProbesForJob(job: ManagedJob): boolean {
+    let released = false;
+    for (const entry of Object.values(this.#state.breakers)) {
+      if (entry.probeInFlightJobId !== job.jobId) continue;
+      entry.probeInFlightJobId = null;
+      entry.probeLeaseExpiresAt = null;
+      released = true;
+    }
+    return released;
+  }
+
+  probeModelIdsForJob(jobId: string): string[] {
+    const ids = new Set<string>();
+    for (const entry of Object.values(this.#state.breakers)) {
+      if (entry.probeInFlightJobId === jobId) ids.add(entry.modelId);
+    }
+    return [...ids];
+  }
+
+  recordSuccess(candidate: Pick<BreakerEntry, "modelId" | "supplier" | "modelName">, nowMs = Date.now(), ctx?: { jobId?: string; expectedTripCount?: number }): void {
+    const entry = this.#ensureEntry(candidate);
+    if (entry.state === "open" && ctx) {
+      const activeProbe = Boolean(ctx.jobId && entry.probeInFlightJobId === ctx.jobId);
+      const advanced = ctx.expectedTripCount !== undefined && entry.tripCount > ctx.expectedTripCount;
+      // A stale success must not close a newer trip that nobody probed.
+      if (!activeProbe && advanced) {
+        entry.lastSuccessAt = nowMs;
+        return;
+      }
+    }
+    resetEntry(entry);
+    entry.lastSuccessAt = nowMs;
+  }
+
+  recordFailure(
+    candidate: Pick<BreakerEntry, "modelId" | "supplier" | "modelName">,
+    kind: Exclude<FailureKind, "none">,
+    errorMessage: string,
+    nowMs = Date.now(),
+    opts?: { retryAfterMs?: number | null },
+  ): number {
+    const entry = this.#ensureEntry(candidate);
+    const lastError = errorMessage.slice(0, 500);
+
+    if (kind === "quota_exhausted") {
+      const monthly = QUOTA_RESET_POLICY.nextResetAt(nowMs);
+      const resetAt = entry.state === "open" && entry.tripKind === "quota" && entry.resetAt !== null ? Math.max(entry.resetAt, monthly) : monthly;
+      Object.assign(entry, {
+        state: "open", tripKind: "quota", trippedAt: nowMs, resetAt, lastError,
+        tripCount: entry.tripCount + 1, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null,
+      });
+      return resetAt;
+    }
+
+    if (kind === "rate_limit_burst") {
+      // A hard quota lock always dominates a short burst while it is still active.
+      if (entry.state === "open" && entry.tripKind === "quota" && entry.resetAt !== null && entry.resetAt > nowMs) {
+        entry.probeInFlightJobId = null;
+        entry.probeLeaseExpiresAt = null;
+        return entry.resetAt;
+      }
+      const bursts = entry.consecutiveBurstTrips + 1;
+      const cooldown = computeBurstCooldownMs(bursts, opts?.retryAfterMs);
+      const resetAt = entry.state === "open" && entry.resetAt !== null ? Math.max(entry.resetAt, nowMs + cooldown) : nowMs + cooldown;
+      Object.assign(entry, {
+        state: "open", tripKind: "rate_limit", trippedAt: nowMs, resetAt, lastError,
+        tripCount: entry.tripCount + 1, consecutiveBurstTrips: bursts, probeInFlightJobId: null, probeLeaseExpiresAt: null,
+      });
+      return resetAt;
+    }
+
+    // supplier_unavailable: short cooldown only; clears probe lease, no monthly quota escalation.
+    if (entry.state === "open" && entry.tripKind === "quota" && entry.resetAt !== null && entry.resetAt > nowMs) return entry.resetAt;
+    const resetAt = Math.max(entry.state === "open" && entry.resetAt !== null ? entry.resetAt : 0, nowMs + RATE_LIMIT_COOLDOWN_MS);
+    Object.assign(entry, {
+      state: "open",
+      tripKind: "supplier_unavailable",
+      trippedAt: nowMs,
+      resetAt,
+      lastError,
+      tripCount: entry.tripCount + 1,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+    });
+    return resetAt;
+  }
+
+  snapshotBreakersForModels(modelIds: readonly string[]): Record<string, BreakerEntry> {
+    const snapshot: Record<string, BreakerEntry> = {};
+    for (const modelId of modelIds) {
+      const entry = this.#state.breakers[modelId];
+      if (entry) snapshot[modelId] = { ...entry };
+    }
+    return snapshot;
+  }
+
+  /** Single-model scoped CAS rollback for post-rename failures. */
+  restoreBreakersCas(modelId: string, expected: BreakerEntry | undefined, replacement: BreakerEntry | null): boolean {
+    if (!sameEntry(this.#state.breakers[modelId], expected)) return false;
+    if (replacement) this.#state.breakers[modelId] = { ...replacement };
+    else delete this.#state.breakers[modelId];
+    return true;
+  }
+
+  buildSupplierStatuses(candidates: readonly { modelId: string; supplier: string; modelName: string }[], nowMs = Date.now(), targetModel?: string): SupplierStatus[] {
+    const statuses: SupplierStatus[] = [];
+    const seen = new Set<string>();
+    const push = (entry: BreakerEntry | undefined, candidate: { modelId: string; supplier: string; modelName: string }): void => {
+      const probeActive = isProbeLeaseActive(entry, nowMs);
+      statuses.push({
+        modelId: candidate.modelId, supplier: candidate.supplier, modelName: candidate.modelName,
+        state: this.effectiveState(candidate.modelId, nowMs), tripKind: entry?.state === "open" ? entry.tripKind : null,
+        trippedAt: entry?.trippedAt ?? null, resetAt: entry?.resetAt ?? null, lastError: entry?.lastError ?? null,
+        tripCount: entry?.tripCount ?? 0, probeInFlightJobId: probeActive ? entry!.probeInFlightJobId : null,
+        probeLeaseExpiresAt: probeActive ? entry!.probeLeaseExpiresAt : null, lastSuccessAt: entry?.lastSuccessAt ?? null,
+      });
+    };
+    for (const candidate of candidates) {
+      seen.add(candidate.modelId);
+      push(this.#state.breakers[candidate.modelId], candidate);
+    }
+    const target = targetModel?.trim() ?? "";
+    for (const entry of Object.values(this.#state.breakers)) {
+      if (seen.has(entry.modelId) || entry.state !== "open") continue;
+      if (target && entry.modelName !== target) continue;
+      push(entry, entry);
+    }
+    return statuses;
+  }
+
+  /** Earliest future recheck/watchdog/probe-expiry; null while degraded so the scheduler idles. */
+  nextWakeAt(nowMs = Date.now()): number | null {
+    if (this.isDegraded) return null;
+    let earliest: number | null = null;
+    const consider = (value: number | null | undefined): void => {
+      if (typeof value === "number" && Number.isFinite(value) && value > nowMs && (earliest === null || value < earliest)) earliest = value;
+    };
+    for (const job of Object.values(this.#state.jobs)) {
+      if (job.phase.kind === "spawning") {
+        consider(job.phase.recheckAt ?? job.updatedAt + 60_000);
+      } else if (job.phase.kind === "canceling") {
+        consider(job.phase.recheckAt);
+      } else if (job.phase.kind === "running") {
+        consider(typeof job.phase.recheckAt === "number" ? job.phase.recheckAt : job.updatedAt + ACTIVE_JOB_WATCHDOG_MS);
+      }
+    }
+    for (const entry of Object.values(this.#state.breakers)) if (entry.probeInFlightJobId !== null) consider(entry.probeLeaseExpiresAt);
+    return earliest;
+  }
+
+  upsertJob(job: ManagedJob): void { this.#state.jobs[job.jobId] = job; }
+  getJob(jobId: string): ManagedJob | undefined { return this.#state.jobs[jobId]; }
+  removeJob(jobId: string): boolean {
+    if (!Object.hasOwn(this.#state.jobs, jobId)) return false;
+    delete this.#state.jobs[jobId];
+    return true;
+  }
+  listJobs(): ManagedJob[] { return Object.values(this.#state.jobs); }
+
+  listRecentJobs(limit = 10): JobSummary[] {
+    return Object.values(this.#state.jobs)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
+      .map((job) => {
+        const runtime = runtimeOf(job);
+        const attempt = activeAttemptOf(job);
+        const phase: JobPhase = job.phase;
+        return {
+          jobId: job.jobId, title: job.title, parentAgentId: job.parentAgentId,
+          childAgentId: runtime?.childAgentId ?? (phase.kind === "canceling" ? phase.childAgentId ?? "" : ""),
+          supplier: runtime?.supplier ?? attempt?.supplier ?? "", modelId: runtime?.modelId ?? attempt?.modelId ?? "",
+          status: phase.kind === "terminal" ? phase.status : "running", attempts: job.attempts,
+          ...(job.followupCount > 0 ? { followupCount: job.followupCount } : {}), triedSuppliers: [...job.triedSuppliers],
+          createdAt: job.createdAt, updatedAt: job.updatedAt, lastError: job.lastError,
+          ...(phase.kind === "terminal" && phase.notificationFailedAt !== null ? { notificationFailedAt: phase.notificationFailedAt } : {}),
+          ...(phase.kind === "terminal" && phase.notificationError !== null ? { notificationError: phase.notificationError } : {}),
+        };
+      });
+  }
+}

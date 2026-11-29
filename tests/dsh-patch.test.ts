@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { parse as parseYaml } from "yaml";
+import {
+  buildSessionPatchOverlay,
+  cleanupPatchFile,
+  cleanupStalePatchFiles,
+  normalizePatchPathKey,
+  resolveSessionPatchFilePath,
+} from "../server/dsh-patch.ts";
+
+test("buildSessionPatchOverlay clones complete llm-pi-ai config, respects home precedence, avoids loops, and cleans up", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-patch-test-"));
+  try {
+    const dshHome = join(dir, ".dsh");
+    const acpDir = join(dshHome, "profiles", "acp");
+    const patchDir = join(dir, "runtime-patches");
+    await mkdir(acpDir, { recursive: true });
+
+    const sampleProfilePatch = `- id: llm-pi-ai
+  config:
+    providers:
+      supplier-a:
+        api: openai-completions
+        displayName: supplier-a
+        baseURL: https://example.invalid/v1
+        apiKeyEnv: DUMMY_SUPPLIER_A_ENV
+        compat:
+          supportsDeveloperRole: false
+          thinkingFormat: qwen
+        models:
+          - id: deepseek-v4.1-flash-1017
+            name: deepseek-v4.1-flash-1017
+            maxTokens: 384000
+      looping:
+        api: openai-completions
+        baseURL: http://127.0.0.1:49999/already-proxied
+- id: acp
+  config:
+    provider: supplier-a
+`;
+    await writeFile(join(acpDir, "cordis.patch.yml"), sampleProfilePatch, "utf8");
+
+    const res = await buildSessionPatchOverlay({
+      routeToken: "route-123",
+      proxyBaseUrl: "http://127.0.0.1:49999",
+      dshHome,
+      patchDir,
+    });
+
+    assert.ok(res.patchFilePath);
+    assert.equal(res.routes.get("supplier-a"), "https://example.invalid/v1");
+    assert.equal(res.routes.has("looping"), false);
+
+    const written = parseYaml(await readFile(res.patchFilePath!, "utf8")) as Array<{
+      id: string;
+      config: { providers: Record<string, Record<string, unknown>> };
+    }>;
+    assert.equal(written.length, 1);
+    assert.equal(written[0]?.id, "llm-pi-ai");
+    const tp1 = written[0]!.config.providers["supplier-a"]!;
+    assert.equal(tp1.baseURL, "http://127.0.0.1:49999/s/route-123/supplier-a");
+    // Must retain models, apiKeyEnv, compat when shallow-replacing target.config!
+    assert.equal(tp1.apiKeyEnv, "DUMMY_SUPPLIER_A_ENV");
+    assert.equal((tp1.compat as Record<string, unknown>).thinkingFormat, "qwen");
+    assert.equal((tp1.models as Array<{ id: string }>)[0]?.id, "deepseek-v4.1-flash-1017");
+
+    // Home cordis.patch.yml overrides profile cordis.patch.yml just like dsh-app-boot
+    await writeFile(
+      join(dshHome, "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      homepool:\n        baseURL: https://home-override.invalid/v2\n`,
+      "utf8",
+    );
+    const resOverride = await buildSessionPatchOverlay({
+      routeToken: "route-456",
+      proxyBaseUrl: "http://127.0.0.1:50000",
+      dshHome,
+      patchDir,
+    });
+    assert.equal(resOverride.routes.get("homepool"), "https://home-override.invalid/v2");
+    assert.equal(resOverride.routes.has("supplier-a"), false);
+
+    await cleanupPatchFile(res.patchFilePath);
+    await assert.rejects(() => readFile(res.patchFilePath!, "utf8"));
+
+    await cleanupStalePatchFiles(patchDir);
+    await assert.rejects(() => readFile(resOverride.patchFilePath!, "utf8"));
+
+    // Fail-open when cordis.patch.yml is missing
+    const emptyHome = join(dir, "missing-dsh");
+    const missingRes = await buildSessionPatchOverlay({
+      routeToken: "route-missing",
+      proxyBaseUrl: "http://127.0.0.1:50000",
+      dshHome: emptyHome,
+      patchDir,
+    });
+    assert.equal(missingRes.patchFilePath, null);
+    assert.equal(missingRes.routes.size, 0);
+
+    // cleanupStalePatchFiles protects active excluded files and files modified after boot
+    const stalePreBoot = resolveSessionPatchFilePath(patchDir, "stale-pre-boot");
+    const activePreBoot = resolveSessionPatchFilePath(patchDir, "active-pre-boot");
+    const postBootFile = resolveSessionPatchFilePath(patchDir, "post-boot-concurrent");
+    await writeFile(stalePreBoot, "[]", "utf8");
+    await writeFile(activePreBoot, "[]", "utf8");
+    const { utimes } = await import("node:fs/promises");
+    const oldTime = new Date(Date.now() - 60_000);
+    await utimes(stalePreBoot, oldTime, oldTime);
+    await utimes(activePreBoot, oldTime, oldTime);
+    const bootTimeMs = Date.now() - 5_000;
+    await writeFile(postBootFile, "[]", "utf8");
+
+    await cleanupStalePatchFiles(patchDir, {
+      excludePaths: new Set([normalizePatchPathKey(activePreBoot)]),
+      maxMtimeMs: bootTimeMs,
+    });
+
+    await assert.rejects(() => readFile(stalePreBoot, "utf8"));
+    assert.equal(await readFile(activePreBoot, "utf8"), "[]");
+    assert.equal(await readFile(postBootFile, "utf8"), "[]");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

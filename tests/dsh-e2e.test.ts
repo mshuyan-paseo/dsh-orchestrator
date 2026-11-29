@@ -1,0 +1,394 @@
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { classifyTurnFailure, extractRetryAfterMsFromText } from "../server/errors.ts";
+import { createManagedDshProvider } from "../server/managed-provider.ts";
+import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+
+async function waitForEvent(
+  events: ProviderEvent[],
+  predicate: (event: ProviderEvent) => boolean,
+  timeoutMs = 30_000,
+): Promise<ProviderEvent> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const match = events.find(predicate);
+    if (match) return match;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for event. Seen: ${events.map((e) => e.type).join(", ")}`);
+}
+
+test(
+  "real dsh --profile acp --patch E2E covers dual-supplier in-place switch across gzip 429, 402, 503 quota prose, and 200 SSE",
+  { timeout: 120_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-real-cli-e2e-"));
+    const proxy = new LocalUpstreamProxy();
+
+    let scenario: "gzip-429" | "http-402" | "http-503-quota-prose" | "sse-200" = "gzip-429";
+    const observedRequests: Array<{ path: string; auth: string | undefined }> = [];
+
+    const mockOpenAi = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const urlPath = req.url ?? "";
+      if (req.method === "POST" && urlPath.endsWith("/chat/completions")) {
+        observedRequests.push({
+          path: urlPath,
+          auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        });
+        if (scenario === "gzip-429") {
+          const gz = gzipSync(JSON.stringify({ error: { code: "Throttling.RateQuota", message: "Mock rate limit" } }));
+          res.writeHead(429, {
+            "content-type": "application/json",
+            "content-encoding": "gzip",
+            "retry-after": "120",
+          });
+          res.end(gz);
+          return;
+        }
+        if (scenario === "http-402") {
+          res.writeHead(402, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "AllocationQuota", message: "Mock quota exceeded" } }));
+          return;
+        }
+        if (scenario === "http-503-quota-prose") {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Service temporarily unavailable: quota exceeded" } }));
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+        });
+        const chunk1 = {
+          id: "chatcmpl-mock-1",
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model: "mock-deepseek",
+          choices: [{ index: 0, delta: { role: "assistant", content: "MOCK_OK" }, finish_reason: null }],
+        };
+        const chunk2 = {
+          id: "chatcmpl-mock-1",
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model: "mock-deepseek",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        };
+        res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+        res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end('{"error":{"message":"Not found"}}');
+    });
+    await new Promise<void>((resolve) => mockOpenAi.listen(0, "127.0.0.1", () => resolve()));
+    const mockPort = (mockOpenAi.address() as AddressInfo).port;
+
+    let conn: Awaited<ReturnType<ReturnType<typeof createManagedDshProvider>["connect"]>> | null = null;
+    try {
+      const dshHome = join(dir, ".dsh");
+      const acpDir = join(dshHome, "profiles", "acp");
+      const patchDir = join(dir, "patches");
+      const workDir = join(dir, "workspace");
+      await mkdir(acpDir, { recursive: true });
+      await mkdir(workDir, { recursive: true });
+      await writeFile(
+        join(acpDir, "cordis.patch.yml"),
+        [
+          "- id: llm-pi-ai",
+          "  config:",
+          "    providers:",
+          "      localmock1:",
+          "        api: openai-completions",
+          `        baseURL: http://127.0.0.1:${mockPort}/up1/v1`,
+          "        apiKeyEnv: DSH_E2E_KEY_1",
+          "        models:",
+          "          - id: mock-deepseek",
+          "            name: Mock DeepSeek 1",
+          "            contextWindow: 128000",
+          "            maxTokens: 4096",
+          "        retryPolicy:",
+          "          mode: normal",
+          "          maxRetries: 0",
+          "          backoff:",
+          "            initialDelayMs: 10",
+          "            maxDelayMs: 100",
+          "            jitterRatio: 0",
+          "      localmock2:",
+          "        api: openai-completions",
+          `        baseURL: http://127.0.0.1:${mockPort}/up2/v1`,
+          "        apiKeyEnv: DSH_E2E_KEY_2",
+          "        models:",
+          "          - id: mock-deepseek",
+          "            name: Mock DeepSeek 2",
+          "            contextWindow: 128000",
+          "            maxTokens: 4096",
+          "        retryPolicy:",
+          "          mode: normal",
+          "          maxRetries: 0",
+          "          backoff:",
+          "            initialDelayMs: 10",
+          "            maxDelayMs: 100",
+          "            jitterRatio: 0",
+          "- id: acp",
+          "  config:",
+          "    provider: localmock1",
+          "    model: mock-deepseek",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const dshCmd = process.platform === "win32" ? "dsh.cmd" : "dsh";
+      const provider = createManagedDshProvider({
+        proxy,
+        dshHome,
+        patchDir,
+      });
+
+      const launchEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (typeof v === "string") {
+          launchEnv[k] = v;
+        }
+      }
+      launchEnv.DSH_HOME = dshHome;
+      launchEnv.DSH_E2E_KEY_1 = "e2e-dummy-key-1";
+      launchEnv.DSH_E2E_KEY_2 = "e2e-dummy-key-2";
+      launchEnv.HTTP_PROXY = "";
+      launchEnv.HTTPS_PROXY = "";
+      launchEnv.ALL_PROXY = "";
+      launchEnv.http_proxy = "";
+      launchEnv.https_proxy = "";
+      launchEnv.all_proxy = "";
+      launchEnv.NO_PROXY = "127.0.0.1,localhost";
+      launchEnv.no_proxy = "127.0.0.1,localhost";
+
+      conn = await provider.connect({
+        launch: {
+          command: dshCmd,
+          args: ["--profile", "acp"],
+          env: launchEnv,
+        },
+        versions: [1],
+        capabilities: ["prompt.message", "session.configure", "permission"],
+      });
+
+      const events: ProviderEvent[] = [];
+      conn.onEvent((event) => {
+        events.push(event);
+      });
+
+      await conn.send({
+        type: "session.open",
+        requestId: "req-open",
+        sessionId: "sess-dsh-e2e",
+        history: "skip",
+        config: {
+          cwd: workDir,
+          env: {},
+          mcpServers: {},
+          model: '["localmock1","mock-deepseek"]',
+          providerOptions: { auto_accept: true },
+          settings: {},
+          persist: true,
+        },
+      });
+
+      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-dsh-e2e", 45_000);
+
+      // 1. Gzip HTTP 429 on localmock1
+      scenario = "gzip-429";
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-dsh-e2e",
+        prompt: {
+          clientMessageId: "e2e-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Trigger gzip 429 on supplier 1" }] },
+        },
+      });
+
+      const turn1Failed = await waitForEvent(
+        events,
+        (e) => e.type === "session.turn" && e.sessionId === "sess-dsh-e2e" && e.state === "failed",
+        30_000,
+      );
+      assert.ok(turn1Failed.type === "session.turn");
+      assert.equal(observedRequests.length, 1);
+      assert.deepEqual(observedRequests[0], {
+        path: "/up1/v1/chat/completions",
+        auth: "Bearer e2e-dummy-key-1",
+      });
+      assert.equal(turn1Failed.error?.code, "dsh_rate_limit_burst");
+      assert.ok(
+        turn1Failed.error?.message.includes("[HTTP 429 Throttling.RateQuota retryAfter=120s]"),
+        `Unexpected 429 error message: ${turn1Failed.error?.message}`,
+      );
+      assert.equal(extractRetryAfterMsFromText(turn1Failed.error?.message), 120_000);
+
+      // 2. In-place switch via session.configure from localmock1 -> localmock2
+      const eventIndexBeforeSwitch = events.length;
+      await conn.send({
+        type: "session.configure",
+        requestId: "req-switch-2",
+        sessionId: "sess-dsh-e2e",
+        changes: { model: '["localmock2","mock-deepseek"]' },
+      });
+
+      await waitForEvent(
+        events,
+        (e) => e.type === "request.completed" && e.requestId === "req-switch-2",
+        20_000,
+      );
+      await waitForEvent(
+        events.slice(eventIndexBeforeSwitch),
+        (e) =>
+          e.type === "session.config" &&
+          e.sessionId === "sess-dsh-e2e" &&
+          e.config.model === '["localmock2","mock-deepseek"]',
+        20_000,
+      );
+
+      // 3. HTTP 402 AllocationQuota on localmock2 (must hit /up2/v1 with key 2)
+      scenario = "http-402";
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-dsh-e2e",
+        prompt: {
+          clientMessageId: "e2e-2",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Trigger 402 on supplier 2" }] },
+        },
+      });
+
+      const turn2Failed = await waitForEvent(
+        events,
+        (e) =>
+          e.type === "session.turn" &&
+          e.sessionId === "sess-dsh-e2e" &&
+          e.turnId !== turn1Failed.turnId &&
+          (e.state === "failed" || e.state === "completed"),
+        30_000,
+      );
+      assert.ok(turn2Failed.type === "session.turn");
+      assert.equal(observedRequests.length, 2);
+      assert.deepEqual(observedRequests[1], {
+        path: "/up2/v1/chat/completions",
+        auth: "Bearer e2e-dummy-key-2",
+      });
+      assert.equal(turn2Failed.state, "failed");
+      assert.equal(turn2Failed.error?.code, "dsh_quota_exhausted");
+      assert.ok(
+        turn2Failed.error?.message.includes("[HTTP 402 AllocationQuota]"),
+        `Unexpected 402 error message: ${turn2Failed.error?.message}`,
+      );
+
+      // 4. HTTP 503 with misleading "quota exceeded" prose on localmock2 -> dsh_non_quota_error + lossless stripped-code classification
+      scenario = "http-503-quota-prose";
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-dsh-e2e",
+        prompt: {
+          clientMessageId: "e2e-3",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Trigger 503 quota prose" }] },
+        },
+      });
+
+      const turn3Failed = await waitForEvent(
+        events,
+        (e) =>
+          e.type === "session.turn" &&
+          e.sessionId === "sess-dsh-e2e" &&
+          e.turnId !== turn1Failed.turnId &&
+          e.turnId !== turn2Failed.turnId &&
+          (e.state === "failed" || e.state === "completed"),
+        30_000,
+      );
+      assert.ok(turn3Failed.type === "session.turn");
+      assert.equal(observedRequests.length, 3);
+      assert.deepEqual(observedRequests[2], {
+        path: "/up2/v1/chat/completions",
+        auth: "Bearer e2e-dummy-key-2",
+      });
+      assert.equal(turn3Failed.state, "failed");
+      assert.equal(turn3Failed.error?.code, "dsh_non_quota_error");
+      assert.match(turn3Failed.error?.message ?? "", /^\[HTTP 503\b/);
+      assert.equal(
+        classifyTurnFailure({
+          outcomeMessage: turn3Failed.error?.message,
+          entries: [{ turnId: "t-noisy", item: { type: "error", message: "quota exceeded" } }],
+          turnId: "t-noisy",
+        }),
+        "none",
+      );
+
+      // 5. Clean 200 SSE "MOCK_OK" on localmock2
+      scenario = "sse-200";
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-dsh-e2e",
+        prompt: {
+          clientMessageId: "e2e-4",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Reply MOCK_OK" }] },
+        },
+      });
+
+      const turn4Done = await waitForEvent(
+        events,
+        (e) =>
+          e.type === "session.turn" &&
+          e.sessionId === "sess-dsh-e2e" &&
+          e.turnId !== turn1Failed.turnId &&
+          e.turnId !== turn2Failed.turnId &&
+          e.turnId !== turn3Failed.turnId &&
+          (e.state === "completed" || e.state === "failed"),
+        30_000,
+      );
+      assert.ok(turn4Done.type === "session.turn");
+      assert.equal(observedRequests.length, 4);
+      assert.deepEqual(observedRequests[3], {
+        path: "/up2/v1/chat/completions",
+        auth: "Bearer e2e-dummy-key-2",
+      });
+      assert.equal(turn4Done.state, "completed", `Unexpected turn 4 failure: ${turn4Done.error?.message}`);
+      const assistantText = events
+        .filter((e): e is Extract<ProviderEvent, { type: "timeline.item" }> => e.type === "timeline.item")
+        .map((e) => ("text" in e.item && typeof e.item.text === "string" ? e.item.text : ""))
+        .join("\n");
+      assert.ok(assistantText.includes("MOCK_OK"), `Missing MOCK_OK in assistant output: ${assistantText}`);
+
+      await conn.send({
+        type: "session.close",
+        requestId: "req-close",
+        sessionId: "sess-dsh-e2e",
+      });
+      await waitForEvent(events, (e) => e.type === "session.closed" && e.sessionId === "sess-dsh-e2e", 20_000);
+      await conn.close();
+      conn = null;
+
+      await new Promise((r) => setTimeout(r, 30));
+      const remainingPatchFiles = (await readdir(patchDir)).filter((name) => name.endsWith(".yml"));
+      assert.equal(remainingPatchFiles.length, 0);
+    } finally {
+      if (conn) {
+        await conn.close().catch(() => undefined);
+      }
+      await proxy.close();
+      mockOpenAi.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockOpenAi.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

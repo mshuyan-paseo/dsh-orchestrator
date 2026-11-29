@@ -1,0 +1,2210 @@
+import { randomUUID } from "node:crypto";
+import { isAbsolute, relative, resolve } from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type { JobStatus, Snapshot } from "../shared/contracts.ts";
+import { QUOTA_RESET_POLICY } from "../shared/reset-policy.ts";
+import type { OrchestratorSettingsValues } from "../shared/settings.ts";
+import { classifySupplierFailure, classifyTurnFailure, extractRetryAfterMsFromText, isUncertainTransportError, type FailureKind } from "./errors.ts";
+import type { LocalDaemonClient } from "./local-daemon.ts";
+import {
+  MANAGED_DSH_PROVIDER_ID,
+  filterMatchingCandidates,
+  parseDshModelEntry,
+  resolveThinkingOptionForCandidate,
+  type CatalogFetchResult,
+  type DshModelCandidate,
+  type ModelCatalogCache,
+} from "./models.ts";
+import { buildCompletionNotificationBody } from "./prompt.ts";
+import {
+  ACTIVE_JOB_WATCHDOG_MS,
+  isProbeLeaseActive,
+  jobProbeModelIds,
+  trimFollowupHistory,
+  type AttemptSpec,
+  type BreakerEntry,
+  type FollowupEntry,
+  type JobPhase,
+  type ManagedJob,
+  type StateStore,
+} from "./state-store.ts";
+import { inspectAttemptTimeline, maxEntrySeq } from "./timeline.ts";
+
+export interface DispatchInput { title: string; prompt: string; cwd?: string; workspaceId?: string }
+export interface FollowupInput { jobId: string; prompt: string }
+
+export type DispatchResult =
+  | {
+      status: "dispatched";
+      jobId: string;
+      agentId: string;
+      supplier: string;
+      modelId: string;
+      thinkingOptionId: string;
+      autoAccept: boolean;
+      isProbe: boolean;
+    }
+  | { status: "all_exhausted"; targetModel: string; exhaustedSuppliers: string[]; nextResetAt: number; message: string }
+  | { status: "probe_in_flight"; targetModel: string; probingSuppliers: string[]; message: string }
+  | { status: "canceled"; archivePending?: boolean; message: string }
+  | { status: "no_models"; targetModel: string; discoveryError: string | null; message: string }
+  | { status: "persistence_degraded"; error: string; message: string }
+  | { status: "rate_limited"; limit: number; message: string }
+  | { status: "rejected"; message: string };
+
+export type FollowupResult =
+  | {
+      status: "dispatched";
+      jobId: string;
+      agentId: string;
+      supplier: string;
+      modelId: string;
+      thinkingOptionId: string;
+      autoAccept: boolean;
+      isProbe: boolean;
+      followupCount: number;
+      reusedChild: boolean;
+      switchedSupplier: boolean;
+    }
+  | { status: "invalid_job"; jobId: string; message: string }
+  | { status: "job_running"; jobId: string; agentId: string; message: string }
+  | { status: "all_exhausted"; targetModel: string; exhaustedSuppliers: string[]; nextResetAt: number; message: string }
+  | { status: "probe_in_flight"; targetModel: string; probingSuppliers: string[]; message: string }
+  | { status: "canceled"; archivePending?: boolean; message: string }
+  | { status: "no_models"; targetModel: string; discoveryError: string | null; message: string }
+  | { status: "persistence_degraded"; error: string; message: string }
+  | { status: "followup_limit_reached"; jobId: string; limit: number; message: string }
+  | { status: "rate_limited"; limit: number; message: string };
+
+export interface EngineDeps {
+  store: StateStore;
+  catalog: ModelCatalogCache;
+  daemon: Pick<LocalDaemonClient, "switchAgentModelInPlace"> & Partial<Pick<LocalDaemonClient, "withPaseoApi">>;
+  managedProviderId?: string;
+  now?: () => number;
+  randomId?: () => string;
+  onChanged?: () => void;
+  notifyRetryDelaysMs?: readonly number[];
+  rpcTimeoutMs?: Partial<RpcTimeouts>;
+  activeWatchdogMs?: number;
+}
+
+export interface RpcTimeouts { create: number; send: number; timeline: number; probe: number }
+
+interface FollowupUpdate {
+  followupCount: number;
+  followupHistory: FollowupEntry[];
+  prompt: string;
+}
+
+type JobRollback = Pick<
+  ManagedJob,
+  "phase" | "attempts" | "triedModelIds" | "triedSuppliers" | "followupCount" | "followupHistory" | "prompt" | "updatedAt" | "lastError"
+>;
+
+const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeline: 10_000, probe: 3_000 };
+const NOTIFY_RETRY_DELAYS: readonly number[] = [5_000, 15_000, 30_000];
+const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
+const TURN_RECHECK_MS = 5_000;
+const MAX_NOTIFY_ATTEMPTS = 20;
+const MAX_FOLLOWUPS = 3;
+const MAX_INFLIGHT = 6;
+const MAX_LIST_PAGES = 20;
+
+interface PickedAttempt { candidate: DshModelCandidate; isProbe: boolean; now: number; breakerTripCount: number }
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+const isAbortError = (error: unknown): boolean =>
+  Boolean(error) && typeof error === "object" && ((error as { code?: unknown }).code === "ABORT_ERR" || (error as Error).name === "AbortError");
+const isWithin = (root: string, target: string): boolean => {
+  const rel = relative(resolve(root), resolve(target));
+  return !rel || (!rel.startsWith("..") && !isAbsolute(rel));
+};
+const sameDirectory = (a: string, b: string): boolean =>
+  process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+const isDeepSeekModel = (id: string | null | undefined): boolean => typeof id === "string" && /deepseek/i.test(id);
+
+function dshProviderSpec(provider: string | null | undefined): { providerId: string; inlineModel: string | null } | null {
+  if (typeof provider !== "string") return null;
+  for (const providerId of [MANAGED_DSH_PROVIDER_ID, "dsh"]) {
+    if (provider === providerId) return { providerId, inlineModel: null };
+    if (provider.startsWith(`${providerId}/`)) return { providerId, inlineModel: provider.slice(providerId.length + 1) || null };
+  }
+  return null;
+}
+
+async function raceTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<null>((done) => { timer = setTimeout(() => done(null), timeoutMs); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const activeAttemptOf = (job: ManagedJob): AttemptSpec | null =>
+  job.phase.kind === "spawning" ? job.phase.attempt : job.phase.kind === "running" ? job.phase.activeAttempt : null;
+const runtimeOf = (job: ManagedJob) => (job.phase.kind === "spawning" ? null : job.phase.runtime);
+const currentModelId = (job: ManagedJob): string => runtimeOf(job)?.modelId ?? activeAttemptOf(job)?.modelId ?? "";
+const currentSupplier = (job: ManagedJob): string => runtimeOf(job)?.supplier ?? activeAttemptOf(job)?.supplier ?? "";
+const terminalMessageId = (job: ManagedJob, status: string): string => `dsh-orch:terminal:${job.jobId}:r${job.followupCount}:${status}`;
+
+function buildResumePrompt(supplier: string, originalPrompt: string): string {
+  return [
+    `上一供应商额度已耗尽或受限，系统已自动为你切换至备用供应商（${supplier}）。`,
+    "如果当前会话仍保留前序进度，请结合工作区已有改动直接继续完成；如果前序上下文已丢失或上一轮尚未产出任何进度，请直接按下方原始任务完整执行并汇报最终结果：",
+    "",
+    originalPrompt,
+  ].join("\n");
+}
+
+function buildReplacementPrompt(supplier: string, originalPrompt: string): string {
+  return [`[自动故障转移续跑] 前置供应商因额度或限流未能完成该任务，现已切换至 ${supplier}。请先检查工作区当前已有改动，然后继续完成以下任务：`, "", originalPrompt].join("\n");
+}
+
+/** Exact pre-mutation snapshot used by write-ahead failure and definite rejection rollbacks. */
+function snapshotJob(job: ManagedJob): JobRollback {
+  return {
+    phase: structuredClone(job.phase as JobPhase),
+    attempts: job.attempts,
+    triedModelIds: [...job.triedModelIds],
+    triedSuppliers: [...job.triedSuppliers],
+    followupCount: job.followupCount,
+    followupHistory: job.followupHistory.map((entry) => ({ ...entry })),
+    prompt: job.prompt,
+    updatedAt: job.updatedAt,
+    lastError: job.lastError,
+  };
+}
+
+function restoreJob(job: ManagedJob, snapshot: JobRollback): void {
+  job.phase = structuredClone(snapshot.phase as JobPhase);
+  job.attempts = snapshot.attempts;
+  job.triedModelIds = [...snapshot.triedModelIds];
+  job.triedSuppliers = [...snapshot.triedSuppliers];
+  job.followupCount = snapshot.followupCount;
+  job.followupHistory = snapshot.followupHistory.map((entry) => ({ ...entry }));
+  job.prompt = snapshot.prompt;
+  job.updatedAt = snapshot.updatedAt;
+  job.lastError = snapshot.lastError;
+}
+
+function applyFollowupUpdate(job: ManagedJob, update?: FollowupUpdate): void {
+  if (!update) return;
+  job.followupCount = update.followupCount;
+  job.followupHistory = trimFollowupHistory(update.followupHistory);
+  job.prompt = update.prompt;
+}
+
+function buildExecutionPrompt(originalPrompt: string, history: ManagedJob["followupHistory"]): string {
+  if (!history.length) return originalPrompt;
+  return [originalPrompt, ...history.map((entry) => `--- 主代理验收返工指令（第 ${entry.round} 轮）---\n${entry.prompt}`)].join("\n\n");
+}
+
+/**
+ * The single orchestration engine. `selectionLock` executes only synchronous in-memory decisions;
+ * every disk write goes through StateStore's serial transaction queue, so a slow file system can
+ * never interleave candidate selection or roll back another job's breaker state.
+ */
+export class DshOrchestrator {
+  readonly #store: StateStore;
+  readonly #catalog: ModelCatalogCache;
+  readonly #daemon: EngineDeps["daemon"];
+  readonly #providerId: string;
+  readonly #now: () => number;
+  readonly #randomId: () => string;
+  readonly #onChanged?: () => void;
+  readonly #notifyRetryDelays: readonly number[];
+  readonly #timeouts: RpcTimeouts;
+  readonly #watchdogMs: number;
+  #selectionQueue: Promise<void> = Promise.resolve();
+  readonly #jobQueues = new Map<string, Promise<void>>();
+  readonly #closeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #saveFailures = new Map<string, number>();
+  readonly #unreadableSince = new Map<string, number>();
+  readonly #spawning = new Set<string>();
+  readonly #switching = new Set<string>();
+  readonly #earlyTurnJobs = new Set<string>();
+  readonly #disposeController = new AbortController();
+  #disposed = false;
+  #reconciling: Promise<number> | null = null;
+  #lastReconcileAt = 0;
+  #cursor = 0;
+
+  constructor(deps: EngineDeps) {
+    this.#store = deps.store;
+    this.#catalog = deps.catalog;
+    this.#daemon = deps.daemon;
+    this.#providerId = deps.managedProviderId ?? MANAGED_DSH_PROVIDER_ID;
+    this.#now = deps.now ?? (() => Date.now());
+    this.#randomId = deps.randomId ?? (() => randomUUID());
+    this.#onChanged = deps.onChanged;
+    this.#notifyRetryDelays = deps.notifyRetryDelaysMs ?? NOTIFY_RETRY_DELAYS;
+    this.#timeouts = { ...DEFAULT_RPC_TIMEOUTS, ...(deps.rpcTimeoutMs ?? {}) };
+    this.#watchdogMs = deps.activeWatchdogMs ?? ACTIVE_JOB_WATCHDOG_MS;
+  }
+
+  get store(): StateStore { return this.#store; }
+
+  /** Abort in-flight work, drain both queue domains, then flush state before sealing writes. */
+  async dispose(): Promise<void> {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#disposeController.abort();
+    for (const timer of this.#closeTimers.values()) clearTimeout(timer);
+    for (const timer of this.#notifyTimers.values()) clearTimeout(timer);
+    this.#closeTimers.clear();
+    this.#notifyTimers.clear();
+    this.#unreadableSince.clear();
+    await Promise.allSettled([...this.#jobQueues.values()].map((queue) => queue.catch(() => undefined)));
+    await this.#selectionQueue.catch(() => undefined);
+    if (this.#reconciling) await this.#reconciling.catch(() => undefined);
+    await this.#store.flush().catch(() => undefined);
+    this.#store.dispose();
+  }
+
+  findRunningJobIdByChildAgent(childAgentId: string): string | undefined {
+    return this.#store.listJobs().find((job) => job.phase.kind === "running" && job.phase.runtime.childAgentId === childAgentId)?.jobId;
+  }
+
+  #clearCloseTimer(jobId: string): void {
+    const timer = this.#closeTimers.get(jobId);
+    if (timer) clearTimeout(timer);
+    this.#closeTimers.delete(jobId);
+  }
+
+  #clearNotifyTimer(jobId: string): void {
+    const timer = this.#notifyTimers.get(jobId);
+    if (timer) clearTimeout(timer);
+    this.#notifyTimers.delete(jobId);
+  }
+
+  async #withSelectionLock<T>(run: () => T | Promise<T>): Promise<T> {
+    const previous = this.#selectionQueue;
+    let release!: () => void;
+    const gate = new Promise<void>((done) => { release = done; });
+    this.#selectionQueue = previous.then(() => gate, () => gate);
+    await previous.catch(() => undefined);
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  async #withJobLock<T>(jobId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.#jobQueues.get(jobId) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const tail = next.then(() => undefined, () => undefined);
+    this.#jobQueues.set(jobId, tail);
+    try {
+      return await next;
+    } finally {
+      if (this.#jobQueues.get(jobId) === tail) this.#jobQueues.delete(jobId);
+    }
+  }
+
+  async #persistSafe(nowMs: number, label: string): Promise<void> {
+    if (this.#disposed) return;
+    try {
+      await this.#store.save(nowMs);
+    } catch (error) {
+      console.error(`[dsh-orchestrator] Failed to persist state (${label}):`, error);
+    }
+  }
+
+  /** Shared non-terminal commit: upsert, best-effort save, then notify subscribers once. */
+  async #commitJob(job: ManagedJob, label: string, notify = true): Promise<void> {
+    this.#store.upsertJob(job);
+    await this.#persistSafe(job.updatedAt, label);
+    if (notify && !this.#disposed) this.#onChanged?.();
+  }
+
+  /** A turn event that arrived while the child was still spawning is re-checked right after bind. */
+  #consumeEarlyTurn(jobId: string): void {
+    if (!this.#earlyTurnJobs.delete(jobId)) return;
+    const job = this.#store.getJob(jobId);
+    if (!job || job.phase.kind !== "running") return;
+    job.phase.pendingTimelineCheck = true;
+    job.phase.recheckAt = this.#now() + 500;
+    job.updatedAt = this.#now();
+    this.#store.upsertJob(job);
+    void this.#persistSafe(job.updatedAt, "early turn flagged");
+    this.#onChanged?.();
+  }
+
+  #breakerSnapshot(job: ManagedJob): { ids: string[]; snapshot: Record<string, BreakerEntry> } {
+    // Merge broker-side probe owners so a canceling job without runtime/attempt still rolls back.
+    const ids = new Set(jobProbeModelIds(job));
+    for (const modelId of this.#store.probeModelIdsForJob(job.jobId)) ids.add(modelId);
+    const merged = [...ids];
+    return { ids: merged, snapshot: this.#store.snapshotBreakersForModels(merged) };
+  }
+
+  #recordFailure(
+    candidate: Pick<DshModelCandidate, "modelId" | "supplier" | "modelName">,
+    kind: Exclude<FailureKind, "none">,
+    message: string,
+    nowMs: number,
+    retryAfterMs?: number | null,
+  ): void {
+    this.#store.recordFailure(candidate, kind, message, nowMs, { retryAfterMs });
+  }
+
+  #pickCandidate(candidates: readonly DshModelCandidate[], excluded: ReadonlySet<string>, jobId: string, preferModelId?: string | null): Promise<PickedAttempt | null> {
+    return this.#withSelectionLock(() => {
+      if (this.#disposed) return null;
+      const now = this.#now();
+      let selected: { candidate: DshModelCandidate; isProbe: boolean } | null = null;
+      const preferredId = preferModelId?.trim();
+      if (preferredId && !excluded.has(preferredId)) {
+        const preferred = candidates.find((candidate) => candidate.modelId === preferredId);
+        if (preferred && this.#store.effectiveState(preferred.modelId, now) === "closed") selected = { candidate: preferred, isProbe: false };
+      }
+      selected ??= this.#store.selectCandidate(candidates, excluded, now);
+      if (!selected) return null;
+      const breakerTripCount = this.#store.current.breakers[selected.candidate.modelId]?.tripCount ?? 0;
+      if (selected.isProbe) this.#store.claimProbe(selected.candidate, jobId, now);
+      return { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount };
+    });
+  }
+
+  #earliestResetAt(candidates: readonly DshModelCandidate[], targetModel?: string): number {
+    const now = this.#now();
+    let earliest: number | null = null;
+    const seen = new Set<string>();
+    const considerEntry = (entry: BreakerEntry | undefined): void => {
+      if (!entry || entry.state !== "open" || entry.resetAt === null || entry.resetAt <= now) return;
+      if (earliest === null || entry.resetAt < earliest) earliest = entry.resetAt;
+    };
+    for (const candidate of candidates) {
+      seen.add(candidate.modelId);
+      considerEntry(this.#store.current.breakers[candidate.modelId]);
+    }
+    const target = targetModel?.trim() ?? "";
+    if (target) {
+      for (const entry of Object.values(this.#store.current.breakers)) {
+        if (seen.has(entry.modelId) || entry.modelName !== target) continue;
+        considerEntry(entry);
+      }
+    }
+    return earliest ?? QUOTA_RESET_POLICY.nextResetAt(now);
+  }
+
+  #degraded(status: "dispatch" | "followup"): DispatchResult | FollowupResult {
+    const error = this.#store.persistenceError ?? "state persistence is unavailable";
+    return {
+      status: "persistence_degraded",
+      error,
+      message: status === "dispatch"
+        ? `DSH 调度状态无法持久化（${error}），已拒绝新建子代理以避免不可恢复的状态漂移；请修复状态文件权限/内容后重试，或由你直接处理当前任务。`
+        : `DSH 调度状态无法持久化（${error}），已拒绝续派子代理以避免通知与状态漂移；请修复状态文件权限/内容后重试，或由你直接处理当前任务。`,
+    } as DispatchResult | FollowupResult;
+  }
+
+  #inflight(parentAgentId: string): number {
+    return this.#store.listJobs().filter((job) => job.parentAgentId === parentAgentId && (job.phase.kind === "running" || job.phase.kind === "spawning")).length;
+  }
+
+  #noCandidate(
+    candidates: readonly DshModelCandidate[],
+    tried: ReadonlySet<string>,
+    targetModel: string,
+    followup: boolean,
+  ): Extract<DispatchResult, { status: "probe_in_flight" | "all_exhausted" }> {
+    const now = this.#now();
+    const probing = candidates.filter((candidate) =>
+      !tried.has(candidate.modelId) &&
+      this.#store.effectiveState(candidate.modelId, now) === "half-open" &&
+      isProbeLeaseActive(this.#store.current.breakers[candidate.modelId], now),
+    );
+    if (probing.length) {
+      const probingSuppliers = probing.map((candidate) => candidate.supplier);
+      return {
+        status: "probe_in_flight", targetModel, probingSuppliers,
+        message: [
+          `目标模型 ${targetModel} 当前唯一未熔断候选（${probingSuppliers.join("、")}）正处于半开恢复探测中。`,
+          `为避免并发探测误判，本次暂不重复派发；请先由你（主 Agent）处理本任务，待当前探测完成后后续任务可继续使用 ${followup ? "dsh_dispatch / dsh_followup" : "dsh_dispatch"}。`,
+        ].join("\n"),
+      };
+    }
+    const nextResetAt = this.#earliestResetAt(candidates, targetModel);
+    const exhaustedSuppliers = candidates.map((candidate) => candidate.supplier);
+    return {
+      status: "all_exhausted", targetModel, exhaustedSuppliers, nextResetAt,
+      message: [
+        `所有匹配模型 ${targetModel} 的 DSH 供应商（${exhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`,
+        `最早将在 ${new Date(nextResetAt).toLocaleString("zh-CN", { hour12: false })} 自动进入试探恢复（也可在设置中手动清除熔断）。`,
+        "【重要指令】禁止再次尝试调用 dsh_dispatch 或手动创建 dsh 会话，请立即由你（主 Agent）自己接手完成此任务！",
+      ].join("\n"),
+    };
+  }
+
+  #makeAttempt(candidate: DshModelCandidate, attempt: number, providerId: string, promptMessageId: string, breakerTripCount: number, isProbe: boolean, now: number): AttemptSpec {
+    return { providerId, modelId: candidate.modelId, supplier: candidate.supplier, promptMessageId, attempt: Math.max(1, attempt), breakerTripCount, isProbe, startedAt: now };
+  }
+
+  async #resolveDirectory(paseo: PaseoApi, workspaceId: string): Promise<{ kind: "ok"; directory: string } | { kind: "missing" } | { kind: "unsupported" } | { kind: "error"; message: string }> {
+    const ref = paseo.workspaces?.ref?.(workspaceId);
+    if (!ref) return { kind: "unsupported" };
+    if (typeof ref.directory === "string" && ref.directory.trim()) return { kind: "ok", directory: ref.directory.trim() };
+    if (typeof ref.refresh !== "function") return { kind: "unsupported" };
+    try {
+      const snapshot = await raceTimeout(ref.refresh(), this.#timeouts.probe);
+      if (!snapshot) return { kind: "error", message: "workspace refresh timed out" };
+      const directory = typeof snapshot.workspaceDirectory === "string" ? snapshot.workspaceDirectory.trim() : "";
+      return directory ? { kind: "ok", directory } : { kind: "missing" };
+    } catch (error) {
+      return { kind: "error", message: errorMessage(error) };
+    }
+  }
+
+  /**
+   * A workspace-root target uses `workspaces.ref(wsId).agents.create` (the SDK omits cwd there).
+   * A verified subdirectory uses `agents.create({ ...options, cwd })` and keeps the workspaceId.
+   */
+  async #resolveTarget(params: {
+    paseo: PaseoApi;
+    context: AgentToolContext;
+    cwd?: string;
+    workspaceId?: string;
+  }): Promise<
+    | { kind: "ok"; cwd: string; workspaceId: string | null; useWorkspace: boolean }
+    | { kind: "rejected"; message: string }
+  > {
+    const parentWorkspaceId = params.context.agent.workspaceId || null;
+    const requestedWorkspaceId = params.workspaceId?.trim() || null;
+    if (requestedWorkspaceId && requestedWorkspaceId !== parentWorkspaceId) {
+      return { kind: "rejected", message: `拒绝跨工作区派发：请求的工作区 ${requestedWorkspaceId} 不属于当前会话工作区。` };
+    }
+    let root = params.context.agent.cwd;
+    if (parentWorkspaceId) {
+      const resolved = await this.#resolveDirectory(params.paseo, parentWorkspaceId);
+      if (resolved.kind !== "ok") {
+        let detail: string;
+        if (resolved.kind === "missing") detail = `工作区 ${parentWorkspaceId} 没有可用目录。`;
+        else if (resolved.kind === "unsupported") detail = `当前宿主不支持解析工作区 ${parentWorkspaceId} 的目录，无法安全派发。`;
+        else detail = `解析工作区 ${parentWorkspaceId} 目录失败：${resolved.message}`;
+        return { kind: "rejected", message: detail };
+      }
+      root = resolved.directory;
+    }
+    const target = params.cwd?.trim() ? resolve(params.context.agent.cwd, params.cwd.trim()) : params.context.agent.cwd;
+    if (!isWithin(root, target)) return { kind: "rejected", message: `拒绝越界目录：${target} 不在工作区根目录 ${root} 之内。` };
+    return { kind: "ok", cwd: target, workspaceId: parentWorkspaceId, useWorkspace: Boolean(parentWorkspaceId && sameDirectory(root, target)) };
+  }
+
+  async #spawnChild(params: {
+    paseo: PaseoApi;
+    job: ManagedJob;
+    attempt: AttemptSpec;
+    candidate: DshModelCandidate;
+    settings: OrchestratorSettingsValues;
+    cwd: string;
+    workspaceId: string | null;
+    useWorkspace: boolean;
+    title: string;
+    prompt: string;
+    signal?: AbortSignal;
+  }): Promise<{ id: string }> {
+    const thinkingOptionId = resolveThinkingOptionForCandidate(params.settings.thinkingOptionId, params.candidate);
+    const attempt = String(params.attempt.attempt);
+    const options = {
+      title: params.title,
+      prompt: params.prompt,
+      clientMessageId: params.attempt.promptMessageId,
+      parent: params.job.parentAgentId,
+      idempotencyKey: `dsh-orch:spawn:${params.job.jobId}:${params.attempt.attempt}`,
+      config: {
+        provider: `${params.attempt.providerId}/${params.candidate.modelId}`,
+        thinkingOptionId,
+        ...(params.settings.autoAccept ? { options: { auto_accept: true } } : {}),
+      },
+      labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": params.job.jobId, "dsh-orchestrator.attempt": attempt },
+      metadata: {
+        "dsh-orchestrator.managed": true, "dsh-orchestrator.jobId": params.job.jobId,
+        "dsh-orchestrator.attempt": attempt, "dsh-orchestrator.supplier": params.candidate.supplier,
+        "dsh-orchestrator.modelId": params.candidate.modelId,
+      },
+    };
+    // Lifecycle (#spawning) is owned by the caller so an early turn event cannot bind first.
+    const handle = await raceTimeout(
+      params.useWorkspace && params.workspaceId
+        ? params.paseo.workspaces.ref(params.workspaceId).agents.create(options)
+        : params.paseo.agents.create({ ...options, cwd: params.cwd }),
+      this.#timeouts.create,
+    );
+    if (!handle) throw Object.assign(new Error("spawn child agent timed out"), { code: "ETIMEDOUT" });
+    return handle;
+  }
+
+  async #archiveAgent(paseo: PaseoApi, agentId: string, signal?: AbortSignal): Promise<boolean> {
+    if (!agentId) return true;
+    try {
+      const archived = await raceTimeout(paseo.agents.ref(agentId).archive(), 5_000);
+      if (archived === null) throw Object.assign(new Error("archive timed out"), { code: "ETIMEDOUT" });
+      return true;
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return false;
+      try {
+        const snapshot = await raceTimeout(paseo.agents.ref(agentId).refresh(), 3_000);
+        return !snapshot?.agent || Boolean(snapshot.agent.archivedAt);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  async #fetchCatalog(
+    paseo: PaseoApi,
+    options?: { cwd?: string; forceRefresh?: boolean; signal?: AbortSignal },
+  ): Promise<CatalogFetchResult> {
+    try {
+      return await this.#catalog.getModels(paseo, options);
+    } catch (error) {
+      if (this.#disposed) throw error;
+      const fallback = this.#catalog.peek(options?.cwd);
+      return { models: fallback.models, providerId: fallback.providerId, error: errorMessage(error) };
+    }
+  }
+
+  async dispatchJob(input: DispatchInput, context: AgentToolContext, settings: OrchestratorSettingsValues): Promise<DispatchResult> {
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    if (context.signal?.aborted) return { status: "canceled", message: "任务在开始调度前已被取消。" };
+    if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+
+    const metadata = context.agent.metadata ?? {};
+    if (context.agent.parentAgentId || metadata["dsh-orchestrator.role"] === "worker" || metadata["dsh-orchestrator.managed"] === true) {
+      return { status: "rejected", message: "DSH 子代理或嵌套子代理禁止再次派发任务，请直接完成当前任务。" };
+    }
+
+    const target = await this.#resolveTarget({ paseo: context.paseo, context, cwd: input.cwd, workspaceId: input.workspaceId });
+    if (target.kind === "rejected") return { status: "rejected", message: target.message };
+
+    const catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, signal: context.signal });
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    if (context.signal?.aborted) return { status: "canceled", message: "任务在读取 DSH 模型列表后已被取消。" };
+    if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+
+    const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    if (!candidates.length) {
+      return {
+        status: "no_models", targetModel: settings.targetModel, discoveryError: catalog.error,
+        message: catalog.error
+          ? `无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接完成此任务。`
+          : `在 DSH 中未发现模型 "${settings.targetModel}"，请改由你自己直接完成此任务。`,
+      };
+    }
+
+    const triedModelIds: string[] = [];
+    let retriedStale = false;
+
+    for (;;) {
+      if (context.signal?.aborted) return { status: "canceled", message: "任务在分配供应商时已被取消。" };
+      const jobId = this.#randomId();
+      const begun = await this.#withSelectionLock(() => {
+        if (this.#disposed) return { kind: "none" as const };
+        if (this.#inflight(context.agent.id) >= MAX_INFLIGHT) return { kind: "rate_limited" as const };
+        const now = this.#now();
+        const selected = this.#store.selectCandidate(candidates, new Set(triedModelIds), now);
+        if (!selected) return { kind: "none" as const };
+        const tripCount = this.#store.current.breakers[selected.candidate.modelId]?.tripCount ?? 0;
+        if (selected.isProbe) this.#store.claimProbe(selected.candidate, jobId, now);
+        const attempt = this.#makeAttempt(selected.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, tripCount, selected.isProbe, now);
+        const job: ManagedJob = {
+          jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
+          followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
+          targetModel: settings.targetModel, attempts: 1, triedModelIds: [selected.candidate.modelId],
+          triedSuppliers: [selected.candidate.supplier], lastError: null, createdAt: now, updatedAt: now,
+          phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
+        };
+        this.#store.upsertJob(job);
+        this.#spawning.add(job.jobId);
+        return { kind: "ok" as const, job, picked: { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount: tripCount } };
+      });
+
+      if (begun.kind === "rate_limited") {
+        return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再派发，或由你直接处理。` };
+      }
+      if (begun.kind === "none") {
+        if (!retriedStale && this.#store.listJobs().some((job) => job.phase.kind === "running")) {
+          retriedStale = true;
+          await this.reconcile(context.paseo, settings, { force: true, allowFailover: true, signal: context.signal });
+          continue;
+        }
+        return this.#noCandidate(candidates, new Set(triedModelIds), settings.targetModel, false);
+      }
+
+      const { job, picked } = begun;
+      const thinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, picked.candidate);
+      try {
+        await this.#store.save(picked.now);
+      } catch (error) {
+        this.#spawning.delete(job.jobId);
+        this.#store.removeJob(job.jobId);
+        this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+        throw error;
+      }
+
+      try {
+        const handle = await this.#spawnChild({
+          paseo: context.paseo, job, attempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
+          candidate: picked.candidate, settings, cwd: target.cwd, workspaceId: target.workspaceId,
+          useWorkspace: target.useWorkspace, title: job.title, prompt: input.prompt, signal: context.signal,
+        });
+        job.phase = {
+          kind: "running",
+          runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier },
+          activeAttempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
+          resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
+        };
+        job.updatedAt = this.#now();
+        await this.#commitJob(job, "dispatched job");
+        this.#consumeEarlyTurn(job.jobId);
+        return {
+          status: "dispatched", jobId: job.jobId, agentId: handle.id, supplier: picked.candidate.supplier,
+          modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept, isProbe: picked.isProbe,
+        };
+      } catch (error) {
+        const aborted = this.#disposed || context.signal?.aborted;
+        const uncertain = isUncertainTransportError(error) || isAbortError(error);
+        const now = this.#now();
+        if (aborted || uncertain) {
+          // Never delete a record when the child may exist: hand it to the reconciler.
+          job.phase = { kind: "canceling", childAgentId: null, runtime: null, pendingArchiveChildIds: [], recheckAt: now + 5_000 };
+          job.lastError = errorMessage(error);
+          job.updatedAt = now;
+          // The spawn may have claimed a half-open probe; a retained canceling record must
+          // release it immediately instead of waiting for reconcile to sweep the breaker.
+          this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+          await this.#commitJob(job, "dispatch uncertain spawn retained");
+          if (aborted) {
+            return { status: "canceled", archivePending: true, message: "任务在创建子代理时被取消或遇到传输异常；已保留跟踪记录，后续对账会自动找回并归档可能已创建的会话。" };
+          }
+          throw error;
+        }
+        this.#store.removeJob(job.jobId);
+        this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+        const kind = classifySupplierFailure({ message: errorMessage(error) });
+        if (kind === "none") {
+          await this.#persistSafe(now, "dispatch failed removal");
+          throw error;
+        }
+        this.#recordFailure(picked.candidate, kind, errorMessage(error), now);
+        triedModelIds.push(picked.candidate.modelId);
+        await this.#persistSafe(now, "dispatch spawn breaker");
+        this.#onChanged?.();
+      } finally {
+        this.#spawning.delete(job.jobId);
+      }
+    }
+  }
+
+  async #deadLetterNotification(job: ManagedJob, pending: { lastError: string | null }): Promise<false> {
+    const phase = job.phase;
+    if (phase.kind !== "terminal") return false;
+    phase.notificationFailedAt = this.#now();
+    phase.notificationError = pending.lastError ?? "父代理通知重试次数已达上限";
+    phase.notification = null;
+    this.#clearNotifyTimer(job.jobId);
+    await this.#commitJob(job, "notification dead letter");
+    return false;
+  }
+
+  async #deliverNotification(job: ManagedJob, paseo: PaseoApi): Promise<boolean> {
+    const phase = job.phase;
+    if (phase.kind !== "terminal" || !phase.notification) return false;
+    const pending = phase.notification;
+    if (pending.attempts >= MAX_NOTIFY_ATTEMPTS) {
+      return this.#deadLetterNotification(job, { lastError: pending.lastError });
+    }
+
+    try {
+      const sent = await raceTimeout(
+        paseo.agents.ref(pending.parentAgentId).send(pending.text, {
+          sourceAgentId: pending.sourceAgentId,
+          activeTurnBehavior: "queue",
+          messageId: pending.messageId,
+        }),
+        this.#timeouts.send,
+      );
+      if (sent === null) throw new Error("notify parent agent timed out");
+    } catch (error) {
+      if (this.#disposed) return false;
+      pending.attempts += 1;
+      pending.lastAttemptAt = this.#now();
+      pending.lastError = errorMessage(error);
+      if (pending.attempts >= MAX_NOTIFY_ATTEMPTS) {
+        return this.#deadLetterNotification(job, { lastError: pending.lastError });
+      }
+      await this.#commitJob(job, "notification retry", false);
+      const delay = this.#notifyRetryDelays[pending.attempts - 1];
+      if (delay !== undefined && !this.#disposed) this.#scheduleNotificationRetry(job.jobId, delay, paseo);
+      return false;
+    }
+
+    phase.notification = null;
+    this.#clearNotifyTimer(job.jobId);
+    await this.#commitJob(job, "notification delivered");
+    return true;
+  }
+
+  #scheduleNotificationRetry(jobId: string, delayMs: number, fallbackPaseo?: PaseoApi): void {
+    if (this.#disposed) return;
+    this.#clearNotifyTimer(jobId);
+    const timer = setTimeout(() => {
+      this.#notifyTimers.delete(jobId);
+      if (this.#disposed) return;
+
+      const deliverOnce = async (activePaseo: PaseoApi): Promise<void> => {
+        await this.#withJobLock(jobId, async () => {
+          const job = this.#store.getJob(jobId);
+          if (!job || job.phase.kind !== "terminal" || !job.phase.notification) return;
+          await this.#deliverNotification(job, activePaseo);
+        });
+      };
+
+      const handOffIfStillPending = (): void => {
+        if (this.#disposed || this.#notifyTimers.has(jobId)) return;
+        const job = this.#store.getJob(jobId);
+        if (!job || job.phase.kind !== "terminal" || !job.phase.notification) return;
+        // Local timer backoff finished or connection acquisition failed; hand the long tail to the
+        // outer recovery scheduler, which owns the 1.5s -> 60s escalation and watchdog wake-up.
+        this.#onChanged?.();
+      };
+
+      // Never reuse a PaseoApi from an earlier attempt: the host may already have closed that
+      // connection, and a short-lived `withPaseoApi` handle is invalid outside its callback.
+      if (this.#daemon.withPaseoApi) {
+        void this.#daemon
+          .withPaseoApi((activePaseo) => deliverOnce(activePaseo), { timeoutMs: this.#timeouts.create })
+          .catch((error) => console.error("[dsh-orchestrator] Failed to retry parent notification via fresh connection:", error))
+          .finally(handOffIfStillPending);
+        return;
+      }
+
+      // Only a pure unit-test stub without `withPaseoApi` may reuse the fallback handle.
+      if (!fallbackPaseo) {
+        handOffIfStillPending();
+        return;
+      }
+      void deliverOnce(fallbackPaseo)
+        .catch((error) => console.error("[dsh-orchestrator] Failed to retry parent notification:", error))
+        .finally(handOffIfStillPending);
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.#notifyTimers.set(jobId, timer);
+  }
+
+  /** The single terminal transition and outbox enqueue: durable state strictly precedes delivery. */
+  async #terminateJob(params: {
+    job: ManagedJob;
+    status: Exclude<JobStatus, "running">;
+    nowMs?: number;
+    lastError?: string | null;
+    notification?: { sourceAgentId: string; text: string } | null;
+    paseo?: PaseoApi;
+    beforeSave?: () => void;
+  }): Promise<{ ok: boolean; delivered: boolean }> {
+    const job = params.job;
+    if (this.#disposed) return { ok: false, delivered: false };
+    if (job.phase.kind === "terminal") return { ok: false, delivered: false };
+    this.#unreadableSince.delete(job.jobId);
+
+    const nowMs = params.nowMs ?? this.#now();
+    const previousPhase = structuredClone(job.phase);
+    const previousRuntime = runtimeOf(job);
+    const previousError = job.lastError;
+    const previousUpdatedAt = job.updatedAt;
+    const { ids, snapshot: beforeSnapshot } = this.#breakerSnapshot(job);
+    this.#clearCloseTimer(job.jobId);
+    this.#clearNotifyTimer(job.jobId);
+    this.#store.releaseAllProbesForJob(job);
+    params.beforeSave?.();
+    // Probe release and beforeSave mutate breaker memory; the rollback CAS baseline must be taken
+    // after those mutations (using the same merged ids) so a successful recordSuccess can actually
+    // be reverted on save failure even when the release cleared the only id-scoped probe owner.
+    const afterSnapshot = this.#store.snapshotBreakersForModels(ids);
+
+    const notification = params.notification
+      ? {
+          parentAgentId: job.parentAgentId,
+          sourceAgentId: params.notification.sourceAgentId,
+          text: params.notification.text,
+          messageId: terminalMessageId(job, params.status),
+          attempts: 0,
+          lastAttemptAt: null,
+          lastError: null,
+        }
+      : null;
+    job.phase = { kind: "terminal", status: params.status, runtime: previousRuntime, finishedAt: nowMs, notification, notificationFailedAt: null, notificationError: null };
+    if (params.lastError !== undefined) job.lastError = params.lastError === null ? null : params.lastError.slice(0, 500);
+    job.updatedAt = nowMs;
+    this.#store.upsertJob(job);
+
+    try {
+      await this.#store.save(nowMs);
+      this.#saveFailures.delete(job.jobId);
+    } catch (error) {
+      job.phase = previousPhase;
+      job.lastError = previousError;
+      job.updatedAt = previousUpdatedAt;
+      for (const modelId of ids) {
+        this.#store.restoreBreakersCas(modelId, afterSnapshot[modelId], beforeSnapshot[modelId] ?? null);
+      }
+      const failures = (this.#saveFailures.get(job.jobId) ?? 0) + 1;
+      this.#saveFailures.set(job.jobId, failures);
+      if (job.phase.kind === "running") {
+        job.phase.pendingTimelineCheck = true;
+        const backoff = SAVE_BACKOFF_MS[failures - 1];
+        job.phase.recheckAt = backoff === undefined ? null : nowMs + backoff;
+        job.updatedAt = nowMs;
+      }
+      this.#store.upsertJob(job);
+      this.#onChanged?.();
+      return { ok: false, delivered: false };
+    }
+
+    const delivered = notification && params.paseo ? await this.#deliverNotification(job, params.paseo) : false;
+    this.#onChanged?.();
+    return { ok: true, delivered };
+  }
+
+  /** One terminal-completion settlement for turn hooks and reconciliation. */
+  async #settleCompletedTurn(params: {
+    job: ManagedJob;
+    paseo: PaseoApi;
+    childAgentId: string;
+    inspection: Awaited<ReturnType<typeof inspectAttemptTimeline>>;
+    reconciled: boolean;
+  }): Promise<void> {
+    const now = this.#now();
+    const attempt = activeAttemptOf(params.job);
+    await this.#terminateJob({
+      job: params.job,
+      status: "completed",
+      nowMs: now,
+      notification: {
+        sourceAgentId: params.childAgentId,
+        text: buildCompletionNotificationBody({
+          title: params.job.title,
+          jobId: params.job.jobId,
+          childAgentId: params.childAgentId,
+          supplier: currentSupplier(params.job),
+          attempts: params.job.attempts,
+          followupCount: params.job.followupCount,
+          summary: params.inspection?.summary ?? "",
+          ...(params.reconciled ? { reconciled: true } : {}),
+        }),
+      },
+      paseo: params.paseo,
+      beforeSave: () => {
+        if (!attempt) return;
+        this.#store.recordSuccess(
+          { modelId: attempt.modelId, supplier: attempt.supplier, modelName: params.job.targetModel },
+          now,
+          { jobId: params.job.jobId, expectedTripCount: attempt.breakerTripCount },
+        );
+      },
+    });
+  }
+
+  /**
+   * One failure settlement shared by turn hooks and reconciliation: switch when allowed, otherwise
+   * terminate with the correct source-specific notification. Callers only classify.
+   */
+  async #settleObservedTurn(params: {
+    job: ManagedJob;
+    paseo: PaseoApi;
+    settings: OrchestratorSettingsValues;
+    childAgentId: string;
+    inspection: Awaited<ReturnType<typeof inspectAttemptTimeline>>;
+    combinedError: string;
+    failureKind: FailureKind;
+    allowFailover: boolean;
+    signal?: AbortSignal;
+    source: "turn" | "reconcile";
+    preSwitchSeq?: number | null;
+    failedTurnId?: string | null;
+  }): Promise<void> {
+    if (params.failureKind !== "none" && params.allowFailover) {
+      await this.#failover({
+        paseo: params.paseo,
+        failedChildAgentId: params.childAgentId,
+        job: params.job,
+        settings: { ...params.settings, targetModel: params.job.targetModel || params.settings.targetModel },
+        failureKind: params.failureKind,
+        combinedError: params.combinedError,
+        preSwitchSeq: params.preSwitchSeq ?? maxEntrySeq(params.inspection?.rawEntries ?? []),
+        failedTurnId: params.failedTurnId ?? params.inspection?.resolvedTurnId ?? null,
+        retryAfterMs: extractRetryAfterMsFromText(params.combinedError),
+        signal: params.signal,
+      });
+      return;
+    }
+
+    const skipped = params.failureKind === "none" ? "非额度错误，不触发熔断" : "当前 DSH 调度设置无效或尚未就绪，已跳过自动切源";
+    const prefix = params.source === "turn" ? "DSH 子任务执行失败" : "DSH 子任务异常结束（对账补偿）";
+    const lastError = params.failureKind === "none" ? params.combinedError : `${skipped}（原始报错：${params.combinedError}）`;
+    await this.#terminateJob({
+      job: params.job,
+      status: "failed",
+      nowMs: this.#now(),
+      lastError,
+      notification: {
+        sourceAgentId: params.childAgentId,
+        text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${currentSupplier(params.job)}）：\n${params.combinedError}`,
+      },
+      paseo: params.paseo,
+    });
+  }
+
+  #applyRunning(params: {
+    job: ManagedJob;
+    attempt: AttemptSpec;
+    runtime: { childAgentId: string; providerId: string; modelId: string; supplier: string };
+    resumeMessageId: string | null;
+    afterSeq: number | null;
+    priorTurnIds: string[];
+    nowMs: number;
+  }): void {
+    const { job, attempt, runtime, nowMs } = params;
+    job.phase = {
+      kind: "running",
+      runtime,
+      activeAttempt: attempt,
+      resumeMessageId: params.resumeMessageId,
+      afterSeq: params.afterSeq,
+      priorTurnIds: [...new Set(params.priorTurnIds)],
+      pendingTimelineCheck: false,
+      recheckAt: null,
+    };
+    job.attempts = Math.max(job.attempts, attempt.attempt);
+    if (!job.triedModelIds.includes(attempt.modelId)) job.triedModelIds.push(attempt.modelId);
+    if (!job.triedSuppliers.includes(attempt.supplier)) job.triedSuppliers.push(attempt.supplier);
+    job.lastError = null;
+    job.updatedAt = nowMs;
+  }
+
+  async #timelineTail(paseo: PaseoApi, childAgentId: string): Promise<{ afterSeq: number | null; priorTurnIds: string[] }> {
+    try {
+      const tail = await raceTimeout(paseo.agents.ref(childAgentId).timeline.refetch({ direction: "tail", limit: 20, wholeTurns: true }), this.#timeouts.timeline);
+      let afterSeq: number | null = null;
+      const priorTurnIds: string[] = [];
+      for (const entry of tail?.entries ?? []) {
+        if (typeof entry.seqEnd === "number" && (afterSeq === null || entry.seqEnd > afterSeq)) afterSeq = entry.seqEnd;
+        if (typeof entry.turnId === "string" && entry.turnId) priorTurnIds.push(entry.turnId);
+      }
+      return { afterSeq, priorTurnIds: [...new Set(priorTurnIds)] };
+    } catch {
+      return { afterSeq: null, priorTurnIds: [] };
+    }
+  }
+
+  /** Tries the confirmed in-place path; returns false when a replacement child is required. */
+  async #resumeInPlace(params: {
+    job: ManagedJob;
+    paseo: PaseoApi;
+    childAgentId: string;
+    candidate: DshModelCandidate;
+    providerId: string;
+    attempt: number;
+    breakerTripCount: number;
+    isProbe: boolean;
+    thinkingOptionId: string;
+    messageId: string;
+    messageText: string;
+    afterSeq: number | null;
+    priorTurnIds: string[];
+    switchedSupplier: boolean;
+    followupUpdate?: FollowupUpdate;
+    signal?: AbortSignal;
+  }): Promise<boolean> {
+    const { job, paseo, candidate } = params;
+    this.#switching.add(job.jobId);
+    try {
+      if (params.switchedSupplier) {
+        try {
+          const switched = await raceTimeout(
+            this.#daemon.switchAgentModelInPlace(params.childAgentId, candidate.modelId, params.thinkingOptionId),
+            this.#timeouts.send,
+          );
+          if (switched === null) {
+            throw Object.assign(new Error("switch model timed out"), { code: "ETIMEDOUT" });
+          }
+        } catch (error) {
+          if (isAbortError(error) && !this.#disposed) {
+            console.warn(
+              `[dsh-orchestrator] In-place switch failed for ${params.childAgentId} -> ${candidate.supplier}; falling back to replacement:`,
+              error,
+            );
+          }
+          return false;
+        }
+      }
+
+      const before = snapshotJob(job);
+      const now = this.#now();
+      this.#applyRunning({
+        job,
+        attempt: this.#makeAttempt(candidate, params.attempt, params.providerId, params.messageId, params.breakerTripCount, params.isProbe, now),
+        runtime: {
+          childAgentId: params.childAgentId,
+          providerId: params.providerId,
+          modelId: candidate.modelId,
+          supplier: candidate.supplier,
+        },
+        resumeMessageId: params.messageId,
+        afterSeq: params.afterSeq,
+        priorTurnIds: params.priorTurnIds,
+        nowMs: now,
+      });
+      // The follow-up counters/prompt land in the same durable write as the running phase.
+      applyFollowupUpdate(job, params.followupUpdate);
+      job.updatedAt = now;
+      this.#store.upsertJob(job);
+      try {
+        await this.#store.save(now); // Write-ahead: a crash after send leaves a resumable running phase.
+      } catch (error) {
+        restoreJob(job, before);
+        this.#store.upsertJob(job);
+        this.#store.releaseProbe(candidate.modelId, job.jobId);
+        throw error;
+      }
+
+      try {
+        const sent = await raceTimeout(
+          paseo.agents.ref(params.childAgentId).send(params.messageText, {
+            sourceAgentId: job.parentAgentId,
+            activeTurnBehavior: "queue",
+            messageId: params.messageId,
+          }),
+          this.#timeouts.send,
+        );
+        if (sent === null) throw Object.assign(new Error("resume send timed out"), { code: "ETIMEDOUT" });
+      } catch (error) {
+        if (this.#disposed || params.signal?.aborted) return true;
+        if (isUncertainTransportError(error)) {
+          job.lastError = errorMessage(error);
+          job.updatedAt = this.#now();
+          await this.#commitJob(job, "resume uncertain send retained");
+          return true;
+        }
+        // Definite rejection: undo mutations, but keep the probe lease so the outer replacement
+        // inherit/releases it atomically instead of opening a concurrent-probe window.
+        restoreJob(job, before);
+        await this.#commitJob(job, "resume rejected rollback", false);
+        return false;
+      }
+      this.#onChanged?.();
+      return true;
+    } finally {
+      this.#switching.delete(job.jobId);
+      this.#clearCloseTimer(job.jobId);
+    }
+  }
+
+  async #spawnReplacement(params: {
+    job: ManagedJob;
+    paseo: PaseoApi;
+    failedChildAgentId: string;
+    candidate: DshModelCandidate;
+    providerId: string;
+    attempt: number;
+    breakerTripCount: number;
+    isProbe: boolean;
+    settings: OrchestratorSettingsValues;
+    title: string;
+    prompt: string;
+    reason: "failover" | "followup";
+    followupUpdate?: FollowupUpdate;
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; newChildAgentId?: string; aborted?: boolean; uncertain?: boolean; error?: string }> {
+    const { job, candidate, attempt } = params;
+    const before = snapshotJob(job);
+    const now = this.#now();
+    const spec = this.#makeAttempt(candidate, attempt, params.providerId, `dsh-orch:prompt:${job.jobId}:${attempt}`, params.breakerTripCount, params.isProbe, now);
+    job.phase = {
+      kind: "spawning",
+      attempt: spec,
+      replacingChildId: params.failedChildAgentId || undefined,
+      reason: params.reason,
+      recheckAt: null,
+    };
+    job.attempts = attempt;
+    applyFollowupUpdate(job, params.followupUpdate);
+    job.updatedAt = now;
+    this.#store.upsertJob(job);
+    this.#spawning.add(job.jobId);
+    try {
+      await this.#store.save(now);
+    } catch (error) {
+      this.#spawning.delete(job.jobId);
+      restoreJob(job, before);
+      this.#store.upsertJob(job);
+      return { ok: false, error: errorMessage(error) };
+    }
+    this.#onChanged?.();
+
+    let useWorkspace = false;
+    if (job.workspaceId) {
+      const resolved = await this.#resolveDirectory(params.paseo, job.workspaceId);
+      useWorkspace = resolved.kind === "ok" && sameDirectory(resolved.directory, job.cwd);
+    }
+
+    try {
+      const handle = await this.#spawnChild({
+        paseo: params.paseo, job, attempt: spec, candidate, settings: params.settings, cwd: job.cwd,
+        workspaceId: job.workspaceId, useWorkspace, title: params.title, prompt: params.prompt, signal: params.signal,
+      });
+      if (this.#disposed) {
+        this.#store.releaseProbe(candidate.modelId, job.jobId);
+        await this.#archiveAgent(params.paseo, handle.id);
+        return { ok: false, aborted: true, error: "disposed" };
+      }
+      const confirmedAt = this.#now();
+      this.#applyRunning({
+        job,
+        attempt: spec,
+        runtime: {
+          childAgentId: handle.id,
+          providerId: spec.providerId,
+          modelId: candidate.modelId,
+          supplier: candidate.supplier,
+        },
+        resumeMessageId: null,
+        afterSeq: null,
+        priorTurnIds: [],
+        nowMs: confirmedAt,
+      });
+      await this.#commitJob(job, "replacement bound");
+      if (params.failedChildAgentId && params.failedChildAgentId !== handle.id) {
+        void this.#archiveAgent(params.paseo, params.failedChildAgentId).catch(() => undefined);
+      }
+      this.#consumeEarlyTurn(job.jobId);
+      return { ok: true, newChildAgentId: handle.id };
+    } catch (error) {
+      const aborted = this.#disposed || params.signal?.aborted;
+      if (aborted) {
+        job.phase = {
+          kind: "canceling",
+          childAgentId: null,
+          runtime: null,
+          pendingArchiveChildIds: params.failedChildAgentId ? [params.failedChildAgentId] : [],
+          recheckAt: this.#now() + 5_000,
+        };
+        // A canceled follow-up must not leave a polluted counter/prompt on the original job.
+        job.followupCount = before.followupCount;
+        job.followupHistory = before.followupHistory.map((entry) => ({ ...entry }));
+        job.prompt = before.prompt;
+        this.#store.releaseProbe(candidate.modelId, job.jobId);
+        job.lastError = errorMessage(error);
+        job.updatedAt = this.#now();
+        await this.#commitJob(job, "replacement aborted");
+        return { ok: false, aborted: true, error: errorMessage(error) };
+      }
+      if (isUncertainTransportError(error) || isAbortError(error)) {
+        const found = await this.#findChildAgentByJobId(params.paseo, job.jobId, attempt);
+        if (found.foundId) {
+          const confirmedAt = this.#now();
+          this.#applyRunning({
+            job,
+            attempt: spec,
+            runtime: {
+              childAgentId: found.foundId,
+              providerId: spec.providerId,
+              modelId: candidate.modelId,
+              supplier: candidate.supplier,
+            },
+            resumeMessageId: null,
+            afterSeq: null,
+            priorTurnIds: [],
+            nowMs: confirmedAt,
+          });
+          await this.#commitJob(job, "replacement recovered via uncertain create");
+          this.#consumeEarlyTurn(job.jobId);
+          return { ok: true, newChildAgentId: found.foundId };
+        }
+        job.lastError = errorMessage(error);
+        job.updatedAt = this.#now();
+        await this.#commitJob(job, "replacement uncertain retained", false);
+        return { ok: false, uncertain: true, error: errorMessage(error) };
+      }
+      restoreJob(job, before);
+      job.lastError = errorMessage(error);
+      job.updatedAt = this.#now();
+      this.#store.releaseProbe(candidate.modelId, job.jobId);
+      await this.#commitJob(job, "replacement definite failure", false);
+      return { ok: false, error: errorMessage(error) };
+    } finally {
+      this.#spawning.delete(job.jobId);
+    }
+  }
+
+  /** Unified failover loop for turn hooks and reconciliation. */
+  async #failover(params: {
+    paseo: PaseoApi;
+    failedChildAgentId: string;
+    job: ManagedJob;
+    settings: OrchestratorSettingsValues;
+    failureKind: Exclude<FailureKind, "none">;
+    combinedError: string;
+    preSwitchSeq: number | null;
+    failedTurnId: string | null;
+    retryAfterMs?: number | null;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    if (this.#disposed) return;
+    this.#recordFailure(
+      {
+        modelId: currentModelId(params.job),
+        supplier: currentSupplier(params.job),
+        modelName: params.settings.targetModel,
+      },
+      params.failureKind,
+      params.combinedError,
+      this.#now(),
+      params.retryAfterMs,
+    );
+    await this.#persistSafe(this.#now(), "supplier tripped");
+    if (this.#disposed) return;
+
+    const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
+    if (this.#disposed) return;
+    const candidates = filterMatchingCandidates(refreshed.models, params.settings.targetModel, params.settings.supplierPriority);
+    if (!candidates.length) {
+      const reason = refreshed.error ? `无法刷新 DSH 模型目录（${refreshed.error}）` : `刷新后未发现可用模型 "${params.settings.targetModel}"`;
+      await this.#terminateJob({
+        job: params.job, status: "failed", nowMs: this.#now(), lastError: `${reason}：${params.combinedError}`,
+        notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${currentSupplier(params.job)}）。\n最近报错：${params.combinedError}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
+        paseo: params.paseo,
+      });
+      return;
+    }
+
+    const excluded = new Set(params.job.triedModelIds);
+    let latestError = params.combinedError;
+    let attempt = params.job.attempts;
+    for (;;) {
+      if (this.#disposed) return;
+      const picked = await this.#pickCandidate(candidates, excluded, params.job.jobId);
+      if (!picked) {
+        const exhausted = this.#noCandidate(candidates, excluded, params.settings.targetModel, false);
+        await this.#terminateJob({
+          job: params.job, status: exhausted.status === "all_exhausted" ? "all_exhausted" : "failed", nowMs: this.#now(), lastError: latestError,
+          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] ${exhausted.message}\n任务：${params.job.title}\n最近报错：${latestError}` },
+          paseo: params.paseo,
+        });
+        return;
+      }
+      excluded.add(picked.candidate.modelId);
+      attempt += 1;
+      params.job.attempts = attempt;
+      const priorTurnIds = new Set(params.job.phase.kind === "running" ? params.job.phase.priorTurnIds : []);
+      if (params.failedTurnId) priorTurnIds.add(params.failedTurnId);
+      const resumed = await this.#resumeInPlace({
+        job: params.job, paseo: params.paseo, childAgentId: params.failedChildAgentId, candidate: picked.candidate,
+        providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+        thinkingOptionId: resolveThinkingOptionForCandidate(params.settings.thinkingOptionId, picked.candidate),
+        messageId: `dsh-orch:resume:${params.job.jobId}:${attempt}`,
+        messageText: buildResumePrompt(picked.candidate.supplier, params.job.originalPrompt),
+        afterSeq: params.preSwitchSeq ?? (params.job.phase.kind === "running" ? params.job.phase.afterSeq : null),
+        priorTurnIds: [...priorTurnIds],
+        switchedSupplier: picked.candidate.modelId !== currentModelId(params.job),
+        signal: params.signal,
+      });
+      if (resumed) return;
+
+      const replacement = await this.#spawnReplacement({
+        job: params.job, paseo: params.paseo, failedChildAgentId: params.failedChildAgentId, candidate: picked.candidate,
+        providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+        settings: params.settings, title: `${params.job.title} (${picked.candidate.supplier})`,
+        prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.originalPrompt), reason: "failover", signal: params.signal,
+      });
+      if (replacement.ok) return;
+      if (replacement.aborted || this.#disposed) {
+        this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
+        return;
+      }
+      if (replacement.uncertain) {
+        this.#onChanged?.();
+        return;
+      }
+      latestError = replacement.error ?? "未知切源错误";
+      this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
+      const kind = classifySupplierFailure({ message: latestError });
+      if (kind === "none") {
+        await this.#terminateJob({
+          job: params.job, status: "failed", nowMs: this.#now(), lastError: latestError,
+          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${picked.candidate.supplier}，但续跑失败（任务：${params.job.title}）：\n${latestError}\n请改由你（主 Agent）直接处理。` },
+          paseo: params.paseo,
+        });
+        return;
+      }
+      this.#recordFailure(picked.candidate, kind, latestError, this.#now());
+      await this.#persistSafe(this.#now(), "immediate failover breaker");
+      if (this.#disposed) return;
+      this.#onChanged?.();
+    }
+  }
+
+  async followupJob(input: FollowupInput, context: AgentToolContext, settings: OrchestratorSettingsValues): Promise<FollowupResult> {
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    if (context.signal?.aborted) return { status: "canceled", message: "返工任务在开始前已被取消。" };
+    if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
+    const jobId = input.jobId.trim();
+    const feedback = input.prompt.trim();
+    if (!jobId || !feedback) return { status: "invalid_job", jobId, message: "dsh_followup 需要提供有效的 jobId 与返工说明。" };
+
+    return this.#withJobLock(jobId, async (): Promise<FollowupResult> => {
+      if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+      if (context.signal?.aborted) return { status: "canceled", message: "返工任务在锁定状态后已被取消。" };
+      const job = this.#store.getJob(jobId);
+      if (!job || job.parentAgentId !== context.agent.id) return { status: "invalid_job", jobId, message: `未找到属于当前会话的 DSH 任务（jobId: ${jobId}），请确认参数或通过 dsh_dispatch 新建任务。` };
+      if (job.phase.kind === "canceling") return { status: "invalid_job", jobId, message: `任务 ${jobId} 正在取消归档中，无法继续返工，请按需使用 dsh_dispatch 发起新任务。` };
+      if (job.phase.kind !== "terminal") {
+        return { status: "job_running", jobId, agentId: job.phase.kind === "running" ? job.phase.runtime.childAgentId : "", message: `任务 ${jobId} 当前仍在运行中，请等待其完成回调后再发起返工。` };
+      }
+      if (job.followupCount >= MAX_FOLLOWUPS) {
+        return {
+          status: "followup_limit_reached",
+          jobId,
+          limit: MAX_FOLLOWUPS,
+          message: `任务 ${jobId} 已返工 ${job.followupCount} 轮，达到上限 ${MAX_FOLLOWUPS}；请由主会话直接接手。`,
+        };
+      }
+      if (this.#inflight(context.agent.id) >= MAX_INFLIGHT) {
+        return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再返工，或由你直接处理。` };
+      }
+
+      const catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, signal: context.signal });
+      if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+      if (context.signal?.aborted) return { status: "canceled", message: "返工任务在读取 DSH 模型列表后已被取消。" };
+      if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
+
+      const targetModel = job.targetModel || settings.targetModel;
+      const candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+      if (!candidates.length) {
+        return {
+          status: "no_models", targetModel, discoveryError: catalog.error,
+          message: catalog.error ? `无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接调整处理。` : `在 DSH 中未发现模型 "${targetModel}"，请改由你自己直接调整处理。`,
+        };
+      }
+
+      const round = job.followupCount + 1;
+      const history = trimFollowupHistory([...job.followupHistory, { round, prompt: feedback, createdAt: this.#now() }]);
+      const prompt = buildExecutionPrompt(job.originalPrompt, history);
+      const followupUpdate: FollowupUpdate = { followupCount: round, followupHistory: history, prompt };
+      const childAgentId = job.phase.runtime?.childAgentId ?? "";
+      let canReuse = Boolean(childAgentId);
+      let afterSeq: number | null = null;
+      let priorTurnIds: string[] = [];
+
+      if (canReuse) {
+        try {
+          const snapshot = await raceTimeout(context.paseo.agents.ref(childAgentId).refresh(), this.#timeouts.probe);
+          if (snapshot?.agent) {
+            if (snapshot.agent.archivedAt) canReuse = false;
+            else if (snapshot.agent.status === "running" || snapshot.agent.activeTurn) {
+              return { status: "job_running", jobId, agentId: childAgentId, message: `子代理 ${childAgentId} 当前仍在运行中，请等待本轮完成后再调用 dsh_followup。` };
+            }
+          }
+        } catch {
+          canReuse = false;
+        }
+        if (canReuse) ({ afterSeq, priorTurnIds } = await this.#timelineTail(context.paseo, childAgentId));
+      }
+
+      const excluded = new Set<string>();
+      const preferredModelId = job.phase.runtime?.modelId ?? null;
+      let reusedChild = canReuse;
+      for (;;) {
+        const picked = await this.#pickCandidate(candidates, excluded, jobId, preferredModelId);
+        if (!picked) return this.#noCandidate(candidates, excluded, targetModel, true);
+        excluded.add(picked.candidate.modelId);
+        const thinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, picked.candidate);
+        const switchedSupplier = picked.candidate.modelId !== preferredModelId;
+        const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
+
+        if (reusedChild && childAgentId) {
+          const resumed = await this.#resumeInPlace({
+            job, paseo: context.paseo, childAgentId, candidate: picked.candidate, providerId: this.#providerId,
+            attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+            thinkingOptionId, messageId, messageText: `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`,
+            afterSeq, priorTurnIds, switchedSupplier, followupUpdate, signal: context.signal,
+          });
+          if (resumed && !this.#disposed) {
+            return {
+              status: "dispatched", jobId, agentId: childAgentId, supplier: picked.candidate.supplier,
+              modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept,
+              isProbe: picked.isProbe, followupCount: round, reusedChild: true, switchedSupplier,
+            };
+          }
+          reusedChild = false;
+        }
+
+        const replacement = await this.#spawnReplacement({
+          job, paseo: context.paseo, failedChildAgentId: childAgentId, candidate: picked.candidate,
+          providerId: this.#providerId, attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount,
+          isProbe: picked.isProbe, settings, title: job.title, prompt, reason: "followup",
+          followupUpdate, signal: context.signal,
+        });
+        if (replacement.ok) {
+          return {
+            status: "dispatched", jobId, agentId: replacement.newChildAgentId ?? "", supplier: picked.candidate.supplier,
+            modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept,
+            isProbe: picked.isProbe, followupCount: round, reusedChild: false, switchedSupplier,
+          };
+        }
+        if (replacement.aborted) {
+          this.#store.releaseProbe(picked.candidate.modelId, jobId);
+          return { status: "canceled", message: "返工任务在创建替换子代理过程中已被取消。" };
+        }
+        if (replacement.uncertain) {
+          this.#onChanged?.();
+          throw new Error(replacement.error ?? "uncertain replacement spawn");
+        }
+        this.#store.releaseProbe(picked.candidate.modelId, jobId);
+        const kind = classifySupplierFailure({ message: replacement.error ?? "" });
+        if (kind === "none") throw new Error(replacement.error ?? "replacement spawn failed");
+        this.#recordFailure(picked.candidate, kind, replacement.error ?? "", this.#now());
+        await this.#persistSafe(this.#now(), "followup replacement breaker");
+      }
+    });
+  }
+
+  async handleBeforeAgentCreate(
+    request: PluginHookRequests["agent.create.before"],
+    paseo: PaseoApi,
+    settings: OrchestratorSettingsValues,
+  ): Promise<PluginHookRequests["agent.create.before"] | undefined> {
+    if (this.#disposed || !settings.enabled) return undefined;
+    const providerSpec = dshProviderSpec(request.config.provider);
+    if (!providerSpec) return undefined;
+    const isManaged = request.metadata?.["dsh-orchestrator.managed"] === true;
+    const hasInlineModel = providerSpec.inlineModel !== null;
+    const rawModel = request.config.model ?? providerSpec.inlineModel ?? "";
+    const nextConfig = { ...request.config };
+    let changed = false;
+
+    let catalogModels = this.#catalog.peek(request.config.cwd).models;
+    if (!catalogModels.length) {
+      const fetched = await raceTimeout(this.#catalog.getModels(paseo, { cwd: request.config.cwd }), this.#timeouts.probe);
+      if (this.#disposed) return undefined;
+      if (fetched) catalogModels = fetched.models;
+    }
+    const candidates = filterMatchingCandidates(catalogModels, settings.targetModel, settings.supplierPriority);
+    const defaultCatalogModel = !rawModel ? catalogModels.find((model) => model.isDefault === true)?.id ?? "" : "";
+    let effectiveModel = rawModel || defaultCatalogModel;
+
+    if (!isManaged && effectiveModel) {
+      const now = this.#now();
+      if (candidates.some((candidate) => candidate.modelId === effectiveModel) && this.#store.effectiveState(effectiveModel, now) === "open") {
+        const alternative = this.#store.selectCandidate(candidates, new Set([effectiveModel]), now, { allowHalfOpen: false });
+        if (alternative) {
+          effectiveModel = alternative.candidate.modelId;
+          if (hasInlineModel) {
+            nextConfig.provider = `${providerSpec.providerId}/${alternative.candidate.modelId}`;
+            if (request.config.model !== undefined) nextConfig.model = alternative.candidate.modelId;
+          } else {
+            nextConfig.model = alternative.candidate.modelId;
+          }
+          changed = true;
+        }
+      }
+    }
+    if (isManaged || (settings.enforceManualDeepSeekHigh && isDeepSeekModel(effectiveModel))) {
+      const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
+      const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
+      const resolvedThinking = resolveThinkingOptionForCandidate(settings.thinkingOptionId, matched);
+      if (nextConfig.thinkingOptionId !== resolvedThinking) {
+        nextConfig.thinkingOptionId = resolvedThinking;
+        changed = true;
+      }
+    }
+    if (isManaged && settings.autoAccept) {
+      const previousOptions = nextConfig.providerOptions ?? {};
+      if (previousOptions.auto_accept !== true) {
+        nextConfig.providerOptions = { ...previousOptions, auto_accept: true };
+        changed = true;
+      }
+    }
+    return changed ? { ...request, config: nextConfig } : undefined;
+  }
+
+  async handleTurnAfter(
+    payload: { agent: PluginHookAgent; turnId: string | null; outcome: PluginTurnOutcome },
+    context: PluginHookContext,
+    settings: OrchestratorSettingsValues,
+    options?: { allowFailover?: boolean },
+  ): Promise<void> {
+    if (this.#disposed || !dshProviderSpec(payload.agent.provider)) return;
+    const metadata = payload.agent.metadata ?? {};
+    const metaJobId = typeof metadata["dsh-orchestrator.jobId"] === "string" ? (metadata["dsh-orchestrator.jobId"] as string) : undefined;
+    const matched =
+      (metaJobId ? this.#store.getJob(metaJobId) : undefined) ??
+      this.#store.listJobs().find(
+        (job) => job.phase.kind === "running" && job.phase.runtime.childAgentId === payload.agent.id,
+      );
+    if (!matched) return;
+
+    await this.#withJobLock(matched.jobId, async () => {
+      if (this.#disposed) return;
+      const job = this.#store.getJob(matched.jobId);
+      if (!job) return;
+      if (job.phase.kind === "canceling") {
+        if (await this.#archiveAgent(context.paseo, payload.agent.id)) await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null });
+        return;
+      }
+      if (job.phase.kind === "spawning") {
+        if (job.phase.replacingChildId === payload.agent.id) return;
+        if (this.#spawning.has(job.jobId)) {
+          // The spawn is still in flight: remember the event and re-check right after binding.
+          this.#earlyTurnJobs.add(job.jobId);
+          return;
+        }
+        const now = this.#now();
+        this.#applyRunning({
+          job,
+          attempt: job.phase.attempt,
+          runtime: {
+            childAgentId: payload.agent.id,
+            providerId: job.phase.attempt.providerId,
+            modelId: job.phase.attempt.modelId,
+            supplier: job.phase.attempt.supplier,
+          },
+          resumeMessageId: null,
+          afterSeq: null,
+          priorTurnIds: [],
+          nowMs: now,
+        });
+        await this.#commitJob(job, "turn bound spawning job");
+      }
+      if (job.phase.kind !== "running") return;
+      // A late turn event from the replaced child must never settle the new child's job.
+      if (job.phase.runtime.childAgentId !== payload.agent.id) return;
+      this.#earlyTurnJobs.delete(job.jobId);
+
+      const explicitTurnId = typeof payload.turnId === "string" && payload.turnId.length > 0 ? payload.turnId : null;
+      if (explicitTurnId && job.phase.priorTurnIds.includes(explicitTurnId)) return;
+      const inspection = await inspectAttemptTimeline(context.paseo, payload.agent.id, job, { signal: this.#disposeController.signal, timeoutMs: this.#timeouts.timeline, explicitTurnId });
+      if (this.#disposed) return;
+      const now = this.#now();
+
+      if (payload.outcome.kind === "canceled") {
+        await this.#terminateJob({
+          job, status: "canceled", nowMs: now,
+          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务已取消（任务：${job.title} | 供应商：${currentSupplier(job)}）。` },
+          paseo: context.paseo,
+        });
+        return;
+      }
+      if (!inspection) {
+        const phase = job.phase;
+        phase.pendingTimelineCheck = true;
+        phase.recheckAt = now + TURN_RECHECK_MS;
+        job.updatedAt = now;
+        await this.#commitJob(job, "turn deferred on unreadable timeline");
+        return;
+      }
+      if (inspection.permanentUnreadableError && payload.outcome.kind === "completed") {
+        const reason = `子代理会话不支持历史时间线读取，无法确认输出结果（${inspection.permanentUnreadableError}）`;
+        await this.#terminateJob({
+          job, status: "failed", nowMs: now, lastError: reason,
+          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务无法读取执行结果（任务：${job.title} | 供应商：${currentSupplier(job)}）：
+${reason}
+请改由你（主 Agent）确认或直接处理。` },
+          paseo: context.paseo,
+        });
+        return;
+      }
+
+      const outcomeMessage = payload.outcome.kind === "failed" ? payload.outcome.error.message?.trim() ?? "" : "";
+      const unrecovered = inspection.unrecoveredErrors.join("\n");
+      const combinedError = [outcomeMessage, unrecovered].filter(Boolean).join("\n") || "子代理回合返回未恢复的异常条目";
+      const failureKind = classifyTurnFailure({
+        ...(payload.outcome.kind === "failed" ? { outcomeCode: payload.outcome.error.code, outcomeMessage } : {}),
+        entries: inspection.scopedEntries,
+        turnId: inspection.resolvedTurnId ?? explicitTurnId,
+        fallbackToAllTurnErrors: payload.outcome.kind === "failed",
+      });
+
+      if (payload.outcome.kind === "completed" && failureKind === "none" && !unrecovered) {
+        if (inspection.judgment !== "completed") {
+          const phase = job.phase;
+          phase.pendingTimelineCheck = true;
+          phase.recheckAt = now + TURN_RECHECK_MS;
+          job.updatedAt = now;
+          await this.#commitJob(job, "turn deferred on empty timeline slice");
+          return;
+        }
+        await this.#settleCompletedTurn({
+          job,
+          paseo: context.paseo,
+          childAgentId: payload.agent.id,
+          inspection,
+          reconciled: false,
+        });
+        return;
+      }
+
+      await this.#settleObservedTurn({
+        job,
+        paseo: context.paseo,
+        settings,
+        childAgentId: payload.agent.id,
+        inspection,
+        combinedError,
+        failureKind,
+        allowFailover: options?.allowFailover !== false,
+        signal: context.signal,
+        source: "turn",
+        failedTurnId: inspection.resolvedTurnId ?? explicitTurnId,
+      });
+    });
+  }
+
+  async handleAgentArchiveAfter(agent: PluginHookAgent, paseo?: PaseoApi): Promise<void> {
+    if (this.#disposed || !dshProviderSpec(agent.provider)) return;
+    const metadata = agent.metadata ?? {};
+    const metaJobId = typeof metadata["dsh-orchestrator.jobId"] === "string" ? (metadata["dsh-orchestrator.jobId"] as string) : undefined;
+    const job =
+      (metaJobId ? this.#store.getJob(metaJobId) : undefined) ??
+      this.#store.listJobs().find(
+        (candidate) => candidate.phase.kind === "running" && candidate.phase.runtime.childAgentId === agent.id,
+      );
+    if (!job) return;
+    await this.#withJobLock(job.jobId, async () => {
+      if (this.#disposed) return;
+      const current = this.#store.getJob(job.jobId);
+      if (!current) return;
+      if (current.phase.kind === "spawning" && current.phase.replacingChildId === agent.id) return;
+      if (current.phase.kind === "canceling" && current.phase.pendingArchiveChildIds.includes(agent.id)) return;
+      if (current.phase.kind === "running" && current.phase.runtime.childAgentId === agent.id) {
+        await this.#terminateJob({
+          job: current, status: "canceled", nowMs: this.#now(),
+          notification: paseo ? { sourceAgentId: agent.id, text: `[dsh-orchestrator] DSH 子任务已被手动归档取消（任务：${current.title} | 供应商：${currentSupplier(current)}）。` } : null,
+          ...(paseo ? { paseo } : {}),
+        });
+        return;
+      }
+      if (current.phase.kind === "canceling") await this.#terminateJob({ job: current, status: "canceled", nowMs: this.#now(), notification: null });
+    });
+  }
+
+  handleAgentCloseAfter(agent: PluginHookAgent, paseo: PaseoApi, getSettings: () => OrchestratorSettingsValues, delayMs = 5_000, options?: { allowFailover?: () => boolean }): void {
+    if (this.#disposed || !dshProviderSpec(agent.provider)) return;
+    const job = this.#store.listJobs().find((candidate) => candidate.phase.kind === "running" && candidate.phase.runtime.childAgentId === agent.id);
+    if (!job) return;
+    this.#clearCloseTimer(job.jobId);
+    const timer = setTimeout(() => {
+      this.#closeTimers.delete(job.jobId);
+      if (this.#disposed) return;
+      void this.reconcile(paseo, getSettings(), {
+        force: true,
+        reconcileFresh: true,
+        jobId: job.jobId,
+        expectedChildAgentId: agent.id,
+        allowFailover: options?.allowFailover ? options.allowFailover() : true,
+      }).catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.#closeTimers.set(job.jobId, timer);
+  }
+
+  recoveryWorkSignature(options: { includeAllRunning: boolean; allowFailover: boolean; nowMs?: number }): string {
+    if (this.#disposed || this.#store.isDegraded) return "";
+    const nowMs = options.nowMs ?? this.#now();
+    const tokens: string[] = [];
+    for (const job of this.#store.listJobs()) {
+      if (this.#spawning.has(job.jobId) || this.#switching.has(job.jobId)) continue;
+      const phase = job.phase;
+      if (phase.kind === "spawning" || phase.kind === "canceling") {
+        // A future recheck owns the wake-up; do not keep the signature hot and spin.
+        if (typeof phase.recheckAt === "number" && phase.recheckAt > nowMs) continue;
+        tokens.push(`${job.jobId}|${phase.kind}|${job.updatedAt}`);
+        continue;
+      }
+      if (phase.kind === "terminal") {
+        // A local backoff timer owns this job while it is armed; the recovery scheduler must not
+        // race it. The token is deliberately attempts-free so repeated failures cannot reset the
+        // outer 1.5s -> 60s escalation back to the shortest delay.
+        if (this.#notifyTimers.has(job.jobId)) continue;
+        if (phase.notification && phase.notification.attempts < MAX_NOTIFY_ATTEMPTS) tokens.push(`${job.jobId}|terminal`);
+        continue;
+      }
+      const futureRecheck = typeof phase.recheckAt === "number" && phase.recheckAt > nowMs;
+      // Respect an explicit future recheckAt even past the 3m watchdog; otherwise #deferJob resets backoff forever.
+      if (futureRecheck && !options.includeAllRunning) continue;
+      const due = nowMs - job.updatedAt >= this.#watchdogMs;
+      const recheck = typeof phase.recheckAt === "number" && phase.recheckAt <= nowMs;
+      if (options.allowFailover && (phase.pendingTimelineCheck || recheck || due || options.includeAllRunning)) {
+        tokens.push(`${job.jobId}|running|${phase.pendingTimelineCheck ? "timeline" : ""}`);
+      }
+    }
+    tokens.sort();
+    return tokens.join(";");
+  }
+
+  nextWakeAt(options: { nowMs?: number; allowFailover: boolean }): number | null {
+    const nowMs = options.nowMs ?? this.#now();
+    if (this.#store.isDegraded) return null;
+    // StateStore already covers running/canceling rechecks, spawning rechecks/fallbacks, and probes.
+    // Pending terminal notifications are driven by recoveryWorkSignature backoff, not a fixed poll.
+    return this.#store.nextWakeAt(nowMs);
+  }
+
+  async buildSnapshot(paseo: PaseoApi, settings: OrchestratorSettingsValues, options?: { refreshModels?: boolean; cwd?: string }): Promise<Snapshot> {
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    const now = this.#now();
+    const catalog = await this.#fetchCatalog(paseo, { cwd: options?.cwd, forceRefresh: options?.refreshModels });
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    return {
+      updatedAt: now, targetModel: settings.targetModel,
+      nextResetAt: this.#earliestResetAt(candidates, settings.targetModel),
+      suppliers: this.#store.buildSupplierStatuses(candidates, now, settings.targetModel),
+      recentJobs: this.#store.listRecentJobs(10), discoveryError: catalog.error,
+      persistenceError: this.#store.persistenceError,
+      failedNotificationCount: this.#store.listJobs().filter((job) => job.phase.kind === "terminal" && job.phase.notificationFailedAt !== null).length,
+    };
+  }
+
+  /** Durable, CAS-safe breaker clear; runtime degradation is explicitly overridden for this write. */
+  async clearBreaker(paseo: PaseoApi, settings: OrchestratorSettingsValues, modelId?: string): Promise<Snapshot> {
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    await this.#store.saveBreakerMutation((draft) => {
+      for (const entry of modelId !== undefined ? [draft[modelId]] : Object.values(draft)) {
+        if (!entry) continue;
+        Object.assign(entry, { state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null });
+      }
+    }, { allowRuntimeDegradedRetry: true }).catch((error) => console.error("[dsh-orchestrator] Failed to clear breaker state:", error));
+    if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    this.#onChanged?.();
+    return this.buildSnapshot(paseo, settings);
+  }
+
+  async #findChildAgentByJobId(paseo: PaseoApi, jobId: string, attempt?: number): Promise<{ foundId: string | null; scanComplete: boolean }> {
+    if (typeof paseo.agents.list !== "function") return { foundId: null, scanComplete: false };
+    const expectedAttempt = attempt !== undefined ? String(attempt) : null;
+    const scan = async (labels: Record<string, string>) => {
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      let bestId: string | null = null;
+      let bestUpdatedAt = -1;
+      for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+        if (this.#disposed) return { foundId: bestId, scanComplete: false };
+        let result;
+        try {
+          result = await raceTimeout(
+            paseo.agents.list({
+              includeBackground: true,
+              filter: { labels, includeArchived: true, includeBackground: true },
+              page: cursor ? { limit: 100, cursor } : { limit: 100 },
+            }),
+            this.#timeouts.probe,
+          );
+        } catch {
+          return { foundId: bestId, scanComplete: false };
+        }
+        if (!result) return { foundId: bestId, scanComplete: false };
+        for (const entry of result.entries) {
+          const agent = (entry as { agent?: Record<string, unknown> }).agent;
+          if (!agent || typeof agent.id !== "string" || !agent.id) continue;
+          const meta = agent.metadata as Record<string, unknown> | undefined;
+          const itemLabels = agent.labels as Record<string, unknown> | undefined;
+          if (meta?.["dsh-orchestrator.jobId"] !== jobId && itemLabels?.["dsh-orchestrator.job-id"] !== jobId) continue;
+          if (expectedAttempt !== null) {
+            const labelAttempt = itemLabels?.["dsh-orchestrator.attempt"];
+            const metaAttempt = meta?.["dsh-orchestrator.attempt"];
+            const itemAttempt = typeof labelAttempt === "string" && labelAttempt ? labelAttempt : typeof metaAttempt === "string" || typeof metaAttempt === "number" ? String(metaAttempt) : null;
+            if (itemAttempt !== null && itemAttempt !== expectedAttempt) continue;
+          }
+          const updated = typeof agent.updatedAt === "string" ? Date.parse(agent.updatedAt) : Number.NaN;
+          const updatedMs = Number.isFinite(updated) ? updated : 0;
+          if (bestId === null || updatedMs >= bestUpdatedAt) {
+            bestId = agent.id;
+            bestUpdatedAt = updatedMs;
+          }
+        }
+        if (bestId !== null) return { foundId: bestId, scanComplete: true };
+        const pageInfo = result.pageInfo as { hasMore?: boolean; nextCursor?: string | null } | undefined;
+        if (pageInfo?.hasMore !== true) return { foundId: null, scanComplete: true };
+        const next = typeof pageInfo.nextCursor === "string" && pageInfo.nextCursor ? pageInfo.nextCursor : null;
+        if (!next || seen.has(next) || next === cursor) return { foundId: null, scanComplete: false };
+        seen.add(next);
+        cursor = next;
+      }
+      return { foundId: null, scanComplete: false };
+    };
+
+    if (expectedAttempt !== null) {
+      const exact = await scan({ "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId, "dsh-orchestrator.attempt": expectedAttempt });
+      if (exact.foundId || !exact.scanComplete) return exact;
+    }
+    const primary = await scan({ "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId });
+    if (primary.foundId || !primary.scanComplete) return primary;
+    return scan({ "dsh-orchestrator.role": "worker" });
+  }
+
+  async #deferJob(job: ManagedJob, dueAt: number, label: string, signal?: AbortSignal): Promise<void> {
+    if (this.#disposed || signal?.aborted) return;
+    if (job.phase.kind !== "running" && job.phase.kind !== "canceling" && job.phase.kind !== "spawning") return;
+    const now = this.#now();
+    const next = Math.max(job.phase.recheckAt ?? 0, Math.max(now + 1, Math.ceil(dueAt)));
+    if (job.phase.recheckAt === next) return;
+    job.phase.recheckAt = next;
+    await this.#commitJob(job, label);
+  }
+
+  async reconcile(
+    paseo: PaseoApi,
+    settings: OrchestratorSettingsValues,
+    options?: {
+      force?: boolean;
+      reconcileFresh?: boolean;
+      jobId?: string;
+      expectedChildAgentId?: string;
+      allowFailover?: boolean;
+      actionableOnly?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<number> {
+    if (this.#disposed || options?.signal?.aborted) return 0;
+    if (this.#store.isDegraded) return 0;
+    await this.#withSelectionLock(() => { if (!this.#disposed) this.#store.reclaimExpiredProbes(this.#now()); });
+
+    if (options?.jobId) {
+      const changed = await this.#reconcileOne(
+        paseo,
+        settings,
+        options.jobId,
+        options.expectedChildAgentId ?? "",
+        Boolean(options.reconcileFresh),
+        options.allowFailover !== false,
+        options.signal,
+        true,
+      );
+      if (changed && !this.#disposed) this.#onChanged?.();
+      return changed ? 1 : 0;
+    }
+
+    const now = this.#now();
+    if (!options?.force && now - this.#lastReconcileAt < 10_000) return 0;
+    if (this.#reconciling) return this.#reconciling;
+    const jobs = this.#store.listJobs();
+    if (!jobs.length) return 0;
+    const allowFailover = options?.allowFailover !== false;
+    const signal = options?.signal;
+    const reconcileFresh = Boolean(options?.reconcileFresh);
+
+    this.#reconciling = (async () => {
+      let changed = 0;
+      try {
+        this.#lastReconcileAt = this.#now();
+        const start = this.#cursor % jobs.length;
+        const ordered = [...jobs.slice(start), ...jobs.slice(0, start)];
+        for (const snapshot of ordered) {
+          if (this.#disposed || signal?.aborted) break;
+          if (snapshot.phase.kind === "terminal") continue; // Delivered once by #flushNotifications below.
+          if (await this.#reconcileOne(paseo, settings, snapshot.jobId, "", reconcileFresh, allowFailover, signal, false)) changed += 1;
+        }
+        this.#cursor = (start + 1) % Math.max(1, jobs.length);
+        if (!this.#disposed && !signal?.aborted) {
+          const delivered = await this.#flushNotifications(paseo, signal);
+          if (delivered > 0) changed += 1;
+        }
+        if (changed > 0 && !this.#disposed) this.#onChanged?.();
+        return changed;
+      } finally {
+        this.#reconciling = null;
+      }
+    })();
+    return this.#reconciling;
+  }
+
+  async #flushNotifications(paseo: PaseoApi, signal?: AbortSignal): Promise<number> {
+    let delivered = 0;
+    for (const job of this.#store.listJobs()) {
+      if (this.#disposed || signal?.aborted) break;
+      if (job.phase.kind !== "terminal" || !job.phase.notification) continue;
+      // Do not pre-empt an armed local retry timer; it delivers on its own schedule.
+      if (this.#notifyTimers.has(job.jobId)) continue;
+      const sent = await this.#withJobLock(job.jobId, async () => {
+        const current = this.#store.getJob(job.jobId);
+        if (!current || current.phase.kind !== "terminal" || !current.phase.notification) return false;
+        // Dead-letter convergence lives in #deliverNotification so every caller shares it.
+        return this.#deliverNotification(current, paseo);
+      });
+      if (sent) delivered += 1;
+    }
+    return delivered;
+  }
+
+  async #reconcileOne(
+    paseo: PaseoApi,
+    settings: OrchestratorSettingsValues,
+    jobId: string,
+    expectedChildAgentId: string,
+    reconcileFresh: boolean,
+    allowFailover: boolean,
+    signal: AbortSignal | undefined,
+    deliverTerminal: boolean,
+  ): Promise<boolean> {
+    return this.#withJobLock(jobId, async () => {
+      if (this.#disposed || signal?.aborted || this.#spawning.has(jobId) || this.#switching.has(jobId)) return false;
+      const job = this.#store.getJob(jobId);
+      if (!job) return false;
+      const phase = job.phase;
+      if (phase.kind === "terminal") {
+        return deliverTerminal && phase.notification ? this.#deliverNotification(job, paseo) : false;
+      }
+      let changed = false;
+
+      if (phase.kind === "spawning") {
+        if (phase.replacingChildId && phase.replacingChildId === expectedChildAgentId) return false;
+        const found = await this.#findChildAgentByJobId(paseo, jobId, phase.attempt.attempt);
+        if (this.#disposed || signal?.aborted) return false;
+        if (found.foundId) {
+          const now = this.#now();
+          this.#applyRunning({
+            job, attempt: phase.attempt,
+            runtime: { childAgentId: found.foundId, providerId: phase.attempt.providerId, modelId: phase.attempt.modelId, supplier: phase.attempt.supplier },
+            resumeMessageId: null, afterSeq: null, priorTurnIds: [], nowMs: now,
+          });
+          await this.#commitJob(job, "reconcile bound spawning job");
+          if (phase.replacingChildId) void this.#archiveAgent(paseo, phase.replacingChildId).catch(() => undefined);
+          this.#consumeEarlyTurn(job.jobId);
+          return true;
+        }
+        if (!found.scanComplete) {
+          await this.#deferJob(job, this.#now() + 15_000, "deferred replacement bind scan", signal);
+          return changed;
+        }
+        if (this.#now() - job.updatedAt < 60_000) {
+          await this.#deferJob(job, job.updatedAt + 60_000, "deferred replacement bind", signal);
+          return changed;
+        }
+        return (await this.#terminateJob({
+          job, status: "failed", nowMs: this.#now(), lastError: "子代理创建过程中断且未在守护进程中找回对应会话",
+          notification: { sourceAgentId: job.parentAgentId, text: `[dsh-orchestrator] DSH 子任务创建失败或中断（对账补偿，任务：${job.title} | 供应商：${phase.attempt.supplier}）。\n请改由你（主 Agent）确认或直接处理。` },
+          paseo,
+        })).ok;
+      }
+
+      if (phase.kind === "canceling") {
+        let childId = phase.childAgentId;
+        if (!childId) {
+          const found = await this.#findChildAgentByJobId(paseo, jobId);
+          if (this.#disposed || signal?.aborted) return false;
+          if (found.foundId) {
+            childId = found.foundId;
+            phase.childAgentId = childId;
+            job.updatedAt = this.#now();
+            await this.#commitJob(job, "reconcile rebound canceling child", false);
+            changed = true;
+          } else if (!found.scanComplete) {
+            await this.#deferJob(job, this.#now() + 15_000, "deferred cancel bind scan", signal);
+            return changed;
+          } else {
+            return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null })).ok;
+          }
+        }
+        if (expectedChildAgentId && childId !== expectedChildAgentId) return changed;
+        if (!(await this.#archiveAgent(paseo, childId, signal))) {
+          if (!this.#disposed && !signal?.aborted) await this.#deferJob(job, this.#now() + 15_000, "deferred cancel archive", signal);
+          return changed;
+        }
+        return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null })).ok;
+      }
+
+      const targetChildId = phase.runtime.childAgentId;
+      if (expectedChildAgentId && targetChildId !== expectedChildAgentId) return changed;
+      const snapshot = await this.#probeAgent(paseo, targetChildId);
+      if (this.#disposed || signal?.aborted) return false;
+      const now = this.#now();
+
+      if (!snapshot) {
+        // `job.updatedAt` moves on every benign commit, so it cannot prove continuous
+        // unreadability. Track the first unreadable observation in memory instead.
+        const since = this.#unreadableSince.get(jobId) ?? now;
+        this.#unreadableSince.set(jobId, since);
+        if (now - since >= 5 * 60_000) {
+          const found = await this.#findChildAgentByJobId(paseo, jobId, phase.activeAttempt.attempt);
+          if (this.#disposed || signal?.aborted) return false;
+          if (found.foundId) {
+            this.#unreadableSince.delete(jobId);
+            phase.runtime.childAgentId = found.foundId;
+            job.updatedAt = now;
+            await this.#commitJob(job, "reconcile rebound running child");
+            return true;
+          }
+          if (!found.scanComplete) {
+            // An incomplete scan proves nothing about the child's existence; never terminate on it.
+            await this.#deferJob(job, now + 30_000, "deferred unreadable child scan", signal);
+            return changed;
+          }
+          this.#unreadableSince.delete(jobId);
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: now, lastError: "子代理连续不可读且未能在守护进程中找回",
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务丢失（对账补偿，任务：${job.title}）。\n请改由你（主 Agent）确认或直接处理。` }, paseo,
+          })).ok;
+        }
+        await this.#deferJob(job, now + 30_000, "deferred unreadable child snapshot", signal);
+        return changed;
+      }
+
+      // A readable snapshot breaks the unreadable streak.
+      this.#unreadableSince.delete(jobId);
+      const agent = snapshot.agent;
+      if (!agent || agent.archivedAt) {
+        if (!reconcileFresh && now - job.updatedAt < 15_000) {
+          await this.#deferJob(job, job.updatedAt + 15_000, "deferred archived child", signal);
+          return changed;
+        }
+        return (await this.#terminateJob({
+          job, status: "canceled", nowMs: now,
+          notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已取消或被清理（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）。` }, paseo,
+        })).ok;
+      }
+
+      const lastActivity = Math.max(Number.isFinite(Date.parse(String(agent.updatedAt))) ? Date.parse(String(agent.updatedAt)) : 0, job.updatedAt);
+      const fresh = reconcileFresh || phase.pendingTimelineCheck;
+      const rawAgentError = typeof agent.lastError === "string" ? agent.lastError : "";
+
+      if (agent.status === "error" || agent.status === "closed") {
+        if (!fresh && now - lastActivity < 30_000) {
+          await this.#deferJob(job, lastActivity + 30_000, "deferred error reconcile", signal);
+          return changed;
+        }
+        const inspection = await inspectAttemptTimeline(paseo, targetChildId, job, { signal: this.#disposeController.signal, timeoutMs: this.#timeouts.timeline });
+        if (this.#disposed || signal?.aborted) return false;
+        if (inspection?.permanentUnreadableError && !rawAgentError) {
+          const reason = `子代理在守护进程重启或异常后已关闭，且会话历史不可恢复（${inspection.permanentUnreadableError}）`;
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: now, lastError: reason,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已停止且历史不可恢复（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+${reason}
+请改由你（主 Agent）确认或直接处理。` },
+            paseo,
+          })).ok;
+        }
+        if (!inspection && !rawAgentError) {
+          if (now - lastActivity >= 2 * 60_000) {
+            const reason = "子代理已停止且时间线连续不可读超过 2 分钟";
+            return (await this.#terminateJob({
+              job, status: "failed", nowMs: now, lastError: reason,
+              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务异常停止且无法读取结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+${reason}
+请改由你（主 Agent）确认或直接处理。` },
+              paseo,
+            })).ok;
+          }
+          await this.#deferJob(job, now + 30_000, "deferred unreadable error tail", signal);
+          return changed;
+        }
+        const combinedError = [rawAgentError, inspection?.unrecoveredErrors.join("\n") ?? ""].filter(Boolean).join("\n") || "子代理在插件重载或异常后已停止";
+        const failureKind = classifyTurnFailure({
+            outcomeMessage: rawAgentError,
+            entries: inspection?.scopedEntries ?? [],
+            turnId: inspection?.resolvedTurnId ?? null,
+            fallbackToAllTurnErrors: true,
+          });
+        await this.#settleObservedTurn({
+          job, paseo, settings, childAgentId: targetChildId, inspection, combinedError, failureKind,
+          allowFailover, signal, source: "reconcile",
+        });
+        return true;
+      }
+
+      if (agent.status === "idle" && !agent.activeTurn) {
+        if (!fresh && now - lastActivity < 60_000) {
+          await this.#deferJob(job, lastActivity + 60_000, "deferred idle reconcile", signal);
+          return changed;
+        }
+        const inspection = await inspectAttemptTimeline(paseo, targetChildId, job, { signal: this.#disposeController.signal, timeoutMs: this.#timeouts.timeline });
+        if (this.#disposed || signal?.aborted) return false;
+        if (!inspection && !rawAgentError) {
+          if (now - lastActivity >= 5 * 60_000) {
+            const reason = "子代理变为空闲且时间线连续不可读超过 5 分钟";
+            return (await this.#terminateJob({
+              job, status: "failed", nowMs: now, lastError: reason,
+              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务无法读取结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+${reason}
+请改由你（主 Agent）确认或直接处理。` },
+              paseo,
+            })).ok;
+          }
+          await this.#deferJob(job, now + 60_000, "deferred unreadable idle tail", signal);
+          return changed;
+        }
+        const combinedError = [rawAgentError, inspection?.unrecoveredErrors.join("\n") ?? ""].filter(Boolean).join("\n");
+        if (combinedError) {
+          const failureKind = classifyTurnFailure({
+            outcomeMessage: rawAgentError,
+            entries: inspection?.scopedEntries ?? [],
+            turnId: inspection?.resolvedTurnId ?? null,
+            fallbackToAllTurnErrors: false,
+          });
+          await this.#settleObservedTurn({
+            job, paseo, settings, childAgentId: targetChildId, inspection, combinedError, failureKind,
+            allowFailover, signal, source: "reconcile",
+          });
+          return true;
+        }
+        if (inspection?.permanentUnreadableError) {
+          const reason = `子代理变为空闲，但会话历史不可恢复（${inspection.permanentUnreadableError}）`;
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: now, lastError: reason,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务历史不可恢复（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+${reason}
+请检查子代理状态或改由你（主 Agent）直接处理。` },
+            paseo,
+          })).ok;
+        }
+        if (!inspection) {
+          await this.#deferJob(job, now + 60_000, "deferred empty idle tail", signal);
+          return changed;
+        }
+        if (inspection.judgment === "completed") {
+          await this.#settleCompletedTurn({
+            job,
+            paseo,
+            childAgentId: targetChildId,
+            inspection,
+            reconciled: true,
+          });
+          return true;
+        }
+        if (now - lastActivity >= 60_000) {
+          const emptyReason = phase.resumeMessageId
+            ? "切源续跑后子代理变为空闲且未产生任何新时间线条目（可能被取消或异常中断，未触发熔断）"
+            : "子任务已停止但未观察到最终文本回复（可能被取消或异常中断，未触发熔断）";
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: now, lastError: emptyReason,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：\n${emptyReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` }, paseo,
+          })).ok;
+        }
+        await this.#deferJob(job, now + 60_000, "deferred incomplete idle turn", signal);
+        return changed;
+      }
+      if (now - job.updatedAt >= this.#watchdogMs || (typeof phase.recheckAt === "number" && phase.recheckAt <= now)) {
+        // A probe is a long-lived half-open lease: the watchdog tick must renew it, otherwise a
+        // healthy >10m probe can lose its lease mid-run and be reclaimed by a competing dispatch.
+        if (phase.activeAttempt.isProbe) this.#store.renewProbe(phase.activeAttempt.modelId, jobId, now);
+        await this.#deferJob(job, now + this.#watchdogMs, "deferred active running watchdog", signal);
+      }
+      return changed;
+    });
+  }
+
+  async #probeAgent(paseo: PaseoApi, childAgentId: string) {
+    try {
+      return await raceTimeout(paseo.agents.ref(childAgentId).refresh(), this.#timeouts.probe);
+    } catch {
+      return null;
+    }
+  }
+}
