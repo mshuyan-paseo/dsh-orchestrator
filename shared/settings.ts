@@ -10,7 +10,7 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const DELEGATION_MODES = ["cost_first", "balanced", "heavy_only"] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
 
-export const DEFAULT_TARGET_MODEL = "deepseek-v4.1-flash-1017";
+export const DEFAULT_TARGET_MODEL = "qwen4-max";
 export const DEFAULT_THINKING_OPTION: ThinkingLevel = "auto";
 export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 

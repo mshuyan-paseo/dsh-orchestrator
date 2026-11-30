@@ -96,7 +96,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -119,7 +119,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
 
   // Seed a spawning job that startup recovery must bind and whose old child must be archived.
   const now = Date.now();
-  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const modelId = JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]);
   const stateDir = join(home, "plugin-data", "dsh-orchestrator");
   await mkdir(stateDir, { recursive: true });
   await writeFile(
@@ -138,7 +138,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
           parentAgentId: "parent-1",
           workspaceId: null,
           cwd: process.cwd(),
-          targetModel: "deepseek-v4.1-flash-1017",
+          targetModel: DEFAULT_SETTINGS.targetModel,
           attempts: 1,
           triedModelIds: [modelId],
           triedSuppliers: ["tp1"],
@@ -290,7 +290,7 @@ test("dsh_pool_status refreshes the catalog by default and reuses cache when dis
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" } }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -346,7 +346,7 @@ test("entry status subscription pushes snapshots and releases on abort", async (
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -392,8 +392,8 @@ test("startup full reconcile resets after one pass and does not re-poll a health
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
-  paseo.models = [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }];
+  const modelId = JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]);
+  paseo.models = [{ id: modelId, label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -426,7 +426,7 @@ test("startup full reconcile resets after one pass and does not re-poll a health
           parentAgentId: "parent-1",
           workspaceId: null,
           cwd: process.cwd(),
-          targetModel: "deepseek-v4.1-flash-1017",
+          targetModel: DEFAULT_SETTINGS.targetModel,
           attempts: 1,
           triedModelIds: [modelId],
           triedSuppliers: ["tp1"],

@@ -237,11 +237,14 @@ export async function createEngineHarness(
   }
   const paseo = new FakePaseo();
   paseo.addAgent({ id: "parent-1", status: "idle" });
+  // The default catalog must advertise the default target model; qwen4-max's official levels are off/low/high/xhigh.
+  const defaultModel = DEFAULT_SETTINGS.targetModel;
+  const defaultThinkingOptions = [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }];
   paseo.models =
     options.models ??
     [
-      { id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
-      { id: '["tp2","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
+      { id: JSON.stringify(["tp1", defaultModel]), label: defaultModel, metadata: { group: "tp1" }, thinkingOptions: defaultThinkingOptions },
+      { id: JSON.stringify(["tp2", defaultModel]), label: defaultModel, metadata: { group: "tp2" }, thinkingOptions: defaultThinkingOptions },
     ];
   paseo.spawnGate = options.spawnGate ?? null;
   const daemon = new FakeDaemon();

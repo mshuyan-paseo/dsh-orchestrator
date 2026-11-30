@@ -276,6 +276,7 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
 });
 
 test("highest thinking option follows the DSH level order for every model style", () => {
+  assert.equal(DEFAULT_SETTINGS.targetModel, "qwen4-max");
   assert.equal(DEFAULT_SETTINGS.thinkingOptionId, "auto");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "xhigh"] }), "xhigh");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["low", "high", "max"] }), "max");

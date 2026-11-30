@@ -23,12 +23,19 @@ import {
   type FakeAgentState,
 } from "./helpers.ts";
 
+const TARGET_MODEL = DEFAULT_SETTINGS.targetModel;
+
+/** Composite DSH model id for the default target model on a given supplier. */
+function targetModelId(supplier: string) {
+  return JSON.stringify([supplier, TARGET_MODEL]);
+}
+
 function hookAgent(state: FakeAgentState) {
   return {
     id: state.id,
     workspaceId: null,
     parentAgentId: "parent-1",
-    provider: "dsh-managed/deepseek-v4.1-flash-1017",
+    provider: `dsh-managed/${TARGET_MODEL}`,
     cwd: process.cwd(),
     title: "worker",
     background: false,
@@ -73,7 +80,7 @@ function makeTerminalJob(jobId: string, overrides: Partial<ManagedJob> = {}): Ma
     cwd: process.cwd(),
     targetModel: DEFAULT_SETTINGS.targetModel,
     attempts: 1,
-    triedModelIds: ['["tp1","deepseek-v4.1-flash-1017"]'],
+    triedModelIds: [targetModelId("tp1")],
     triedSuppliers: ["tp1"],
     lastError: null,
     createdAt: now,
@@ -81,7 +88,7 @@ function makeTerminalJob(jobId: string, overrides: Partial<ManagedJob> = {}): Ma
     phase: {
       kind: "terminal",
       status: "completed",
-      runtime: { childAgentId: "child-terminal", providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1" },
+      runtime: { childAgentId: "child-terminal", providerId: "dsh-managed", modelId: targetModelId("tp1"), supplier: "tp1" },
       finishedAt: now,
       notification: null,
       notificationFailedAt: null,
@@ -90,8 +97,6 @@ function makeTerminalJob(jobId: string, overrides: Partial<ManagedJob> = {}): Ma
     ...overrides,
   };
 }
-
-const TARGET_MODEL = DEFAULT_SETTINGS.targetModel;
 
 function modelEntry(supplier: string) {
   return {
@@ -239,11 +244,11 @@ test("a 429 turn failure trips the source, switches model in place and retries t
     assert.equal(updated.phase.kind, "running");
     if (updated.phase.kind === "running") {
       assert.equal(updated.phase.runtime.supplier, "tp2");
-      assert.equal(updated.phase.runtime.modelId, '["tp2","deepseek-v4.1-flash-1017"]');
+      assert.equal(updated.phase.runtime.modelId, targetModelId("tp2"));
       assert.match(updated.phase.resumeMessageId ?? "", /^dsh-orch:resume:/);
     }
     assert.equal(harness.daemon.switched.length, 1);
-    assert.equal(harness.daemon.switched[0]?.modelId, '["tp2","deepseek-v4.1-flash-1017"]');
+    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
     assert.ok(harness.paseo.sends.some((send) => send.agentId === childId && /备用供应商/.test(send.text)));
   } finally {
     await harness.cleanup();
@@ -252,14 +257,15 @@ test("a 429 turn failure trips the source, switches model in place and retries t
 
 test("half-open probes are claimed once, report probe_in_flight, and can be reclaimed after lease expiry", async () => {
   const now = Date.now();
+  const modelId = targetModelId("tp1");
   const harness = await createEngineHarness({
-    models: [{ id: '["tp1","deepseek-v4.1-flash-1017"]', metadata: { group: "tp1" } }],
+    models: [thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"])],
   });
   try {
-    harness.store.current.breakers['["tp1","deepseek-v4.1-flash-1017"]'] = {
-      modelId: '["tp1","deepseek-v4.1-flash-1017"]',
+    harness.store.current.breakers[modelId] = {
+      modelId,
       supplier: "tp1",
-      modelName: "deepseek-v4.1-flash-1017",
+      modelName: TARGET_MODEL,
       state: "open",
       tripKind: "quota",
       trippedAt: now - 10_000,
@@ -279,7 +285,7 @@ test("half-open probes are claimed once, report probe_in_flight, and can be recl
     const second = await harness.engine.dispatchJob({ title: "probe", prompt: "p" }, toolContext(harness.paseo), harness.settings);
     assert.equal(second.status, "probe_in_flight");
 
-    harness.store.current.breakers['["tp1","deepseek-v4.1-flash-1017"]']!.probeLeaseExpiresAt = Date.now() - 1;
+    harness.store.current.breakers[modelId]!.probeLeaseExpiresAt = Date.now() - 1;
     const third = await harness.engine.dispatchJob({ title: "probe", prompt: "p" }, toolContext(harness.paseo), harness.settings);
     assert.equal(third.status, "dispatched");
     assert.equal(third.status === "dispatched" ? third.isProbe : false, true);
@@ -516,15 +522,15 @@ test("buildSnapshot nextResetAt scopes to targetModel open breakers and ignores 
   const harness = await createEngineHarness();
   try {
     const now = Date.now();
-    const rateModelId = '["tp1","deepseek-v4.1-flash-1017"]';
-    const quotaModelId = '["tp2","deepseek-v4.1-flash-1017"]';
-    const expiredModelId = '["tp3","deepseek-v4.1-flash-1017"]';
+    const rateModelId = targetModelId("tp1");
+    const quotaModelId = targetModelId("tp2");
+    const expiredModelId = targetModelId("tp3");
     const otherModelId = '["tp4","deepseek-chat"]';
 
     harness.paseo.models = [
-      { id: rateModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
-      { id: quotaModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
-      { id: expiredModelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp3" } },
+      { id: rateModelId, label: TARGET_MODEL, metadata: { group: "tp1" } },
+      { id: quotaModelId, label: TARGET_MODEL, metadata: { group: "tp2" } },
+      { id: expiredModelId, label: TARGET_MODEL, metadata: { group: "tp3" } },
       { id: otherModelId, label: "deepseek-chat", metadata: { group: "tp4" } },
     ];
 
@@ -547,15 +553,15 @@ test("buildSnapshot nextResetAt scopes to targetModel open breakers and ignores 
       tripKind: "quota", resetAt: otherEarlierReset,
     };
     harness.store.current.breakers[expiredModelId] = {
-      ...baseEntry, modelId: expiredModelId, supplier: "tp3", modelName: "deepseek-v4.1-flash-1017",
+      ...baseEntry, modelId: expiredModelId, supplier: "tp3", modelName: TARGET_MODEL,
       tripKind: "rate_limit", resetAt: now - 1_000,
     };
     harness.store.current.breakers[rateModelId] = {
-      ...baseEntry, modelId: rateModelId, supplier: "tp1", modelName: "deepseek-v4.1-flash-1017",
+      ...baseEntry, modelId: rateModelId, supplier: "tp1", modelName: TARGET_MODEL,
       tripKind: "rate_limit", resetAt: rateReset, consecutiveBurstTrips: 1,
     };
     harness.store.current.breakers[quotaModelId] = {
-      ...baseEntry, modelId: quotaModelId, supplier: "tp2", modelName: "deepseek-v4.1-flash-1017",
+      ...baseEntry, modelId: quotaModelId, supplier: "tp2", modelName: TARGET_MODEL,
       tripKind: "quota", resetAt: quotaReset,
     };
 
@@ -599,11 +605,11 @@ test("followup is rate limited at six in-flight jobs and never pollutes the orig
     const terminal = makeTerminalJob("exhausted-followup");
     exhaustedHarness.store.upsertJob(terminal);
     const now = Date.now();
-    for (const modelId of ['["tp1","deepseek-v4.1-flash-1017"]', '["tp2","deepseek-v4.1-flash-1017"]']) {
+    for (const modelId of [targetModelId("tp1"), targetModelId("tp2")]) {
       exhaustedHarness.store.current.breakers[modelId] = {
         modelId,
         supplier: modelId.includes("tp2") ? "tp2" : "tp1",
-        modelName: "deepseek-v4.1-flash-1017",
+        modelName: TARGET_MODEL,
         state: "open",
         tripKind: "quota",
         trippedAt: now - 1_000,
@@ -657,8 +663,8 @@ test("recheckAt silences recovery and full reconcile delivers each notification 
     const running = makeTerminalJob("recheck-job");
     running.phase = {
       kind: "running",
-      runtime: { childAgentId: "child-recheck", providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1" },
-      activeAttempt: { providerId: "dsh-managed", modelId: '["tp1","deepseek-v4.1-flash-1017"]', supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: Date.now() },
+      runtime: { childAgentId: "child-recheck", providerId: "dsh-managed", modelId: targetModelId("tp1"), supplier: "tp1" },
+      activeAttempt: { providerId: "dsh-managed", modelId: targetModelId("tp1"), supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: Date.now() },
       resumeMessageId: null,
       afterSeq: null,
       priorTurnIds: [],
@@ -759,10 +765,7 @@ test("buildSnapshot and failover fall back to LKG cache when forceRefresh times 
   await store.load();
   const paseo = new FakePaseo();
   paseo.addAgent({ id: "parent-1", status: "idle" });
-  paseo.models = [
-    { id: '["tp1","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } },
-    { id: '["tp2","deepseek-v4.1-flash-1017"]', label: "deepseek-v4.1-flash-1017", metadata: { group: "tp2" } },
-  ];
+  paseo.models = [modelEntry("tp1"), modelEntry("tp2")];
   const daemon = new FakeDaemon();
   const catalog = new ModelCatalogCache(0);
   const originalGetModels = catalog.getModels.bind(catalog);
@@ -888,14 +891,14 @@ test("closed child with temporary unreadable timeline converges after two minute
 
 test("half-open probe lease stays held across in-place send rejection into replacement and releases on cancel", async () => {
   const now = 1_795_844_000_000;
-  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const modelId = targetModelId("tp1");
   const harness = await createEngineHarness({
-    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+    models: [thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"])],
     now: () => now,
   });
   try {
     harness.store.current.breakers[modelId] = {
-      modelId, supplier: "tp1", modelName: "deepseek-v4.1-flash-1017", state: "open",
+      modelId, supplier: "tp1", modelName: TARGET_MODEL, state: "open",
       tripKind: "quota", trippedAt: now - 10_000, resetAt: now - 1, lastError: "quota",
       tripCount: 1, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
     };
@@ -993,16 +996,16 @@ test("active running job past watchdog defers next recheck by a full watchdog wi
 });
 
 test("dispatch releases a half-open probe immediately when the spawn is canceled or uncertain", async () => {
-  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const modelId = targetModelId("tp1");
   const now = Date.now();
   const harness = await createEngineHarness({
-    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+    models: [thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"])],
   });
   const seedProbe = () => {
     harness.store.current.breakers[modelId] = {
       modelId,
       supplier: "tp1",
-      modelName: "deepseek-v4.1-flash-1017",
+      modelName: TARGET_MODEL,
       state: "open",
       tripKind: "quota",
       trippedAt: now - 10_000,
@@ -1069,11 +1072,11 @@ test("terminating a runtime-less canceling job releases every probe owned by its
   const harness = await createEngineHarness({ now: () => now });
   try {
     const jobId = "cancel-no-runtime";
-    const modelId = '["tp9","deepseek-v4.1-flash-1017"]';
+    const modelId = targetModelId("tp9");
     harness.store.current.breakers[modelId] = {
       modelId,
       supplier: "tp9",
-      modelName: "deepseek-v4.1-flash-1017",
+      modelName: TARGET_MODEL,
       state: "open",
       tripKind: "quota",
       trippedAt: now - 10_000,
@@ -1108,12 +1111,12 @@ test("a failed terminal save restores a jobId-only probe lease via CAS rollback"
   const harness = await createEngineHarness({ now: () => now });
   try {
     const jobId = "cancel-rollback";
-    const modelId = '["tp9","deepseek-v4.1-flash-1017"]';
+    const modelId = targetModelId("tp9");
     const lease = now + DEFAULT_PROBE_LEASE_TTL_MS;
     harness.store.current.breakers[modelId] = {
       modelId,
       supplier: "tp9",
-      modelName: "deepseek-v4.1-flash-1017",
+      modelName: TARGET_MODEL,
       state: "open",
       tripKind: "quota",
       trippedAt: now - 10_000,
@@ -1363,16 +1366,16 @@ test("exhausted local notification backoff yields a stable attempts-free recover
 
 test("active half-open probe past the watchdog renews its lease by a full TTL", async () => {
   let currentNow = 1_795_844_000_000;
-  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  const modelId = targetModelId("tp1");
   const harness = await createEngineHarness({
     now: () => currentNow,
-    models: [{ id: modelId, label: "deepseek-v4.1-flash-1017", metadata: { group: "tp1" } }],
+    models: [thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"])],
   });
   try {
     harness.store.current.breakers[modelId] = {
       modelId,
       supplier: "tp1",
-      modelName: "deepseek-v4.1-flash-1017",
+      modelName: TARGET_MODEL,
       state: "open",
       tripKind: "quota",
       trippedAt: currentNow - 10_000,
@@ -1626,10 +1629,10 @@ test("dispatchJob resolves auto thinking to each selected model's highest offici
 test("buildSnapshot returns every available model, auto effective thinking and deduped suppliers", async () => {
   const harness = await createEngineHarness({
     models: [
-      thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "max"]),
-      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "max"]),
-      thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"]),
-      thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp1", "deepseek-v4.1-flash-1017", ["off", "low", "high", "max"]),
       // A second target-model entry from tp1 must not duplicate the live supplier list.
       { id: "tp1-alt", label: TARGET_MODEL, metadata: { group: "tp1" } },
     ],
@@ -1639,19 +1642,21 @@ test("buildSnapshot returns every available model, auto effective thinking and d
     assert.equal(snapshot.availableModels.length, 3);
     assert.deepEqual(
       snapshot.availableModels.map((model) => model.modelName),
-      [TARGET_MODEL, "qwen4-max", "glm-5.3"],
+      [TARGET_MODEL, "glm-5.3", "deepseek-v4.1-flash-1017"],
     );
     const target = snapshot.availableModels.find((model) => model.modelName === TARGET_MODEL);
     assert.deepEqual(target?.suppliers, ["tp1", "tp2"]);
-    assert.deepEqual(target?.thinkingOptionIds, ["off", "low", "high", "max"]);
-    assert.equal(target?.highestThinkingOptionId, "max");
-    assert.equal(snapshot.effectiveThinkingOptionId, "max");
+    assert.deepEqual(target?.thinkingOptionIds, ["off", "low", "high", "xhigh"]);
+    assert.equal(target?.highestThinkingOptionId, "xhigh");
+    assert.equal(snapshot.effectiveThinkingOptionId, "xhigh");
     assert.deepEqual(snapshot.availableSuppliers, ["tp1", "tp2"]);
 
     const qwenSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "qwen4-max" });
     assert.equal(qwenSnapshot.effectiveThinkingOptionId, "xhigh");
     const glmSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "glm-5.3" });
     assert.equal(glmSnapshot.effectiveThinkingOptionId, "max");
+    const deepseekSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "deepseek-v4.1-flash-1017" });
+    assert.equal(deepseekSnapshot.effectiveThinkingOptionId, "max");
     // No catalog match with auto still resolves to a concrete level, never the literal "auto".
     const missingSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "not-in-catalog" });
     assert.equal(missingSnapshot.effectiveThinkingOptionId, "max");
