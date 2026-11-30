@@ -218,9 +218,13 @@ test("prompt injection is limited to root interactive non-DSH sessions", () => {
 test("orchestrator prompt carries tiers, reset anchor and pool status guidance", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /省额度优先/);
+  assert.match(prompt, /canDispatch/);
   assert.match(prompt, /dsh_pool_status/);
   assert.match(prompt, /<nextResetAt>/);
   assert.match(prompt, /主会话/);
+  assert.doesNotMatch(prompt, /之前禁止重试/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /canDispatch/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableSuppliers/);
   assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
 });

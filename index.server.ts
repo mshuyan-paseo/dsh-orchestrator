@@ -221,9 +221,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
       defineAgentTool({
         name: "dsh_pool_status",
         title: "查看 DSH 供应商熔断池状态",
-        description: "查看当前目标 DeepSeek 模型的各供应商健康/熔断状态、下次重置时间与近期调度记录。",
-        input: z.object({ refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录") }),
-        execute: (input, context) => runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels, cwd: context.agent.cwd })),
+        description:
+          "查看当前目标 DeepSeek 模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
+          "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。",
+        input: z.object({
+          refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录（默认 true；传 false 复用缓存）"),
+        }),
+        execute: (input, context) =>
+          runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels ?? true, cwd: context.agent.cwd })),
       });
 
     const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {

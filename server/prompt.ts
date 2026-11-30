@@ -30,7 +30,8 @@ export function buildDispatchToolDescription(settings: OrchestratorSettingsValue
   return (
     `将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH（DeepSeek ${settings.targetModel}）子代理以节省主会话额度。` +
     `插件会按健康度选源、锁定 thinkingOptionId=${settings.thinkingOptionId}（${permission}），在 429 限流或配额耗尽时自动切源；` +
-    "可用 dsh_pool_status 查看各源冷却与最早恢复时间，全源耗尽会返回 all_exhausted 并附 <nextResetAt>。" +
+    "可随时调用 dsh_pool_status 获取权威实时可用性（canDispatch / availableCount / availableSuppliers / availabilityReason），" +
+    "派发前先看 canDispatch；全源耗尽会返回 all_exhausted 并附 <nextResetAt> 作为当前已熔断源的预计自动恢复参考。" +
     "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
   );
 }
@@ -125,6 +126,6 @@ export function buildOrchestratorPrompt(settings: OrchestratorSettingsValues): s
     "3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 `dsh_dispatch`，不要用消耗主会话额度的内置 `invoke_subagent`（`research`/`self`）；后者只留给生图或确实需要主会话强推理的特殊子任务。",
     `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
     `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；功能偏差或测试未过，调用 \`dsh_followup\`（实际工具名如 \`mcp_paseo_dsh_followup\`，传入 \`jobId\`）复用原上下文返工（同一任务建议最多 1~2 轮）；反复改不对或超出其能力时，立即由主会话直接接手。`,
-    `6. 池状态与全耗尽止损：\n   - \`dsh_pool_status\`：查看目标模型各供应商的健康度、熔断冷却、探测租约与最早恢复时间（nextResetAt）；派发前或收到限流/耗尽信号时先查，不要盲目重试。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以锁定 \`thinkingOptionId=${settings.thinkingOptionId}\`、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦返回 \`status: "all_exhausted"\` 或收到全耗尽通知，响应会给出 \`<nextResetAt>\`：在提示的 <nextResetAt> 之前禁止重试，到达该时间后允许重新尝试一次；仍失败则由主会话自行接手，不得反复派发。`,
+    `6. 池状态与可用性检查：\n   - \`dsh_pool_status\` 是权威实时检查（默认强制刷新供应商目录，可用 \`refreshModels: false\` 复用缓存）：根据其返回的 \`canDispatch\`（以及 \`availableCount\` / \`availableSuppliers\` / \`availabilityReason\`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以锁定 \`thinkingOptionId=${settings.thinkingOptionId}\`、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。后续新任务需要委托前请先调用 \`dsh_pool_status()\` 检查 \`canDispatch\`：\`true\` 则正常派发，\`false\` 则主会话直接处理。`,
   ].join("\n");
 }

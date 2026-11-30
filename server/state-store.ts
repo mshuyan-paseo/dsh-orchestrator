@@ -376,6 +376,22 @@ export class StateStore {
     return created;
   }
 
+  /**
+   * Live candidates that `selectCandidate` could currently pick: closed first, then half-open
+   * entries whose probe lease is absent or expired. Ordering mirrors the selection priority.
+   */
+  listAvailableCandidates<T extends { modelId: string }>(candidates: readonly T[], nowMs = Date.now()): T[] {
+    const available: T[] = [];
+    for (const candidate of candidates) {
+      if (this.effectiveState(candidate.modelId, nowMs) === "closed") available.push(candidate);
+    }
+    for (const candidate of candidates) {
+      if (this.effectiveState(candidate.modelId, nowMs) !== "half-open") continue;
+      if (!isProbeLeaseActive(this.#state.breakers[candidate.modelId], nowMs)) available.push(candidate);
+    }
+    return available;
+  }
+
   selectCandidate<T extends { modelId: string }>(
     candidates: readonly T[],
     excluded: ReadonlySet<string>,

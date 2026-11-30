@@ -242,6 +242,62 @@ test("entry registers tools with validation, injects the prompt and exposes snap
   }
 });
 
+test("dsh_pool_status refreshes the catalog by default and reuses cache when disabled", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-status-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: '["tp1","deepseek-v4.1-flash-1017"]', label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" } }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(fake.server);
+  try {
+    const opened = (await fake.hooks.get("agent.open.before")!({ request: openRequest() }, { paseo: api, signal: new AbortController().signal })) as {
+      tools: Array<{ name: string; execute: Handler }>;
+    };
+    const statusTool = opened.tools.find((tool) => tool.name === "dsh_pool_status")!;
+    const context = { agent: parentAgent, paseo: api, signal: new AbortController().signal };
+
+    const forced = (await statusTool.execute({}, context)) as {
+      structuredContent: {
+        canDispatch: boolean;
+        availabilityReason: string;
+        availableCount: number;
+        availableSuppliers: string[];
+      };
+    };
+    assert.equal(paseo.refreshCalls, 1);
+    assert.equal(forced.structuredContent.canDispatch, true);
+    assert.equal(forced.structuredContent.availabilityReason, "available");
+    assert.ok(forced.structuredContent.availableCount >= 1);
+    assert.ok(forced.structuredContent.availableSuppliers.includes("tp1"));
+
+    const cached = (await statusTool.execute({ refreshModels: false }, context)) as {
+      structuredContent: { availabilityReason: string };
+    };
+    assert.equal(paseo.refreshCalls, 1);
+    assert.equal(cached.structuredContent.availabilityReason, "available");
+
+    // The UI RPC keeps its cached default and must not force another refresh.
+    await fake.rpcs.get("dsh-orchestrator.snapshot")!({}, { paseo: api });
+    assert.equal(paseo.refreshCalls, 1);
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("entry status subscription pushes snapshots and releases on abort", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-sub-"));
   const previousHome = process.env.PASEO_HOME;

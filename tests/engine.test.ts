@@ -91,6 +91,36 @@ function makeTerminalJob(jobId: string, overrides: Partial<ManagedJob> = {}): Ma
   };
 }
 
+const TARGET_MODEL = DEFAULT_SETTINGS.targetModel;
+
+function modelEntry(supplier: string) {
+  return {
+    id: JSON.stringify([supplier, TARGET_MODEL]),
+    label: TARGET_MODEL,
+    metadata: { group: supplier },
+  };
+}
+
+function tripBreaker(store: StateStore, supplier: string, now = Date.now()): string {
+  const modelId = JSON.stringify([supplier, TARGET_MODEL]);
+  store.current.breakers[modelId] = {
+    modelId,
+    supplier,
+    modelName: TARGET_MODEL,
+    state: "open",
+    tripKind: "quota",
+    trippedAt: now - 1_000,
+    resetAt: now + 120_000,
+    lastError: "quota exhausted",
+    tripCount: 1,
+    consecutiveBurstTrips: 0,
+    probeInFlightJobId: null,
+    probeLeaseExpiresAt: null,
+    lastSuccessAt: null,
+  };
+  return modelId;
+}
+
 async function startUpstream(onRequest: () => void): Promise<{ server: Server; url: string }> {
   const server = createServer((request, response) => {
     request.resume();
@@ -1363,6 +1393,183 @@ test("active half-open probe past the watchdog renews its lease by a full TTL", 
     assert.equal(harness.store.getJob(jobId)?.phase.kind, "running");
     assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, jobId);
     assert.equal(harness.store.current.breakers[modelId]?.probeLeaseExpiresAt, currentNow + DEFAULT_PROBE_LEASE_TTL_MS);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("buildSnapshot exposes authoritative availability fields from live candidates", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2")],
+  });
+  try {
+    const now = Date.now();
+    const tp1 = modelEntry("tp1").id;
+    const tp2 = modelEntry("tp2").id;
+
+    let snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, true);
+    assert.equal(snap.availabilityReason, "available");
+    assert.equal(snap.availableCount, 2);
+    assert.deepEqual([...snap.availableSuppliers].sort(), ["tp1", "tp2"]);
+
+    // A closed source plus a half-open source whose probe lease is free is still dispatchable.
+    harness.store.current.breakers[tp1] = {
+      modelId: tp1,
+      supplier: "tp1",
+      modelName: TARGET_MODEL,
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1_000,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+    snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, true);
+    assert.equal(snap.availabilityReason, "available");
+    assert.equal(snap.availableCount, 2);
+    assert.deepEqual([...snap.availableSuppliers].sort(), ["tp1", "tp2"]);
+
+    // An active probe on the only half-open source is reported as probe_in_flight.
+    harness.store.current.breakers[tp1]!.probeInFlightJobId = "probe-job";
+    harness.store.current.breakers[tp1]!.probeLeaseExpiresAt = now + DEFAULT_PROBE_LEASE_TTL_MS;
+    tripBreaker(harness.store, "tp2", now);
+    snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, false);
+    assert.equal(snap.availabilityReason, "probe_in_flight");
+    assert.equal(snap.availableCount, 0);
+    assert.deepEqual(snap.availableSuppliers, []);
+
+    // With the probe lease gone, every live source being open means all_exhausted.
+    harness.store.current.breakers[tp1]!.probeInFlightJobId = null;
+    harness.store.current.breakers[tp1]!.probeLeaseExpiresAt = null;
+    harness.store.current.breakers[tp1]!.resetAt = now + 120_000;
+    snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, false);
+    assert.equal(snap.availabilityReason, "all_exhausted");
+    assert.equal(snap.availableCount, 0);
+    assert.deepEqual(snap.availableSuppliers, []);
+
+    // A removed historical open breaker remains visible in suppliers but is not a live candidate.
+    harness.paseo.models = [modelEntry("tp1")];
+    delete harness.store.current.breakers[tp1];
+    delete harness.store.current.breakers[tp2];
+    const removedId = tripBreaker(harness.store, "tp3", now);
+    snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, true);
+    assert.equal(snap.availabilityReason, "available");
+    assert.equal(snap.availableCount, 1);
+    assert.deepEqual(snap.availableSuppliers, ["tp1"]);
+    assert.ok(snap.suppliers.some((status) => status.modelId === removedId && status.state === "open"));
+
+    // No matching model in the catalog means no_models.
+    harness.paseo.models = [{ id: '["tp9","other-model"]', label: "other-model", metadata: { group: "tp9" } }];
+    snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, false);
+    assert.equal(snap.availabilityReason, "no_models");
+    assert.equal(snap.availableCount, 0);
+    assert.deepEqual(snap.availableSuppliers, []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("buildSnapshot reports degraded availability while persistence is blocked", async () => {
+  const harness = await createEngineHarness({ models: [modelEntry("tp1")], corruptState: true });
+  try {
+    assert.equal(harness.store.isDegraded, true);
+    const snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snap.canDispatch, false);
+    assert.equal(snap.availabilityReason, "degraded");
+    assert.equal(snap.availableCount, 0);
+    assert.deepEqual(snap.availableSuppliers, []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatch force-refreshes a stale catalog once and picks a supplier added while cached sources were open", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2")],
+    catalogTtlMs: 30_000,
+  });
+  try {
+    await harness.catalog.getModels(harness.api, { cwd: process.cwd() });
+    const now = Date.now();
+    tripBreaker(harness.store, "tp1", now);
+    tripBreaker(harness.store, "tp2", now);
+    harness.paseo.models = [modelEntry("tp1"), modelEntry("tp2"), modelEntry("tp3")];
+
+    const result = await harness.engine.dispatchJob({ title: "refresh-new", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(result.status, "dispatched");
+    assert.equal(result.status === "dispatched" ? result.supplier : "", "tp3");
+    assert.equal(harness.paseo.refreshCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatch force-refreshes once and returns all_exhausted when the refreshed catalog adds nothing", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2")],
+    catalogTtlMs: 30_000,
+  });
+  try {
+    await harness.catalog.getModels(harness.api, { cwd: process.cwd() });
+    const now = Date.now();
+    tripBreaker(harness.store, "tp1", now);
+    tripBreaker(harness.store, "tp2", now);
+
+    const result = await harness.engine.dispatchJob({ title: "refresh-none", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(result.status, "all_exhausted");
+    assert.equal(harness.paseo.refreshCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatch force-refreshes an initially empty catalog once and dispatches to a newly added supplier", async () => {
+  const harness = await createEngineHarness({ models: [], catalogTtlMs: 30_000 });
+  try {
+    harness.paseo.onRefresh = () => {
+      harness.paseo.models = [modelEntry("tp1")];
+    };
+
+    const result = await harness.engine.dispatchJob({ title: "refresh-empty", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(result.status, "dispatched");
+    assert.equal(result.status === "dispatched" ? result.supplier : "", "tp1");
+    assert.equal(harness.paseo.refreshCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("followup force-refreshes a stale catalog once and dispatches to a supplier added while cached sources were open", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2")],
+    catalogTtlMs: 30_000,
+  });
+  try {
+    await harness.catalog.getModels(harness.api, { cwd: process.cwd() });
+    const now = Date.now();
+    tripBreaker(harness.store, "tp1", now);
+    tripBreaker(harness.store, "tp2", now);
+    harness.paseo.models = [modelEntry("tp1"), modelEntry("tp2"), modelEntry("tp3")];
+
+    const terminal = makeTerminalJob("followup-refresh");
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+
+    const result = await harness.engine.followupJob({ jobId: terminal.jobId, prompt: "fix" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(result.status, "dispatched");
+    assert.equal(result.status === "dispatched" ? result.supplier : "", "tp3");
+    assert.equal(result.status === "dispatched" ? result.followupCount : 0, 1);
+    assert.equal(harness.paseo.refreshCalls, 1);
   } finally {
     await harness.cleanup();
   }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginTurnOutcome } from "@getpaseo/plugin/server";
-import type { JobStatus, Snapshot } from "../shared/contracts.ts";
+import type { AvailabilityReason, JobStatus, Snapshot } from "../shared/contracts.ts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy.ts";
 import type { OrchestratorSettingsValues } from "../shared/settings.ts";
 import { classifySupplierFailure, classifyTurnFailure, extractRetryAfterMsFromText, isUncertainTransportError, type FailureKind } from "./errors.ts";
@@ -437,7 +437,7 @@ export class DshOrchestrator {
       message: [
         `所有匹配模型 ${targetModel} 的 DSH 供应商（${exhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`,
         `最早将在 ${new Date(nextResetAt).toLocaleString("zh-CN", { hour12: false })} 自动进入试探恢复（也可在设置中手动清除熔断）。`,
-        "【重要指令】禁止再次尝试调用 dsh_dispatch 或手动创建 dsh 会话，请立即由你（主 Agent）自己接手完成此任务！",
+        "【重要指令】本任务请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch 或手动创建 dsh 会话；用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。",
       ].join("\n"),
     };
   }
@@ -583,12 +583,21 @@ export class DshOrchestrator {
     const target = await this.#resolveTarget({ paseo: context.paseo, context, cwd: input.cwd, workspaceId: input.workspaceId });
     if (target.kind === "rejected") return { status: "rejected", message: target.message };
 
-    const catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, signal: context.signal });
+    let catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, signal: context.signal });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     if (context.signal?.aborted) return { status: "canceled", message: "任务在读取 DSH 模型列表后已被取消。" };
     if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
 
-    const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    let candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    let catalogRefreshed = false;
+    if (!candidates.length) {
+      catalogRefreshed = true;
+      catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, forceRefresh: true, signal: context.signal });
+      if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+      if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
+      if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+      candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    }
     if (!candidates.length) {
       return {
         status: "no_models", targetModel: settings.targetModel, discoveryError: catalog.error,
@@ -632,6 +641,23 @@ export class DshOrchestrator {
         if (!retriedStale && this.#store.listJobs().some((job) => job.phase.kind === "running")) {
           retriedStale = true;
           await this.reconcile(context.paseo, settings, { force: true, allowFailover: true, signal: context.signal });
+          continue;
+        }
+        if (!catalogRefreshed) {
+          catalogRefreshed = true;
+          catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, forceRefresh: true, signal: context.signal });
+          if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+          if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
+          if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+          candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+          if (!candidates.length) {
+            return {
+              status: "no_models", targetModel: settings.targetModel, discoveryError: catalog.error,
+              message: catalog.error
+                ? `刷新后仍无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接完成此任务。`
+                : `刷新后仍未在 DSH 中发现模型 "${settings.targetModel}"，请改由你自己直接完成此任务。`,
+            };
+          }
           continue;
         }
         return this.#noCandidate(candidates, new Set(triedModelIds), settings.targetModel, false);
@@ -1379,13 +1405,22 @@ export class DshOrchestrator {
         return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再返工，或由你直接处理。` };
       }
 
-      const catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, signal: context.signal });
+      let catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, signal: context.signal });
       if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
       if (context.signal?.aborted) return { status: "canceled", message: "返工任务在读取 DSH 模型列表后已被取消。" };
       if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
 
       const targetModel = job.targetModel || settings.targetModel;
-      const candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+      let candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+      let catalogRefreshed = false;
+      if (!candidates.length) {
+        catalogRefreshed = true;
+        catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, forceRefresh: true, signal: context.signal });
+        if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+        if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
+        if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
+        candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+      }
       if (!candidates.length) {
         return {
           status: "no_models", targetModel, discoveryError: catalog.error,
@@ -1422,7 +1457,26 @@ export class DshOrchestrator {
       let reusedChild = canReuse;
       for (;;) {
         const picked = await this.#pickCandidate(candidates, excluded, jobId, preferredModelId);
-        if (!picked) return this.#noCandidate(candidates, excluded, targetModel, true);
+        if (!picked) {
+          if (!catalogRefreshed) {
+            catalogRefreshed = true;
+            catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, forceRefresh: true, signal: context.signal });
+            if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+            if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
+            if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
+            candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+            if (!candidates.length) {
+              return {
+                status: "no_models", targetModel, discoveryError: catalog.error,
+                message: catalog.error
+                  ? `刷新后仍无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接调整处理。`
+                  : `刷新后仍未在 DSH 中发现模型 "${targetModel}"，请改由你自己直接调整处理。`,
+              };
+            }
+            continue;
+          }
+          return this.#noCandidate(candidates, excluded, targetModel, true);
+        }
         excluded.add(picked.candidate.modelId);
         const thinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, picked.candidate);
         const switchedSupplier = picked.candidate.modelId !== preferredModelId;
@@ -1762,9 +1816,27 @@ ${reason}
     const catalog = await this.#fetchCatalog(paseo, { cwd: options?.cwd, forceRefresh: options?.refreshModels });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    // Live availability is derived from the current catalog filter only. Historical open breakers
+    // appended by buildSupplierStatuses must not inflate the usable supplier list.
+    const isDegraded = this.#store.isDegraded;
+    const availableCandidates = isDegraded ? [] : this.#store.listAvailableCandidates(candidates, now);
+    const hasActiveProbe = !isDegraded && availableCandidates.length === 0 && candidates.some((candidate) =>
+      this.#store.effectiveState(candidate.modelId, now) === "half-open" &&
+      isProbeLeaseActive(this.#store.current.breakers[candidate.modelId], now),
+    );
+    let availabilityReason: AvailabilityReason;
+    if (isDegraded) availabilityReason = "degraded";
+    else if (candidates.length === 0) availabilityReason = "no_models";
+    else if (availableCandidates.length > 0) availabilityReason = "available";
+    else if (hasActiveProbe) availabilityReason = "probe_in_flight";
+    else availabilityReason = "all_exhausted";
     return {
       updatedAt: now, targetModel: settings.targetModel,
       nextResetAt: this.#earliestResetAt(candidates, settings.targetModel),
+      canDispatch: availabilityReason === "available",
+      availabilityReason,
+      availableCount: availableCandidates.length,
+      availableSuppliers: availableCandidates.map((candidate) => candidate.supplier),
       suppliers: this.#store.buildSupplierStatuses(candidates, now, settings.targetModel),
       recentJobs: this.#store.listRecentJobs(10), discoveryError: catalog.error,
       persistenceError: this.#store.persistenceError,

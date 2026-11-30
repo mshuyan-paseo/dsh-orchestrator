@@ -7,6 +7,9 @@ export type BreakerState = z.infer<typeof BreakerStateSchema>;
 export const TripKindSchema = z.enum(["quota", "rate_limit", "supplier_unavailable"]);
 export type TripKind = z.infer<typeof TripKindSchema>;
 
+export const AvailabilityReasonSchema = z.enum(["available", "all_exhausted", "probe_in_flight", "no_models", "degraded"]);
+export type AvailabilityReason = z.infer<typeof AvailabilityReasonSchema>;
+
 export const SupplierStatusSchema = z.object({
   modelId: z.string(),
   supplier: z.string(),
@@ -55,6 +58,10 @@ export const SnapshotSchema = z.object({
   updatedAt: z.number(),
   targetModel: z.string(),
   nextResetAt: z.number(),
+  canDispatch: z.boolean(),
+  availabilityReason: AvailabilityReasonSchema,
+  availableCount: z.number().int().nonnegative(),
+  availableSuppliers: z.array(z.string()),
   suppliers: z.array(SupplierStatusSchema),
   recentJobs: z.array(JobSummarySchema),
   discoveryError: z.string().nullable(),

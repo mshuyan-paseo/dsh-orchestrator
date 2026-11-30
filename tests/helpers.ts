@@ -1,5 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DshOrchestrator } from "../server/engine.ts";
@@ -35,6 +35,8 @@ export class FakePaseo {
   readonly sends: RecordedSend[] = [];
   readonly archives: string[] = [];
   readonly workspaceDirectories = new Map<string, string>();
+  refreshCalls = 0;
+  onRefresh?: () => void;
   spawnGate: Promise<void> | null = null;
   spawnError: Error | null = null;
   private sequence = 0;
@@ -130,7 +132,10 @@ export class FakePaseo {
 
   readonly providersApi = {
     listModels: async () => ({ models: this.models, error: this.catalogError }),
-    refresh: async () => undefined,
+    refresh: async () => {
+      this.refreshCalls += 1;
+      this.onRefresh?.();
+    },
   };
 
   asApi(): PaseoApi {
@@ -163,6 +168,7 @@ export class FakeDaemon {
 export interface EngineHarness {
   engine: DshOrchestrator;
   store: StateStore;
+  catalog: ModelCatalogCache;
   paseo: FakePaseo;
   daemon: FakeDaemon;
   dir: string;
@@ -211,11 +217,24 @@ export async function createEngineHarness(
     spawnGate?: Promise<void>;
     notifyRetryDelaysMs?: readonly number[];
     withPaseoApi?: WithPaseoApi;
+    catalogTtlMs?: number;
+    corruptState?: boolean;
   } = {},
 ): Promise<EngineHarness> {
   const dir = await mkdtemp(join(tmpdir(), "dsh-engine-test-"));
   const store = new StateStore(join(dir, "state.json"));
-  await store.load();
+  if (options.corruptState) {
+    await writeFile(store.filePath, "{ not json", "utf8");
+    const originalWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      await store.load();
+    } finally {
+      console.warn = originalWarn;
+    }
+  } else {
+    await store.load();
+  }
   const paseo = new FakePaseo();
   paseo.addAgent({ id: "parent-1", status: "idle" });
   paseo.models =
@@ -227,7 +246,7 @@ export async function createEngineHarness(
   paseo.spawnGate = options.spawnGate ?? null;
   const daemon = new FakeDaemon();
   if (options.withPaseoApi) daemon.withPaseoApi = options.withPaseoApi;
-  const catalog = new ModelCatalogCache(0);
+  const catalog = new ModelCatalogCache(options.catalogTtlMs ?? 0);
   const settings: OrchestratorSettingsValues = { ...DEFAULT_SETTINGS, ...options.settings };
   const engine = new DshOrchestrator({
     store,
@@ -243,6 +262,7 @@ export async function createEngineHarness(
   return {
     engine,
     store,
+    catalog,
     paseo,
     daemon,
     dir,
