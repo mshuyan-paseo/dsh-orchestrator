@@ -215,6 +215,44 @@ test("prompt injection is limited to root interactive non-DSH sessions", () => {
   );
 });
 
+test("orchestrator prompt describes native subagent tools for the opening provider", () => {
+  const toolSelectionLine = (description: string) =>
+    `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${description}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`;
+  const cases = [
+    {
+      provider: "antigravity-forms",
+      description: "当前端内置的 `invoke_subagent`（`research`/`self`）等消耗主会话额度的原生子代理工具",
+    },
+    {
+      provider: "codex/gpt-6.2-sol",
+      description: "当前端内置的 `spawn_agent` 等消耗主会话额度的 Codex 原生子代理工具",
+    },
+    {
+      provider: "claude",
+      description: "当前端内置的 `Agent` / `Task` 等消耗主会话额度的 Claude 原生子代理工具",
+    },
+    {
+      provider: "opencode",
+      description: "当前端内置的 `subagent` / `task` 等消耗主会话额度的 OpenCode 原生子代理工具",
+    },
+    {
+      provider: "future-cli",
+      description:
+        "当前客户端内置的消耗主会话额度的原生子代理/委派工具（如 `invoke_subagent`、`spawn_agent`、`Agent`/`Task`、`subagent`/`task` 等）",
+    },
+  ];
+
+  for (const { provider, description } of cases) {
+    const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, provider);
+    assert.ok(prompt.includes(toolSelectionLine(description)), `provider ${provider} should match its native subagent guidance`);
+  }
+
+  const fallbackDescription =
+    "当前客户端内置的消耗主会话额度的原生子代理/委派工具（如 `invoke_subagent`、`spawn_agent`、`Agent`/`Task`、`subagent`/`task` 等）";
+  const omittedProviderPrompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
+  assert.ok(omittedProviderPrompt.includes(toolSelectionLine(fallbackDescription)), "omitted provider should use the generic fallback");
+});
+
 test("orchestrator prompt carries tiers, reset anchor and pool status guidance", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /省额度优先/);

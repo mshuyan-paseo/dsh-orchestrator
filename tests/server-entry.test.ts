@@ -73,11 +73,11 @@ const parentAgent = {
   metadata: {},
 };
 
-function openRequest() {
+function openRequest(provider = "claude") {
   return {
     agentId: "parent-1",
     workspaceId: null,
-    provider: "claude",
+    provider,
     cwd: process.cwd(),
     reason: "create",
     purpose: "interactive",
@@ -236,6 +236,49 @@ test("entry registers tools with validation, injects the prompt and exposes snap
   } finally {
     await cleanup();
     assert.equal(daemon.disposed, true);
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("agent.open.before injects provider-specific native subagent guidance", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-provider-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(fake.server);
+  try {
+    const open = async (provider: string) =>
+      (await fake.hooks.get("agent.open.before")!(
+        { request: openRequest(provider) },
+        { paseo: api, signal: new AbortController().signal },
+      )) as { appendSystemPrompt: string[] };
+
+    const codex = await open("codex");
+    assert.match(
+      codex.appendSystemPrompt.at(-1) ?? "",
+      /当前端内置的 `spawn_agent` 等消耗主会话额度的 Codex 原生子代理工具/,
+    );
+
+    const claude = await open("claude");
+    assert.match(
+      claude.appendSystemPrompt.at(-1) ?? "",
+      /当前端内置的 `Agent` \/ `Task` 等消耗主会话额度的 Claude 原生子代理工具/,
+    );
+  } finally {
+    await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });

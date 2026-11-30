@@ -238,7 +238,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (!shouldInjectOrchestrator(request, settings)) return;
       return {
         ...request,
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings)],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings, request.provider)],
         tools: [...request.tools, dispatchTool(settings), followupTool(settings), statusTool()],
       };
     });
