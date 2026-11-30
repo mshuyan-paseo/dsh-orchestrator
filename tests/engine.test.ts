@@ -101,6 +101,15 @@ function modelEntry(supplier: string) {
   };
 }
 
+function thinkingModelEntry(supplier: string, modelName: string, thinkingOptionIds: readonly string[]) {
+  return {
+    id: JSON.stringify([supplier, modelName]),
+    label: modelName,
+    metadata: { group: supplier },
+    thinkingOptions: thinkingOptionIds.map((id) => ({ id })),
+  };
+}
+
 function tripBreaker(store: StateStore, supplier: string, now = Date.now()): string {
   const modelId = JSON.stringify([supplier, TARGET_MODEL]);
   store.current.breakers[modelId] = {
@@ -1570,6 +1579,134 @@ test("followup force-refreshes a stale catalog once and dispatches to a supplier
     assert.equal(result.status === "dispatched" ? result.supplier : "", "tp3");
     assert.equal(result.status === "dispatched" ? result.followupCount : 0, 1);
     assert.equal(harness.paseo.refreshCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatchJob resolves auto thinking to each selected model's highest official level", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", "qwen4-max", ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+    ],
+  });
+  try {
+    const createdConfig = (index: number) =>
+      (harness.paseo.created[index] as { config?: { thinkingOptionId?: string } } | undefined)?.config;
+
+    const qwen = await harness.engine.dispatchJob(
+      { title: "qwen", prompt: "p" },
+      toolContext(harness.paseo),
+      { ...harness.settings, targetModel: "qwen4-max", thinkingOptionId: "auto" },
+    );
+    assert.equal(qwen.status, "dispatched");
+    if (qwen.status === "dispatched") assert.equal(qwen.thinkingOptionId, "xhigh");
+    assert.equal(createdConfig(0)?.thinkingOptionId, "xhigh");
+
+    const glm = await harness.engine.dispatchJob(
+      { title: "glm", prompt: "p" },
+      toolContext(harness.paseo),
+      { ...harness.settings, targetModel: "glm-5.3", thinkingOptionId: "auto" },
+    );
+    assert.equal(glm.status, "dispatched");
+    if (glm.status === "dispatched") assert.equal(glm.thinkingOptionId, "max");
+    assert.equal(createdConfig(1)?.thinkingOptionId, "max");
+
+    assert.equal(harness.paseo.created.length, 2);
+    assert.equal(
+      harness.paseo.created.some((entry) => (entry as { config?: { thinkingOptionId?: string } }).config?.thinkingOptionId === "auto"),
+      false,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("buildSnapshot returns every available model, auto effective thinking and deduped suppliers", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"]),
+      // A second target-model entry from tp1 must not duplicate the live supplier list.
+      { id: "tp1-alt", label: TARGET_MODEL, metadata: { group: "tp1" } },
+    ],
+  });
+  try {
+    const snapshot = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(snapshot.availableModels.length, 3);
+    assert.deepEqual(
+      snapshot.availableModels.map((model) => model.modelName),
+      [TARGET_MODEL, "qwen4-max", "glm-5.3"],
+    );
+    const target = snapshot.availableModels.find((model) => model.modelName === TARGET_MODEL);
+    assert.deepEqual(target?.suppliers, ["tp1", "tp2"]);
+    assert.deepEqual(target?.thinkingOptionIds, ["off", "low", "high", "max"]);
+    assert.equal(target?.highestThinkingOptionId, "max");
+    assert.equal(snapshot.effectiveThinkingOptionId, "max");
+    assert.deepEqual(snapshot.availableSuppliers, ["tp1", "tp2"]);
+
+    const qwenSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "qwen4-max" });
+    assert.equal(qwenSnapshot.effectiveThinkingOptionId, "xhigh");
+    const glmSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "glm-5.3" });
+    assert.equal(glmSnapshot.effectiveThinkingOptionId, "max");
+    // No catalog match with auto still resolves to a concrete level, never the literal "auto".
+    const missingSnapshot = await harness.engine.buildSnapshot(harness.api, { ...harness.settings, targetModel: "not-in-catalog" });
+    assert.equal(missingSnapshot.effectiveThinkingOptionId, "max");
+    assert.equal(missingSnapshot.availableModels.length, 3);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("handleBeforeAgentCreate locks the highest level for any manually created DSH model", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", "qwen4-max", ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+    ],
+  });
+  const request = (provider: string, model: string) =>
+    ({ config: { provider, cwd: process.cwd(), model }, metadata: {} }) as never;
+  try {
+    const qwen = await harness.engine.handleBeforeAgentCreate(
+      request("dsh-managed", '["tp1","qwen4-max"]'),
+      harness.api,
+      { ...harness.settings, thinkingOptionId: "auto" },
+    );
+    assert.equal(qwen?.config.thinkingOptionId, "xhigh");
+
+    const glm = await harness.engine.handleBeforeAgentCreate(
+      request("dsh", '["tp2","glm-5.3"]'),
+      harness.api,
+      { ...harness.settings, thinkingOptionId: "auto" },
+    );
+    assert.equal(glm?.config.thinkingOptionId, "max");
+
+    // An explicitly supported level is preserved.
+    const explicit = await harness.engine.handleBeforeAgentCreate(
+      request("dsh-managed", '["tp2","glm-5.3"]'),
+      harness.api,
+      { ...harness.settings, thinkingOptionId: "high" },
+    );
+    assert.equal(explicit?.config.thinkingOptionId, "high");
+
+    // Auto with no catalog match falls back to the concrete max level.
+    const missing = await harness.engine.handleBeforeAgentCreate(
+      request("dsh-managed", "not-in-catalog"),
+      harness.api,
+      { ...harness.settings, thinkingOptionId: "auto" },
+    );
+    assert.equal(missing?.config.thinkingOptionId, "max");
+
+    const foreign = await harness.engine.handleBeforeAgentCreate(
+      request("claude", "not-a-dsh-model"),
+      harness.api,
+      { ...harness.settings, thinkingOptionId: "auto" },
+    );
+    assert.equal(foreign, undefined);
   } finally {
     await harness.cleanup();
   }

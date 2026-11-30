@@ -1,5 +1,7 @@
 import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
+import type { AvailableModel } from "../shared/contracts.ts";
+import { MODEL_THINKING_ORDER } from "../shared/settings.ts";
 
 export interface RawProviderModel {
   id: string;
@@ -8,6 +10,7 @@ export interface RawProviderModel {
   isDefault?: boolean;
   metadata?: Record<string, unknown> | null;
   thinkingOptions?: readonly { id: string; label?: string | null }[];
+  defaultThinkingOptionId?: string | null;
 }
 
 export const DSH_PROVIDER_ID = "dsh";
@@ -24,16 +27,102 @@ export interface DshModelCandidate {
   modelName: string;
   label: string;
   thinkingOptionIds: string[];
+  defaultThinkingOptionId?: string | null;
 }
 
-/** Keeps the requested thinking level when supported, else falls back to high/max/first. */
-export function resolveThinkingOptionForCandidate(requested: string, candidate?: Pick<DshModelCandidate, "supplier" | "modelName" | "thinkingOptionIds">): string {
+/** Resolves the highest official reasoning level a model advertises, from max down to off. */
+export function resolveHighestThinkingOption(
+  candidate?: Pick<DshModelCandidate, "thinkingOptionIds" | "defaultThinkingOptionId">,
+): string {
   const supported = candidate?.thinkingOptionIds;
-  if (!supported?.length || supported.includes(requested)) return requested;
-  const fallback = ["high", "max"].find((preferred) => supported.includes(preferred)) ?? supported.find((id) => id.trim());
-  if (!fallback) return requested;
-  console.warn(`[dsh-orchestrator] Model ${candidate!.supplier}/${candidate!.modelName} does not list thinkingOptionId="${requested}", falling back to "${fallback}".`);
-  return fallback;
+  if (supported?.length) {
+    for (let index = MODEL_THINKING_ORDER.length - 1; index >= 0; index -= 1) {
+      const level = MODEL_THINKING_ORDER[index]!;
+      if (supported.includes(level)) return level;
+    }
+    const lastKnownId = [...supported].reverse().find((id) => typeof id === "string" && id.trim().length > 0);
+    if (lastKnownId) return lastKnownId;
+  }
+  return candidate?.defaultThinkingOptionId?.trim() || "max";
+}
+
+/**
+ * Resolves a configured thinking level to a concrete level the selected model supports.
+ * `auto` always maps to the highest official level; an unsupported explicit level safely falls
+ * back to that same highest level instead of being sent to a provider that cannot honor it.
+ */
+export function resolveThinkingOptionForCandidate(
+  requested: string,
+  candidate?: Pick<DshModelCandidate, "supplier" | "modelName" | "thinkingOptionIds" | "defaultThinkingOptionId">,
+): string {
+  if (!requested || requested === "auto") return resolveHighestThinkingOption(candidate);
+  const supported = candidate?.thinkingOptionIds;
+  if (supported?.length) {
+    if (supported.includes(requested)) return requested;
+    const fallback = resolveHighestThinkingOption(candidate);
+    console.warn(
+      `[dsh-orchestrator] Model ${candidate!.supplier}/${candidate!.modelName} does not list thinkingOptionId="${requested}", falling back to "${fallback}".`,
+    );
+    return fallback;
+  }
+  return requested === "auto" ? (candidate?.defaultThinkingOptionId?.trim() || "max") : requested;
+}
+
+/** Groups every catalog model by model name, merging suppliers and thinking levels in stable order. */
+export function summarizeAvailableModels(rawModels: readonly RawProviderModel[]): AvailableModel[] {
+  interface ModelGroup {
+    suppliers: string[];
+    supplierSeen: Set<string>;
+    thinkingOptionIds: string[];
+    thinkingSeen: Set<string>;
+    defaultThinkingOptionId: string | null;
+  }
+  const groups = new Map<string, ModelGroup>();
+  const modelOrder: string[] = [];
+  for (const raw of rawModels) {
+    if (!raw || typeof raw.id !== "string") continue;
+    const candidate = parseDshModelEntry(raw);
+    let group = groups.get(candidate.modelName);
+    if (!group) {
+      group = { suppliers: [], supplierSeen: new Set(), thinkingOptionIds: [], thinkingSeen: new Set(), defaultThinkingOptionId: null };
+      groups.set(candidate.modelName, group);
+      modelOrder.push(candidate.modelName);
+    }
+    if (candidate.supplier && !group.supplierSeen.has(candidate.supplier)) {
+      group.supplierSeen.add(candidate.supplier);
+      group.suppliers.push(candidate.supplier);
+    }
+    for (const optionId of candidate.thinkingOptionIds) {
+      const clean = optionId.trim();
+      if (!clean || group.thinkingSeen.has(clean)) continue;
+      group.thinkingSeen.add(clean);
+      group.thinkingOptionIds.push(clean);
+    }
+    const declaredDefault = candidate.defaultThinkingOptionId?.trim();
+    if (!group.defaultThinkingOptionId && declaredDefault) group.defaultThinkingOptionId = declaredDefault;
+  }
+
+  return modelOrder.map((modelName) => {
+    const group = groups.get(modelName)!;
+    const firstSeen = new Map(group.thinkingOptionIds.map((id, index) => [id, index]));
+    const thinkingOptionIds = [...group.thinkingOptionIds].sort((a, b) => {
+      const rankA = (MODEL_THINKING_ORDER as readonly string[]).indexOf(a);
+      const rankB = (MODEL_THINKING_ORDER as readonly string[]).indexOf(b);
+      if (rankA === -1 && rankB === -1) return (firstSeen.get(a) ?? 0) - (firstSeen.get(b) ?? 0);
+      if (rankA === -1) return 1;
+      if (rankB === -1) return -1;
+      return rankA - rankB;
+    });
+    return {
+      modelName,
+      suppliers: [...group.suppliers],
+      thinkingOptionIds,
+      highestThinkingOptionId: resolveHighestThinkingOption({
+        thinkingOptionIds,
+        defaultThinkingOptionId: group.defaultThinkingOptionId,
+      }),
+    };
+  });
 }
 
 export function parseDshModelEntry(entry: RawProviderModel): DshModelCandidate {
@@ -57,7 +146,14 @@ export function parseDshModelEntry(entry: RawProviderModel): DshModelCandidate {
   const thinkingOptionIds = Array.isArray(entry.thinkingOptions)
     ? entry.thinkingOptions.map((option) => option.id).filter((id): id is string => typeof id === "string")
     : [];
-  return { modelId, supplier, modelName, label: (typeof entry.label === "string" && entry.label.trim()) || modelName, thinkingOptionIds };
+  return {
+    modelId,
+    supplier,
+    modelName,
+    label: (typeof entry.label === "string" && entry.label.trim()) || modelName,
+    thinkingOptionIds,
+    ...(entry.defaultThinkingOptionId !== undefined ? { defaultThinkingOptionId: entry.defaultThinkingOptionId } : {}),
+  };
 }
 
 export function parseSupplierPriority(csv: string): string[] {

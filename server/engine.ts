@@ -12,6 +12,7 @@ import {
   filterMatchingCandidates,
   parseDshModelEntry,
   resolveThinkingOptionForCandidate,
+  summarizeAvailableModels,
   type CatalogFetchResult,
   type DshModelCandidate,
   type ModelCatalogCache,
@@ -123,7 +124,6 @@ const isWithin = (root: string, target: string): boolean => {
 };
 const sameDirectory = (a: string, b: string): boolean =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
-const isDeepSeekModel = (id: string | null | undefined): boolean => typeof id === "string" && /deepseek/i.test(id);
 
 function dshProviderSpec(provider: string | null | undefined): { providerId: string; inlineModel: string | null } | null {
   if (typeof provider !== "string") return null;
@@ -1569,7 +1569,7 @@ export class DshOrchestrator {
         }
       }
     }
-    if (isManaged || (settings.enforceManualDeepSeekHigh && isDeepSeekModel(effectiveModel))) {
+    if (isManaged || settings.enforceManualDeepSeekHigh) {
       const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
       const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
       const resolvedThinking = resolveThinkingOptionForCandidate(settings.thinkingOptionId, matched);
@@ -1816,10 +1816,22 @@ ${reason}
     const catalog = await this.#fetchCatalog(paseo, { cwd: options?.cwd, forceRefresh: options?.refreshModels });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    const availableModels = summarizeAvailableModels(catalog.models);
     // Live availability is derived from the current catalog filter only. Historical open breakers
     // appended by buildSupplierStatuses must not inflate the usable supplier list.
     const isDegraded = this.#store.isDegraded;
     const availableCandidates = isDegraded ? [] : this.#store.listAvailableCandidates(candidates, now);
+    const availableSuppliers = [...new Set(availableCandidates.map((candidate) => candidate.supplier))];
+    const catalogModel = !candidates.length ? availableModels.find((model) => model.modelName === settings.targetModel) : undefined;
+    const referenceCandidate = candidates[0] ?? (catalogModel
+      ? {
+          supplier: catalogModel.suppliers[0] ?? "default",
+          modelName: catalogModel.modelName,
+          thinkingOptionIds: catalogModel.thinkingOptionIds,
+          defaultThinkingOptionId: catalogModel.highestThinkingOptionId,
+        }
+      : undefined);
+    const effectiveThinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, referenceCandidate);
     const hasActiveProbe = !isDegraded && availableCandidates.length === 0 && candidates.some((candidate) =>
       this.#store.effectiveState(candidate.modelId, now) === "half-open" &&
       isProbeLeaseActive(this.#store.current.breakers[candidate.modelId], now),
@@ -1836,7 +1848,9 @@ ${reason}
       canDispatch: availabilityReason === "available",
       availabilityReason,
       availableCount: availableCandidates.length,
-      availableSuppliers: availableCandidates.map((candidate) => candidate.supplier),
+      availableSuppliers,
+      effectiveThinkingOptionId,
+      availableModels,
       suppliers: this.#store.buildSupplierStatuses(candidates, now, settings.targetModel),
       recentJobs: this.#store.listRecentJobs(10), discoveryError: catalog.error,
       persistenceError: this.#store.persistenceError,

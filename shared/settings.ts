@@ -1,14 +1,17 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const THINKING_LEVELS = ["off", "low", "medium", "high", "max"] as const;
+/** Ascending reasoning effort advertised by DSH / llm-pi-ai, from lowest to highest. */
+export const MODEL_THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export const THINKING_LEVELS = ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export const DELEGATION_MODES = ["cost_first", "balanced", "heavy_only"] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
 
 export const DEFAULT_TARGET_MODEL = "deepseek-v4.1-flash-1017";
-export const DEFAULT_THINKING_OPTION: ThinkingLevel = "high";
+export const DEFAULT_THINKING_OPTION: ThinkingLevel = "auto";
 export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 
 export const orchestratorSettingsSchema = z.object({

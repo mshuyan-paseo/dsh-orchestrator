@@ -11,7 +11,7 @@ import {
   parseRetryAfterMs,
   summarizeTimeline,
 } from "../server/errors.ts";
-import { ModelCatalogCache, filterMatchingCandidates } from "../server/models.ts";
+import { ModelCatalogCache, filterMatchingCandidates, parseDshModelEntry, resolveHighestThinkingOption, resolveThinkingOptionForCandidate, summarizeAvailableModels } from "../server/models.ts";
 import {
   buildDispatchToolDescription,
   buildFollowupToolDescription,
@@ -261,8 +261,105 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
   assert.match(prompt, /<nextResetAt>/);
   assert.match(prompt, /主会话/);
   assert.doesNotMatch(prompt, /之前禁止重试/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /自动锁定所选模型的最高推理等级/);
+  assert.doesNotMatch(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
+  assert.match(buildDispatchToolDescription({ ...DEFAULT_SETTINGS, thinkingOptionId: "high" }), /thinkingOptionId=high/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /effectiveThinkingOptionId/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableModels/);
+  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /自动锁定所选模型的最高推理等级/);
+  assert.doesNotMatch(buildOrchestratorPrompt(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
+  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /effectiveThinkingOptionId/);
+  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /availableModels/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /canDispatch/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableSuppliers/);
   assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
+});
+
+test("highest thinking option follows the DSH level order for every model style", () => {
+  assert.equal(DEFAULT_SETTINGS.thinkingOptionId, "auto");
+  assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "xhigh"] }), "xhigh");
+  assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["low", "high", "max"] }), "max");
+  assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "max"] }), "max");
+  // Unknown ids keep the last declared non-empty value instead of inventing a known level.
+  assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["turbo", "ultra"] }), "ultra");
+  assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: [], defaultThinkingOptionId: "medium" }), "medium");
+  assert.equal(resolveHighestThinkingOption(), "max");
+
+  const qwen = { supplier: "tp1", modelName: "qwen4-max", thinkingOptionIds: ["off", "low", "high", "xhigh"] };
+  const glm = { supplier: "tp2", modelName: "glm-5.3", thinkingOptionIds: ["low", "high", "max"] };
+  const deepseek = { supplier: "tp2", modelName: "deepseek-v4.1-flash-1017", thinkingOptionIds: ["off", "low", "high", "max"] };
+  assert.equal(resolveThinkingOptionForCandidate("auto", qwen), "xhigh");
+  assert.equal(resolveThinkingOptionForCandidate("low", qwen), "low");
+  assert.equal(resolveThinkingOptionForCandidate("auto", glm), "max");
+  assert.equal(resolveThinkingOptionForCandidate("auto", deepseek), "max");
+
+  // An unsupported explicit level must never reach the provider; it safely falls back to the highest.
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    assert.equal(resolveThinkingOptionForCandidate("xhigh", glm), "max");
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  // Candidates that report no thinking ids keep explicit levels but resolve auto from their default.
+  const noIds = { supplier: "supplier-a", modelName: "custom-model", thinkingOptionIds: [] as string[], defaultThinkingOptionId: "medium" };
+  assert.equal(resolveThinkingOptionForCandidate("high", noIds), "high");
+  assert.equal(resolveThinkingOptionForCandidate("auto", noIds), "medium");
+  assert.equal(resolveThinkingOptionForCandidate("auto", { supplier: "supplier-b", modelName: "unknown", thinkingOptionIds: [] as string[] }), "max");
+});
+
+test("summarizeAvailableModels groups by model name with deduped suppliers and ordered thinking ids", () => {
+  const parsed = parseDshModelEntry({
+    id: '["tp1","custom-model"]',
+    metadata: { group: "tp1" },
+    thinkingOptions: [{ id: "low" }],
+    defaultThinkingOptionId: "medium",
+  });
+  assert.equal(parsed.defaultThinkingOptionId, "medium");
+
+  const models = summarizeAvailableModels([
+    {
+      id: '["tp1","qwen4-max"]',
+      label: "qwen4-max",
+      metadata: { group: "tp1" },
+      thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }],
+    },
+    {
+      id: '["tp2","glm-5.3"]',
+      label: "glm-5.3",
+      metadata: { group: "tp2" },
+      thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }],
+    },
+    {
+      id: '["tp2","qwen4-max"]',
+      label: "qwen4-max",
+      metadata: { group: "tp2" },
+      thinkingOptions: [{ id: "xhigh" }, { id: "off" }, { id: "medium" }],
+    },
+    {
+      id: '["tp1","qwen4-max"]',
+      label: "qwen4-max",
+      metadata: { group: "tp1" },
+      thinkingOptions: [{ id: "low" }, { id: "custom-a" }],
+    },
+    {
+      id: '["tp3","deepseek-v4.1-flash-1017"]',
+      label: "deepseek-v4.1-flash-1017",
+      metadata: { group: "tp3" },
+      thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "max" }],
+    },
+  ]);
+
+  assert.deepEqual(models.map((model) => model.modelName), ["qwen4-max", "glm-5.3", "deepseek-v4.1-flash-1017"]);
+  assert.deepEqual(models[0], {
+    modelName: "qwen4-max",
+    suppliers: ["tp1", "tp2"],
+    thinkingOptionIds: ["off", "low", "medium", "high", "xhigh", "custom-a"],
+    highestThinkingOptionId: "xhigh",
+  });
+  assert.deepEqual(models[1]?.suppliers, ["tp2"]);
+  assert.deepEqual(models[1]?.thinkingOptionIds, ["low", "high", "max"]);
+  assert.equal(models[1]?.highestThinkingOptionId, "max");
+  assert.equal(models[2]?.highestThinkingOptionId, "max");
 });

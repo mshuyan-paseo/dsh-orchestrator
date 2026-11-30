@@ -25,11 +25,18 @@ export function shouldInjectOrchestrator(
   return !(typeof parentLabel === "string" && parentLabel.trim().length > 0);
 }
 
+function describeThinkingTarget(settings: OrchestratorSettingsValues): string {
+  return settings.thinkingOptionId === "auto"
+    ? "自动锁定所选模型的最高推理等级"
+    : `锁定 thinkingOptionId=${settings.thinkingOptionId}`;
+}
+
 export function buildDispatchToolDescription(settings: OrchestratorSettingsValues): string {
   const permission = settings.autoAccept ? "自动批准权限 (auto_accept)" : "按默认权限流确认";
   return (
-    `将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH（DeepSeek ${settings.targetModel}）子代理以节省主会话额度。` +
-    `插件会按健康度选源、锁定 thinkingOptionId=${settings.thinkingOptionId}（${permission}），在 429 限流或配额耗尽时自动切源；` +
+    `将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH（${settings.targetModel}）子代理以节省主会话额度。` +
+    `插件会按健康度选源、${describeThinkingTarget(settings)}（${permission}），在 429 限流或配额耗尽时自动切源；` +
+    "可在设置页切换目标模型与推理强度，当前生效模型与推理等级以 dsh_pool_status 返回的 targetModel / effectiveThinkingOptionId / availableModels 为准。" +
     "可随时调用 dsh_pool_status 获取权威实时可用性（canDispatch / availableCount / availableSuppliers / availabilityReason），" +
     "派发前先看 canDispatch；全源耗尽会返回 all_exhausted 并附 <nextResetAt> 作为当前已熔断源的预计自动恢复参考。" +
     "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
@@ -135,6 +142,10 @@ export function describeBuiltinSubagentTools(provider?: string): string {
 export function buildOrchestratorPrompt(settings: OrchestratorSettingsValues, provider?: string): string {
   const tier = TIERS[settings.delegationMode] ?? TIERS.cost_first!;
   const permission = settings.autoAccept ? "自动批准权限" : "按默认权限确认";
+  const thinkingRule =
+    settings.thinkingOptionId === "auto"
+      ? "自动锁定所选模型的最高推理等级"
+      : `锁定 \`thinkingOptionId=${settings.thinkingOptionId}\``;
 
   return [
     `【DSH 多 Agent 协作规范（当前模式：${tier.title}）】`,
@@ -143,6 +154,6 @@ export function buildOrchestratorPrompt(settings: OrchestratorSettingsValues, pr
     `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${describeBuiltinSubagentTools(provider)}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`,
     `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
     `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；功能偏差或测试未过，调用 \`dsh_followup\`（实际工具名如 \`mcp_paseo_dsh_followup\`，传入 \`jobId\`）复用原上下文返工（同一任务建议最多 1~2 轮）；反复改不对或超出其能力时，立即由主会话直接接手。`,
-    `6. 池状态与可用性检查：\n   - \`dsh_pool_status\` 是权威实时检查（默认强制刷新供应商目录，可用 \`refreshModels: false\` 复用缓存）：根据其返回的 \`canDispatch\`（以及 \`availableCount\` / \`availableSuppliers\` / \`availabilityReason\`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以锁定 \`thinkingOptionId=${settings.thinkingOptionId}\`、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。后续新任务需要委托前请先调用 \`dsh_pool_status()\` 检查 \`canDispatch\`：\`true\` 则正常派发，\`false\` 则主会话直接处理。`,
+    `6. 池状态与可用性检查：\n   - \`dsh_pool_status\` 是权威实时检查（默认强制刷新供应商目录，可用 \`refreshModels: false\` 复用缓存）：根据其返回的 \`canDispatch\`（以及 \`availableCount\` / \`availableSuppliers\` / \`availabilityReason\`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。当前生效模型与推理等级以返回的 \`targetModel\` / \`effectiveThinkingOptionId\` / \`availableModels\` 为准；可在设置页切换目标模型，切换后默认自动使用所选模型的最高推理等级。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以${thinkingRule}、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。后续新任务需要委托前请先调用 \`dsh_pool_status()\` 检查 \`canDispatch\`：\`true\` 则正常派发，\`false\` 则主会话直接处理。`,
   ].join("\n");
 }

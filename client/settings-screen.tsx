@@ -14,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { clearBreaker, getSnapshot, statusUpdates, type JobSummary, type Snapshot, type SupplierStatus } from "../shared/contracts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy";
-import { DEFAULT_SETTINGS, orchestratorSettings, type DelegationMode, type ThinkingLevel } from "../shared/settings";
+import { DEFAULT_SETTINGS, MODEL_THINKING_ORDER, orchestratorSettings, type DelegationMode, type ThinkingLevel } from "../shared/settings";
 
 const SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
 
@@ -35,11 +35,20 @@ function delegationModeHint(mode: DelegationMode): string {
   }
 }
 
-const THINKING_OPTIONS: readonly { label: string; value: ThinkingLevel }[] = [
-  { label: "Max（最高推理）", value: "max" },
-  { label: "High（强推理，推荐）", value: "high" },
-  { label: "Low（轻度）", value: "low" },
-];
+const THINKING_LABELS: Readonly<Record<string, string>> = {
+  max: "Max（最高推理）",
+  xhigh: "XHigh（超高推理）",
+  high: "High（强推理）",
+  medium: "Medium（中等推理）",
+  low: "Low（轻度推理）",
+  minimal: "Minimal（最低推理）",
+  off: "Off（关闭推理）",
+};
+
+const FALLBACK_THINKING_LEVELS: readonly ThinkingLevel[] = ["max", "high", "low"];
+
+/** Official levels from highest to lowest; unknown catalog ids are intentionally ignored here. */
+const THINKING_LEVELS_DESC: readonly ThinkingLevel[] = [...MODEL_THINKING_ORDER].reverse();
 
 function formatTime(ts: number | null): string {
   if (!ts) return "未知";
@@ -216,16 +225,51 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   );
   const trippedCount = openCount + halfOpenCount;
 
-  const currentThinking = settings.status === "ready" ? settings.values.thinkingOptionId : "high";
-  const thinkingOptions = useMemo(() => {
-    if (THINKING_OPTIONS.some((opt) => opt.value === currentThinking)) {
-      return [...THINKING_OPTIONS];
+  const currentTargetModel = settings.status === "ready" ? settings.values.targetModel : "";
+  const currentThinking = settings.status === "ready" ? settings.values.thinkingOptionId : DEFAULT_SETTINGS.thinkingOptionId;
+
+  const selectedModel = useMemo(
+    () => (snapshot?.availableModels ?? []).find((model) => model.modelName === currentTargetModel),
+    [snapshot, currentTargetModel],
+  );
+
+  const modelOptions = useMemo(() => {
+    const options = (snapshot?.availableModels ?? []).map((model) => ({
+      value: model.modelName,
+      label: `${model.modelName}（${model.suppliers.length} 个供应商 · 最高 ${model.highestThinkingOptionId}）`,
+    }));
+    // Keep an escape hatch so a custom/unlisted model still renders as the selected value.
+    if (currentTargetModel && !options.some((option) => option.value === currentTargetModel)) {
+      options.unshift({ value: currentTargetModel, label: `${currentTargetModel}（未在当前模型目录中）` });
     }
-    return [
-      ...THINKING_OPTIONS,
-      { label: `${currentThinking}（当前模型可能不支持）`, value: currentThinking },
+    return options;
+  }, [snapshot, currentTargetModel]);
+
+  const supportedThinkingLevels = useMemo<readonly ThinkingLevel[]>(() => {
+    if (!snapshot) return FALLBACK_THINKING_LEVELS;
+    const declared = new Set(selectedModel?.thinkingOptionIds ?? []);
+    return THINKING_LEVELS_DESC.filter((level) => declared.has(level));
+  }, [snapshot, selectedModel]);
+
+  const thinkingOptions = useMemo(() => {
+    const highest = selectedModel?.highestThinkingOptionId;
+    const options: { label: string; value: ThinkingLevel }[] = [
+      {
+        value: "auto",
+        label: highest ? `最高（自动跟随所选模型：${highest}）` : "最高（自动跟随所选模型）",
+      },
     ];
-  }, [currentThinking]);
+    for (const level of supportedThinkingLevels) {
+      options.push({ label: THINKING_LABELS[level] ?? level, value: level });
+    }
+    if (currentThinking !== "auto" && !supportedThinkingLevels.includes(currentThinking)) {
+      options.push({
+        value: currentThinking,
+        label: `${currentThinking}（当前模型未声明，运行时会自动回退最高档）`,
+      });
+    }
+    return options;
+  }, [selectedModel, supportedThinkingLevels, currentThinking]);
 
   if (settings.status === "loading") {
     return <Text style={{ color }}>正在读取 DSH 智能调度设置…</Text>;
@@ -323,30 +367,53 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
+  const refreshSnapshotAfterModelChange = () => {
+    void readSnapshot({ refreshModels: true })
+      .then((next) => {
+        if (!mountedRef.current) return;
+        applySnapshot(next);
+        if (next.discoveryError) {
+          toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
+        }
+      })
+      .catch((err) => {
+        if (!mountedRef.current) return;
+        toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
+      });
+  };
+
+  const handleSelectTargetModel = async (nextModel: string) => {
+    if (nextModel === values.targetModel) return;
+    // Switching the model always starts from automatic: the highest level that model supports.
+    const ok = await settings.save(
+      { ...values, targetModel: nextModel, thinkingOptionId: "auto" },
+      settings.revision,
+    );
+    if (!mountedRef.current) return;
+    if (ok) {
+      setDraftModel(nextModel);
+      modelInputRef.current?.replaceText(nextModel);
+      toast.show(`已切换目标模型为 ${nextModel}，推理强度自动跟随该模型最高档`, { variant: "success" });
+      refreshSnapshotAfterModelChange();
+    }
+  };
+
   const handleSaveTargetModel = async () => {
     const candidate = (draftModel ?? values.targetModel).trim();
     if (!candidate) {
       toast.error("目标模型名不能为空");
       return;
     }
-    const ok = await settings.save({ ...values, targetModel: candidate }, settings.revision);
+    const ok = await settings.save(
+      { ...values, targetModel: candidate, thinkingOptionId: "auto" },
+      settings.revision,
+    );
     if (!mountedRef.current) return;
     if (ok) {
       setDraftModel(candidate);
       modelInputRef.current?.replaceText(candidate);
-      toast.show(`已切换目标模型为 ${candidate}`, { variant: "success" });
-      void readSnapshot({ refreshModels: true })
-        .then((next) => {
-          if (!mountedRef.current) return;
-          applySnapshot(next);
-          if (next.discoveryError) {
-            toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
-          }
-        })
-        .catch((err) => {
-          if (!mountedRef.current) return;
-          toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
-        });
+      toast.show(`已切换目标模型为 ${candidate}，推理强度自动跟随该模型最高档`, { variant: "success" });
+      refreshSnapshotAfterModelChange();
     }
   };
 
@@ -396,7 +463,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   return (
     <View style={{ gap: 24, paddingBottom: 24 }}>
       <Text style={{ color: muted }}>
-        {`自动为主会话注入 DSH（DeepSeek）智能规划与委托能力：强制锁死推理强度、默认批准权限、按供应商健康度自动切源并在额度耗尽时熔断至次月（${QUOTA_RESET_POLICY.shortLabel}），全耗尽后立即交回主代理自行完成。`}
+        {`自动为主会话注入 DSH 智能规划与委托能力：按所选模型锁定推理强度（默认自动使用该模型最高官方档位）、默认批准权限、按供应商健康度自动切源并在额度耗尽时熔断至次月（${QUOTA_RESET_POLICY.shortLabel}），全耗尽后立即交回主代理自行完成。`}
       </Text>
 
       <SettingsCard>
@@ -596,20 +663,35 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
             }}
             disabled={disabled}
           />
+          <SettingsSelect
+            testID="dsh-target-model-select"
+            label="目标模型"
+            hint={
+              snapshot
+                ? `从 DSH 模型目录选择；切换后自动使用该模型的最高推理等级（当前生效：${values.targetModel}）`
+                : "正在读取 DSH 模型目录，暂时可先使用下方自定义模型名"
+            }
+            value={values.targetModel}
+            options={modelOptions}
+            onValueChange={(nextModel) => {
+              void handleSelectTargetModel(nextModel);
+            }}
+            disabled={disabled}
+          />
           <SettingsInput
             ref={modelInputRef}
             testID="dsh-target-model-input"
-            label="目标模型名"
-            hint="严格按模型名匹配 DSH 中的所有供应商，不降级到同名基础版（默认 deepseek-v4.1-flash-1017）"
+            label="自定义模型名（可选）"
+            hint={`用于目录中尚未列出的模型；严格按模型名匹配 DSH 中的所有供应商，不降级到同名基础版（默认 ${DEFAULT_SETTINGS.targetModel}）`}
             initialValue={values.targetModel}
             onChangeText={setDraftModel}
-            placeholder="deepseek-v4.1-flash-1017"
+            placeholder={DEFAULT_SETTINGS.targetModel}
             disabled={disabled}
           />
           <SettingsAction
             testID="dsh-save-target-model"
-            label="保存目标模型名"
-            hint={`当前生效：${values.targetModel}`}
+            label="保存自定义模型名"
+            hint={`当前生效：${values.targetModel}；保存后自动使用该模型的最高推理等级`}
             actionLabel="保存"
             onPress={() => {
               void handleSaveTargetModel();
@@ -618,8 +700,12 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           />
           <SettingsSelect
             testID="dsh-thinking-level"
-            label="强制推理强度"
-            hint="所有经插件派发的 DSH 子代理将锁定此推理档位"
+            label="推理强度"
+            hint={
+              values.thinkingOptionId === "auto"
+                ? `自动跟随所选模型：${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}`
+                : "所有经插件派发的 DSH 子代理将锁定此推理档位；若当前模型不支持，运行时会自动回退到其最高档"
+            }
             value={values.thinkingOptionId}
             options={thinkingOptions}
             onValueChange={(thinkingOptionId) => {
@@ -639,8 +725,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           />
           <SettingsSwitch
             testID="dsh-enforce-manual"
-            label="手动新建 DeepSeek 会话也锁定推理强度"
-            hint="直接在界面新建 DeepSeek 模型的 DSH 会话时，自动把推理强度设为上方档位"
+            label="手动新建 DSH 会话也锁定推理强度"
+            hint="直接在界面新建任意 DSH 模型会话时，自动把推理强度设为上方档位（自动时取该模型最高档）"
             value={values.enforceManualDeepSeekHigh}
             onValueChange={(enforceManualDeepSeekHigh) => {
               void settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
@@ -732,7 +818,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsAction
         testID="dsh-reset-defaults"
         label="恢复默认设置"
-        hint={`委派策略恢复为省额度优先，目标模型恢复为 deepseek-v4.1-flash-1017，推理强度恢复 high，开启 auto_accept，额度耗尽后按${QUOTA_RESET_POLICY.label}自动重置`}
+        hint={`委派策略恢复为省额度优先，目标模型恢复为 ${DEFAULT_SETTINGS.targetModel}，推理强度恢复自动最高档，开启 auto_accept，额度耗尽后按${QUOTA_RESET_POLICY.label}自动重置`}
         actionLabel="恢复默认"
         onPress={() => {
           void handleResetDefaults();

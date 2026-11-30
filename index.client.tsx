@@ -16,7 +16,7 @@ export default function contribute(client: PluginClientContext) {
     title: "DSH 智能调度设置",
     icon: "Workflow",
     context: "global",
-    keywords: ["dsh", "deepseek", "熔断", "调度", "failover"],
+    keywords: ["dsh", "deepseek", "qwen", "glm", "模型", "熔断", "调度", "failover"],
     onSelect: ({ openSettings }) => {
       openSettings(settingsId);
     },

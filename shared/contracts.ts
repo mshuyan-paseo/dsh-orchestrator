@@ -54,6 +54,14 @@ export const JobSummarySchema = z.object({
 });
 export type JobSummary = z.infer<typeof JobSummarySchema>;
 
+export const AvailableModelSchema = z.object({
+  modelName: z.string(),
+  suppliers: z.array(z.string()),
+  thinkingOptionIds: z.array(z.string()),
+  highestThinkingOptionId: z.string(),
+});
+export type AvailableModel = z.infer<typeof AvailableModelSchema>;
+
 export const SnapshotSchema = z.object({
   updatedAt: z.number(),
   targetModel: z.string(),
@@ -62,6 +70,8 @@ export const SnapshotSchema = z.object({
   availabilityReason: AvailabilityReasonSchema,
   availableCount: z.number().int().nonnegative(),
   availableSuppliers: z.array(z.string()),
+  effectiveThinkingOptionId: z.string(),
+  availableModels: z.array(AvailableModelSchema),
   suppliers: z.array(SupplierStatusSchema),
   recentJobs: z.array(JobSummarySchema),
   discoveryError: z.string().nullable(),
