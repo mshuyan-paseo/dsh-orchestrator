@@ -12,7 +12,7 @@ import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
 import { clearBreaker, getSnapshot, statusUpdates } from "./shared/contracts.ts";
-import { orchestratorSettings, type OrchestratorSettingsValues } from "./shared/settings.ts";
+import { orchestratorSettings, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
 
 export interface ServerContributionOptions {
   createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
@@ -208,6 +208,8 @@ export function createServerContribution(options?: ServerContributionOptions) {
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
           cwd: z.string().trim().min(1).optional().describe("可选工作目录，省略则继承当前会话目录"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
+          model: z.string().trim().min(1).optional().describe("可选目标模型名（如 qwen4-max / deepseek-v4.1-flash-1017 / glm-5.3），省略则使用插件设置默认模型"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），省略则使用插件设置默认等级"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });
@@ -220,6 +222,8 @@ export function createServerContribution(options?: ServerContributionOptions) {
         input: z.object({
           jobId: z.string().trim().min(1).describe("原 DSH 任务的 jobId（见完成回调正文）"),
           prompt: z.string().trim().min(1).max(100_000).describe("具体的验收反馈、偏差说明或需要补充验证的要求"),
+          model: z.string().trim().min(1).optional().describe("可选切换目标模型名，省略则沿用原任务模型"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选调整推理等级，省略则沿用原任务等级"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.followupJob(input, context, latest)),
       });
@@ -231,12 +235,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
         description:
           "查看当前 DSH 目标模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
           "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；同时返回当前生效推理等级 effectiveThinkingOptionId 与全部可用模型 availableModels（含供应商数量、官方推理档位与最高档）。" +
-          "默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。",
+          "默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。" +
+          "可传 model 查询指定模型的实时可用性与熔断状态，省略则查询插件设置默认模型。",
         input: z.object({
           refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录（默认 true；传 false 复用缓存）"),
+          model: z.string().trim().min(1).optional().describe("可选查询指定模型的实时可用性与熔断状态，省略则查询插件设置默认模型"),
         }),
         execute: (input, context) =>
-          runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels ?? true, cwd: context.agent.cwd })),
+          runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels ?? true, cwd: context.agent.cwd, model: input.model })),
       });
 
     const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {

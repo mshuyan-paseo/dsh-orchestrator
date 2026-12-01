@@ -349,6 +349,74 @@ test("dsh_pool_status refreshes the catalog by default and reuses cache when dis
   }
 });
 
+test("dispatch/followup accept optional model and thinkingOptionId; pool_status can query a specific model", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-selection-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [
+    { id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+    { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", metadata: { group: "tp2" }, thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }] },
+  ];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  try {
+    const opened = (await fake.hooks.get("agent.open.before")!({ request: openRequest() }, { paseo: api, signal: new AbortController().signal })) as {
+      tools: Array<{ name: string; input: { safeParse: (value: unknown) => { success: boolean } }; execute: Handler }>;
+    };
+    const dispatch = opened.tools.find((tool) => tool.name === "dsh_dispatch")!;
+    const followup = opened.tools.find((tool) => tool.name === "dsh_followup")!;
+    const statusTool = opened.tools.find((tool) => tool.name === "dsh_pool_status")!;
+
+    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", model: "glm-5.3", thinkingOptionId: "high" }).success, true);
+    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", thinkingOptionId: "bogus" }).success, false);
+    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", model: "   " }).success, false);
+    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p" }).success, true);
+    assert.equal(followup.input.safeParse({ jobId: "j", prompt: "p", model: "glm-5.3", thinkingOptionId: "max" }).success, true);
+    assert.equal(followup.input.safeParse({ jobId: "j", prompt: "p", thinkingOptionId: "nope" }).success, false);
+    assert.equal(statusTool.input.safeParse({ model: "glm-5.3" }).success, true);
+
+    const context = { agent: parentAgent, paseo: api, signal: new AbortController().signal };
+    const glmStatus = (await statusTool.execute({ model: "glm-5.3" }, context)) as {
+      structuredContent: { targetModel: string; canDispatch: boolean; effectiveThinkingOptionId: string; availableModels: unknown[] };
+    };
+    assert.equal(glmStatus.structuredContent.targetModel, "glm-5.3");
+    assert.equal(glmStatus.structuredContent.canDispatch, true);
+    assert.equal(glmStatus.structuredContent.effectiveThinkingOptionId, "max");
+    assert.equal(glmStatus.structuredContent.availableModels.length, 2);
+
+    const defaultStatus = (await statusTool.execute({}, context)) as { structuredContent: { targetModel: string } };
+    assert.equal(defaultStatus.structuredContent.targetModel, DEFAULT_SETTINGS.targetModel);
+
+    // End-to-end: dispatching with an explicit model pins it and creates the child on that model.
+    const dispatched = (await dispatch.execute(
+      { title: "glm task", prompt: "do work", model: "glm-5.3", thinkingOptionId: "high" },
+      context,
+    )) as { structuredContent: { status: string; jobId: string; modelId: string; thinkingOptionId: string } };
+    assert.equal(dispatched.structuredContent.status, "dispatched");
+    assert.equal(dispatched.structuredContent.modelId, JSON.stringify(["tp2", "glm-5.3"]));
+    assert.equal(dispatched.structuredContent.thinkingOptionId, "high");
+    const created = paseo.created[0] as { config?: { provider?: string; thinkingOptionId?: string } };
+    assert.equal(created.config?.provider, `dsh-managed/${JSON.stringify(["tp2", "glm-5.3"])}`);
+    assert.equal(created.config?.thinkingOptionId, "high");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("entry status subscription pushes snapshots and releases on abort", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-sub-"));
   const previousHome = process.env.PASEO_HOME;

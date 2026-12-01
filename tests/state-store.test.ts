@@ -511,3 +511,87 @@ test("StateStore.load migrates legacy daily quota breakers once to monthly polic
   secondStore.dispose();
   await rm(dir, { recursive: true, force: true });
 });
+
+test("old state missing targetModel/requestedThinkingOptionId deserializes cleanly with safe fallbacks", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const modelId = '["tp1","glm-5.3"]';
+  const now = Date.now();
+  const baseJob = (jobId: string, extra: Record<string, unknown> = {}) => ({
+    jobId,
+    parentAgentId: "parent-1",
+    cwd: "C:/work",
+    prompt: "p",
+    originalPrompt: "p",
+    followupHistory: [],
+    followupCount: 0,
+    attempts: 1,
+    triedModelIds: [modelId],
+    triedSuppliers: ["tp1"],
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "c", providerId: "dsh-managed", modelId, supplier: "tp1" },
+      activeAttempt: { providerId: "dsh-managed", modelId, supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: now },
+      resumeMessageId: null,
+      afterSeq: null,
+      priorTurnIds: [],
+      pendingTimelineCheck: false,
+      recheckAt: null,
+    },
+    ...extra,
+  });
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        "old-no-fields": baseJob("old-no-fields"),
+        "old-valid-thinking": baseJob("old-valid-thinking", { targetModel: "glm-5.3", requestedThinkingOptionId: "high" }),
+        "old-bad-thinking": baseJob("old-bad-thinking", { requestedThinkingOptionId: "bogus" }),
+      },
+    }),
+    "utf8",
+  );
+  const store = new StateStore(filePath);
+  const state = await store.load();
+  assert.equal(store.loadBlockedError, null);
+  assert.equal(store.isDegraded, false);
+
+  const noFields = state.jobs["old-no-fields"];
+  assert.ok(noFields);
+  assert.equal(noFields.phase.kind, "running");
+  // targetModel is derived from the runtime model for old records; thinking stays absent so the
+  // engine falls back to the live settings default at runtime.
+  assert.equal(noFields.targetModel, "glm-5.3");
+  assert.equal(noFields.requestedThinkingOptionId, undefined);
+  if (noFields.phase.kind === "running") assert.equal(noFields.phase.runtime.thinkingOptionId, undefined);
+
+  assert.equal(state.jobs["old-valid-thinking"]?.targetModel, "glm-5.3");
+  assert.equal(state.jobs["old-valid-thinking"]?.requestedThinkingOptionId, "high");
+  // An unknown level is dropped rather than persisted, so it cannot drift to an invalid value.
+  assert.equal(state.jobs["old-bad-thinking"]?.requestedThinkingOptionId, undefined);
+  store.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("sanitizeJob leaves requestedThinkingOptionId absent for legacy flat records", () => {
+  const now = Date.now();
+  const legacy = sanitizeJob({
+    jobId: "legacy-selection",
+    parentAgentId: "parent-1",
+    currentModelId: '["tp1","glm-5.3"]',
+    currentSupplier: "tp1",
+    childAgentId: "c",
+    status: "running",
+    attempts: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  assert.ok(legacy);
+  assert.equal(legacy.targetModel, "glm-5.3");
+  assert.equal(legacy.requestedThinkingOptionId, undefined);
+});

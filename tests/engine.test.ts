@@ -20,6 +20,7 @@ import {
   toolContext,
   waitFor,
   waitForJob,
+  type EngineHarness,
   type FakeAgentState,
 } from "./helpers.ts";
 
@@ -1712,6 +1713,363 @@ test("handleBeforeAgentCreate locks the highest level for any manually created D
       { ...harness.settings, thinkingOptionId: "auto" },
     );
     assert.equal(foreign, undefined);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+const FLASH_MODEL = "deepseek-v4.1-flash-1017";
+const flashId = (supplier: string) => JSON.stringify([supplier, FLASH_MODEL]);
+
+test("dispatch honors an explicit model and thinkingOptionId and pins them on the job", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", "qwen4-max", ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp3", "glm-5.3", ["low", "high", "max"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const result = await harness.engine.dispatchJob(
+      { title: "flash", prompt: "p", model: FLASH_MODEL, thinkingOptionId: "high" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(result.status, "dispatched");
+    if (result.status === "dispatched") {
+      assert.equal(result.modelId, flashId("tp2"));
+      assert.equal(result.thinkingOptionId, "high");
+    }
+    const job = harness.store.getJob(result.jobId)!;
+    assert.equal(job.targetModel, FLASH_MODEL);
+    assert.equal(job.requestedThinkingOptionId, "high");
+    const created = harness.paseo.created[0] as { config?: { provider?: string; thinkingOptionId?: string } };
+    assert.equal(created.config?.provider, `dsh-managed/${flashId("tp2")}`);
+    assert.equal(created.config?.thinkingOptionId, "high");
+    if (job.phase.kind === "running") assert.equal(job.phase.runtime.thinkingOptionId, "high");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("dispatch falls back an unsupported thinking level to the selected model's official highest", async () => {
+  const harness = await createEngineHarness({
+    models: [thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"])],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    // glm-5.3 does not advertise xhigh; the explicit request must safely fall back to max.
+    const result = await harness.engine.dispatchJob(
+      { title: "glm", prompt: "p", model: "glm-5.3", thinkingOptionId: "xhigh" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(result.status, "dispatched");
+    if (result.status === "dispatched") assert.equal(result.thinkingOptionId, "max");
+    assert.equal((harness.paseo.created[0] as { config?: { thinkingOptionId?: string } }).config?.thinkingOptionId, "max");
+    const job = harness.store.getJob(result.jobId)!;
+    assert.equal(job.targetModel, "glm-5.3");
+    // The requested level is pinned as asked; only the concrete delivery falls back.
+    assert.equal(job.requestedThinkingOptionId, "xhigh");
+  } finally {
+    console.warn = originalWarn;
+    await harness.cleanup();
+  }
+});
+
+test("dispatch with omitted model/thinking pins the settings defaults onto the job", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const result = await harness.engine.dispatchJob({ title: "default", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(result.status, "dispatched");
+    if (result.status === "dispatched") assert.equal(result.thinkingOptionId, "xhigh");
+    const job = harness.store.getJob(result.jobId)!;
+    assert.equal(job.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(job.requestedThinkingOptionId, DEFAULT_SETTINGS.thinkingOptionId);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("429 failover keeps the job's pinned model and thinking instead of the settings default", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp3", "qwen4-max", ["off", "low", "high", "xhigh"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "pin", prompt: "task", model: FLASH_MODEL, thinkingOptionId: "high" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-2", outcome: { kind: "failed", error: { message: "429 rate limit exceeded" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const updated = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(updated.phase.kind, "running");
+    assert.equal(updated.targetModel, FLASH_MODEL);
+    assert.equal(updated.requestedThinkingOptionId, "high");
+    if (updated.phase.kind === "running") {
+      assert.equal(updated.phase.runtime.modelId, flashId("tp2"));
+      assert.equal(updated.phase.runtime.thinkingOptionId, "high");
+    }
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.modelId, flashId("tp2"));
+    assert.equal(harness.daemon.switched[0]?.thinkingOptionId, "high");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("background reconcile failover keeps the job's pinned model and thinking", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp3", "qwen4-max", ["off", "low", "high", "xhigh"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "reconcile-pin", prompt: "task", model: FLASH_MODEL, thinkingOptionId: "high" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(Date.now() - 60_000).toISOString();
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: dispatched.jobId, reconcileFresh: true });
+    const updated = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(updated.phase.kind, "running");
+    assert.equal(updated.targetModel, FLASH_MODEL);
+    assert.equal(updated.requestedThinkingOptionId, "high");
+    if (updated.phase.kind === "running") assert.equal(updated.phase.runtime.modelId, flashId("tp2"));
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.modelId, flashId("tp2"));
+    assert.equal(harness.daemon.switched[0]?.thinkingOptionId, "high");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+/** Dispatches a flash/high job, completes it, and idles the child so a follow-up can reuse it. */
+async function completedFlashJob(harness: EngineHarness, thinking: "high" | "max" = "high") {
+  const dispatched = await harness.engine.dispatchJob(
+    { title: "followup-base", prompt: "task", model: FLASH_MODEL, thinkingOptionId: thinking },
+    toolContext(harness.paseo),
+    harness.settings,
+  );
+  assert.equal(dispatched.status, "dispatched");
+  const jobId = dispatched.jobId;
+  const job = harness.store.getJob(jobId)!;
+  const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+  const child = harness.paseo.agents.get(childId)!;
+  child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
+  await harness.engine.handleTurnAfter(
+    { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+    { paseo: harness.api, signal: new AbortController().signal },
+    harness.settings,
+  );
+  assert.equal(harness.store.getJob(jobId)?.phase.kind, "terminal");
+  child.status = "idle";
+  child.activeTurn = null;
+  return { jobId, childId };
+}
+
+test("followup without model/thinking inherits the job's pinned selection and does not re-switch", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const { jobId } = await completedFlashJob(harness);
+    const followup = await harness.engine.followupJob({ jobId, prompt: "please refine" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(followup.status, "dispatched");
+    if (followup.status === "dispatched") {
+      assert.equal(followup.reusedChild, true);
+      assert.equal(followup.modelId, flashId("tp1"));
+      assert.equal(followup.thinkingOptionId, "high");
+    }
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.targetModel, FLASH_MODEL);
+    assert.equal(after.requestedThinkingOptionId, "high");
+    assert.equal(harness.daemon.switched.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("followup thinking-only change on the same model really applies to the reused child", async () => {
+  const harness = await createEngineHarness({
+    models: [thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"])],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const { jobId, childId } = await completedFlashJob(harness);
+    const followup = await harness.engine.followupJob(
+      { jobId, prompt: "deepen the analysis", thinkingOptionId: "max" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(followup.status, "dispatched");
+    if (followup.status === "dispatched") {
+      assert.equal(followup.reusedChild, true);
+      assert.equal(followup.switchedSupplier, false);
+      assert.equal(followup.thinkingOptionId, "max");
+    }
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.agentId, childId);
+    assert.equal(harness.daemon.switched[0]?.modelId, flashId("tp1"));
+    assert.equal(harness.daemon.switched[0]?.thinkingOptionId, "max");
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.targetModel, FLASH_MODEL);
+    assert.equal(after.requestedThinkingOptionId, "max");
+    if (after.phase.kind === "running") assert.equal(after.phase.runtime.thinkingOptionId, "max");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("followup explicit model switch applies the new model with the inherited thinking", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const { jobId, childId } = await completedFlashJob(harness);
+    const followup = await harness.engine.followupJob(
+      { jobId, prompt: "redo on qwen", model: "qwen4-max" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(followup.status, "dispatched");
+    if (followup.status === "dispatched") {
+      assert.equal(followup.modelId, targetModelId("tp2"));
+      assert.equal(followup.thinkingOptionId, "high");
+      assert.equal(followup.switchedSupplier, true);
+    }
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.agentId, childId);
+    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
+    assert.equal(harness.daemon.switched[0]?.thinkingOptionId, "high");
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.targetModel, "qwen4-max");
+    assert.equal(after.requestedThinkingOptionId, "high");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a failed followup rolls back an explicit model/thinking switch", async () => {
+  const harness = await createEngineHarness({
+    models: [thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"])],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const terminal = makeTerminalJob("rollback-selection", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
+      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.supplier = "tp1";
+    }
+    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedSuppliers = ["tp1"];
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle", archivedAt: new Date().toISOString() });
+    harness.paseo.spawnError = new Error("definite spawn rejection");
+    await assert.rejects(
+      () => harness.engine.followupJob(
+        { jobId: terminal.jobId, prompt: "switch and fail", model: "qwen4-max", thinkingOptionId: "xhigh" },
+        toolContext(harness.paseo),
+        harness.settings,
+      ),
+      /definite spawn rejection/,
+    );
+    const unchanged = harness.store.getJob(terminal.jobId)!;
+    assert.equal(unchanged.targetModel, FLASH_MODEL);
+    assert.equal(unchanged.requestedThinkingOptionId, "high");
+    assert.equal(unchanged.followupCount, 0);
+    assert.equal(unchanged.prompt, "original prompt");
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("handleBeforeAgentCreate keeps a managed child's job-pinned thinking instead of the settings default", async () => {
+  const harness = await createEngineHarness({
+    models: [thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"])],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const seeded = makeTerminalJob("managed-thinking", { targetModel: "glm-5.3", requestedThinkingOptionId: "high" });
+    harness.store.upsertJob(seeded);
+    const glmId = JSON.stringify(["tp1", "glm-5.3"]);
+    const request = {
+      config: { provider: "dsh-managed", cwd: process.cwd(), model: glmId, thinkingOptionId: "high" },
+      metadata: { "dsh-orchestrator.managed": true, "dsh-orchestrator.jobId": seeded.jobId },
+    } as never;
+    const result = await harness.engine.handleBeforeAgentCreate(request, harness.api, harness.settings);
+    // settings auto would resolve glm to max; the job pinned high must win.
+    assert.equal(result?.config.thinkingOptionId, "high");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("buildSnapshot queries a specific model's availability while returning the full model list", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", "qwen4-max", ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp3", FLASH_MODEL, ["off", "low", "high", "max"]),
+    ],
+    settings: { targetModel: "qwen4-max", thinkingOptionId: "auto" },
+  });
+  try {
+    const now = Date.now();
+    const glmId = JSON.stringify(["tp2", "glm-5.3"]);
+    harness.store.current.breakers[glmId] = {
+      modelId: glmId, supplier: "tp2", modelName: "glm-5.3", state: "open", tripKind: "quota",
+      trippedAt: now - 1_000, resetAt: now + 120_000, lastError: "quota", tripCount: 1,
+      consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+    };
+    const defaultSnap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    assert.equal(defaultSnap.targetModel, "qwen4-max");
+    assert.equal(defaultSnap.canDispatch, true);
+
+    const glmSnap = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "glm-5.3" });
+    assert.equal(glmSnap.targetModel, "glm-5.3");
+    assert.equal(glmSnap.canDispatch, false);
+    assert.equal(glmSnap.availabilityReason, "all_exhausted");
+    assert.equal(glmSnap.effectiveThinkingOptionId, "max");
+    assert.equal(glmSnap.availableModels.length, 3);
+    assert.deepEqual(glmSnap.availableModels.map((model) => model.modelName), ["qwen4-max", "glm-5.3", FLASH_MODEL]);
   } finally {
     await harness.cleanup();
   }

@@ -1,5 +1,6 @@
 import type { JobStatus, TripKind } from "../shared/contracts.ts";
 import { QUOTA_RESET_POLICY, type QuotaResetPolicyId } from "../shared/reset-policy.ts";
+import { THINKING_LEVELS, type ThinkingLevel } from "../shared/settings.ts";
 import { parseDshModelEntry } from "./models.ts";
 
 export const MAX_FOLLOWUP_HISTORY = 6;
@@ -22,6 +23,12 @@ export interface RuntimeBinding {
   providerId: string;
   modelId: string;
   supplier: string;
+  /**
+   * Concrete reasoning level actually applied to the child. Optional for backward compatibility
+   * with state written before per-job thinking selection; when absent the engine treats the applied
+   * level as unknown and re-applies config on an explicit follow-up change instead of guessing.
+   */
+  thinkingOptionId?: string;
 }
 
 export interface FollowupEntry {
@@ -80,7 +87,17 @@ export interface ManagedJob {
   parentAgentId: string;
   workspaceId: string | null;
   cwd: string;
-  targetModel: string;
+  /**
+   * Model name this job is pinned to. Optional for backward compatibility: state written before
+   * per-job model selection may omit it, and the engine falls back to `settings.targetModel`.
+   */
+  targetModel?: string;
+  /**
+   * Reasoning level requested for this job. Optional for backward compatibility: when omitted the
+   * engine falls back to `settings.thinkingOptionId`. Pinned at dispatch/follow-up so failover and
+   * recovery never drift back to the live global default.
+   */
+  requestedThinkingOptionId?: ThinkingLevel;
   attempts: number;
   triedModelIds: string[];
   triedSuppliers: string[];
@@ -146,9 +163,11 @@ function asAttempt(raw: unknown): AttemptSpec | null {
 function asRuntime(raw: unknown): RuntimeBinding | null {
   const record = asRecord(raw);
   if (!record || !asString(record.childAgentId) || !asString(record.modelId)) return null;
+  const thinkingOptionId = asOptionalString(record.thinkingOptionId);
   return {
     childAgentId: asString(record.childAgentId), providerId: asString(record.providerId),
     modelId: asString(record.modelId), supplier: asString(record.supplier, "default"),
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
   };
 }
 
@@ -334,6 +353,13 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
   const prompt = asString(record.prompt);
   const targetModel = asOptionalString(record.targetModel)
     ?? (modelId ? parseDshModelEntry({ id: modelId }).modelName : "");
+  // Only accept a known reasoning level; anything else (or a missing field on old state) is treated
+  // as absent so the engine falls back to the live settings default instead of drifting to garbage.
+  const requestedThinkingRaw = asOptionalString(record.requestedThinkingOptionId);
+  const requestedThinkingOptionId =
+    requestedThinkingRaw && (THINKING_LEVELS as readonly string[]).includes(requestedThinkingRaw)
+      ? (requestedThinkingRaw as ThinkingLevel)
+      : undefined;
   return {
     jobId, title: asString(record.title, jobId), prompt,
     originalPrompt: asString(record.originalPrompt) || asString(record.initialPrompt) || prompt,
@@ -341,6 +367,7 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
     followupCount: Math.max(Math.floor(asNumber(record.followupCount, 0)), followupHistory.reduce((max, entry) => Math.max(max, entry.round), 0)),
     parentAgentId, workspaceId: asOptionalString(record.workspaceId), cwd: asString(record.cwd),
     targetModel,
+    ...(requestedThinkingOptionId ? { requestedThinkingOptionId } : {}),
     attempts: Math.max(1, Math.floor(asNumber(record.attempts, 1))),
     triedModelIds, triedSuppliers: asStringArray(record.triedSuppliers),
     lastError: typeof record.lastError === "string" ? record.lastError : null,

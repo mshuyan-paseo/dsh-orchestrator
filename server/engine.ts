@@ -4,7 +4,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AvailabilityReason, JobStatus, Snapshot } from "../shared/contracts.ts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy.ts";
-import type { OrchestratorSettingsValues } from "../shared/settings.ts";
+import type { OrchestratorSettingsValues, ThinkingLevel } from "../shared/settings.ts";
 import { classifySupplierFailure, classifyTurnFailure, extractRetryAfterMsFromText, isUncertainTransportError, type FailureKind } from "./errors.ts";
 import type { LocalDaemonClient } from "./local-daemon.ts";
 import {
@@ -28,12 +28,29 @@ import {
   type FollowupEntry,
   type JobPhase,
   type ManagedJob,
+  type RuntimeBinding,
   type StateStore,
 } from "./state-store.ts";
 import { inspectAttemptTimeline, maxEntrySeq } from "./timeline.ts";
 
-export interface DispatchInput { title: string; prompt: string; cwd?: string; workspaceId?: string }
-export interface FollowupInput { jobId: string; prompt: string }
+export interface DispatchInput {
+  title: string;
+  prompt: string;
+  cwd?: string;
+  workspaceId?: string;
+  /** Optional target model name; omitted falls back to `settings.targetModel`. */
+  model?: string;
+  /** Optional reasoning level; omitted falls back to `settings.thinkingOptionId`. */
+  thinkingOptionId?: ThinkingLevel;
+}
+export interface FollowupInput {
+  jobId: string;
+  prompt: string;
+  /** Optional model to switch this job to; omitted keeps the job's pinned model. */
+  model?: string;
+  /** Optional reasoning level to adjust; omitted keeps the job's pinned level. */
+  thinkingOptionId?: ThinkingLevel;
+}
 
 export type DispatchResult =
   | {
@@ -97,11 +114,16 @@ interface FollowupUpdate {
   followupCount: number;
   followupHistory: FollowupEntry[];
   prompt: string;
+  /** Present only when the caller explicitly switched the job's model on this follow-up. */
+  targetModel?: string;
+  /** Present only when the caller explicitly adjusted the job's reasoning level on this follow-up. */
+  requestedThinkingOptionId?: ThinkingLevel;
 }
 
 type JobRollback = Pick<
   ManagedJob,
-  "phase" | "attempts" | "triedModelIds" | "triedSuppliers" | "followupCount" | "followupHistory" | "prompt" | "updatedAt" | "lastError"
+  | "phase" | "attempts" | "triedModelIds" | "triedSuppliers" | "followupCount" | "followupHistory" | "prompt"
+  | "targetModel" | "requestedThinkingOptionId" | "updatedAt" | "lastError"
 >;
 
 const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeline: 10_000, probe: 3_000 };
@@ -173,6 +195,8 @@ function snapshotJob(job: ManagedJob): JobRollback {
     followupCount: job.followupCount,
     followupHistory: job.followupHistory.map((entry) => ({ ...entry })),
     prompt: job.prompt,
+    targetModel: job.targetModel,
+    requestedThinkingOptionId: job.requestedThinkingOptionId,
     updatedAt: job.updatedAt,
     lastError: job.lastError,
   };
@@ -186,6 +210,8 @@ function restoreJob(job: ManagedJob, snapshot: JobRollback): void {
   job.followupCount = snapshot.followupCount;
   job.followupHistory = snapshot.followupHistory.map((entry) => ({ ...entry }));
   job.prompt = snapshot.prompt;
+  job.targetModel = snapshot.targetModel;
+  job.requestedThinkingOptionId = snapshot.requestedThinkingOptionId;
   job.updatedAt = snapshot.updatedAt;
   job.lastError = snapshot.lastError;
 }
@@ -195,6 +221,10 @@ function applyFollowupUpdate(job: ManagedJob, update?: FollowupUpdate): void {
   job.followupCount = update.followupCount;
   job.followupHistory = trimFollowupHistory(update.followupHistory);
   job.prompt = update.prompt;
+  // Explicit model/thinking switches land in the same durable write as the counters, so the shared
+  // JobRollback snapshot protects them and a failed follow-up restores the original selection.
+  if (update.targetModel !== undefined) job.targetModel = update.targetModel;
+  if (update.requestedThinkingOptionId !== undefined) job.requestedThinkingOptionId = update.requestedThinkingOptionId;
 }
 
 function buildExecutionPrompt(originalPrompt: string, history: ManagedJob["followupHistory"]): string {
@@ -575,6 +605,11 @@ export class DshOrchestrator {
     if (context.signal?.aborted) return { status: "canceled", message: "任务在开始调度前已被取消。" };
     if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
 
+    // Pin the caller's selection (or the settings default) onto the job so every later failover /
+    // recovery path uses it instead of drifting back to the live global default.
+    const effectiveTargetModel = input.model?.trim() || settings.targetModel;
+    const effectiveRequestedThinking = input.thinkingOptionId ?? settings.thinkingOptionId;
+
     const metadata = context.agent.metadata ?? {};
     if (context.agent.parentAgentId || metadata["dsh-orchestrator.role"] === "worker" || metadata["dsh-orchestrator.managed"] === true) {
       return { status: "rejected", message: "DSH 子代理或嵌套子代理禁止再次派发任务，请直接完成当前任务。" };
@@ -588,7 +623,7 @@ export class DshOrchestrator {
     if (context.signal?.aborted) return { status: "canceled", message: "任务在读取 DSH 模型列表后已被取消。" };
     if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
 
-    let candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    let candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
     let catalogRefreshed = false;
     if (!candidates.length) {
       catalogRefreshed = true;
@@ -596,14 +631,14 @@ export class DshOrchestrator {
       if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
       if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
       if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
-      candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+      candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
     }
     if (!candidates.length) {
       return {
-        status: "no_models", targetModel: settings.targetModel, discoveryError: catalog.error,
+        status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
         message: catalog.error
           ? `无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接完成此任务。`
-          : `在 DSH 中未发现模型 "${settings.targetModel}"，请改由你自己直接完成此任务。`,
+          : `在 DSH 中未发现模型 "${effectiveTargetModel}"，请改由你自己直接完成此任务。`,
       };
     }
 
@@ -625,7 +660,8 @@ export class DshOrchestrator {
         const job: ManagedJob = {
           jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
           followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
-          targetModel: settings.targetModel, attempts: 1, triedModelIds: [selected.candidate.modelId],
+          targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
+          attempts: 1, triedModelIds: [selected.candidate.modelId],
           triedSuppliers: [selected.candidate.supplier], lastError: null, createdAt: now, updatedAt: now,
           phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
         };
@@ -649,22 +685,22 @@ export class DshOrchestrator {
           if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
           if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
           if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
-          candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+          candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
           if (!candidates.length) {
             return {
-              status: "no_models", targetModel: settings.targetModel, discoveryError: catalog.error,
+              status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
               message: catalog.error
                 ? `刷新后仍无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接完成此任务。`
-                : `刷新后仍未在 DSH 中发现模型 "${settings.targetModel}"，请改由你自己直接完成此任务。`,
+                : `刷新后仍未在 DSH 中发现模型 "${effectiveTargetModel}"，请改由你自己直接完成此任务。`,
             };
           }
           continue;
         }
-        return this.#noCandidate(candidates, new Set(triedModelIds), settings.targetModel, false);
+        return this.#noCandidate(candidates, new Set(triedModelIds), effectiveTargetModel, false);
       }
 
       const { job, picked } = begun;
-      const thinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, picked.candidate);
+      const thinkingOptionId = resolveThinkingOptionForCandidate(effectiveRequestedThinking, picked.candidate);
       try {
         await this.#store.save(picked.now);
       } catch (error) {
@@ -677,12 +713,14 @@ export class DshOrchestrator {
       try {
         const handle = await this.#spawnChild({
           paseo: context.paseo, job, attempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
-          candidate: picked.candidate, settings, cwd: target.cwd, workspaceId: target.workspaceId,
+          candidate: picked.candidate,
+          settings: { ...settings, targetModel: effectiveTargetModel, thinkingOptionId: effectiveRequestedThinking },
+          cwd: target.cwd, workspaceId: target.workspaceId,
           useWorkspace: target.useWorkspace, title: job.title, prompt: input.prompt, signal: context.signal,
         });
         job.phase = {
           kind: "running",
-          runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier },
+          runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier, thinkingOptionId },
           activeAttempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
           resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
         };
@@ -929,7 +967,7 @@ export class DshOrchestrator {
       beforeSave: () => {
         if (!attempt) return;
         this.#store.recordSuccess(
-          { modelId: attempt.modelId, supplier: attempt.supplier, modelName: params.job.targetModel },
+          { modelId: attempt.modelId, supplier: attempt.supplier, modelName: params.job.targetModel || parseDshModelEntry({ id: attempt.modelId }).modelName },
           now,
           { jobId: params.job.jobId, expectedTripCount: attempt.breakerTripCount },
         );
@@ -960,7 +998,11 @@ export class DshOrchestrator {
         paseo: params.paseo,
         failedChildAgentId: params.childAgentId,
         job: params.job,
-        settings: { ...params.settings, targetModel: params.job.targetModel || params.settings.targetModel },
+        settings: {
+          ...params.settings,
+          targetModel: params.job.targetModel || params.settings.targetModel,
+          thinkingOptionId: params.job.requestedThinkingOptionId ?? params.settings.thinkingOptionId,
+        },
         failureKind: params.failureKind,
         combinedError: params.combinedError,
         preSwitchSeq: params.preSwitchSeq ?? maxEntrySeq(params.inspection?.rawEntries ?? []),
@@ -990,7 +1032,7 @@ export class DshOrchestrator {
   #applyRunning(params: {
     job: ManagedJob;
     attempt: AttemptSpec;
-    runtime: { childAgentId: string; providerId: string; modelId: string; supplier: string };
+    runtime: RuntimeBinding;
     resumeMessageId: string | null;
     afterSeq: number | null;
     priorTurnIds: string[];
@@ -1045,13 +1087,20 @@ export class DshOrchestrator {
     afterSeq: number | null;
     priorTurnIds: string[];
     switchedSupplier: boolean;
+    /** Set when the caller explicitly changed model/thinking, so even an old runtime with no recorded
+     *  thinking level gets the new config applied instead of being silently reused unchanged. */
+    forceConfigApply?: boolean;
     followupUpdate?: FollowupUpdate;
     signal?: AbortSignal;
   }): Promise<boolean> {
     const { job, paseo, candidate } = params;
     this.#switching.add(job.jobId);
     try {
-      if (params.switchedSupplier) {
+      // Reusing the child must really apply BOTH a new model and a new reasoning level. A
+      // thinking-only change (same model) still needs the in-place config apply; never ignore it.
+      const appliedThinking = runtimeOf(job)?.thinkingOptionId;
+      const thinkingChanged = appliedThinking !== undefined && appliedThinking !== params.thinkingOptionId;
+      if (params.switchedSupplier || thinkingChanged || params.forceConfigApply) {
         try {
           const switched = await raceTimeout(
             this.#daemon.switchAgentModelInPlace(params.childAgentId, candidate.modelId, params.thinkingOptionId),
@@ -1081,6 +1130,7 @@ export class DshOrchestrator {
           providerId: params.providerId,
           modelId: candidate.modelId,
           supplier: candidate.supplier,
+          thinkingOptionId: params.thinkingOptionId,
         },
         resumeMessageId: params.messageId,
         afterSeq: params.afterSeq,
@@ -1151,6 +1201,9 @@ export class DshOrchestrator {
     const { job, candidate, attempt } = params;
     const before = snapshotJob(job);
     const now = this.#now();
+    // params.settings is already job-scoped by the caller, so the replacement child is created with
+    // the job's pinned reasoning level rather than the live global default.
+    const resolvedThinking = resolveThinkingOptionForCandidate(params.settings.thinkingOptionId, candidate);
     const spec = this.#makeAttempt(candidate, attempt, params.providerId, `dsh-orch:prompt:${job.jobId}:${attempt}`, params.breakerTripCount, params.isProbe, now);
     job.phase = {
       kind: "spawning",
@@ -1199,6 +1252,7 @@ export class DshOrchestrator {
           providerId: spec.providerId,
           modelId: candidate.modelId,
           supplier: candidate.supplier,
+          thinkingOptionId: resolvedThinking,
         },
         resumeMessageId: null,
         afterSeq: null,
@@ -1221,10 +1275,12 @@ export class DshOrchestrator {
           pendingArchiveChildIds: params.failedChildAgentId ? [params.failedChildAgentId] : [],
           recheckAt: this.#now() + 5_000,
         };
-        // A canceled follow-up must not leave a polluted counter/prompt on the original job.
+        // A canceled follow-up must not leave a polluted counter/prompt/selection on the original job.
         job.followupCount = before.followupCount;
         job.followupHistory = before.followupHistory.map((entry) => ({ ...entry }));
         job.prompt = before.prompt;
+        job.targetModel = before.targetModel;
+        job.requestedThinkingOptionId = before.requestedThinkingOptionId;
         this.#store.releaseProbe(candidate.modelId, job.jobId);
         job.lastError = errorMessage(error);
         job.updatedAt = this.#now();
@@ -1243,6 +1299,7 @@ export class DshOrchestrator {
               providerId: spec.providerId,
               modelId: candidate.modelId,
               supplier: candidate.supplier,
+              thinkingOptionId: resolvedThinking,
             },
             resumeMessageId: null,
             afterSeq: null,
@@ -1410,7 +1467,12 @@ export class DshOrchestrator {
       if (context.signal?.aborted) return { status: "canceled", message: "返工任务在读取 DSH 模型列表后已被取消。" };
       if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
 
-      const targetModel = job.targetModel || settings.targetModel;
+      // Default to the job's pinned selection; an explicit input switches it. Both are resolved here
+      // for candidate filtering/thinking, and the durable job update happens via followupUpdate so a
+      // failed follow-up rolls the selection back with the counters.
+      const targetModel = input.model?.trim() || job.targetModel || settings.targetModel;
+      const requestedThinking = input.thinkingOptionId ?? job.requestedThinkingOptionId ?? settings.thinkingOptionId;
+      const explicitConfig = Boolean(input.model?.trim() || input.thinkingOptionId);
       let candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
       let catalogRefreshed = false;
       if (!candidates.length) {
@@ -1431,7 +1493,13 @@ export class DshOrchestrator {
       const round = job.followupCount + 1;
       const history = trimFollowupHistory([...job.followupHistory, { round, prompt: feedback, createdAt: this.#now() }]);
       const prompt = buildExecutionPrompt(job.originalPrompt, history);
-      const followupUpdate: FollowupUpdate = { followupCount: round, followupHistory: history, prompt };
+      const followupUpdate: FollowupUpdate = {
+        followupCount: round,
+        followupHistory: history,
+        prompt,
+        ...(input.model?.trim() ? { targetModel } : {}),
+        ...(input.thinkingOptionId ? { requestedThinkingOptionId: requestedThinking } : {}),
+      };
       const childAgentId = job.phase.runtime?.childAgentId ?? "";
       let canReuse = Boolean(childAgentId);
       let afterSeq: number | null = null;
@@ -1478,7 +1546,7 @@ export class DshOrchestrator {
           return this.#noCandidate(candidates, excluded, targetModel, true);
         }
         excluded.add(picked.candidate.modelId);
-        const thinkingOptionId = resolveThinkingOptionForCandidate(settings.thinkingOptionId, picked.candidate);
+        const thinkingOptionId = resolveThinkingOptionForCandidate(requestedThinking, picked.candidate);
         const switchedSupplier = picked.candidate.modelId !== preferredModelId;
         const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
 
@@ -1487,7 +1555,7 @@ export class DshOrchestrator {
             job, paseo: context.paseo, childAgentId, candidate: picked.candidate, providerId: this.#providerId,
             attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
             thinkingOptionId, messageId, messageText: `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`,
-            afterSeq, priorTurnIds, switchedSupplier, followupUpdate, signal: context.signal,
+            afterSeq, priorTurnIds, switchedSupplier, forceConfigApply: explicitConfig, followupUpdate, signal: context.signal,
           });
           if (resumed && !this.#disposed) {
             return {
@@ -1502,7 +1570,8 @@ export class DshOrchestrator {
         const replacement = await this.#spawnReplacement({
           job, paseo: context.paseo, failedChildAgentId: childAgentId, candidate: picked.candidate,
           providerId: this.#providerId, attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount,
-          isProbe: picked.isProbe, settings, title: job.title, prompt, reason: "followup",
+          isProbe: picked.isProbe, settings: { ...settings, targetModel, thinkingOptionId: requestedThinking },
+          title: job.title, prompt, reason: "followup",
           followupUpdate, signal: context.signal,
         });
         if (replacement.ok) {
@@ -1572,7 +1641,16 @@ export class DshOrchestrator {
     if (isManaged || settings.enforceManualDeepSeekHigh) {
       const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
       const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
-      const resolvedThinking = resolveThinkingOptionForCandidate(settings.thinkingOptionId, matched);
+      // A managed child already carries its job's pinned selection; re-resolving from the live global
+      // default here would drift a per-job thinking choice back to settings. Manual (non-managed)
+      // creation keeps the existing enforceManualDeepSeekHigh behavior untouched.
+      let requestedThinking = settings.thinkingOptionId;
+      if (isManaged) {
+        const metaJobId = request.metadata?.["dsh-orchestrator.jobId"];
+        const managedJob = typeof metaJobId === "string" ? this.#store.getJob(metaJobId) : undefined;
+        requestedThinking = managedJob?.requestedThinkingOptionId ?? settings.thinkingOptionId;
+      }
+      const resolvedThinking = resolveThinkingOptionForCandidate(requestedThinking, matched);
       if (nextConfig.thinkingOptionId !== resolvedThinking) {
         nextConfig.thinkingOptionId = resolvedThinking;
         changed = true;
@@ -1810,19 +1888,21 @@ ${reason}
     return this.#store.nextWakeAt(nowMs);
   }
 
-  async buildSnapshot(paseo: PaseoApi, settings: OrchestratorSettingsValues, options?: { refreshModels?: boolean; cwd?: string }): Promise<Snapshot> {
+  async buildSnapshot(paseo: PaseoApi, settings: OrchestratorSettingsValues, options?: { refreshModels?: boolean; cwd?: string; model?: string }): Promise<Snapshot> {
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     const now = this.#now();
+    // Query a specific model's live availability when asked; otherwise use the settings default.
+    const targetModel = options?.model?.trim() || settings.targetModel;
     const catalog = await this.#fetchCatalog(paseo, { cwd: options?.cwd, forceRefresh: options?.refreshModels });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
-    const candidates = filterMatchingCandidates(catalog.models, settings.targetModel, settings.supplierPriority);
+    const candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
     const availableModels = summarizeAvailableModels(catalog.models);
     // Live availability is derived from the current catalog filter only. Historical open breakers
     // appended by buildSupplierStatuses must not inflate the usable supplier list.
     const isDegraded = this.#store.isDegraded;
     const availableCandidates = isDegraded ? [] : this.#store.listAvailableCandidates(candidates, now);
     const availableSuppliers = [...new Set(availableCandidates.map((candidate) => candidate.supplier))];
-    const catalogModel = !candidates.length ? availableModels.find((model) => model.modelName === settings.targetModel) : undefined;
+    const catalogModel = !candidates.length ? availableModels.find((model) => model.modelName === targetModel) : undefined;
     const referenceCandidate = candidates[0] ?? (catalogModel
       ? {
           supplier: catalogModel.suppliers[0] ?? "default",
@@ -1843,15 +1923,15 @@ ${reason}
     else if (hasActiveProbe) availabilityReason = "probe_in_flight";
     else availabilityReason = "all_exhausted";
     return {
-      updatedAt: now, targetModel: settings.targetModel,
-      nextResetAt: this.#earliestResetAt(candidates, settings.targetModel),
+      updatedAt: now, targetModel,
+      nextResetAt: this.#earliestResetAt(candidates, targetModel),
       canDispatch: availabilityReason === "available",
       availabilityReason,
       availableCount: availableCandidates.length,
       availableSuppliers,
       effectiveThinkingOptionId,
       availableModels,
-      suppliers: this.#store.buildSupplierStatuses(candidates, now, settings.targetModel),
+      suppliers: this.#store.buildSupplierStatuses(candidates, now, targetModel),
       recentJobs: this.#store.listRecentJobs(10), discoveryError: catalog.error,
       persistenceError: this.#store.persistenceError,
       failedNotificationCount: this.#store.listJobs().filter((job) => job.phase.kind === "terminal" && job.phase.notificationFailedAt !== null).length,

@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { THINKING_LEVELS } from "./settings.ts";
 
 export const BreakerStateSchema = z.enum(["closed", "open", "half-open"]);
 export type BreakerState = z.infer<typeof BreakerStateSchema>;
@@ -45,6 +46,10 @@ export const JobSummarySchema = z.object({
   status: JobStatusSchema,
   attempts: z.number().int().nonnegative(),
   followupCount: z.number().int().nonnegative().optional(),
+  // Per-job selection pinned at dispatch/follow-up. Optional so older snapshots and state files
+  // without these fields keep validating; consumers fall back to the plugin settings default.
+  targetModel: z.string().optional(),
+  requestedThinkingOptionId: z.enum(THINKING_LEVELS).optional(),
   triedSuppliers: z.array(z.string()),
   createdAt: z.number(),
   updatedAt: z.number(),

@@ -275,6 +275,38 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
   assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
 });
 
+test("prompt and tool descriptions guide complexity-based model/thinking selection with ample quota", () => {
+  const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
+  assert.match(prompt, /无需顾虑调用费用/);
+  assert.match(prompt, /自主传入/);
+  assert.match(prompt, /deepseek-v4\.1-flash-1017/);
+  assert.match(prompt, /qwen4-max/);
+  assert.match(prompt, /glm-5\.3/);
+  assert.match(prompt, /xhigh/);
+  assert.match(prompt, /省略参数则回退插件设置默认值/);
+  assert.match(prompt, /all_exhausted/);
+  assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
+
+  const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
+  assert.match(dispatch, /无需顾虑调用费用/);
+  assert.match(dispatch, /model/);
+  assert.match(dispatch, /thinkingOptionId/);
+  assert.match(dispatch, /deepseek-v4\.1-flash-1017/);
+  assert.match(dispatch, /省略则回退插件设置默认值/);
+  assert.doesNotMatch(dispatch, /thinkingOptionId=auto/);
+
+  const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
+  assert.match(followup, /model/);
+  assert.match(followup, /thinkingOptionId/);
+  assert.match(followup, /沿用原任务选型/);
+  assert.match(followup, /真实生效/);
+
+  // An explicit non-auto settings level is still described concretely, never as the literal auto.
+  const highDispatch = buildDispatchToolDescription({ ...DEFAULT_SETTINGS, thinkingOptionId: "high" });
+  assert.match(highDispatch, /thinkingOptionId=high/);
+  assert.doesNotMatch(highDispatch, /thinkingOptionId=auto/);
+});
+
 test("highest thinking option follows the DSH level order for every model style", () => {
   assert.equal(DEFAULT_SETTINGS.targetModel, "qwen4-max");
   assert.equal(DEFAULT_SETTINGS.thinkingOptionId, "auto");
