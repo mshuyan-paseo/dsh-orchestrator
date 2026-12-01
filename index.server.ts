@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { cleanupStalePatchFiles, defaultPatchDir } from "./server/dsh-patch.ts";
+import { createDshAclSkillCleanupScheduler, type DshAclSkillCleanupScheduler } from "./server/dsh-temp-cleanup.ts";
 import { DshOrchestrator } from "./server/engine.ts";
 import { LocalDaemonClient } from "./server/local-daemon.ts";
 import { createManagedDshProvider } from "./server/managed-provider.ts";
@@ -18,6 +19,8 @@ export interface ServerContributionOptions {
   recoveryDelaysMs?: readonly number[];
   notifyRetryDelaysMs?: readonly number[];
   closeDelayMs?: number;
+  /** Test injection point for the ACL scratch-dir cleanup scheduler. */
+  createAclCleanupScheduler?: () => DshAclSkillCleanupScheduler;
 }
 
 const RECOVERY_DELAYS: readonly number[] = [1_500, 5_000, 15_000, 30_000, 60_000];
@@ -45,8 +48,12 @@ export function createServerContribution(options?: ServerContributionOptions) {
     let disposed = false;
     let syncRecovery: (opts?: { enableStartupFull?: boolean; resetAttempts?: boolean }) => void = () => {};
 
+    const aclCleanup = options?.createAclCleanupScheduler?.() ?? createDshAclSkillCleanupScheduler();
     void cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles, maxMtimeMs: Date.now() }).catch(() => undefined);
-    server.registerProvider?.(createManagedDshProvider({ proxy, patchDir, activePatchFiles }));
+    void aclCleanup.runNow().catch(() => undefined);
+    server.registerProvider?.(
+      createManagedDshProvider({ proxy, patchDir, activePatchFiles, onProcessFinished: () => aclCleanup.schedule() }),
+    );
 
     const notifySubscribers = () => {
       if (disposed || notifyTimer || !subscribers.size) return;
@@ -337,6 +344,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
 
     return async () => {
       disposed = true;
+      aclCleanup.dispose();
       clearRecoveryTimer();
       if (notifyTimer) {
         clearTimeout(notifyTimer);

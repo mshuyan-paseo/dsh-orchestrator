@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider, type AcpTransformer, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderCatalog,
+  ProviderCatalogOptions,
   ProviderConfigChanges,
   ProviderConfigState,
   ProviderConnectRequest,
@@ -32,6 +33,16 @@ import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-prox
 
 export { DSH_LAUNCHER_SOURCE };
 
+/**
+ * The SDK's `ProviderRegistration` plus the newer `catalogRefresh` hint. The
+ * installed SDK does not declare `catalogRefresh` yet, so it is carried as an
+ * intersection; newer Paseo reads it to disable periodic background catalog
+ * polling, older Paseo ignores the extra field.
+ */
+export type ManagedDshProviderRegistration = ProviderRegistration & {
+  catalogRefresh?: "background" | "on_demand";
+};
+
 export interface ManagedDshProviderOptions {
   proxy: LocalUpstreamProxy;
   dshHome?: string;
@@ -39,6 +50,20 @@ export interface ManagedDshProviderOptions {
   launcherPath?: string;
   activePatchFiles?: Set<string>;
   createBaseProvider?: (opts: RunAcpProviderOptions) => ProviderRegistration;
+  onProcessFinished?: () => void;
+}
+
+/**
+ * Stable cross-workspace cache key for the managed DSH model catalog. The catalog
+ * depends only on the launch (command/args/env), not on the requesting workspace,
+ * so every workspace with the same launch shares one discovery cache entry.
+ */
+export function buildManagedDshCatalogCacheKey(options: ProviderCatalogOptions): string {
+  if (!options.launch) return "dsh-managed:connector";
+  const env = Object.entries(options.launch.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256")
+    .update(JSON.stringify(["dsh-managed:global/1", options.launch.command, options.launch.args, env]))
+    .digest("hex");
 }
 
 interface ManagedSessionState {
@@ -249,7 +274,7 @@ function defaultEnvSnapshot(): Record<string, string> {
  * 2. Translates `auto_accept` in wrapper code (since `dsh-acp` has no native modes or `auto_accept` config option).
  * 3. Serves as the sole authoritative error boundary: emits deterministic `turnId` (via `runAcpProvider`), canonical `ProviderError.code` + persistent `[HTTP ... retryAfter=Ns]` tags, and converts unrecovered disguised failures into `session.turn (failed)`.
  */
-export function createManagedDshProvider(options: ManagedDshProviderOptions): ProviderRegistration {
+export function createManagedDshProvider(options: ManagedDshProviderOptions): ManagedDshProviderRegistration {
   const resolvedPatchDir = options.patchDir ?? defaultPatchDir();
   const useManagedLauncherFile = !options.launcherPath;
   const launcherPath = options.launcherPath ?? join(resolvedPatchDir, "dsh-launcher.mjs");
@@ -290,6 +315,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     label: baseProvider.label,
     description: baseProvider.description,
     command: ["dsh", "--profile", "acp"],
+    // Align with newer Paseo: discover on demand instead of a 30-minute background
+    // poll that would fan out across every workspace.
+    catalogRefresh: "on_demand",
+    async getCatalogCacheKey(catalogOptions) {
+      return baseProvider.getCatalogCacheKey
+        ? await baseProvider.getCatalogCacheKey(catalogOptions)
+        : buildManagedDshCatalogCacheKey(catalogOptions);
+    },
     async status({ launch }) {
       if (!launch) {
         return { available: false, diagnostic: "dsh CLI not found on PATH." };
@@ -370,6 +403,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           activePatchFiles.delete(normalizePatchPathKey(session.patchFilePath));
         }
         await cleanupPatchFile(session.patchFilePath);
+        options.onProcessFinished?.();
       };
 
       const resetSessionTurnState = (session: ManagedSessionState | undefined) => {
@@ -799,6 +833,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             await inner.close();
           } finally {
             await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
+            options.onProcessFinished?.();
           }
         },
       };

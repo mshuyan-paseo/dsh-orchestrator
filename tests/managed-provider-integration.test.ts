@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { ProviderConnection, ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { extractRetryAfterMsFromText } from "../server/errors.ts";
 import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
@@ -439,3 +439,190 @@ test(
     }
   },
 );
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("managed provider advertises on_demand refresh and shares one launch-scoped catalog cache key across workspaces", async () => {
+  const proxy = new LocalUpstreamProxy();
+  try {
+    // The wrapper must advertise on_demand even over the real runAcpProvider base.
+    const realProvider = createManagedDshProvider({ proxy });
+    assert.equal(realProvider.catalogRefresh, "on_demand");
+
+    // A base without its own cache key forces the buildManagedDshCatalogCacheKey fallback.
+    const provider = createManagedDshProvider({
+      proxy,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (): Promise<ProviderConnection> => {
+          throw new Error("connect is not used in this test");
+        },
+      }),
+    });
+    assert.equal(provider.catalogRefresh, "on_demand");
+    assert.ok(provider.getCatalogCacheKey);
+
+    const launch = { command: "dsh", args: ["--profile", "acp"], env: { B: "2", A: "1" } };
+    const globalKey = await provider.getCatalogCacheKey!({ scope: "global", launch });
+    const wsAlpha = await provider.getCatalogCacheKey!({ scope: "workspace", cwd: "workspace-alpha", launch });
+    const wsBeta = await provider.getCatalogCacheKey!({ scope: "workspace", cwd: "workspace-beta", launch });
+    assert.ok(globalKey);
+    assert.equal(globalKey, wsAlpha);
+    assert.equal(wsAlpha, wsBeta);
+
+    // Env key order must not matter; env values, command, and args must.
+    const reordered = await provider.getCatalogCacheKey!({ scope: "global", launch: { ...launch, env: { A: "1", B: "2" } } });
+    assert.equal(globalKey, reordered);
+    const changedEnv = await provider.getCatalogCacheKey!({ scope: "global", launch: { ...launch, env: { A: "1", B: "3" } } });
+    assert.notEqual(globalKey, changedEnv);
+    const changedArgs = await provider.getCatalogCacheKey!({ scope: "global", launch: { ...launch, args: ["--profile", "other"] } });
+    assert.notEqual(globalKey, changedArgs);
+
+    // No launch -> stable connector key.
+    assert.equal(await provider.getCatalogCacheKey!({ scope: "global" }), "dsh-managed:connector");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("onProcessFinished fires on session.closed and again on connection.close()", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-finished-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      tp1:\n        baseURL: https://up.invalid/v1\n`,
+      "utf8",
+    );
+
+    let finishedCalls = 0;
+    const innerListeners = new Set<(event: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const listener of innerListeners) listener(event);
+    };
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      onProcessFinished: () => {
+        finishedCalls += 1;
+      },
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (): Promise<ProviderConnection> => ({
+          version: 1,
+          capabilities: ["prompt.message", "session.configure", "permission"],
+          send: async () => undefined,
+          onEvent: (listener) => {
+            innerListeners.add(listener);
+            return () => innerListeners.delete(listener);
+          },
+          close: async () => undefined,
+        }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    conn.onEvent(() => undefined);
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-fin",
+      sessionId: "sess-fin",
+      history: "skip",
+      config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+    });
+    assert.equal(finishedCalls, 0);
+
+    emitInner({ type: "session.closed", sessionId: "sess-fin" });
+    await waitForCondition(() => finishedCalls >= 1);
+    const afterSessionClosed = finishedCalls;
+
+    // No live session remains, but close()'s finally still reports completion.
+    await conn.close();
+    assert.ok(finishedCalls >= afterSessionClosed + 1);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("onProcessFinished fires when connection.close() cleans up a still-open session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-close-live-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      tp1:\n        baseURL: https://up.invalid/v1\n`,
+      "utf8",
+    );
+
+    let finishedCalls = 0;
+    const innerListeners = new Set<(event: ProviderEvent) => void>();
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      onProcessFinished: () => {
+        finishedCalls += 1;
+      },
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (): Promise<ProviderConnection> => ({
+          version: 1,
+          capabilities: ["prompt.message", "session.configure", "permission"],
+          send: async () => undefined,
+          onEvent: (listener) => {
+            innerListeners.add(listener);
+            return () => innerListeners.delete(listener);
+          },
+          close: async () => undefined,
+        }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    conn.onEvent(() => undefined);
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-live",
+      sessionId: "sess-live",
+      history: "skip",
+      config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+    });
+    assert.equal(finishedCalls, 0);
+    assert.equal((await readdir(patchDir)).filter((name) => name.endsWith(".yml")).length, 1);
+
+    // Close without a prior session.closed: the finally block cleans the live session.
+    await conn.close();
+    assert.ok(finishedCalls >= 1);
+    assert.equal((await readdir(patchDir)).filter((name) => name.endsWith(".yml")).length, 0);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

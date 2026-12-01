@@ -9,6 +9,13 @@ import { createServerContribution } from "../index.server.ts";
 import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
 
+// Keep entry tests hermetic: never scan/probe the real system temp dir.
+const noopAclCleanupScheduler = () => ({
+  schedule: () => undefined,
+  runNow: async () => ({ removed: 0, skipped: 0, probeOk: true }),
+  dispose: () => undefined,
+});
+
 type Handler = (...args: any[]) => any;
 
 function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
@@ -178,6 +185,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
     createDaemonClient: () => daemon as never,
     recoveryDelaysMs: [10, 20],
     closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
   });
   const cleanup = contribute(fake.server);
 
@@ -258,7 +266,7 @@ test("agent.open.before injects provider-specific native subagent guidance", asy
   }
 
   const fake = fakeServer();
-  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(fake.server);
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
   try {
     const open = async (provider: string) =>
       (await fake.hooks.get("agent.open.before")!(
@@ -302,7 +310,7 @@ test("dsh_pool_status refreshes the catalog by default and reuses cache when dis
   }
 
   const fake = fakeServer();
-  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(fake.server);
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
   try {
     const opened = (await fake.hooks.get("agent.open.before")!({ request: openRequest() }, { paseo: api, signal: new AbortController().signal })) as {
       tools: Array<{ name: string; execute: Handler }>;
@@ -358,7 +366,7 @@ test("entry status subscription pushes snapshots and releases on abort", async (
   }
 
   const fake = fakeServer();
-  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never })(
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(
     fake.server,
   );
   const controller = new AbortController();
@@ -470,6 +478,7 @@ test("startup full reconcile resets after one pass and does not re-poll a health
   const cleanup = createServerContribution({
     createDaemonClient: () => daemon as never,
     recoveryDelaysMs: [10, 10],
+    createAclCleanupScheduler: noopAclCleanupScheduler,
   })(fake.server);
 
   try {
