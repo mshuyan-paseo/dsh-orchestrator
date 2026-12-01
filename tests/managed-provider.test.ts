@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
-import { createManagedDshProvider, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
+import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 
 const execFileAsync = promisify(execFile);
@@ -875,6 +875,375 @@ test("createManagedDshProvider turns unrecovered HTTP 503 completed turn into fa
   } finally {
     upstream.closeAllConnections?.();
     await new Promise<void>((r) => upstream.close(() => r()));
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Deferred-handshake (slow-start) behavior. These use a controllable base
+// connect promise plus a tiny connectGraceMs so the degrade path is deterministic.
+// ---------------------------------------------------------------------------
+
+const waitFor = async (cond: () => boolean, timeoutMs = 4000, stepMs = 10): Promise<void> => {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor: condition not met in time");
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+};
+
+interface FakeInner {
+  inner: ProviderConnection;
+  sent: ProviderInput[];
+  emit: (event: ProviderEvent) => void;
+  closeCount: () => number;
+}
+
+const makeFakeInner = (): FakeInner => {
+  const sent: ProviderInput[] = [];
+  const listeners = new Set<(event: ProviderEvent) => void>();
+  let closes = 0;
+  const inner: ProviderConnection = {
+    version: 1,
+    capabilities: ["prompt.message", "session.configure", "permission"],
+    send: async (input: ProviderInput) => {
+      sent.push(input);
+    },
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close: async () => {
+      closes += 1;
+    },
+  };
+  return {
+    inner,
+    sent,
+    emit: (event) => {
+      for (const l of listeners) l(event);
+    },
+    closeCount: () => closes,
+  };
+};
+
+const writeSupplierPatch = async (dshHome: string, supplier: string, baseURL: string): Promise<void> => {
+  const acpDir = join(dshHome, "profiles", "acp");
+  await mkdir(acpDir, { recursive: true });
+  await writeFile(
+    join(acpDir, "cordis.patch.yml"),
+    `- id: llm-pi-ai\n  config:\n    providers:\n      ${supplier}:\n        baseURL: ${baseURL}\n`,
+    "utf8",
+  );
+};
+
+test("deferred handshake: slow base connect degrades within grace, queues FIFO, then forwards events", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-defer-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+
+    const fake = makeFakeInner();
+    let resolveInner!: (c: ProviderConnection) => void;
+    const innerConnectPromise = new Promise<ProviderConnection>((resolve) => {
+      resolveInner = resolve;
+    });
+    let connectCalls = 0;
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      connectGraceMs: 40,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => {
+          connectCalls += 1;
+          return innerConnectPromise;
+        },
+      }),
+    });
+
+    const offered = ["prompt.message", "session.configure", "permission", "session.list", "not.a.real.cap"];
+    const startedAt = Date.now();
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: offered,
+    });
+    const elapsed = Date.now() - startedAt;
+
+    // Returned via the grace window while the base connect is still pending.
+    assert.equal(connectCalls, 1);
+    assert.equal(fake.sent.length, 0);
+    assert.ok(elapsed < 1500, `connect should return within grace, took ${elapsed}ms`);
+    assert.equal(conn.version, 1);
+    assert.deepEqual(
+      conn.capabilities,
+      offered.filter((cap) => (DEFAULT_DEFERRED_CAPABILITIES as readonly string[]).includes(cap)),
+    );
+
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // Both sends resolve immediately (enqueued) even though inner is not ready.
+    await conn.send({ type: "catalog", requestId: "cat-1" });
+    await conn.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "sess-1",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        settings: {},
+        persist: true,
+      },
+    });
+    assert.equal(fake.sent.length, 0);
+
+    // Inner becomes ready: queued requests flush in FIFO order.
+    resolveInner(fake.inner);
+    await waitFor(() => fake.sent.length >= 2);
+    assert.equal(fake.sent[0]?.type, "catalog");
+    assert.equal(fake.sent[1]?.type, "session.open");
+
+    // Events emitted by the late inner are forwarded to conn listeners.
+    fake.emit({ type: "catalog", requestId: "cat-1", catalog: { models: [], modes: [] } });
+    assert.ok(received.some((e) => e.type === "catalog" && e.requestId === "cat-1"));
+
+    fake.emit({ type: "session.closed", sessionId: "sess-1" });
+    await waitFor(() => true);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deferred handshake failure: queued requests get request.failed, state cleaned, then auto-reconnects", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-deferfail-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  let finishedCount = 0;
+  try {
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+
+    const fake = makeFakeInner();
+    let rejectInner!: (err: Error) => void;
+    const firstConnect = new Promise<ProviderConnection>((_, reject) => {
+      rejectInner = reject;
+    });
+    let connectCalls = 0;
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      activePatchFiles,
+      connectGraceMs: 40,
+      onProcessFinished: () => {
+        finishedCount += 1;
+      },
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => {
+          connectCalls += 1;
+          return connectCalls === 1 ? firstConnect : Promise.resolve(fake.inner);
+        },
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({ type: "catalog", requestId: "cat-f" });
+    await conn.send({
+      type: "session.open",
+      requestId: "open-f",
+      sessionId: "sess-f",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        persist: true,
+      },
+    });
+    assert.equal(fake.sent.length, 0);
+
+    // Handshake fails after the requests were queued.
+    rejectInner(new Error("boom: cold start failed"));
+    await waitFor(() => received.filter((e) => e.type === "request.failed").length >= 2);
+
+    const failedCat = received.find((e) => e.type === "request.failed" && e.requestId === "cat-f");
+    const failedOpen = received.find((e) => e.type === "request.failed" && e.requestId === "open-f");
+    assert.ok(failedCat && failedCat.type === "request.failed");
+    assert.ok(failedOpen && failedOpen.type === "request.failed");
+    assert.match(failedCat.error.message, /boom: cold start failed/);
+    assert.match(failedOpen.error.message, /boom: cold start failed/);
+
+    // No leaked patch files / routes / counters after the failed deferred sends.
+    assert.equal(activePatchFiles.size, 0);
+    assert.ok(finishedCount >= 1);
+    const { readdir } = await import("node:fs/promises");
+    const leftover = await readdir(patchDir).catch(() => [] as string[]);
+    assert.equal(leftover.filter((f) => f.endsWith(".yml")).length, 0);
+
+    // A fresh send re-invokes base connect and recovers.
+    await conn.send({ type: "catalog", requestId: "cat-recover" });
+    await waitFor(() => fake.sent.length >= 1 && connectCalls >= 2);
+    assert.equal(connectCalls, 2);
+    assert.equal(fake.sent[0]?.type, "catalog");
+    if (fake.sent[0]?.type === "catalog") assert.equal(fake.sent[0].requestId, "cat-recover");
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("fast-path failure: base connect rejecting within grace makes connect() reject immediately", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-fastfail-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const provider = createManagedDshProvider({
+      proxy,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      connectGraceMs: 40,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => Promise.reject(new Error("fast fail: spawn dsh")),
+      }),
+    });
+
+    await assert.rejects(
+      () =>
+        provider.connect({
+          launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+          versions: [1],
+          capabilities: ["prompt.message", "session.configure", "permission"],
+        }),
+      /fast fail: spawn dsh/,
+    );
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("close during deferred handshake auto-closes the late inner without leaking the process", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-deferclose-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const fake = makeFakeInner();
+    let resolveInner!: (c: ProviderConnection) => void;
+    const innerConnectPromise = new Promise<ProviderConnection>((resolve) => {
+      resolveInner = resolve;
+    });
+
+    const provider = createManagedDshProvider({
+      proxy,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      connectGraceMs: 40,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => innerConnectPromise,
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+
+    // Close while the base connect is still pending; must not hang or leak.
+    await conn.close();
+    assert.equal(fake.closeCount(), 0);
+
+    // The base connect resolves only after close() completed.
+    resolveInner(fake.inner);
+    await waitFor(() => fake.closeCount() >= 1);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.closeCount(), 1);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deferred handshake failure with no queued sends avoids unhandledRejection and recovers on later send", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-defersilent-"));
+  const proxy = new LocalUpstreamProxy();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const fake = makeFakeInner();
+    let rejectFirst!: (err: Error) => void;
+    const firstConnect = new Promise<ProviderConnection>((_, reject) => {
+      rejectFirst = reject;
+    });
+    let connectCalls = 0;
+
+    const provider = createManagedDshProvider({
+      proxy,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      connectGraceMs: 30,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => {
+          connectCalls += 1;
+          return connectCalls === 1 ? firstConnect : Promise.resolve(fake.inner);
+        },
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+
+    // Reject after grace expired with zero queued sends.
+    rejectFirst(new Error("late connect failure"));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unhandled.length, 0);
+
+    // Subsequent send should trigger a fresh reconnect attempt and succeed.
+    await conn.send({ type: "catalog", requestId: "cat-after-silent-fail" });
+    await waitFor(() => fake.sent.length === 1 && connectCalls === 2);
+    assert.equal(connectCalls, 2);
+    assert.equal(fake.sent[0]?.type, "catalog");
+
+    await conn.close();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     await proxy.close();
     await rm(dir, { recursive: true, force: true });
   }

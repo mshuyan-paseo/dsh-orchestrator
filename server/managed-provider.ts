@@ -51,6 +51,12 @@ export interface ManagedDshProviderOptions {
   activePatchFiles?: Set<string>;
   createBaseProvider?: (opts: RunAcpProviderOptions) => ProviderRegistration;
   onProcessFinished?: () => void;
+  /**
+   * Grace window for the initial base connect before degrading to a deferred
+   * handshake. Must stay well below Paseo's 30s IPC hard timeout. Tests may pass
+   * a tiny positive value (e.g. 40) to exercise the slow-start path deterministically.
+   */
+  connectGraceMs?: number;
 }
 
 /**
@@ -84,8 +90,24 @@ interface PendingConfigUpdate {
 
 const AUTO_ACCEPT_KEY = "auto_accept";
 
-// Windows `dsh.cmd --profile acp` cold-start handshake can take ~10s, right at the SDK default limit.
-export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 30_000;
+// Windows `dsh.cmd --profile acp` cold-start handshake (initialize + catalog /
+// session.open) can exceed 10s under load; give it a full 60s buffer.
+export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 60_000;
+
+// Grace window for the initial base connect. Kept far below Paseo's 30s IPC hard
+// timeout (REQUEST_TIMEOUT_MS) so `connect` always answers before the daemon gives up.
+export const MANAGED_DSH_CONNECT_GRACE_MS = 18_000;
+
+// Capabilities advertised when the base connect is still pending (deferred handshake).
+export const DEFAULT_DEFERRED_CAPABILITIES = [
+  "prompt.message",
+  "prompt.command",
+  "session.configure",
+  "permission",
+  "prompt.image",
+  "session.list",
+] as const;
+const DEFAULT_DEFERRED_CAPABILITIES_SET = new Set<string>(DEFAULT_DEFERRED_CAPABILITIES);
 
 const AUTO_ACCEPT_CONTROL: ProviderOptionControl = {
   type: "toggle",
@@ -280,6 +302,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
   const launcherPath = options.launcherPath ?? join(resolvedPatchDir, "dsh-launcher.mjs");
   const activePatchFiles = options.activePatchFiles ?? new Set<string>();
   const createBase = options.createBaseProvider ?? runAcpProvider;
+  const connectGraceMs =
+    typeof options.connectGraceMs === "number" && Number.isFinite(options.connectGraceMs) && options.connectGraceMs > 0
+      ? options.connectGraceMs
+      : MANAGED_DSH_CONNECT_GRACE_MS;
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
@@ -342,6 +368,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       }
     },
     async connect(request: ProviderConnectRequest): Promise<ProviderConnection> {
+      if (request.versions && !request.versions.includes(1)) {
+        throw new Error("Managed DSH provider requires protocol version 1");
+      }
       if (useManagedLauncherFile) {
         await ensureLauncherFile(launcherPath);
       }
@@ -362,10 +391,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         env: wrappedEnv,
       };
 
-      const inner = await baseProvider.connect({
-        ...request,
-        launch: wrappedLaunch,
-      });
+      const connectStartedAt = Date.now();
 
       const sessions = new Map<string, ManagedSessionState>();
       const pendingOpenRequests = new Map<string, string>();
@@ -373,6 +399,21 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const pendingTransientRequests = new Set<string>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
+      let activeInner: ProviderConnection | null = null;
+      let unsubscribeInner: (() => void) | null = null;
+      let innerPromise: Promise<ProviderConnection> | null = null;
+      let innerClosePromise: Promise<void> | null = null;
+      let deferredMode = false;
+      let queueChain: Promise<void> = Promise.resolve();
+      let queuedCount = 0;
+      let attemptStartedAt = connectStartedAt;
+
+      const closeInnerOnce = (inner: ProviderConnection): Promise<void> => {
+        if (!innerClosePromise) {
+          innerClosePromise = inner.close().catch(() => undefined);
+        }
+        return innerClosePromise;
+      };
 
       const emitToAll = (event: ProviderEvent) => {
         for (const listener of Array.from(listeners)) {
@@ -413,7 +454,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         session.lastTurnErrorText = "";
       };
 
-      const unsubscribeInner = inner.onEvent((event) => {
+      const attachInner = (inner: ProviderConnection) => {
+        if (activeInner === inner) return;
+        if (closed) {
+          void closeInnerOnce(inner);
+          return;
+        }
+        activeInner = inner;
+        unsubscribeInner = inner.onEvent((event) => {
         if (closed) return;
 
         if (event.type === "catalog") {
@@ -648,19 +696,118 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         emitToAll(event);
-      });
+        });
+      };
 
-      return {
-        version: inner.version,
-        capabilities: inner.capabilities,
-        async send(input: ProviderInput): Promise<void> {
-          if (closed) {
-            throw new Error("Managed DSH provider connection is closed.");
+      const ensureInner = (): Promise<ProviderConnection> => {
+        if (activeInner) return Promise.resolve(activeInner);
+        if (!innerPromise) {
+          const startedAt = attemptStartedAt;
+          innerPromise = baseProvider
+            .connect({ ...request, launch: wrappedLaunch })
+            .then(
+              (inner) => {
+                const elapsedMs = Date.now() - startedAt;
+                if (deferredMode || elapsedMs > 5_000) {
+                  console.info(
+                    `[dsh-orchestrator] dsh-managed base connect completed in ${elapsedMs}ms (deferred=${deferredMode}, cmd=${baseCmd})`,
+                  );
+                }
+                attachInner(inner);
+                return inner;
+              },
+              (err) => {
+                const elapsedMs = Date.now() - startedAt;
+                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms:`, err);
+                if (!closed) {
+                  innerPromise = null;
+                  attemptStartedAt = Date.now();
+                }
+                throw err;
+              },
+            );
+        }
+        return innerPromise;
+      };
+
+      const prepareConfigure = (input: Extract<ProviderInput, { type: "session.configure" }>) => {
+        const nextAutoAccept = extractAutoAcceptValue(input.changes.providerOptions, input.changes.settings);
+        const strippedProviderOptions = stripOptionalRecordKey(input.changes.providerOptions, AUTO_ACCEPT_KEY);
+        const strippedSettings = stripOptionalRecordKey(input.changes.settings, AUTO_ACCEPT_KEY);
+        const normalizedThinkingOption =
+          input.changes.thinkingOption === "" ? null : input.changes.thinkingOption;
+        const strippedChanges: ProviderConfigChanges = {
+          ...(input.changes.model !== undefined ? { model: input.changes.model } : {}),
+          ...(input.changes.mode !== undefined ? { mode: input.changes.mode } : {}),
+          ...(normalizedThinkingOption !== undefined ? { thinkingOption: normalizedThinkingOption } : {}),
+          ...(strippedProviderOptions !== undefined
+            ? { providerOptions: strippedProviderOptions as ProviderConfigChanges["providerOptions"] }
+            : {}),
+          ...(strippedSettings !== undefined
+            ? { settings: strippedSettings as ProviderConfigChanges["settings"] }
+            : {}),
+        };
+        const hasOtherChanges =
+          strippedChanges.model !== undefined ||
+          strippedChanges.mode !== undefined ||
+          strippedChanges.thinkingOption !== undefined ||
+          strippedChanges.providerOptions !== undefined ||
+          strippedChanges.settings !== undefined;
+        return { nextAutoAccept, strippedChanges, hasOtherChanges };
+      };
+
+      const applyLocalAutoAccept = (
+        input: Extract<ProviderInput, { type: "session.configure" }>,
+        session: ManagedSessionState | undefined,
+        nextAutoAccept: boolean | undefined,
+      ) => {
+        if (session && nextAutoAccept !== undefined) {
+          session.autoAccept = nextAutoAccept;
+          if (session.lastConfig) {
+            const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
+            session.lastConfig = enriched;
+            emitToAll({
+              type: "session.config",
+              sessionId: input.sessionId,
+              config: enriched,
+            });
           }
+        }
+        emitToAll({
+          type: "request.completed",
+          requestId: input.requestId,
+        });
+      };
 
+      const emitDeferredSendFailure = (input: ProviderInput, err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        if (input.type === "session.prompt") {
+          emitToAll({
+            type: "session.prompt_result",
+            sessionId: input.sessionId,
+            clientMessageId: input.prompt.clientMessageId,
+            result: { type: "failed", error: { message } },
+          });
+          return;
+        }
+        if ("requestId" in input) {
+          emitToAll({
+            type: "request.failed",
+            requestId: input.requestId,
+            error: { message },
+          });
+          return;
+        }
+        console.warn(
+          `[dsh-orchestrator] dsh-managed deferred send failed for input without requestId (${input.type}):`,
+          err,
+        );
+      };
+
+      const dispatchWithInner = async (innerConn: ProviderConnection, input: ProviderInput): Promise<void> => {
           if (input.type === "session.open") {
             if (sessions.has(input.sessionId)) {
-              await inner.send(input);
+              await innerConn.send(input);
               return;
             }
             const autoAccept =
@@ -727,7 +874,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
             try {
               const { thinkingOption, ...restConfig } = input.config;
-              await inner.send({
+              await innerConn.send({
                 ...input,
                 config: {
                   ...restConfig,
@@ -751,56 +898,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
           if (input.type === "session.configure") {
             const session = sessions.get(input.sessionId);
-            const nextAutoAccept = extractAutoAcceptValue(
-              input.changes.providerOptions,
-              input.changes.settings,
-            );
-            const strippedProviderOptions = stripOptionalRecordKey(
-              input.changes.providerOptions,
-              AUTO_ACCEPT_KEY,
-            );
-            const strippedSettings = stripOptionalRecordKey(input.changes.settings, AUTO_ACCEPT_KEY);
-            const normalizedThinkingOption =
-              input.changes.thinkingOption === "" ? null : input.changes.thinkingOption;
-
-            const strippedChanges: ProviderConfigChanges = {
-              ...(input.changes.model !== undefined ? { model: input.changes.model } : {}),
-              ...(input.changes.mode !== undefined ? { mode: input.changes.mode } : {}),
-              ...(normalizedThinkingOption !== undefined
-                ? { thinkingOption: normalizedThinkingOption }
-                : {}),
-              ...(strippedProviderOptions !== undefined
-                ? { providerOptions: strippedProviderOptions as ProviderConfigChanges["providerOptions"] }
-                : {}),
-              ...(strippedSettings !== undefined
-                ? { settings: strippedSettings as ProviderConfigChanges["settings"] }
-                : {}),
-            };
-
-            const hasOtherChanges =
-              strippedChanges.model !== undefined ||
-              strippedChanges.mode !== undefined ||
-              strippedChanges.thinkingOption !== undefined ||
-              strippedChanges.providerOptions !== undefined ||
-              strippedChanges.settings !== undefined;
+            const { nextAutoAccept, strippedChanges, hasOtherChanges } = prepareConfigure(input);
 
             if (!hasOtherChanges) {
-              if (session && nextAutoAccept !== undefined) {
-                session.autoAccept = nextAutoAccept;
-                if (session.lastConfig) {
-                  const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
-                  session.lastConfig = enriched;
-                  emitToAll({
-                    type: "session.config",
-                    sessionId: input.sessionId,
-                    config: enriched,
-                  });
-                }
-              }
-              emitToAll({
-                type: "request.completed",
-                requestId: input.requestId,
-              });
+              applyLocalAutoAccept(input, session, nextAutoAccept);
               return;
             }
 
@@ -815,7 +916,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             }
 
             try {
-              await inner.send({
+              await innerConn.send({
                 ...input,
                 changes: strippedChanges,
               });
@@ -829,7 +930,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           if (input.type === "catalog" || input.type === "sessions") {
             pendingTransientRequests.add(input.requestId);
             try {
-              await inner.send(input);
+              await innerConn.send(input);
             } catch (err) {
               pendingTransientRequests.delete(input.requestId);
               options.onProcessFinished?.();
@@ -838,30 +939,153 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             return;
           }
 
-          await inner.send(input);
-        },
-        onEvent(listener: (event: ProviderEvent) => void): () => void {
-          listeners.add(listener);
-          return () => {
-            listeners.delete(listener);
-          };
-        },
-        async close(): Promise<void> {
+          await innerConn.send(input);
+      };
+
+      const runQueuedSend = async (
+        input: ProviderInput,
+        innerAttempt: Promise<ProviderConnection> | null,
+      ): Promise<void> => {
+        if (closed) return;
+        if (input.type === "session.configure") {
+          const { nextAutoAccept, hasOtherChanges } = prepareConfigure(input);
+          if (!hasOtherChanges) {
+            applyLocalAutoAccept(input, sessions.get(input.sessionId), nextAutoAccept);
+            return;
+          }
+        }
+        let reachedDispatch = false;
+        try {
+          const innerConn = await (innerAttempt ?? ensureInner());
+          reachedDispatch = true;
           if (closed) return;
-          closed = true;
-          unsubscribeInner();
-          listeners.clear();
-          pendingOpenRequests.clear();
-          pendingConfigRequests.clear();
-          pendingTransientRequests.clear();
-          const activeSessionIds = Array.from(sessions.keys());
-          try {
-            await inner.close();
-          } finally {
-            await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
+          await dispatchWithInner(innerConn, input);
+        } catch (err) {
+          if (closed) return;
+          if (!reachedDispatch && (input.type === "catalog" || input.type === "sessions")) {
             options.onProcessFinished?.();
           }
-        },
+          emitDeferredSendFailure(input, err);
+        }
+      };
+
+      const send = async (input: ProviderInput): Promise<void> => {
+        if (closed) {
+          throw new Error("Managed DSH provider connection is closed.");
+        }
+        if (activeInner && queuedCount === 0) {
+          await dispatchWithInner(activeInner, input);
+          return;
+        }
+        const isLocalAutoAccept =
+          input.type === "session.configure" && !prepareConfigure(input).hasOtherChanges;
+        const attempt = isLocalAutoAccept ? null : ensureInner();
+        void attempt?.catch(() => undefined);
+        queuedCount += 1;
+        queueChain = queueChain
+          .then(() => runQueuedSend(input, attempt))
+          .catch(() => undefined)
+          .then(() => {
+            queuedCount -= 1;
+          });
+      };
+
+      const onEvent = (listener: (event: ProviderEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      };
+
+      const close = async (): Promise<void> => {
+        if (closed) return;
+        closed = true;
+        unsubscribeInner?.();
+        unsubscribeInner = null;
+        listeners.clear();
+        pendingOpenRequests.clear();
+        pendingConfigRequests.clear();
+        pendingTransientRequests.clear();
+        const activeSessionIds = Array.from(sessions.keys());
+        const finishCleanup = async () => {
+          await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
+          options.onProcessFinished?.();
+        };
+        if (activeInner) {
+          try {
+            await closeInnerOnce(activeInner);
+          } finally {
+            await finishCleanup();
+          }
+          return;
+        }
+        const inFlight = innerPromise;
+        if (inFlight) {
+          const settle = inFlight.then(
+            (c) => closeInnerOnce(c),
+            () => undefined,
+          );
+          let closeTimer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<void>((resolve) => {
+            closeTimer = setTimeout(resolve, 2_000);
+            closeTimer.unref?.();
+          });
+          await Promise.race([settle, timeout]);
+          if (closeTimer) clearTimeout(closeTimer);
+        }
+        await finishCleanup();
+      };
+
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const graceExpired = new Promise<"grace">((resolve) => {
+        graceTimer = setTimeout(() => resolve("grace"), connectGraceMs);
+        graceTimer.unref?.();
+      });
+
+      const initialInnerOutcome = ensureInner().then(
+        (inner) => ({ kind: "inner" as const, inner }),
+        (error: unknown) => ({ kind: "error" as const, error }),
+      );
+      let raced:
+        | { kind: "inner"; inner: ProviderConnection }
+        | { kind: "error"; error: unknown }
+        | { kind: "grace" };
+      try {
+        raced = await Promise.race([
+          initialInnerOutcome,
+          graceExpired.then(() => ({ kind: "grace" as const })),
+        ]);
+      } finally {
+        if (graceTimer) clearTimeout(graceTimer);
+      }
+      if (raced.kind === "error") {
+        throw raced.error;
+      }
+
+      if (raced.kind === "inner") {
+        return {
+          version: raced.inner.version,
+          capabilities: raced.inner.capabilities,
+          send,
+          onEvent,
+          close,
+        };
+      }
+
+      deferredMode = true;
+      console.warn(
+        `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${MANAGED_DSH_STARTUP_TIMEOUT_MS}, cmd=${baseCmd})`,
+      );
+      const deferredCapabilities =
+        Array.isArray(request.capabilities) && request.capabilities.length > 0
+          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
+          : [...DEFAULT_DEFERRED_CAPABILITIES];
+      return {
+        version: 1,
+        capabilities: deferredCapabilities,
+        send,
+        onEvent,
+        close,
       };
     },
   };

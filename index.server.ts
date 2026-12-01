@@ -50,7 +50,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
 
     const aclCleanup = options?.createAclCleanupScheduler?.() ?? createDshAclSkillCleanupScheduler();
     void cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles, maxMtimeMs: Date.now() }).catch(() => undefined);
-    void aclCleanup.runNow().catch(() => undefined);
+    aclCleanup.schedule();
     server.registerProvider?.(
       createManagedDshProvider({ proxy, patchDir, activePatchFiles, onProcessFinished: () => aclCleanup.schedule() }),
     );
