@@ -87,18 +87,27 @@ export type Snapshot = z.infer<typeof SnapshotSchema>;
 
 export const getSnapshot = defineRpc({
   name: "dsh-orchestrator.snapshot",
-  input: z.object({ refreshModels: z.boolean().optional() }),
+  input: z.object({
+    refreshModels: z.boolean().optional(),
+    model: z.string().trim().min(1).optional(),
+  }),
   output: SnapshotSchema,
 });
 
 export const clearBreaker = defineRpc({
   name: "dsh-orchestrator.clear-breaker",
-  input: z.object({ modelId: z.string().min(1).optional() }),
+  input: z.object({
+    modelId: z.string().min(1).optional(),
+    viewModel: z.string().trim().min(1).optional(),
+  }),
   output: SnapshotSchema,
 });
 
 export const statusUpdates = defineSubscription({
   name: "dsh-orchestrator.updates",
-  input: z.object({ reconnectSeq: z.number().int().nonnegative().optional() }),
+  input: z.object({
+    reconnectSeq: z.number().int().nonnegative().optional(),
+    model: z.string().trim().min(1).optional(),
+  }),
   event: SnapshotSchema,
 });

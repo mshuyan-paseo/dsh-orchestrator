@@ -606,9 +606,11 @@ export class DshOrchestrator {
     if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
 
     // Pin the caller's selection (or the settings default) onto the job so every later failover /
-    // recovery path uses it instead of drifting back to the live global default.
-    const effectiveTargetModel = input.model?.trim() || settings.targetModel;
-    const effectiveRequestedThinking = input.thinkingOptionId ?? settings.thinkingOptionId;
+    // recovery path uses it instead of drifting back to the live global default. When dynamic
+    // selection is disabled, tool inputs are ignored and the settings lock always wins.
+    const allowDynamicSelection = settings.allowDynamicModelSelection !== false;
+    const effectiveTargetModel = allowDynamicSelection ? (input.model?.trim() || settings.targetModel) : settings.targetModel;
+    const effectiveRequestedThinking = allowDynamicSelection ? (input.thinkingOptionId ?? settings.thinkingOptionId) : settings.thinkingOptionId;
 
     const metadata = context.agent.metadata ?? {};
     if (context.agent.parentAgentId || metadata["dsh-orchestrator.role"] === "worker" || metadata["dsh-orchestrator.managed"] === true) {
@@ -1469,10 +1471,14 @@ export class DshOrchestrator {
 
       // Default to the job's pinned selection; an explicit input switches it. Both are resolved here
       // for candidate filtering/thinking, and the durable job update happens via followupUpdate so a
-      // failed follow-up rolls the selection back with the counters.
-      const targetModel = input.model?.trim() || job.targetModel || settings.targetModel;
-      const requestedThinking = input.thinkingOptionId ?? job.requestedThinkingOptionId ?? settings.thinkingOptionId;
-      const explicitConfig = Boolean(input.model?.trim() || input.thinkingOptionId);
+      // failed follow-up rolls the selection back with the counters. When dynamic selection is
+      // disabled, tool inputs are ignored and the job is re-pinned to the settings lock.
+      const allowDynamicSelection = settings.allowDynamicModelSelection !== false;
+      const targetModel = allowDynamicSelection ? (input.model?.trim() || job.targetModel || settings.targetModel) : settings.targetModel;
+      const requestedThinking = allowDynamicSelection ? (input.thinkingOptionId ?? job.requestedThinkingOptionId ?? settings.thinkingOptionId) : settings.thinkingOptionId;
+      const explicitConfig = allowDynamicSelection
+        ? Boolean(input.model?.trim() || input.thinkingOptionId)
+        : job.targetModel !== targetModel || job.requestedThinkingOptionId !== requestedThinking;
       let candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
       let catalogRefreshed = false;
       if (!candidates.length) {
@@ -1497,8 +1503,12 @@ export class DshOrchestrator {
         followupCount: round,
         followupHistory: history,
         prompt,
-        ...(input.model?.trim() ? { targetModel } : {}),
-        ...(input.thinkingOptionId ? { requestedThinkingOptionId: requestedThinking } : {}),
+        ...(allowDynamicSelection
+          ? {
+              ...(input.model?.trim() ? { targetModel } : {}),
+              ...(input.thinkingOptionId ? { requestedThinkingOptionId: requestedThinking } : {}),
+            }
+          : { targetModel, requestedThinkingOptionId: requestedThinking }),
       };
       const childAgentId = job.phase.runtime?.childAgentId ?? "";
       let canReuse = Boolean(childAgentId);
@@ -1938,8 +1948,12 @@ ${reason}
     };
   }
 
-  /** Durable, CAS-safe breaker clear; runtime degradation is explicitly overridden for this write. */
-  async clearBreaker(paseo: PaseoApi, settings: OrchestratorSettingsValues, modelId?: string): Promise<Snapshot> {
+  /**
+   * Durable, CAS-safe breaker clear; runtime degradation is explicitly overridden for this write.
+   * `viewModel` only selects which model the returned snapshot describes (the settings UI's
+   * per-model viewer); it never changes which breakers get cleared.
+   */
+  async clearBreaker(paseo: PaseoApi, settings: OrchestratorSettingsValues, modelId?: string, viewModel?: string): Promise<Snapshot> {
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     await this.#store.saveBreakerMutation((draft) => {
       for (const entry of modelId !== undefined ? [draft[modelId]] : Object.values(draft)) {
@@ -1949,7 +1963,7 @@ ${reason}
     }, { allowRuntimeDegradedRetry: true }).catch((error) => console.error("[dsh-orchestrator] Failed to clear breaker state:", error));
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     this.#onChanged?.();
-    return this.buildSnapshot(paseo, settings);
+    return this.buildSnapshot(paseo, settings, { model: viewModel });
   }
 
   async #findChildAgentByJobId(paseo: PaseoApi, jobId: string, attempt?: number): Promise<{ foundId: string | null; scanComplete: boolean }> {

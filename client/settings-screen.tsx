@@ -15,6 +15,7 @@ import { Text, View } from "react-native";
 import { clearBreaker, getSnapshot, statusUpdates, type JobSummary, type Snapshot, type SupplierStatus } from "../shared/contracts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy";
 import { DEFAULT_SETTINGS, MODEL_THINKING_ORDER, orchestratorSettings, type DelegationMode, type ThinkingLevel } from "../shared/settings";
+import { acceptsSnapshotModel, buildBreakerFilterOptions, buildJobHint, formatTime, mergeSnapshot } from "./settings-helpers";
 
 const SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
 
@@ -49,19 +50,6 @@ const FALLBACK_THINKING_LEVELS: readonly ThinkingLevel[] = ["max", "high", "low"
 
 /** Official levels from highest to lowest; unknown catalog ids are intentionally ignored here. */
 const THINKING_LEVELS_DESC: readonly ThinkingLevel[] = [...MODEL_THINKING_ORDER].reverse();
-
-function formatTime(ts: number | null): string {
-  if (!ts) return "未知";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "未知";
-  return d.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-}
 
 function supplierStateLabel(item: SupplierStatus): string {
   if (item.state === "open") {
@@ -123,6 +111,14 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const [draftModel, setDraftModel] = useState<DraftValue>(null);
   const [draftPriority, setDraftPriority] = useState<DraftValue>(null);
 
+  // Per-model breaker viewer: "" follows the plugin default target model. The ref always holds the
+  // model the user currently expects to see, so late responses/pushes for another model are dropped.
+  const [inspectModel, setInspectModel] = useState("");
+  const settingsTargetModel = settings.status === "ready" ? settings.values.targetModel : "";
+  const expectedViewModel = inspectModel || settingsTargetModel;
+  const expectedViewModelRef = useRef(expectedViewModel);
+  expectedViewModelRef.current = expectedViewModel;
+
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -133,18 +129,22 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const applySnapshot = useCallback((next: Snapshot) => {
     if (!mountedRef.current) return;
+    // Discard late responses/subscription pushes for a model the user no longer wants to inspect.
+    if (!acceptsSnapshotModel(next, expectedViewModelRef.current)) return;
     hasSnapshotRef.current = true;
     setSnapshotStatus("ready");
     setSnapshotError(null);
-    setSnapshot((prev) => (prev && next.updatedAt < prev.updatedAt ? prev : next));
+    // Timestamp comparison only applies within the same model; a model switch must never drop the
+    // new model's snapshot just because its updatedAt is older than the previous model's cache.
+    setSnapshot((prev) => mergeSnapshot(prev, next));
   }, []);
 
   const [subscriptionEpoch, setSubscriptionEpoch] = useState(0);
   const autoReconnectAttemptsRef = useRef(0);
-  const subscriptionInput = useMemo(
-    () => (subscriptionEpoch === 0 ? {} : { reconnectSeq: subscriptionEpoch }),
-    [subscriptionEpoch],
-  );
+  const subscriptionInput = useMemo(() => {
+    const base = subscriptionEpoch === 0 ? {} : { reconnectSeq: subscriptionEpoch };
+    return inspectModel ? { ...base, model: inspectModel } : base;
+  }, [subscriptionEpoch, inspectModel]);
 
   const subscription = useSubscription(statusUpdates, subscriptionInput, applySnapshot);
   const subscriptionDisconnected = subscription.status === "closed" || subscription.status === "error";
@@ -179,7 +179,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       setSnapshotStatus("loading");
       setSnapshotError(null);
     }
-    void readSnapshot({})
+    void readSnapshot({ model: inspectModel || undefined })
       .then((res) => {
         if (active) applySnapshot(res);
       })
@@ -193,7 +193,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     return () => {
       active = false;
     };
-  }, [settings.status, readSnapshot, applySnapshot]);
+  }, [settings.status, readSnapshot, applySnapshot, inspectModel, expectedViewModel]);
 
   const syncedModelValue = settings.status === "ready" ? settings.values.targetModel : "";
   const syncedPriorityValue = settings.status === "ready" ? settings.values.supplierPriority : "";
@@ -215,15 +215,29 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const color = theme.colors.foreground;
   const muted = theme.colors.foregroundMuted;
 
+  // While the inspected model's snapshot is still loading, keep showing counts for that model only.
+  const viewSuppliers = useMemo(
+    () => (snapshot && snapshot.targetModel === expectedViewModel ? snapshot.suppliers : []),
+    [snapshot, expectedViewModel],
+  );
   const openCount = useMemo(
-    () => (snapshot?.suppliers ?? []).filter((s) => s.state === "open").length,
-    [snapshot],
+    () => viewSuppliers.filter((s) => s.state === "open").length,
+    [viewSuppliers],
   );
   const halfOpenCount = useMemo(
-    () => (snapshot?.suppliers ?? []).filter((s) => s.state === "half-open").length,
-    [snapshot],
+    () => viewSuppliers.filter((s) => s.state === "half-open").length,
+    [viewSuppliers],
   );
   const trippedCount = openCount + halfOpenCount;
+
+  const breakerFilterOptions = useMemo(
+    () => buildBreakerFilterOptions({
+      availableModels: snapshot?.availableModels ?? [],
+      inspectModel,
+      targetModel: settingsTargetModel,
+    }),
+    [snapshot, inspectModel, settingsTargetModel],
+  );
 
   const currentTargetModel = settings.status === "ready" ? settings.values.targetModel : "";
   const currentThinking = settings.status === "ready" ? settings.values.thinkingOptionId : DEFAULT_SETTINGS.thinkingOptionId;
@@ -302,6 +316,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const values = settings.values;
   const disabled = settings.saving || !values.enabled;
+  const viewModel = inspectModel || values.targetModel;
+  const snapshotMatchesView = snapshot !== null && snapshot.targetModel === viewModel;
 
   const handleRefreshCatalog = async (options?: { silent?: boolean }) => {
     if (busyAction) return;
@@ -314,7 +330,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       setSnapshotError(null);
     }
     try {
-      const next = await readSnapshot({ refreshModels: true });
+      const next = await readSnapshot({ refreshModels: true, model: inspectModel || undefined });
       if (!mountedRef.current) return;
       applySnapshot(next);
       if (!options?.silent) {
@@ -350,7 +366,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     if (busyAction) return;
     setBusyAction(true);
     try {
-      const next = await invokeClearBreaker(modelId ? { modelId } : {});
+      const next = await invokeClearBreaker({ modelId, viewModel: inspectModel || undefined });
       if (!mountedRef.current) return;
       applySnapshot(next);
       toast.show(
@@ -368,7 +384,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const refreshSnapshotAfterModelChange = () => {
-    void readSnapshot({ refreshModels: true })
+    void readSnapshot({ refreshModels: true, model: inspectModel || undefined })
       .then((next) => {
         if (!mountedRef.current) return;
         applySnapshot(next);
@@ -391,6 +407,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     );
     if (!mountedRef.current) return;
     if (ok) {
+      if (!inspectModel) expectedViewModelRef.current = nextModel;
       setDraftModel(nextModel);
       modelInputRef.current?.replaceText(nextModel);
       toast.show(`已切换目标模型为 ${nextModel}，推理强度自动跟随该模型最高档`, { variant: "success" });
@@ -410,6 +427,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     );
     if (!mountedRef.current) return;
     if (ok) {
+      if (!inspectModel) expectedViewModelRef.current = candidate;
       setDraftModel(candidate);
       modelInputRef.current?.replaceText(candidate);
       toast.show(`已切换目标模型为 ${candidate}，推理强度自动跟随该模型最高档`, { variant: "success" });
@@ -425,7 +443,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       setDraftPriority(nextPriority);
       priorityInputRef.current?.replaceText(nextPriority);
       toast.show("已更新供应商优先级", { variant: "success" });
-      void readSnapshot({}).then(applySnapshot).catch(() => undefined);
+      void readSnapshot({ model: inspectModel || undefined }).then(applySnapshot).catch(() => undefined);
     }
   };
 
@@ -433,12 +451,13 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     const ok = await settings.reset();
     if (!mountedRef.current) return;
     if (ok) {
+      if (!inspectModel) expectedViewModelRef.current = DEFAULT_SETTINGS.targetModel;
       setDraftModel(DEFAULT_SETTINGS.targetModel);
       modelInputRef.current?.replaceText(DEFAULT_SETTINGS.targetModel);
       setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
       priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
       toast.show("已恢复默认设置", { variant: "success" });
-      void readSnapshot({ refreshModels: true })
+      void readSnapshot({ refreshModels: true, model: inspectModel || undefined })
         .then((next) => {
           if (!mountedRef.current) return;
           applySnapshot(next);
@@ -453,7 +472,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
-  const suppliers = snapshot?.suppliers ?? [];
+  const suppliers = viewSuppliers;
   const supplierCounts = new Map<string, number>();
   for (const s of suppliers) {
     supplierCounts.set(s.supplier, (supplierCounts.get(s.supplier) ?? 0) + 1);
@@ -463,7 +482,11 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   return (
     <View style={{ gap: 24, paddingBottom: 24 }}>
       <Text style={{ color: muted }}>
-        {`自动为主会话注入 DSH 智能规划与委托能力：按所选模型锁定推理强度（默认自动使用该模型最高官方档位）、默认批准权限、按供应商健康度自动切源并在额度耗尽时熔断至次月（${QUOTA_RESET_POLICY.shortLabel}），全耗尽后立即交回主代理自行完成。`}
+        {`自动为主会话注入 DSH 智能规划与委托能力：${
+          values.allowDynamicModelSelection
+            ? "允许主会话按任务复杂度自选模型与推理等级，未指定时默认使用下方配置（当前默认模型的最高官方档位）"
+            : "按插件设置的模型与推理强度统一锁定派发"
+        }、默认批准权限、按供应商健康度自动切源并在额度耗尽时熔断至次月（${QUOTA_RESET_POLICY.shortLabel}），全耗尽后立即交回主代理自行完成。`}
       </Text>
 
       <SettingsCard>
@@ -489,7 +512,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
         title="供应商熔断状态"
         info={
           <Text style={{ color: muted }}>
-            {snapshotStatus === "ready" && snapshot
+            {snapshotStatus === "ready" && snapshot && snapshotMatchesView
               ? `${
                   openCount > 0
                     ? `当前目标：${snapshot.targetModel} · 最早自动恢复：${formatTime(snapshot.nextResetAt)}${halfOpenCount > 0 ? `（另有 ${halfOpenCount} 个待试探）` : ""}`
@@ -552,11 +575,23 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               已有 {snapshot.failedNotificationCount} 条父代理终态通知进入死信，请检查父会话是否仍可接收消息。
             </Text>
           )}
-          {snapshotStatus === "loading" && !snapshot ? (
+          {((snapshot?.availableModels.length ?? 0) > 0 || inspectModel !== "") && (
+            <SettingsSelect
+              testID="dsh-breaker-model-filter"
+              label="查看模型"
+              hint="切换查看不同 DSH 模型对应的供应商健康与熔断状态（不影响下方默认模型配置）"
+              value={inspectModel}
+              options={breakerFilterOptions}
+              onValueChange={(nextInspectModel) => {
+                setInspectModel(nextInspectModel);
+              }}
+            />
+          )}
+          {(snapshotStatus === "loading" && !snapshot) || (snapshot !== null && !snapshotMatchesView) ? (
             <SettingsRow
               testID="dsh-suppliers-loading"
               label="正在加载供应商熔断状态…"
-              hint={`目标模型：${values.targetModel}`}
+              hint={`目标模型：${viewModel}`}
             />
           ) : snapshotStatus === "error" && !snapshot ? (
             <View>
@@ -577,7 +612,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
             </View>
           ) : suppliers.length === 0 ? (
             <SettingsRow
-              label={`未发现匹配模型 ${values.targetModel} 的供应商`}
+              label={`未发现匹配模型 ${viewModel} 的供应商`}
               hint="请确认 CC Switch / DSH 已配置对应模型，或点击下方刷新供应商列表"
             />
           ) : (
@@ -663,12 +698,28 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
             }}
             disabled={disabled}
           />
+          <SettingsSwitch
+            testID="dsh-allow-dynamic-model"
+            label="允许主会话按任务自动选模型与推理等级"
+            hint={
+              values.allowDynamicModelSelection
+                ? "允许主会话按任务复杂度自选模型与推理档位；未指定时回退下方默认配置"
+                : "所有经插件派发的任务统一锁定下方模型与推理强度，忽略工具入参覆盖"
+            }
+            value={values.allowDynamicModelSelection}
+            onValueChange={(allowDynamicModelSelection) => {
+              void settings.save({ ...values, allowDynamicModelSelection }, settings.revision);
+            }}
+            disabled={disabled}
+          />
           <SettingsSelect
             testID="dsh-target-model-select"
-            label="目标模型"
+            label={values.allowDynamicModelSelection ? "默认目标模型" : "锁定目标模型"}
             hint={
               snapshot
-                ? `从 DSH 模型目录选择；切换后自动使用该模型的最高推理等级（当前生效：${values.targetModel}）`
+                ? values.allowDynamicModelSelection
+                  ? `从 DSH 模型目录选择默认模型；任务未指定模型时使用它，切换后自动使用该模型的最高推理等级（当前默认：${values.targetModel}）`
+                  : `从 DSH 模型目录选择锁定模型；所有经插件派发的任务统一使用该模型，忽略工具入参覆盖（当前锁定：${values.targetModel}）`
                 : "正在读取 DSH 模型目录，暂时可先使用下方自定义模型名"
             }
             value={values.targetModel}
@@ -700,11 +751,15 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           />
           <SettingsSelect
             testID="dsh-thinking-level"
-            label="推理强度"
+            label={values.allowDynamicModelSelection ? "默认推理强度" : "锁定推理强度"}
             hint={
-              values.thinkingOptionId === "auto"
-                ? `自动跟随所选模型：${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}`
-                : "所有经插件派发的 DSH 子代理将锁定此推理档位；若当前模型不支持，运行时会自动回退到其最高档"
+              values.allowDynamicModelSelection
+                ? values.thinkingOptionId === "auto"
+                  ? `任务未指定推理等级时默认采用：自动跟随所选模型最高档（${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}）`
+                  : "任务未指定推理等级时默认采用此档位；若当前模型不支持，运行时会自动回退到其最高档"
+                : values.thinkingOptionId === "auto"
+                  ? `所有经插件派发的任务统一锁定：自动跟随所选模型最高档（${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}），忽略工具入参覆盖`
+                  : "所有经插件派发的任务统一锁定此推理档位，忽略工具入参覆盖；若当前模型不支持，运行时会自动回退到其最高档"
             }
             value={values.thinkingOptionId}
             options={thinkingOptions}
@@ -788,7 +843,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               <View key={job.jobId}>
                 <SettingsRow
                   label={job.title}
-                  hint={`供应商：${job.triedSuppliers.join(" -> ") || job.supplier} · 尝试 ${job.attempts} 次${(job.followupCount ?? 0) > 0 ? ` · 返工 ${job.followupCount} 轮` : ""} · ${formatTime(job.updatedAt)}${job.lastError ? ` · ${job.lastError.slice(0, 80)}` : ""}`}
+                  hint={buildJobHint(job, snapshot)}
                 >
                   <Text
                     style={{

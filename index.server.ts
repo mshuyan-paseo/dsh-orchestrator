@@ -291,7 +291,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
-      return engine.buildSnapshot(context.paseo, settings, { refreshModels: input.refreshModels });
+      return engine.buildSnapshot(context.paseo, settings, { refreshModels: input.refreshModels, model: input.model });
     });
 
     server.handle(clearBreaker, async (input, context) => {
@@ -299,10 +299,10 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
-      return engine.clearBreaker(context.paseo, settings, input.modelId);
+      return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel);
     });
 
-    server.handle(statusUpdates, async (_input, context) => {
+    server.handle(statusUpdates, async (input, context) => {
       await readyPromise;
       if (disposed || context.signal.aborted) return;
       let closed = false;
@@ -321,7 +321,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
             queued = false;
             const settings = (await settingsGate.refresh()).values;
             if (closed || disposed || context.signal.aborted) return;
-            const snapshot = await engine.buildSnapshot(context.paseo, settings);
+            const snapshot = await engine.buildSnapshot(context.paseo, settings, { model: input.model });
             if (closed || disposed || context.signal.aborted) return;
             await context.push(snapshot);
           } while (queued && !closed && !disposed && !context.signal.aborted);
