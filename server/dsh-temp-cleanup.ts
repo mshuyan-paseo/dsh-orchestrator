@@ -266,7 +266,7 @@ export async function cleanupOrphanDshAclSkillDirs(
 export function createDshAclSkillCleanupScheduler(
   options?: DshAclSkillCleanupSchedulerOptions,
 ): DshAclSkillCleanupScheduler {
-  const debounceMs = options?.debounceMs ?? 6_000;
+  const debounceMs = options?.debounceMs ?? 7_500;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   let running: Promise<DshAclSkillCleanupResult> | null = null;

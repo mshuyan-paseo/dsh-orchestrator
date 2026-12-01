@@ -370,6 +370,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const sessions = new Map<string, ManagedSessionState>();
       const pendingOpenRequests = new Map<string, string>();
       const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
+      const pendingTransientRequests = new Set<string>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
 
@@ -416,10 +417,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         if (closed) return;
 
         if (event.type === "catalog") {
+          pendingTransientRequests.delete(event.requestId);
           emitToAll({
             ...event,
             catalog: sanitizeProviderCatalog(event.catalog),
           });
+          options.onProcessFinished?.();
+          return;
+        }
+
+        if (event.type === "sessions") {
+          pendingTransientRequests.delete(event.requestId);
+          emitToAll(event);
+          options.onProcessFinished?.();
           return;
         }
 
@@ -602,10 +612,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
         if (event.type === "request.failed") {
           pendingConfigRequests.delete(event.requestId);
+          const wasTransient = pendingTransientRequests.delete(event.requestId);
           const failedOpenSessionId = pendingOpenRequests.get(event.requestId);
           if (failedOpenSessionId) {
             pendingOpenRequests.delete(event.requestId);
             void cleanupSession(failedOpenSessionId);
+          } else if (wasTransient) {
+            options.onProcessFinished?.();
           }
           emitToAll(event);
           return;
@@ -813,6 +826,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             return;
           }
 
+          if (input.type === "catalog" || input.type === "sessions") {
+            pendingTransientRequests.add(input.requestId);
+            try {
+              await inner.send(input);
+            } catch (err) {
+              pendingTransientRequests.delete(input.requestId);
+              options.onProcessFinished?.();
+              throw err;
+            }
+            return;
+          }
+
           await inner.send(input);
         },
         onEvent(listener: (event: ProviderEvent) => void): () => void {
@@ -828,6 +853,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           listeners.clear();
           pendingOpenRequests.clear();
           pendingConfigRequests.clear();
+          pendingTransientRequests.clear();
           const activeSessionIds = Array.from(sessions.keys());
           try {
             await inner.close();

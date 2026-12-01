@@ -626,3 +626,59 @@ test("onProcessFinished fires when connection.close() cleans up a still-open ses
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("onProcessFinished fires on one-shot catalog, sessions, and failed discovery without closing the connection", async () => {
+  const proxy = new LocalUpstreamProxy();
+  try {
+    let finishedCalls = 0;
+    const innerListeners = new Set<(event: ProviderEvent) => void>();
+    const emitInner = (event: ProviderEvent) => {
+      for (const listener of innerListeners) listener(event);
+    };
+    const provider = createManagedDshProvider({
+      proxy,
+      onProcessFinished: () => {
+        finishedCalls += 1;
+      },
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (): Promise<ProviderConnection> => ({
+          version: 1,
+          capabilities: ["prompt.message", "session.list"],
+          send: async () => undefined,
+          onEvent: (listener) => {
+            innerListeners.add(listener);
+            return () => innerListeners.delete(listener);
+          },
+          close: async () => undefined,
+        }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.list"],
+    });
+    conn.onEvent(() => undefined);
+
+    await conn.send({ type: "catalog", requestId: "cat-ok" });
+    emitInner({ type: "catalog", requestId: "cat-ok", catalog: { models: [], modes: [] } });
+    assert.equal(finishedCalls, 1);
+
+    await conn.send({ type: "sessions", requestId: "sess-ok" });
+    emitInner({ type: "sessions", requestId: "sess-ok", sessions: [] });
+    assert.equal(finishedCalls, 2);
+
+    await conn.send({ type: "catalog", requestId: "cat-fail" });
+    emitInner({ type: "request.failed", requestId: "cat-fail", error: { message: "boom" } });
+    assert.equal(finishedCalls, 3);
+
+    // Unrelated non-transient request failure must not trigger transient process cleanup.
+    emitInner({ type: "request.failed", requestId: "unrelated-req", error: { message: "ignored" } });
+    assert.equal(finishedCalls, 3);
+  } finally {
+    await proxy.close();
+  }
+});
