@@ -229,6 +229,9 @@ export function walkElements(node: unknown, visit: (element: TestElement) => voi
   if (!isElement(node)) return;
   visit(node);
   walkElements(node.props.children, visit);
+  // Slot props render ReactNode outside `children` (e.g. SettingsSection.trailing / info).
+  if (node.props.trailing !== undefined) walkElements(node.props.trailing, visit);
+  if (node.props.info !== undefined) walkElements(node.props.info, visit);
 }
 
 export function findByTestId(tree: unknown, testID: string): TestElement | null {
@@ -250,6 +253,11 @@ export function findAllByType(tree: unknown, type: string): TestElement[] {
 export function textContent(node: unknown): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(textContent).join("");
-  if (isElement(node)) return textContent(node.props.children);
+  if (isElement(node)) {
+    let text = textContent(node.props.children);
+    if (node.props.info !== undefined) text += textContent(node.props.info);
+    if (node.props.trailing !== undefined) text += textContent(node.props.trailing);
+    return text;
+  }
   return "";
 }
