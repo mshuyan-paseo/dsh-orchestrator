@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
-import { MODEL_THINKING_ORDER } from "../shared/settings.ts";
+import { DEFAULT_TARGET_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
 
 export interface RawProviderModel {
   id: string;
@@ -167,6 +167,24 @@ export function parseSupplierPriority(csv: string): string[] {
     ordered.push(clean);
   }
   return ordered;
+}
+
+/** Resolves the automatic fallback target model from the live DSH catalog. */
+export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[]): string {
+  const candidates: DshModelCandidate[] = [];
+  for (const raw of rawModels) {
+    if (!raw || typeof raw.id !== "string") continue;
+    candidates.push(parseDshModelEntry(raw));
+  }
+  const exact = candidates.find((c) => c.modelName === DEFAULT_TARGET_MODEL);
+  if (exact) return exact.modelName;
+  const targetLower = DEFAULT_TARGET_MODEL.toLowerCase();
+  const folded = candidates.find((c) => c.modelName.toLowerCase() === targetLower);
+  if (folded) return folded.modelName;
+  const flaggedDefault = rawModels.find((raw) => raw && typeof raw.id === "string" && raw.isDefault === true);
+  if (flaggedDefault) return parseDshModelEntry(flaggedDefault).modelName;
+  if (candidates.length > 0) return candidates[0]!.modelName;
+  return DEFAULT_TARGET_MODEL;
 }
 
 /** Exact trimmed match first; only a miss falls back to case-insensitive matching. */

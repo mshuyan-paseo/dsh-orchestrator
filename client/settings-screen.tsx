@@ -14,25 +14,18 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { clearBreaker, getSnapshot, statusUpdates, type Snapshot } from "../shared/contracts";
-import { DEFAULT_SETTINGS, MODEL_THINKING_ORDER, orchestratorSettings, type DelegationMode, type ThinkingLevel } from "../shared/settings";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, orchestratorSettings, type DelegationMode } from "../shared/settings";
 import {
   acceptsSnapshotModel,
   buildBreakerFilterOptions,
   buildJobHint,
-  buildModelSelectOptions,
   buildSupplierHint,
   buildSupplierSummary,
-  CUSTOM_MODEL_VALUE,
   delegationModeHint,
   jobStatusBadge,
   mergeSnapshot,
-  MODEL_SELECTION_OPTIONS,
-  modelSelectionHint,
-  resolveModelSelectValue,
-  shouldShowCustomModelInput,
   supplierStateBadge,
   type BadgeTone,
-  type ModelSelectionMode,
 } from "./settings-helpers";
 
 const SUBSCRIPTION_AUTO_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
@@ -42,21 +35,6 @@ const DELEGATION_MODE_OPTIONS: readonly { label: string; value: DelegationMode }
   { label: "均衡模式", value: "balanced" },
   { label: "仅重型拆分", value: "heavy_only" },
 ];
-
-const THINKING_LABELS: Readonly<Record<string, string>> = {
-  max: "Max（最高推理）",
-  xhigh: "XHigh（超高推理）",
-  high: "High（强推理）",
-  medium: "Medium（中等推理）",
-  low: "Low（轻度推理）",
-  minimal: "Minimal（最低推理）",
-  off: "Off（关闭推理）",
-};
-
-const FALLBACK_THINKING_LEVELS: readonly ThinkingLevel[] = ["max", "high", "low"];
-
-/** Official levels from highest to lowest; unknown catalog ids are intentionally ignored here. */
-const THINKING_LEVELS_DESC: readonly ThinkingLevel[] = [...MODEL_THINKING_ORDER].reverse();
 
 /** Soft status capsule: light surface2 background with a tone-colored label. */
 function statusPill(label: string, color: string, background: string) {
@@ -87,23 +65,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const [busyAction, setBusyAction] = useState(false);
   // Advanced options stay collapsed until the user asks for them.
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  // True only after the user actively picks the "__custom__" entry in a model select.
-  const [customModelRequested, setCustomModelRequested] = useState(false);
 
-  const modelInputRef = useRef<SettingsInputHandle>(null);
   const priorityInputRef = useRef<SettingsInputHandle>(null);
   const hasSnapshotRef = useRef(false);
-  type DraftValue = string | null;
-  const [draftModel, setDraftModel] = useState<DraftValue>(null);
-  const [draftPriority, setDraftPriority] = useState<DraftValue>(null);
+  const [draftPriority, setDraftPriority] = useState<string | null>(null);
 
-  // Per-model breaker viewer: "" follows the plugin default target model. The ref always holds the
+  // Per-model breaker viewer: "" tracks the automatic default model. The ref always holds the
   // model the user currently expects to see, so late responses/pushes for another model are dropped.
   const [inspectModel, setInspectModel] = useState("");
-  const settingsTargetModel = settings.status === "ready" ? settings.values.targetModel : "";
-  const expectedViewModel = inspectModel || settingsTargetModel;
-  const expectedViewModelRef = useRef(expectedViewModel);
-  expectedViewModelRef.current = expectedViewModel;
+  const expectedViewModelRef = useRef(inspectModel);
+  expectedViewModelRef.current = inspectModel;
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -179,17 +150,9 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     return () => {
       active = false;
     };
-  }, [settings.status, readSnapshot, applySnapshot, inspectModel, expectedViewModel]);
+  }, [settings.status, readSnapshot, applySnapshot, inspectModel]);
 
-  const syncedModelValue = settings.status === "ready" ? settings.values.targetModel : "";
   const syncedPriorityValue = settings.status === "ready" ? settings.values.supplierPriority : "";
-
-  useEffect(() => {
-    if (settings.status === "ready") {
-      setDraftModel(syncedModelValue);
-      modelInputRef.current?.replaceText(syncedModelValue);
-    }
-  }, [settings.status, syncedModelValue]);
 
   useEffect(() => {
     if (settings.status === "ready") {
@@ -201,10 +164,10 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const color = theme.colors.foreground;
   const muted = theme.colors.foregroundMuted;
 
-  // While the inspected model's snapshot is still loading, keep showing counts for that model only.
+  // While an inspected model's snapshot is still loading, keep showing counts for that model only.
   const viewSuppliers = useMemo(
-    () => (snapshot && snapshot.targetModel === expectedViewModel ? snapshot.suppliers : []),
-    [snapshot, expectedViewModel],
+    () => (snapshot && (inspectModel === "" || snapshot.targetModel === inspectModel) ? snapshot.suppliers : []),
+    [snapshot, inspectModel],
   );
   const openCount = useMemo(
     () => viewSuppliers.filter((s) => s.state === "open").length,
@@ -220,49 +183,10 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     () => buildBreakerFilterOptions({
       availableModels: snapshot?.availableModels ?? [],
       inspectModel,
-      targetModel: settingsTargetModel,
+      defaultModel: snapshot?.targetModel || DEFAULT_TARGET_MODEL,
     }),
-    [snapshot, inspectModel, settingsTargetModel],
+    [snapshot, inspectModel],
   );
-
-  const currentTargetModel = settings.status === "ready" ? settings.values.targetModel : "";
-  const currentThinking = settings.status === "ready" ? settings.values.thinkingOptionId : DEFAULT_SETTINGS.thinkingOptionId;
-
-  const selectedModel = useMemo(
-    () => (snapshot?.availableModels ?? []).find((model) => model.modelName === currentTargetModel),
-    [snapshot, currentTargetModel],
-  );
-
-  const modelSelectOptions = useMemo(
-    () => buildModelSelectOptions(snapshot?.availableModels ?? []),
-    [snapshot],
-  );
-
-  const supportedThinkingLevels = useMemo<readonly ThinkingLevel[]>(() => {
-    if (!snapshot) return FALLBACK_THINKING_LEVELS;
-    const declared = new Set(selectedModel?.thinkingOptionIds ?? []);
-    return THINKING_LEVELS_DESC.filter((level) => declared.has(level));
-  }, [snapshot, selectedModel]);
-
-  const thinkingOptions = useMemo(() => {
-    const highest = selectedModel?.highestThinkingOptionId;
-    const options: { label: string; value: ThinkingLevel }[] = [
-      {
-        value: "auto",
-        label: highest ? `最高（自动跟随所选模型：${highest}）` : "最高（自动跟随所选模型）",
-      },
-    ];
-    for (const level of supportedThinkingLevels) {
-      options.push({ label: THINKING_LABELS[level] ?? level, value: level });
-    }
-    if (currentThinking !== "auto" && !supportedThinkingLevels.includes(currentThinking)) {
-      options.push({
-        value: currentThinking,
-        label: `${currentThinking}（当前模型未声明，运行时会自动回退最高档）`,
-      });
-    }
-    return options;
-  }, [selectedModel, supportedThinkingLevels, currentThinking]);
 
   if (settings.status === "loading") {
     return <Text style={{ color }}>正在读取 DSH 智能调度设置…</Text>;
@@ -295,21 +219,9 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const values = settings.values;
   const disabled = settings.saving;
-  const selectionMode: ModelSelectionMode = values.allowDynamicModelSelection ? "dynamic" : "locked";
-  const viewModel = inspectModel || values.targetModel;
-  const snapshotMatchesView = snapshot !== null && snapshot.targetModel === viewModel;
-
-  // Mutual exclusion rule C: the per-model viewer only exists in dynamic mode with something to
-  // choose between; locked mode always follows the single locked model.
-  const showBreakerFilter =
-    values.allowDynamicModelSelection && ((snapshot?.availableModels.length ?? 0) > 1 || inspectModel !== "");
-
-  const modelSelectValue = resolveModelSelectValue(values.targetModel, snapshot?.availableModels ?? []);
-  const showCustomModel = shouldShowCustomModelInput({
-    customRequested: customModelRequested,
-    targetModel: values.targetModel,
-    availableModels: snapshot?.availableModels,
-  });
+  const viewModel = inspectModel || snapshot?.targetModel || DEFAULT_TARGET_MODEL;
+  const snapshotMatchesView = snapshot !== null && (inspectModel === "" || snapshot.targetModel === inspectModel);
+  const showBreakerFilter = (snapshot?.availableModels.length ?? 0) > 1 || inspectModel !== "";
 
   const supplierSummary = buildSupplierSummary({
     status: snapshotStatus,
@@ -390,82 +302,6 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
-  const refreshSnapshotAfterModelChange = () => {
-    void readSnapshot({ refreshModels: true, model: inspectModel || undefined })
-      .then((next) => {
-        if (!mountedRef.current) return;
-        applySnapshot(next);
-        if (next.discoveryError) {
-          toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
-        }
-      })
-      .catch((err) => {
-        if (!mountedRef.current) return;
-        toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
-      });
-  };
-
-  const handleSelectTargetModel = async (nextModel: string) => {
-    if (nextModel === values.targetModel) return;
-    // Switching the model always starts from automatic: the highest level that model supports.
-    const ok = await settings.save(
-      { ...values, targetModel: nextModel, thinkingOptionId: "auto" },
-      settings.revision,
-    );
-    if (!mountedRef.current) return;
-    if (ok) {
-      if (!inspectModel) expectedViewModelRef.current = nextModel;
-      setDraftModel(nextModel);
-      modelInputRef.current?.replaceText(nextModel);
-      toast.show(`已切换目标模型为 ${nextModel}，推理强度自动跟随该模型最高档`, { variant: "success" });
-      refreshSnapshotAfterModelChange();
-    }
-  };
-
-  const handleSaveTargetModel = async () => {
-    const candidate = (draftModel ?? values.targetModel).trim();
-    if (!candidate) {
-      toast.error("目标模型名不能为空");
-      return;
-    }
-    const ok = await settings.save(
-      { ...values, targetModel: candidate, thinkingOptionId: "auto" },
-      settings.revision,
-    );
-    if (!mountedRef.current) return;
-    if (ok) {
-      if (!inspectModel) expectedViewModelRef.current = candidate;
-      setDraftModel(candidate);
-      modelInputRef.current?.replaceText(candidate);
-      toast.show(`已切换目标模型为 ${candidate}，推理强度自动跟随该模型最高档`, { variant: "success" });
-      refreshSnapshotAfterModelChange();
-    }
-  };
-
-  /** Shared by the locked-model select and the dynamic-mode fallback select. */
-  const handleModelSelectChange = (next: string) => {
-    if (next === CUSTOM_MODEL_VALUE) {
-      setCustomModelRequested(true);
-      return;
-    }
-    // Picking a catalog entry immediately hides the custom input (mutual exclusion rule B).
-    setCustomModelRequested(false);
-    void handleSelectTargetModel(next);
-  };
-
-  const handleModelSelectionModeChange = async (mode: ModelSelectionMode) => {
-    const allowDynamicModelSelection = mode === "dynamic";
-    if (allowDynamicModelSelection === values.allowDynamicModelSelection) return;
-    const ok = await settings.save({ ...values, allowDynamicModelSelection }, settings.revision);
-    if (!mountedRef.current || !ok) return;
-    setCustomModelRequested(false);
-    if (!allowDynamicModelSelection && inspectModel) {
-      // Locked mode only ever inspects the locked model: reset the viewer before late pushes land.
-      expectedViewModelRef.current = values.targetModel;
-      setInspectModel("");
-    }
-  };
-
   const handleSavePriority = async () => {
     const nextPriority = (draftPriority ?? values.supplierPriority).trim();
     const ok = await settings.save({ ...values, supplierPriority: nextPriority }, settings.revision);
@@ -482,10 +318,6 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     const ok = await settings.reset();
     if (!mountedRef.current) return;
     if (ok) {
-      if (!inspectModel) expectedViewModelRef.current = DEFAULT_SETTINGS.targetModel;
-      setCustomModelRequested(false);
-      setDraftModel(DEFAULT_SETTINGS.targetModel);
-      modelInputRef.current?.replaceText(DEFAULT_SETTINGS.targetModel);
       setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
       priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
       toast.show("已恢复默认设置", { variant: "success" });
@@ -512,43 +344,10 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const recentJobs = (snapshot?.recentJobs ?? []).slice(0, 5);
   const priorityDirty = (draftPriority ?? values.supplierPriority).trim() !== values.supplierPriority;
 
-  const lockedThinkingHint = values.thinkingOptionId === "auto"
-    ? `统一跟随锁定模型最高档（${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}）`
-    : "统一锁定此推理档位；模型不支持时自动回退其最高档";
-  const fallbackThinkingHint = values.thinkingOptionId === "auto"
-    ? `任务未指定时自动跟随所选模型最高档（${selectedModel?.highestThinkingOptionId ?? "运行时解析该模型的最高档"}）`
-    : "任务未指定推理等级时默认采用此档位；模型不支持时自动回退最高档";
-
-  // Rendered in exactly one place at a time: locked-mode main card OR dynamic-mode advanced options.
-  const customModelRows = showCustomModel ? (
-    <>
-      <SettingsInput
-        ref={modelInputRef}
-        testID="dsh-target-model-input"
-        label="自定义模型名"
-        hint="严格按模型名匹配 DSH 供应商；保存后自动使用该模型最高推理档"
-        initialValue={values.targetModel}
-        onChangeText={setDraftModel}
-        placeholder={DEFAULT_SETTINGS.targetModel}
-        disabled={disabled}
-      />
-      <SettingsAction
-        testID="dsh-save-target-model"
-        label="保存自定义模型名"
-        hint={`当前生效：${values.targetModel}；保存后自动跟随该模型最高推理档`}
-        actionLabel="保存"
-        onPress={() => {
-          void handleSaveTargetModel();
-        }}
-        disabled={disabled || (draftModel ?? values.targetModel).trim() === values.targetModel}
-      />
-    </>
-  ) : null;
-
   return (
     <View style={{ gap: 20, paddingBottom: 24 }}>
       <Text style={{ color: muted }}>
-        自动调度 DSH 子代理并按供应商健康度切源，额度耗尽自动切换并在次月 1 日 00:00 恢复。
+        由主会话按任务复杂度自动决策模型与推理强度，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。
       </Text>
 
       <SettingsCard>
@@ -593,43 +392,13 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 }}
                 disabled={disabled}
               />
-              <SettingsSelect
-                testID="dsh-model-selection-mode"
-                label="模型选型方式"
-                hint={modelSelectionHint(selectionMode)}
-                value={selectionMode}
-                options={MODEL_SELECTION_OPTIONS}
-                onValueChange={(mode) => {
-                  void handleModelSelectionModeChange(mode);
-                }}
-                disabled={disabled}
-              />
-              {/* Mutual exclusion rule A: locked-mode rows only exist when dynamic selection is off. */}
-              {!values.allowDynamicModelSelection && (
-                <>
-                  <SettingsSelect
-                    testID="dsh-target-model-select"
-                    label="锁定模型"
-                    hint="所有派发任务统一使用该模型；目录外的模型可选「自定义模型名…」"
-                    value={modelSelectValue}
-                    options={modelSelectOptions}
-                    onValueChange={handleModelSelectChange}
-                    disabled={disabled}
-                  />
-                  {customModelRows}
-                  <SettingsSelect
-                    testID="dsh-thinking-level"
-                    label="推理强度"
-                    hint={lockedThinkingHint}
-                    value={values.thinkingOptionId}
-                    options={thinkingOptions}
-                    onValueChange={(thinkingOptionId) => {
-                      void settings.save({ ...values, thinkingOptionId }, settings.revision);
-                    }}
-                    disabled={disabled}
-                  />
-                </>
-              )}
+              <SettingsRow
+                testID="dsh-auto-model-policy"
+                label="模型与推理决策"
+                hint="由主会话按任务复杂度自动选型，免手动指定"
+              >
+                {statusPill("自动决策", theme.colors.statusSuccess, theme.colors.surface2)}
+              </SettingsRow>
               <SettingsSwitch
                 testID="dsh-auto-accept"
                 label="自动批准子代理权限"
@@ -866,46 +635,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           >
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ color, fontWeight: "600" }}>高级选项</Text>
-              <Text style={{ color: muted, fontSize: 12 }}>兜底模型、手动会话推理锁定与供应商优先级</Text>
+              <Text style={{ color: muted, fontSize: 12 }}>手动会话推理锁定与供应商优先级</Text>
             </View>
             <Icon name={advancedOpen ? "ChevronUp" : "ChevronDown"} size={16} color={muted} />
           </Pressable>
           {advancedOpen && (
             <>
-              {/* Fallback configuration only exists in dynamic mode; locked mode configures it above. */}
-              {values.allowDynamicModelSelection && (
-                <>
-                  <SettingsSelect
-                    testID="dsh-fallback-model-select"
-                    label="未指定时的兜底模型"
-                    hint="任务未指定模型时使用它；切换后自动使用该模型最高推理档"
-                    value={modelSelectValue}
-                    options={modelSelectOptions}
-                    onValueChange={handleModelSelectChange}
-                    disabled={disabled}
-                  />
-                  {customModelRows}
-                  <SettingsSelect
-                    testID="dsh-fallback-thinking-level"
-                    label="兜底推理强度"
-                    hint={fallbackThinkingHint}
-                    value={values.thinkingOptionId}
-                    options={thinkingOptions}
-                    onValueChange={(thinkingOptionId) => {
-                      void settings.save({ ...values, thinkingOptionId }, settings.revision);
-                    }}
-                    disabled={disabled}
-                  />
-                </>
-              )}
               <SettingsSwitch
                 testID="dsh-enforce-manual"
-                label="手动新建 DSH 会话锁定推理强度"
-                hint={
-                  values.allowDynamicModelSelection
-                    ? "手动在界面新建 DSH 会话时，默认锁定最高推理档"
-                    : "手动在界面新建 DSH 会话时，同步锁定上方推理强度"
-                }
+                label="手动新建 DSH 会话自动使用最高推理档"
+                hint="手动在界面新建 DSH 会话时，自动锁定该模型支持的最高推理档"
                 value={values.enforceManualDeepSeekHigh}
                 onValueChange={(enforceManualDeepSeekHigh) => {
                   void settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
@@ -937,7 +676,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsAction
                 testID="dsh-reset-defaults"
                 label="恢复默认设置"
-                hint="委派策略、目标模型、推理强度与权限开关全部恢复为默认值"
+                hint="委派策略、权限开关、手动会话锁定与供应商优先级全部恢复为默认值"
                 actionLabel="恢复默认"
                 onPress={() => {
                   void handleResetDefaults();

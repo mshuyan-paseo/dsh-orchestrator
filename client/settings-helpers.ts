@@ -79,14 +79,14 @@ export interface BreakerFilterOption {
   label: string;
 }
 
-/** Options for the breaker viewer's model filter: default entry first, catalog models, plus a fallback. */
+/** Options for the breaker viewer's model filter: auto-default entry first, catalog models, plus a fallback. */
 export function buildBreakerFilterOptions(params: {
   availableModels: readonly AvailableModel[];
   inspectModel: string;
-  targetModel: string;
+  defaultModel?: string;
 }): BreakerFilterOption[] {
   const options: BreakerFilterOption[] = [
-    { value: "", label: `默认目标模型（${params.targetModel}）` },
+    { value: "", label: params.defaultModel ? `自动默认（${params.defaultModel}）` : "自动默认模型" },
   ];
   for (const model of params.availableModels) {
     options.push({ value: model.modelName, label: `${model.modelName}（${model.suppliers.length} 个供应商）` });
@@ -110,56 +110,6 @@ export function delegationModeHint(mode: DelegationMode): string {
     case "heavy_only":
       return "仅大范围审计、独立模块开发与多路并行交 DSH 拆单";
   }
-}
-
-/* --------------------------- model selection mode --------------------------- */
-
-/** UI-facing selection mode; maps 1:1 onto the persisted `allowDynamicModelSelection` boolean. */
-export type ModelSelectionMode = "dynamic" | "locked";
-
-export const MODEL_SELECTION_OPTIONS: readonly { value: ModelSelectionMode; label: string }[] = [
-  { value: "dynamic", label: "自动按任务选型（推荐）" },
-  { value: "locked", label: "固定模型与推理强度" },
-];
-
-export function modelSelectionHint(mode: ModelSelectionMode): string {
-  return mode === "dynamic"
-    ? "按任务复杂度自动选型：检索用快模型，编码用 qwen4-max (high)，难题用 xhigh"
-    : "所有派发任务统一锁定下方指定的模型与推理档位";
-}
-
-/** Sentinel select value that reveals the custom-model input instead of picking a catalog entry. */
-export const CUSTOM_MODEL_VALUE = "__custom__";
-
-/** Catalog entries plus the trailing custom-model escape hatch. */
-export function buildModelSelectOptions(availableModels: readonly AvailableModel[]): { value: string; label: string }[] {
-  const options = availableModels.map((model) => ({
-    value: model.modelName,
-    label: `${model.modelName}（${model.suppliers.length} 个供应商 · 最高 ${model.highestThinkingOptionId}）`,
-  }));
-  options.push({ value: CUSTOM_MODEL_VALUE, label: "自定义模型名…" });
-  return options;
-}
-
-/** A saved model outside the catalog (or an empty/unloaded catalog) selects the custom entry. */
-export function resolveModelSelectValue(targetModel: string, availableModels: readonly AvailableModel[]): string {
-  return availableModels.some((model) => model.modelName === targetModel) ? targetModel : CUSTOM_MODEL_VALUE;
-}
-
-/**
- * Mutual exclusion rule B: the custom-model input + save button render only when the user actively
- * picked `__custom__`, the saved model is missing from the catalog, or the catalog is empty/unloaded.
- * Selecting a catalog model again hides them immediately.
- */
-export function shouldShowCustomModelInput(params: {
-  customRequested: boolean;
-  targetModel: string;
-  availableModels: readonly AvailableModel[] | null | undefined;
-}): boolean {
-  if (params.customRequested) return true;
-  const models = params.availableModels ?? [];
-  if (models.length === 0) return true;
-  return !models.some((model) => model.modelName === params.targetModel);
 }
 
 /* --------------------------------- status pills --------------------------------- */

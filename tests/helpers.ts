@@ -6,7 +6,7 @@ import { DshOrchestrator } from "../server/engine.ts";
 import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type ManagedJob } from "../server/state-store.ts";
 import type { TimelineLikeEntry } from "../server/timeline.ts";
-import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
 export interface FakeAgentState {
   id: string;
@@ -238,7 +238,7 @@ export async function createEngineHarness(
   const paseo = new FakePaseo();
   paseo.addAgent({ id: "parent-1", status: "idle" });
   // The default catalog must advertise the default target model; qwen4-max's official levels are off/low/high/xhigh.
-  const defaultModel = DEFAULT_SETTINGS.targetModel;
+  const defaultModel = DEFAULT_TARGET_MODEL;
   const defaultThinkingOptions = [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }];
   paseo.models =
     options.models ??

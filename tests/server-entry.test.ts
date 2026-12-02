@@ -6,7 +6,7 @@ import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
-import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
 
 // Keep entry tests hermetic: never scan/probe the real system temp dir.
@@ -103,7 +103,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -126,7 +126,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
 
   // Seed a spawning job that startup recovery must bind and whose old child must be archived.
   const now = Date.now();
-  const modelId = JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]);
+  const modelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
   const stateDir = join(home, "plugin-data", "dsh-orchestrator");
   await mkdir(stateDir, { recursive: true });
   await writeFile(
@@ -145,7 +145,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
           parentAgentId: "parent-1",
           workspaceId: null,
           cwd: process.cwd(),
-          targetModel: DEFAULT_SETTINGS.targetModel,
+          targetModel: DEFAULT_TARGET_MODEL,
           attempts: 1,
           triedModelIds: [modelId],
           triedSuppliers: ["tp1"],
@@ -212,14 +212,14 @@ test("entry registers tools with validation, injects the prompt and exposes snap
     const status = (await opened.tools[2]!.execute({}, { agent: parentAgent, paseo: api, signal: new AbortController().signal })) as {
       structuredContent: { targetModel: string; suppliers: unknown[] };
     };
-    assert.equal(status.structuredContent.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(status.structuredContent.targetModel, DEFAULT_TARGET_MODEL);
     assert.ok(status.structuredContent.suppliers.length >= 1);
 
     const snapshot = await fake.rpcs.get("dsh-orchestrator.snapshot")!({}, { paseo: api });
-    assert.equal((snapshot as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal((snapshot as { targetModel: string }).targetModel, DEFAULT_TARGET_MODEL);
 
     const cleared = await fake.rpcs.get("dsh-orchestrator.clear-breaker")!({}, { paseo: api });
-    assert.equal((cleared as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal((cleared as { targetModel: string }).targetModel, DEFAULT_TARGET_MODEL);
 
     // Startup recovery is driven by the single scheduler and passes a real signal through withPaseoApi.
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -298,7 +298,7 @@ test("dsh_pool_status refreshes the catalog by default and reuses cache when dis
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -355,7 +355,7 @@ test("dispatch/followup accept optional model and thinkingOptionId; pool_status 
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
   paseo.models = [
-    { id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+    { id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
     { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", metadata: { group: "tp2" }, thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }] },
   ];
   const api = paseo.asApi();
@@ -396,7 +396,7 @@ test("dispatch/followup accept optional model and thinkingOptionId; pool_status 
     assert.equal(glmStatus.structuredContent.availableModels.length, 2);
 
     const defaultStatus = (await statusTool.execute({}, context)) as { structuredContent: { targetModel: string } };
-    assert.equal(defaultStatus.structuredContent.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(defaultStatus.structuredContent.targetModel, DEFAULT_TARGET_MODEL);
 
     // End-to-end: dispatching with an explicit model pins it and creates the child on that model.
     const dispatched = (await dispatch.execute(
@@ -422,7 +422,7 @@ test("entry status subscription pushes snapshots and releases on abort", async (
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -454,7 +454,7 @@ test("entry status subscription pushes snapshots and releases on abort", async (
     controller.abort();
     await subscription;
     assert.ok(events.length >= 1);
-    assert.equal((events[0] as { targetModel: string }).targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal((events[0] as { targetModel: string }).targetModel, DEFAULT_TARGET_MODEL);
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
@@ -468,8 +468,8 @@ test("startup full reconcile resets after one pass and does not re-poll a health
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   const paseo = new FakePaseo();
-  const modelId = JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]);
-  paseo.models = [{ id: modelId, label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const modelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  paseo.models = [{ id: modelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
   const api = paseo.asApi();
 
   class EntryDaemon {
@@ -502,7 +502,7 @@ test("startup full reconcile resets after one pass and does not re-poll a health
           parentAgentId: "parent-1",
           workspaceId: null,
           cwd: process.cwd(),
-          targetModel: DEFAULT_SETTINGS.targetModel,
+          targetModel: DEFAULT_TARGET_MODEL,
           attempts: 1,
           triedModelIds: [modelId],
           triedSuppliers: ["tp1"],

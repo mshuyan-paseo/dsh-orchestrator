@@ -208,8 +208,8 @@ export function createServerContribution(options?: ServerContributionOptions) {
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
           cwd: z.string().trim().min(1).optional().describe("可选工作目录，省略则继承当前会话目录"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
-          model: z.string().trim().min(1).optional().describe("可选目标模型名（如 qwen4-max / deepseek-v4.1-flash-1017 / glm-5.3），省略则使用插件设置默认模型"),
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），省略则使用插件设置默认等级"),
+          model: z.string().trim().min(1).optional().describe("可选目标模型名（如 qwen4-max / deepseek-v4.1-flash-1017 / glm-5.3），省略则由插件自动选择默认模型"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），省略则自动使用所选模型的最高推理等级"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });
@@ -233,13 +233,13 @@ export function createServerContribution(options?: ServerContributionOptions) {
         name: "dsh_pool_status",
         title: "查看 DSH 供应商熔断池状态",
         description:
-          "查看当前 DSH 目标模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
+          "查看当前 DSH 自动默认模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
           "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；同时返回当前生效推理等级 effectiveThinkingOptionId 与全部可用模型 availableModels（含供应商数量、官方推理档位与最高档）。" +
           "默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。" +
-          "可传 model 查询指定模型的实时可用性与熔断状态，省略则查询插件设置默认模型。",
+          "可传 model 查询指定模型的实时可用性与熔断状态，省略则查询插件自动默认模型。",
         input: z.object({
           refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录（默认 true；传 false 复用缓存）"),
-          model: z.string().trim().min(1).optional().describe("可选查询指定模型的实时可用性与熔断状态，省略则查询插件设置默认模型"),
+          model: z.string().trim().min(1).optional().describe("可选查询指定模型的实时可用性与熔断状态，省略则查询插件自动默认模型"),
         }),
         execute: (input, context) =>
           runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels ?? true, cwd: context.agent.cwd, model: input.model })),

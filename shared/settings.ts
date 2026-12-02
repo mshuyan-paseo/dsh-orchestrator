@@ -17,9 +17,6 @@ export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 export const orchestratorSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   delegationMode: z.enum(DELEGATION_MODES).default(DEFAULT_DELEGATION_MODE),
-  targetModel: z.string().trim().min(1).default(DEFAULT_TARGET_MODEL),
-  thinkingOptionId: z.enum(THINKING_LEVELS).default(DEFAULT_THINKING_OPTION),
-  allowDynamicModelSelection: z.boolean().default(true),
   autoAccept: z.boolean().default(true),
   enforceManualDeepSeekHigh: z.boolean().default(true),
   supplierPriority: z.string().default(""),

@@ -25,12 +25,6 @@ export function shouldInjectOrchestrator(
   return !(typeof parentLabel === "string" && parentLabel.trim().length > 0);
 }
 
-function describeThinkingTarget(settings: OrchestratorSettingsValues): string {
-  return settings.thinkingOptionId === "auto"
-    ? "自动锁定所选模型的最高推理等级"
-    : `锁定 thinkingOptionId=${settings.thinkingOptionId}`;
-}
-
 /**
  * Complexity-tiered model/thinking selection reference shared by the orchestrator prompt and the
  * dispatch tool description. DSH suppliers have ample quota, so the main session should pick by
@@ -44,33 +38,24 @@ const MODEL_SELECTION_TIERS =
 
 export function buildDispatchToolDescription(settings: OrchestratorSettingsValues): string {
   const permission = settings.autoAccept ? "自动批准权限 (auto_accept)" : "按默认权限流确认";
-  const selectionRule =
-    settings.allowDynamicModelSelection === false
-      ? `目标模型与推理等级已在插件设置中锁定为 ${settings.targetModel} / ${describeThinkingTarget(settings)}，工具传入的 model 与 thinkingOptionId 将被忽略，请勿尝试按任务改选模型。`
-      : "DSH 配置的多个供应商额度充裕、无需顾虑调用费用；请根据任务复杂度自主传入可选 model 与 thinkingOptionId 选型（省略则回退插件设置默认值），兼顾速度与质量。" +
-        `分级选型参考：${MODEL_SELECTION_TIERS}` +
-        "若明确指定的模型返回 all_exhausted，可改选其他可用模型；所有可用模型都耗尽时由主会话直接接手。";
   return (
-    `将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH（${settings.targetModel}）子代理以节省主会话额度。` +
-    `插件会按健康度选源、${describeThinkingTarget(settings)}（${permission}），在 429 限流或配额耗尽时自动切源；` +
-    "可在设置页切换目标模型与推理强度，当前生效模型与推理等级以 dsh_pool_status 返回的 targetModel / effectiveThinkingOptionId / availableModels 为准。" +
-    selectionRule +
+    "将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH 子代理以节省主会话额度。" +
+    `插件会按供应商健康度选源、自动匹配所选模型的最高合理推理等级（${permission}），在 429 限流或配额耗尽时自动切源；` +
+    "DSH 配置的多个供应商额度充裕、无需顾虑调用费用，请根据任务复杂度自主传入可选 model 与 thinkingOptionId 选型（省略则自动使用默认模型及该模型最高推理档），兼顾速度与质量。" +
+    `分级选型参考：${MODEL_SELECTION_TIERS}` +
+    "当前各可用模型、供应商数量及支持档位以 dsh_pool_status 返回的 targetModel / effectiveThinkingOptionId / availableModels 为准；" +
     "可随时调用 dsh_pool_status 获取权威实时可用性（canDispatch / availableCount / availableSuppliers / availabilityReason），" +
-    "派发前先看 canDispatch；全源耗尽会返回 all_exhausted 并附 <nextResetAt> 作为当前已熔断源的预计自动恢复参考。" +
+    "派发前先看 canDispatch；若明确指定的模型返回 all_exhausted，可改选其他可用模型，全源耗尽会返回 all_exhausted 并附 <nextResetAt> 作为预计自动恢复参考，此时由主会话直接接手。" +
     "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
   );
 }
 
-export function buildFollowupToolDescription(settings: OrchestratorSettingsValues): string {
-  const selectionRule =
-    settings.allowDynamicModelSelection === false
-      ? `目标模型与推理等级已在插件设置中锁定为 ${settings.targetModel} / ${describeThinkingTarget(settings)}，工具传入的 model 与 thinkingOptionId 将被忽略，返工任务统一沿用锁定配置。`
-      : "可按需传入可选 model / thinkingOptionId 调整该任务的模型与推理等级（省略则沿用原任务选型）；无论复用还是切换子代理，新选型都会真实生效。" +
-        "DSH 供应商额度充裕、无需顾虑调用费用，按返工难度选型即可。";
+export function buildFollowupToolDescription(_settings: OrchestratorSettingsValues): string {
   return (
-    `对已结束的 DSH 任务（传入 jobId）发起验收返工或微调，优先复用原子代理上下文继续执行，` +
-    `同时保留插件的自动切源、熔断保护（目标模型 ${settings.targetModel}）与完成回调。` +
-    selectionRule +
+    "对已结束的 DSH 任务（传入 jobId）发起验收返工或微调，优先复用原子代理上下文继续执行，" +
+    "同时保留插件的自动切源、熔断保护与完成回调。" +
+    "可按需传入可选 model / thinkingOptionId 调整该任务的模型与推理等级（省略则沿用原任务选型）；" +
+    "无论复用还是切换子代理，新选型都会真实生效。DSH 供应商额度充裕、无需顾虑调用费用，按返工难度选型即可。" +
     "建议同一任务最多返工 1~2 轮；若仍不达标或明显超出其能力，请由主会话直接接手。"
   );
 }
@@ -166,21 +151,15 @@ export function describeBuiltinSubagentTools(provider?: string): string {
 export function buildOrchestratorPrompt(settings: OrchestratorSettingsValues, provider?: string): string {
   const tier = TIERS[settings.delegationMode] ?? TIERS.cost_first!;
   const permission = settings.autoAccept ? "自动批准权限" : "按默认权限确认";
-  const thinkingRule =
-    settings.thinkingOptionId === "auto"
-      ? "自动锁定所选模型的最高推理等级"
-      : `锁定 \`thinkingOptionId=${settings.thinkingOptionId}\``;
 
   return [
     `【DSH 多 Agent 协作规范（当前模式：${tier.title}）】`,
-    `1. 分工原则：主会话模型能力强但额度有限、单价高；DSH（${settings.targetModel}）是低成本执行代理。目标是在保证正确性的前提下，把耗上下文、耗工具轮次的调研与执行尽量委托出去，主会话专注理解意图、架构规划、验收把关与疑难兜底。`,
+    `1. 分工原则：主会话模型能力强但额度有限、单价高；DSH 子代理是低成本执行代理。目标是在保证正确性的前提下，把耗上下文、耗工具轮次的调研与执行尽量委托出去，主会话专注理解意图、架构规划、验收把关与疑难兜底。`,
     `2. 触发分界线：\n   - 主会话直接做：${tier.direct}\n   - 默认优先委托 \`dsh_dispatch\`（实际工具名如 \`mcp_paseo_dsh_dispatch\`）：${tier.delegate}`,
     `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${describeBuiltinSubagentTools(provider)}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`,
     `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
     `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；功能偏差或测试未过，调用 \`dsh_followup\`（实际工具名如 \`mcp_paseo_dsh_followup\`，传入 \`jobId\`）复用原上下文返工（同一任务建议最多 1~2 轮）；反复改不对或超出其能力时，立即由主会话直接接手。`,
-    `6. 池状态与可用性检查：\n   - \`dsh_pool_status\` 是权威实时检查（默认强制刷新供应商目录，可用 \`refreshModels: false\` 复用缓存）：根据其返回的 \`canDispatch\`（以及 \`availableCount\` / \`availableSuppliers\` / \`availabilityReason\`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。当前生效模型与推理等级以返回的 \`targetModel\` / \`effectiveThinkingOptionId\` / \`availableModels\` 为准；可在设置页切换目标模型，切换后默认自动使用所选模型的最高推理等级。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以${thinkingRule}、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。后续新任务需要委托前请先调用 \`dsh_pool_status()\` 检查 \`canDispatch\`：\`true\` 则正常派发，\`false\` 则主会话直接处理。`,
-    settings.allowDynamicModelSelection === false
-      ? `7. 模型与推理等级锁定：目标模型与推理等级已在插件设置中锁定为 ${settings.targetModel} / ${describeThinkingTarget(settings)}，\`dsh_dispatch\` / \`dsh_followup\` 传入的 \`model\` 与 \`thinkingOptionId\` 将被忽略，请按锁定配置直接派发，不要尝试按任务改选模型。若派发返回 \`all_exhausted\`，立即由主会话直接接手，不要死循环重试。`
-      : `7. 模型与推理等级自主选择（兼顾速度与质量）：DSH 配置的多个供应商额度充裕，无需顾虑调用费用；请由你根据任务复杂度在 \`dsh_dispatch\` / \`dsh_followup\` 中自主传入 \`model\` 与 \`thinkingOptionId\` 选型，省略参数则回退插件设置默认值（当前默认模型 ${settings.targetModel}，推理${thinkingRule}）。分级选型参考：${MODEL_SELECTION_TIERS} 若你明确指定的某模型返回 \`all_exhausted\`，可改选其他可用模型再试一次；若所有可用模型都耗尽，立即由主会话直接接手，不要死循环重试。`,
+    `6. 池状态与可用性检查：\n   - \`dsh_pool_status\` 是权威实时检查（默认强制刷新供应商目录，可用 \`refreshModels: false\` 复用缓存）：根据其返回的 \`canDispatch\`（以及 \`availableCount\` / \`availableSuppliers\` / \`availabilityReason\` / \`availableModels\`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 \`dsh_dispatch\` / \`dsh_followup\`，以按任务自动选定模型与推理等级、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。后续新任务需要委托前请先调用 \`dsh_pool_status()\` 检查 \`canDispatch\`：\`true\` 则正常派发，\`false\` 则主会话直接处理。`,
+    `7. 模型与推理等级自动决策（兼顾速度与质量）：DSH 配置的多个供应商额度充裕，无需顾虑调用费用；请由你根据任务复杂度在 \`dsh_dispatch\` / \`dsh_followup\` 中从 \`dsh_pool_status\` 返回的 \`availableModels\` 自主决策 \`model\` 与 \`thinkingOptionId\`（省略参数则自动回退默认模型并采用该模型支持的最高推理档）。分级选型参考：${MODEL_SELECTION_TIERS} 若你明确指定的某模型返回 \`all_exhausted\`，可改选其他可用模型再试一次；若所有可用模型都耗尽，立即由主会话直接接手，不要死循环重试。`,
   ].join("\n");
 }

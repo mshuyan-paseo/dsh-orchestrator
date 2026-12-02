@@ -7,7 +7,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { clearBreaker, getSnapshot, statusUpdates } from "../shared/contracts.ts";
-import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { createEngineHarness, FakePaseo } from "./helpers.ts";
 
 const noopAclCleanupScheduler = () => ({
@@ -58,7 +58,7 @@ class EntryDaemon {
 
 function twoModelCatalog() {
   return [
-    { id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+    { id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
     { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", metadata: { group: "tp2" }, thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }] },
   ];
 }
@@ -116,7 +116,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
   try {
     // getSnapshot: default view vs explicit model view.
     const defaultSnap = await fake.rpcs.get("dsh-orchestrator.snapshot")!({}, { paseo: api }) as { targetModel: string; canDispatch: boolean };
-    assert.equal(defaultSnap.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(defaultSnap.targetModel, DEFAULT_TARGET_MODEL);
     assert.equal(defaultSnap.canDispatch, true);
 
     const glmSnap = await fake.rpcs.get("dsh-orchestrator.snapshot")!({ model: "glm-5.3" }, { paseo: api }) as { targetModel: string; canDispatch: boolean; availabilityReason: string };
@@ -126,7 +126,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
 
     // clearBreaker: viewModel selects the returned view without changing what gets cleared.
     const clearedDefault = await fake.rpcs.get("dsh-orchestrator.clear-breaker")!({ modelId: glmId }, { paseo: api }) as { targetModel: string };
-    assert.equal(clearedDefault.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(clearedDefault.targetModel, DEFAULT_TARGET_MODEL);
 
     // Re-trip via a fresh seeded state is unnecessary: clearing all with a glm view still returns glm.
     const clearedGlmsView = await fake.rpcs.get("dsh-orchestrator.clear-breaker")!({ viewModel: "glm-5.3" }, { paseo: api }) as { targetModel: string; canDispatch: boolean; suppliers: Array<{ modelId: string; state: string }> };
@@ -157,7 +157,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
     defaultController.abort();
     await defaultSubscription;
     assert.ok(defaultEvents.length >= 1);
-    assert.ok(defaultEvents.every((event) => event.targetModel === DEFAULT_SETTINGS.targetModel));
+    assert.ok(defaultEvents.every((event) => event.targetModel === DEFAULT_TARGET_MODEL));
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
@@ -169,7 +169,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
 test("engine.clearBreaker returns the requested viewModel snapshot after clearing", async () => {
   const harness = await createEngineHarness({
     models: [
-      { id: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]), label: DEFAULT_SETTINGS.targetModel, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+      { id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
       { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", metadata: { group: "tp2" }, thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }] },
     ],
   });
@@ -187,9 +187,9 @@ test("engine.clearBreaker returns the requested viewModel snapshot after clearin
     assert.equal(scoped.canDispatch, true);
     assert.ok(scoped.suppliers.every((supplier) => supplier.state === "closed"));
 
-    // Without a viewModel the returned snapshot keeps following the settings default.
+    // Without a viewModel the returned snapshot keeps following the automatic catalog default.
     const defaultView = await harness.engine.clearBreaker(harness.api, harness.settings);
-    assert.equal(defaultView.targetModel, DEFAULT_SETTINGS.targetModel);
+    assert.equal(defaultView.targetModel, DEFAULT_TARGET_MODEL);
   } finally {
     await harness.cleanup();
   }

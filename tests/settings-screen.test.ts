@@ -12,7 +12,7 @@ import {
   type TestElement,
 } from "./client-harness/runtime.ts";
 import type { JobSummary, Snapshot, SupplierStatus } from "../shared/contracts.ts";
-import { DEFAULT_SETTINGS, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
 installClientTestHooks();
 const { OrchestratorSettingsScreen } = (await import("../client/settings-screen.tsx")) as {
@@ -55,7 +55,7 @@ function supplierStatus(supplier: string, modelName: string, state: "closed" | "
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     updatedAt: 1_000,
-    targetModel: DEFAULT_SETTINGS.targetModel,
+    targetModel: DEFAULT_TARGET_MODEL,
     nextResetAt: 2_000_000,
     canDispatch: true,
     availabilityReason: "available",
@@ -63,10 +63,10 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     availableSuppliers: ["tp1"],
     effectiveThinkingOptionId: "xhigh",
     availableModels: [
-      { modelName: DEFAULT_SETTINGS.targetModel, suppliers: ["tp1"], thinkingOptionIds: ["off", "low", "high", "xhigh"], highestThinkingOptionId: "xhigh" },
+      { modelName: DEFAULT_TARGET_MODEL, suppliers: ["tp1"], thinkingOptionIds: ["off", "low", "high", "xhigh"], highestThinkingOptionId: "xhigh" },
       { modelName: "glm-5.3", suppliers: ["tp2", "tp3"], thinkingOptionIds: ["low", "high", "max"], highestThinkingOptionId: "max" },
     ],
-    suppliers: [supplierStatus("tp1", DEFAULT_SETTINGS.targetModel)],
+    suppliers: [supplierStatus("tp1", DEFAULT_TARGET_MODEL)],
     recentJobs: [],
     discoveryError: null,
     ...overrides,
@@ -80,7 +80,7 @@ function makeJob(overrides: Partial<JobSummary> = {}): JobSummary {
     parentAgentId: "parent-1",
     childAgentId: "child-1",
     supplier: "tp1",
-    modelId: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]),
+    modelId: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]),
     status: "completed",
     attempts: 1,
     triedSuppliers: ["tp1"],
@@ -168,7 +168,7 @@ test("top description is a single sentence and the master switch keeps its contr
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
   const text = textContent(handle.tree);
-  assert.ok(text.includes("自动调度 DSH 子代理并按供应商健康度切源，额度耗尽自动切换并在次月 1 日 00:00 恢复。"));
+  assert.ok(text.includes("由主会话按任务复杂度自动决策模型与推理强度，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。"));
   // The old four-line parenthetical description is gone.
   assert.ok(!text.includes("自动为主会话注入"));
   assert.ok(!text.includes("全耗尽后立即交回主代理自行完成"));
@@ -193,10 +193,8 @@ test("disabling the orchestrator collapses strategy/supplier/advanced sections i
 
   for (const testID of [
     "dsh-delegation-mode",
-    "dsh-model-selection-mode",
+    "dsh-auto-model-policy",
     "dsh-auto-accept",
-    "dsh-target-model-select",
-    "dsh-thinking-level",
     "dsh-breaker-model-filter",
     "dsh-refresh-models",
     "dsh-supplier-tp1",
@@ -238,23 +236,35 @@ test("master switch saves the enabled flag", async () => {
   handle.instance.unmount();
 });
 
-/* ------------------------------ strategy section: mutual exclusion rule A ------------------------------ */
+/* ------------------------------ strategy section: auto-decision only ------------------------------ */
 
-test("dynamic mode renders exactly three strategy rows and hides every locked-mode control", async () => {
+const REMOVED_MANUAL_TEST_IDS = [
+  "dsh-model-selection-mode",
+  "dsh-target-model-select",
+  "dsh-target-model-input",
+  "dsh-save-target-model",
+  "dsh-thinking-level",
+  "dsh-fallback-model-select",
+  "dsh-fallback-thinking-level",
+];
+
+test("strategy section renders auto-decision policy row and hides all manual model/thinking controls", async () => {
   setupScreen();
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
   const section = findSection(handle.tree, "调度策略");
   assert.ok(section, "strategy section must exist");
-  assert.deepEqual(collectTestIds(section).sort(), ["dsh-auto-accept", "dsh-delegation-mode", "dsh-model-selection-mode"]);
+  assert.deepEqual(collectTestIds(section).sort(), ["dsh-auto-accept", "dsh-auto-model-policy", "dsh-delegation-mode"]);
 
-  for (const testID of ["dsh-target-model-select", "dsh-target-model-input", "dsh-save-target-model", "dsh-thinking-level"]) {
-    assert.equal(findByTestId(handle.tree, testID), null, `${testID} must not render in dynamic mode`);
+  for (const testID of REMOVED_MANUAL_TEST_IDS) {
+    assert.equal(findByTestId(handle.tree, testID), null, `${testID} must never render`);
   }
-  // Advanced stays collapsed, so fallback controls are absent too.
-  assert.equal(findByTestId(handle.tree, "dsh-fallback-model-select"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-fallback-thinking-level"), null);
   assert.equal(findSection(handle.tree, "模型与执行约束"), null, "the old stacked section is gone");
+
+  const policyRow = findByTestId(handle.tree, "dsh-auto-model-policy")!;
+  assert.equal(policyRow.props.label, "模型与推理决策");
+  assert.equal(policyRow.props.hint, "由主会话按任务复杂度自动选型，免手动指定");
+  assert.ok(textContent(policyRow).includes("自动决策"));
 
   const autoAccept = findByTestId(handle.tree, "dsh-auto-accept")!;
   assert.equal(autoAccept.props.label, "自动批准子代理权限");
@@ -281,147 +291,21 @@ test("delegation strategy hints describe the tier boundary in one line", async (
   handle.instance.unmount();
 });
 
-test("model selection select maps onto allowDynamicModelSelection and swaps hints", async () => {
-  const { settingsState, saves } = setupScreen();
+test("legacy persisted model/thinking fields still load cleanly in auto-decision mode", async () => {
+  setupScreen({
+    enabled: true,
+    allowDynamicModelSelection: false,
+    targetModel: "glm-5.3",
+    thinkingOptionId: "high",
+  } as unknown as Partial<OrchestratorSettingsValues>);
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
 
-  const select = findByTestId(handle.tree, "dsh-model-selection-mode")!;
-  assert.equal(select.props.label, "模型选型方式");
-  assert.equal(select.props.value, "dynamic");
-  assert.deepEqual(select.props.options, [
-    { value: "dynamic", label: "自动按任务选型（推荐）" },
-    { value: "locked", label: "固定模型与推理强度" },
-  ]);
-  assert.equal(select.props.hint, "按任务复杂度自动选型：检索用快模型，编码用 qwen4-max (high)，难题用 xhigh");
-
-  (select.props.onValueChange as (value: string) => void)("locked");
-  await flush();
-  assert.equal(saves.length, 1);
-  assert.equal(saves[0]!.values.allowDynamicModelSelection, false);
-
-  settingsState.values = { ...settingsState.values, allowDynamicModelSelection: false };
-  handle.tree = handle.rerender();
-  const lockedSelect = findByTestId(handle.tree, "dsh-model-selection-mode")!;
-  assert.equal(lockedSelect.props.value, "locked");
-  assert.equal(lockedSelect.props.hint, "所有派发任务统一锁定下方指定的模型与推理档位");
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-select")!.props.label, "锁定模型");
-  assert.equal(findByTestId(handle.tree, "dsh-thinking-level")!.props.label, "推理强度");
-
-  // Switching back to dynamic collapses the locked rows again.
-  (lockedSelect.props.onValueChange as (value: string) => void)("dynamic");
-  await flush();
-  assert.equal(saves.at(-1)!.values.allowDynamicModelSelection, true);
-  settingsState.values = { ...settingsState.values, allowDynamicModelSelection: true };
-  handle.tree = handle.rerender();
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-select"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-thinking-level"), null);
-  handle.instance.unmount();
-});
-
-/* ------------------------------ locked mode: mutual exclusion rule B ------------------------------ */
-
-test("locked mode lists catalog models plus __custom__ and hides the input for a listed model", async () => {
-  setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot());
-  const handle = await renderReady();
-
-  const select = findByTestId(handle.tree, "dsh-target-model-select")!;
-  assert.equal(select.props.value, DEFAULT_SETTINGS.targetModel);
-  const options = select.props.options as Array<{ value: string; label: string }>;
-  assert.deepEqual(options.at(-1), { value: "__custom__", label: "自定义模型名…" });
-  assert.ok(options.some((option) => option.value === "glm-5.3"));
-  assert.ok(!options.some((option) => option.label.includes("未在当前模型目录中")));
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-input"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-save-target-model"), null);
-  handle.instance.unmount();
-});
-
-test("choosing __custom__ reveals the input; picking a catalog model hides it immediately", async () => {
-  const { settingsState, saves } = setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot());
-  const handle = await renderReady();
-
-  changeSelect(handle, "dsh-target-model-select", "__custom__");
-  const input = findByTestId(handle.tree, "dsh-target-model-input");
-  assert.ok(input, "active __custom__ choice must reveal the input");
-  assert.equal(input!.props.initialValue, DEFAULT_SETTINGS.targetModel);
-  assert.ok(findByTestId(handle.tree, "dsh-save-target-model"));
-
-  changeSelect(handle, "dsh-target-model-select", "glm-5.3");
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-input"), null, "input must hide immediately");
-  assert.equal(findByTestId(handle.tree, "dsh-save-target-model"), null);
-  await flush();
-  assert.equal(saves.at(-1)!.values.targetModel, "glm-5.3");
-  assert.equal(saves.at(-1)!.values.thinkingOptionId, "auto");
-
-  settingsState.values = { ...settingsState.values, targetModel: "glm-5.3", thinkingOptionId: "auto" };
-  handle.tree = handle.rerender();
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-select")!.props.value, "glm-5.3");
-  handle.instance.unmount();
-});
-
-test("an unlisted saved model or an empty/unloaded catalog auto-reveals the custom input", async () => {
-  // Saved model missing from the catalog.
-  setupScreen({ allowDynamicModelSelection: false, targetModel: "custom-x" });
-  mockSnapshotRpc(makeSnapshot());
-  let handle = await renderReady();
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-select")!.props.value, "__custom__");
-  assert.ok(findByTestId(handle.tree, "dsh-target-model-input"));
-  assert.ok(findByTestId(handle.tree, "dsh-save-target-model"));
-  handle.instance.unmount();
-
-  // Empty catalog.
-  setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot({ availableModels: [], suppliers: [] }));
-  handle = await renderReady();
-  assert.ok(findByTestId(handle.tree, "dsh-target-model-input"));
-  assert.deepEqual(
-    (findByTestId(handle.tree, "dsh-target-model-select")!.props.options as Array<{ value: string }>).map((option) => option.value),
-    ["__custom__"],
-  );
-  handle.instance.unmount();
-
-  // Catalog not loaded yet (read stays pending).
-  setupScreen({ allowDynamicModelSelection: false });
-  clientMocks.rpcImpls.set("dsh-orchestrator.snapshot", () => new Promise<Snapshot>(() => undefined));
-  handle = await renderReady();
-  assert.ok(findByTestId(handle.tree, "dsh-target-model-input"));
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-select")!.props.value, "__custom__");
-  handle.instance.unmount();
-});
-
-test("saving a custom model optimistically updates the expected view model", async () => {
-  const { settingsState, saves } = setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot());
-  const handle = await renderReady();
+  assert.ok(findByTestId(handle.tree, "dsh-auto-model-policy"));
+  for (const testID of REMOVED_MANUAL_TEST_IDS) {
+    assert.equal(findByTestId(handle.tree, testID), null, `${testID} must not render for legacy values`);
+  }
   assert.ok(findByTestId(handle.tree, "dsh-supplier-tp1"));
-
-  changeSelect(handle, "dsh-target-model-select", "__custom__");
-  (findByTestId(handle.tree, "dsh-target-model-input")!.props.onChangeText as (text: string) => void)("custom-new");
-  handle.tree = handle.rerender();
-  press(handle, "dsh-save-target-model");
-  await flush();
-  assert.equal(saves.at(-1)!.values.targetModel, "custom-new");
-  assert.equal(saves.at(-1)!.values.thinkingOptionId, "auto");
-
-  settingsState.values = { ...settingsState.values, targetModel: "custom-new", thinkingOptionId: "auto" };
-  handle.tree = handle.rerender();
-  const loading = findByTestId(handle.tree, "dsh-suppliers-loading");
-  assert.ok(loading, "the viewer must wait for the new model's snapshot");
-  assert.equal(loading!.props.hint, "目标模型：custom-new");
-  assert.equal(findByTestId(handle.tree, "dsh-supplier-tp1"), null);
-
-  // Late pushes for the OLD model are discarded even with a newer timestamp.
-  const push = clientMocks.subscriptionCallbacks.get("dsh-orchestrator.updates")!;
-  push(makeSnapshot({ updatedAt: 99_999, targetModel: DEFAULT_SETTINGS.targetModel }));
-  handle.tree = handle.rerender();
-  assert.equal(findByTestId(handle.tree, "dsh-supplier-tp1"), null);
-
-  // The new model's snapshot applies.
-  push(makeSnapshot({ targetModel: "custom-new", updatedAt: 2_000, suppliers: [supplierStatus("tpX", "custom-new")] }));
-  handle.tree = handle.rerender();
-  assert.ok(findByTestId(handle.tree, "dsh-supplier-tpX"));
   handle.instance.unmount();
 });
 
@@ -461,10 +345,10 @@ test("supplier summary shows tripped counts and the earliest recovery, plus disc
     availableCount: 2,
     nextResetAt: SAMPLE_TS + 86_400_000,
     suppliers: [
-      supplierStatus("tp1", DEFAULT_SETTINGS.targetModel),
-      supplierStatus("tp2", DEFAULT_SETTINGS.targetModel),
-      { ...supplierStatus("tp3", DEFAULT_SETTINGS.targetModel, "open"), resetAt: SAMPLE_TS },
-      supplierStatus("tp4", DEFAULT_SETTINGS.targetModel, "half-open"),
+      supplierStatus("tp1", DEFAULT_TARGET_MODEL),
+      supplierStatus("tp2", DEFAULT_TARGET_MODEL),
+      { ...supplierStatus("tp3", DEFAULT_TARGET_MODEL, "open"), resetAt: SAMPLE_TS },
+      supplierStatus("tp4", DEFAULT_TARGET_MODEL, "half-open"),
     ],
   });
   mockSnapshotRpc(tripped);
@@ -484,10 +368,10 @@ test("supplier rows are single compact rows with pills and conditional clear but
   mockSnapshotRpc(makeSnapshot({
     availableCount: 2,
     suppliers: [
-      { ...supplierStatus("tp1", DEFAULT_SETTINGS.targetModel), lastSuccessAt: SAMPLE_TS },
-      { ...supplierStatus("tp2", DEFAULT_SETTINGS.targetModel, "open"), resetAt: SAMPLE_TS, tripCount: 2, lastError: "额度耗尽" },
-      supplierStatus("tp3", DEFAULT_SETTINGS.targetModel, "half-open"),
-      supplierStatus("tp4", DEFAULT_SETTINGS.targetModel),
+      { ...supplierStatus("tp1", DEFAULT_TARGET_MODEL), lastSuccessAt: SAMPLE_TS },
+      { ...supplierStatus("tp2", DEFAULT_TARGET_MODEL, "open"), resetAt: SAMPLE_TS, tripCount: 2, lastError: "额度耗尽" },
+      supplierStatus("tp3", DEFAULT_TARGET_MODEL, "half-open"),
+      supplierStatus("tp4", DEFAULT_TARGET_MODEL),
     ],
   }));
   const handle = await renderReady();
@@ -532,7 +416,7 @@ test("supplier rows are single compact rows with pills and conditional clear but
   (clearTp2.props.onPress as () => void)();
   await flush();
   const call = clientMocks.rpcCalls.find((rpc) => rpc.name === "dsh-orchestrator.clear-breaker")!;
-  assert.deepEqual(call.input, { modelId: JSON.stringify(["tp2", DEFAULT_SETTINGS.targetModel]), viewModel: undefined });
+  assert.deepEqual(call.input, { modelId: JSON.stringify(["tp2", DEFAULT_TARGET_MODEL]), viewModel: undefined });
   handle.instance.unmount();
 });
 
@@ -546,7 +430,7 @@ test("clear-all breakers only renders when something is tripped or the snapshot 
 
   // Tripped: visible and functional.
   setupScreen();
-  mockSnapshotRpc(makeSnapshot({ suppliers: [supplierStatus("tp1", DEFAULT_SETTINGS.targetModel, "open")] }));
+  mockSnapshotRpc(makeSnapshot({ suppliers: [supplierStatus("tp1", DEFAULT_TARGET_MODEL, "open")] }));
   handle = await renderReady();
   const clearAll = findByTestId(handle.tree, "dsh-clear-all-breakers");
   assert.ok(clearAll);
@@ -579,10 +463,10 @@ test("breaker model filter lists catalog models and scopes reads and subscriptio
   assert.ok(filter);
   assert.equal(filter!.props.label, "查看模型");
   const options = filter!.props.options as Array<{ value: string; label: string }>;
-  assert.deepEqual(options[0], { value: "", label: `默认目标模型（${DEFAULT_SETTINGS.targetModel}）` });
+  assert.deepEqual(options[0], { value: "", label: `自动默认（${DEFAULT_TARGET_MODEL}）` });
   assert.ok(options.some((option) => option.value === "glm-5.3" && option.label === "glm-5.3（2 个供应商）"));
 
-  // Initial read and subscription follow the plugin default model.
+  // Initial read and subscription follow the automatic default model.
   assert.deepEqual(clientMocks.rpcCalls[0]!.input, { model: undefined });
   assert.deepEqual(clientMocks.subscriptionInputs.at(-1)!.input, {});
 
@@ -601,20 +485,13 @@ test("breaker model filter lists catalog models and scopes reads and subscriptio
   handle.instance.unmount();
 });
 
-test("breaker filter visibility follows rule C: dynamic mode plus a meaningful choice", async () => {
-  // Single catalog model in dynamic mode: nothing to choose between.
+test("breaker filter stays hidden for a single model unless a custom filter is active", async () => {
+  // Single catalog model: nothing to choose between.
   setupScreen();
   mockSnapshotRpc(makeSnapshot({
-    availableModels: [{ modelName: DEFAULT_SETTINGS.targetModel, suppliers: ["tp1"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" }],
+    availableModels: [{ modelName: DEFAULT_TARGET_MODEL, suppliers: ["tp1"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" }],
   }));
   let handle = await renderReady();
-  assert.equal(findByTestId(handle.tree, "dsh-breaker-model-filter"), null);
-  handle.instance.unmount();
-
-  // Locked mode hides the filter even with a full catalog.
-  setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot());
-  handle = await renderReady();
   assert.equal(findByTestId(handle.tree, "dsh-breaker-model-filter"), null);
   handle.instance.unmount();
 
@@ -632,34 +509,13 @@ test("breaker filter visibility follows rule C: dynamic mode plus a meaningful c
   handle.instance.unmount();
 });
 
-test("switching to locked mode resets inspectModel and re-scopes reads to the locked model", async () => {
-  const { settingsState } = setupScreen();
-  mockSnapshotRpc(makeSnapshot());
-  const handle = await renderReady();
-  selectFilter(handle, "glm-5.3");
-  await flush();
-  assert.equal(clientMocks.rpcCalls.at(-1)!.input.model, "glm-5.3");
-
-  changeSelect(handle, "dsh-model-selection-mode", "locked");
-  await flush();
-  settingsState.values = { ...settingsState.values, allowDynamicModelSelection: false };
-  handle.tree = handle.rerender();
-  await flush();
-  handle.tree = handle.rerender();
-
-  assert.equal(findByTestId(handle.tree, "dsh-breaker-model-filter"), null);
-  assert.equal(clientMocks.rpcCalls.at(-1)!.input.model, undefined, "reads must follow the locked model again");
-  assert.deepEqual(clientMocks.subscriptionInputs.at(-1)!.input, {});
-  handle.instance.unmount();
-});
-
 test("breaker model filter stays hidden while the catalog is empty and the empty text follows the viewed model", async () => {
   setupScreen();
   mockSnapshotRpc(makeSnapshot({ availableModels: [], suppliers: [] }));
   const handle = await renderReady();
   assert.equal(findByTestId(handle.tree, "dsh-breaker-model-filter"), null);
   const rows = findAllByType(handle.tree, "SettingsRow");
-  assert.ok(rows.some((row) => row.props.label === `未发现匹配模型 ${DEFAULT_SETTINGS.targetModel} 的供应商`));
+  assert.ok(rows.some((row) => row.props.label === `未发现匹配模型 ${DEFAULT_TARGET_MODEL} 的供应商`));
   handle.instance.unmount();
 });
 
@@ -681,7 +537,7 @@ test("switching the inspected model drops late old-model pushes and never discar
 
   // A late push for the OLD model must be discarded even with a newer timestamp.
   const push = clientMocks.subscriptionCallbacks.get("dsh-orchestrator.updates")!;
-  push(makeSnapshot({ updatedAt: 9_000, targetModel: DEFAULT_SETTINGS.targetModel }));
+  push(makeSnapshot({ updatedAt: 9_000, targetModel: DEFAULT_TARGET_MODEL }));
   let tree = handle.rerender();
   const loading = findByTestId(tree, "dsh-suppliers-loading");
   assert.ok(loading, "the viewer should show loading for the newly inspected model");
@@ -833,7 +689,7 @@ test("advanced options are collapsed by default and toggle with a chevron", asyn
   };
   assert.equal(chevron()!.props.name, "ChevronDown");
 
-  for (const testID of ["dsh-enforce-manual", "dsh-supplier-priority-input", "dsh-save-priority", "dsh-reset-defaults", "dsh-fallback-model-select", "dsh-fallback-thinking-level"]) {
+  for (const testID of ["dsh-enforce-manual", "dsh-supplier-priority-input", "dsh-save-priority", "dsh-reset-defaults", ...REMOVED_MANUAL_TEST_IDS]) {
     assert.equal(findByTestId(handle.tree, testID), null, `${testID} must stay hidden while collapsed`);
   }
 
@@ -849,39 +705,22 @@ test("advanced options are collapsed by default and toggle with a chevron", asyn
   handle.instance.unmount();
 });
 
-test("advanced fallback model and thinking only render in dynamic mode", async () => {
-  // Dynamic mode: fallback controls exist and mirror the persisted values.
+test("advanced section only exposes manual session enforcement, supplier priority, and reset", async () => {
   setupScreen();
   mockSnapshotRpc(makeSnapshot());
-  let handle = await renderReady();
+  const handle = await renderReady();
   press(handle, "dsh-advanced-toggle");
-  const fallback = findByTestId(handle.tree, "dsh-fallback-model-select");
-  assert.ok(fallback);
-  assert.equal(fallback!.props.label, "未指定时的兜底模型");
-  assert.equal(fallback!.props.value, DEFAULT_SETTINGS.targetModel);
-  assert.deepEqual((fallback!.props.options as Array<{ value: string }>).at(-1), { value: "__custom__", label: "自定义模型名…" });
-  assert.ok(findByTestId(handle.tree, "dsh-fallback-thinking-level"));
-  assert.equal(findByTestId(handle.tree, "dsh-fallback-thinking-level")!.props.label, "兜底推理强度");
-  // Listed fallback model: no custom input noise.
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-input"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-enforce-manual")!.props.hint, "手动在界面新建 DSH 会话时，默认锁定最高推理档");
 
-  // __custom__ in the fallback select reveals the shared custom input + save pair.
-  changeSelect(handle, "dsh-fallback-model-select", "__custom__");
-  assert.ok(findByTestId(handle.tree, "dsh-target-model-input"));
-  assert.ok(findByTestId(handle.tree, "dsh-save-target-model"));
-  changeSelect(handle, "dsh-fallback-model-select", "glm-5.3");
-  assert.equal(findByTestId(handle.tree, "dsh-target-model-input"), null);
-  handle.instance.unmount();
+  const enforceManual = findByTestId(handle.tree, "dsh-enforce-manual");
+  assert.ok(enforceManual);
+  assert.equal(enforceManual!.props.label, "手动新建 DSH 会话自动使用最高推理档");
+  assert.equal(enforceManual!.props.hint, "手动在界面新建 DSH 会话时，自动锁定该模型支持的最高推理档");
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-priority-input"));
+  assert.ok(findByTestId(handle.tree, "dsh-reset-defaults"));
 
-  // Locked mode: fallback controls must not duplicate the main card.
-  setupScreen({ allowDynamicModelSelection: false });
-  mockSnapshotRpc(makeSnapshot());
-  handle = await renderReady();
-  press(handle, "dsh-advanced-toggle");
-  assert.equal(findByTestId(handle.tree, "dsh-fallback-model-select"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-fallback-thinking-level"), null);
-  assert.equal(findByTestId(handle.tree, "dsh-enforce-manual")!.props.hint, "手动在界面新建 DSH 会话时，同步锁定上方推理强度");
+  for (const testID of REMOVED_MANUAL_TEST_IDS) {
+    assert.equal(findByTestId(handle.tree, testID), null, `${testID} must not render in expanded advanced section`);
+  }
   handle.instance.unmount();
 });
 
@@ -912,8 +751,8 @@ test("supplier priority save button only appears with unsaved changes", async ()
   handle.instance.unmount();
 });
 
-test("reset defaults restores drafts and optimistically expects the default model", async () => {
-  const { settingsState } = setupScreen({ allowDynamicModelSelection: false, targetModel: "custom-x", supplierPriority: "tp9" });
+test("reset defaults clears unsaved supplier priority draft and refreshes the viewed snapshot", async () => {
+  const { settingsState } = setupScreen({ supplierPriority: "tp9" });
   mockSnapshotRpc(makeSnapshot());
   let resets = 0;
   settingsState.reset = async () => {
@@ -921,25 +760,32 @@ test("reset defaults restores drafts and optimistically expects the default mode
     return true;
   };
   const handle = await renderReady();
+  selectFilter(handle, "glm-5.3");
+  await flush();
+  handle.tree = handle.rerender();
+
   press(handle, "dsh-advanced-toggle");
+  (findByTestId(handle.tree, "dsh-supplier-priority-input")!.props.onChangeText as (text: string) => void)("tp2");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-save-priority"));
+
   press(handle, "dsh-reset-defaults");
   await flush();
   assert.equal(resets, 1);
   assert.ok(clientMocks.toasts.some((toast) => toast.message === "已恢复默认设置"));
+  assert.equal(clientMocks.rpcCalls.at(-1)!.name, "dsh-orchestrator.snapshot");
+  assert.deepEqual(clientMocks.rpcCalls.at(-1)!.input, { refreshModels: true, model: "glm-5.3" });
 
-  // The real SDK would now surface default values; simulate that.
-  settingsState.values = { ...DEFAULT_SETTINGS, allowDynamicModelSelection: false };
+  settingsState.values = { ...DEFAULT_SETTINGS };
   handle.tree = handle.rerender();
   await flush();
   handle.tree = handle.rerender();
-  // The refreshed default-model snapshot was accepted thanks to the optimistic ref update.
-  assert.ok(findByTestId(handle.tree, "dsh-supplier-tp1"));
+  assert.equal(findByTestId(handle.tree, "dsh-save-priority"), null);
 
-  // Late pushes for the previous custom model are still discarded.
+  // Late pushes for another model are discarded while inspecting glm-5.3.
   const push = clientMocks.subscriptionCallbacks.get("dsh-orchestrator.updates")!;
   push(makeSnapshot({ targetModel: "custom-x", updatedAt: 99_999, suppliers: [supplierStatus("tpX", "custom-x")] }));
   handle.tree = handle.rerender();
   assert.equal(findByTestId(handle.tree, "dsh-supplier-tpX"), null);
-  assert.ok(findByTestId(handle.tree, "dsh-supplier-tp1"));
   handle.instance.unmount();
 });

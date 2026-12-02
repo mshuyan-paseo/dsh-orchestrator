@@ -11,14 +11,14 @@ import {
   parseRetryAfterMs,
   summarizeTimeline,
 } from "../server/errors.ts";
-import { ModelCatalogCache, filterMatchingCandidates, parseDshModelEntry, resolveHighestThinkingOption, resolveThinkingOptionForCandidate, summarizeAvailableModels } from "../server/models.ts";
+import { ModelCatalogCache, filterMatchingCandidates, parseDshModelEntry, resolveDefaultTargetModel, resolveHighestThinkingOption, resolveThinkingOptionForCandidate, summarizeAvailableModels } from "../server/models.ts";
 import {
   buildDispatchToolDescription,
   buildFollowupToolDescription,
   buildOrchestratorPrompt,
   shouldInjectOrchestrator,
 } from "../server/prompt.ts";
-import { DEFAULT_SETTINGS } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION } from "../shared/settings.ts";
 
 test("structured failure classification covers auth, 5xx, ambiguous and hard quota", () => {
   assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 401, rawMessage: "invalid_api_key" }), "supplier_unavailable");
@@ -261,14 +261,13 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
   assert.match(prompt, /<nextResetAt>/);
   assert.match(prompt, /主会话/);
   assert.doesNotMatch(prompt, /之前禁止重试/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /自动锁定所选模型的最高推理等级/);
+  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /自动匹配所选模型的最高合理推理等级/);
   assert.doesNotMatch(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
-  assert.match(buildDispatchToolDescription({ ...DEFAULT_SETTINGS, thinkingOptionId: "high" }), /thinkingOptionId=high/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /effectiveThinkingOptionId/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableModels/);
-  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /自动锁定所选模型的最高推理等级/);
+  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /按任务自动选定模型与推理等级/);
+  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /模型与推理等级自动决策/);
   assert.doesNotMatch(buildOrchestratorPrompt(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
-  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /effectiveThinkingOptionId/);
   assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /availableModels/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /canDispatch/);
   assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableSuppliers/);
@@ -278,12 +277,12 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
 test("prompt and tool descriptions guide complexity-based model/thinking selection with ample quota", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /无需顾虑调用费用/);
-  assert.match(prompt, /自主传入/);
+  assert.match(prompt, /自主决策 `model` 与 `thinkingOptionId`/);
   assert.match(prompt, /deepseek-v4\.1-flash-1017/);
   assert.match(prompt, /qwen4-max/);
   assert.match(prompt, /glm-5\.3/);
   assert.match(prompt, /xhigh/);
-  assert.match(prompt, /省略参数则回退插件设置默认值/);
+  assert.match(prompt, /省略参数则自动回退默认模型并采用该模型支持的最高推理档/);
   assert.match(prompt, /all_exhausted/);
   assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
 
@@ -292,24 +291,39 @@ test("prompt and tool descriptions guide complexity-based model/thinking selecti
   assert.match(dispatch, /model/);
   assert.match(dispatch, /thinkingOptionId/);
   assert.match(dispatch, /deepseek-v4\.1-flash-1017/);
-  assert.match(dispatch, /省略则回退插件设置默认值/);
+  assert.match(dispatch, /省略则自动使用默认模型及该模型最高推理档/);
   assert.doesNotMatch(dispatch, /thinkingOptionId=auto/);
+  assert.doesNotMatch(dispatch, /设置页/);
 
   const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
   assert.match(followup, /model/);
   assert.match(followup, /thinkingOptionId/);
   assert.match(followup, /沿用原任务选型/);
   assert.match(followup, /真实生效/);
-
-  // An explicit non-auto settings level is still described concretely, never as the literal auto.
-  const highDispatch = buildDispatchToolDescription({ ...DEFAULT_SETTINGS, thinkingOptionId: "high" });
-  assert.match(highDispatch, /thinkingOptionId=high/);
-  assert.doesNotMatch(highDispatch, /thinkingOptionId=auto/);
 });
 
-test("highest thinking option follows the DSH level order for every model style", () => {
-  assert.equal(DEFAULT_SETTINGS.targetModel, "qwen4-max");
-  assert.equal(DEFAULT_SETTINGS.thinkingOptionId, "auto");
+test("highest thinking option and automatic catalog default follow DSH model metadata", () => {
+  assert.equal(DEFAULT_TARGET_MODEL, "qwen4-max");
+  assert.equal(DEFAULT_THINKING_OPTION, "auto");
+  assert.equal(resolveDefaultTargetModel([]), "qwen4-max");
+  assert.equal(
+    resolveDefaultTargetModel([
+      { id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3", isDefault: true },
+      { id: JSON.stringify(["tp2", "qwen4-max"]), label: "qwen4-max" },
+    ]),
+    "qwen4-max",
+  );
+  assert.equal(
+    resolveDefaultTargetModel([
+      { id: JSON.stringify(["tp1", "deepseek-v4.1-flash-1017"]), label: "deepseek-v4.1-flash-1017" },
+      { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", isDefault: true },
+    ]),
+    "glm-5.3",
+  );
+  assert.equal(
+    resolveDefaultTargetModel([{ id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3" }]),
+    "glm-5.3",
+  );
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "xhigh"] }), "xhigh");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["low", "high", "max"] }), "max");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "max"] }), "max");

@@ -4,25 +4,19 @@ import {
   acceptsSnapshotModel,
   buildBreakerFilterOptions,
   buildJobHint,
-  buildModelSelectOptions,
   buildSupplierHint,
   buildSupplierSummary,
-  CUSTOM_MODEL_VALUE,
   delegationModeHint,
   earliestSupplierResetAt,
   formatTime,
   jobStatusBadge,
   mergeSnapshot,
   modelNameFromModelId,
-  MODEL_SELECTION_OPTIONS,
-  modelSelectionHint,
   resolveJobDisplayModel,
-  resolveModelSelectValue,
-  shouldShowCustomModelInput,
   supplierStateBadge,
 } from "../client/settings-helpers.ts";
 import type { JobSummary, Snapshot, SupplierStatus } from "../shared/contracts.ts";
-import { DEFAULT_SETTINGS } from "../shared/settings.ts";
+import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
 
 function makeJob(overrides: Partial<JobSummary> = {}): JobSummary {
   return {
@@ -31,7 +25,7 @@ function makeJob(overrides: Partial<JobSummary> = {}): JobSummary {
     parentAgentId: "parent-1",
     childAgentId: "child-1",
     supplier: "tp1",
-    modelId: JSON.stringify(["tp1", DEFAULT_SETTINGS.targetModel]),
+    modelId: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]),
     status: "completed",
     attempts: 1,
     triedSuppliers: ["tp1"],
@@ -61,7 +55,7 @@ function supplierStatus(supplier: string, modelName: string): SupplierStatus {
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     updatedAt: 1_000,
-    targetModel: DEFAULT_SETTINGS.targetModel,
+    targetModel: DEFAULT_TARGET_MODEL,
     nextResetAt: 2_000_000,
     canDispatch: true,
     availabilityReason: "available",
@@ -69,10 +63,10 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     availableSuppliers: ["tp1"],
     effectiveThinkingOptionId: "xhigh",
     availableModels: [
-      { modelName: DEFAULT_SETTINGS.targetModel, suppliers: ["tp1"], thinkingOptionIds: ["off", "low", "high", "xhigh"], highestThinkingOptionId: "xhigh" },
+      { modelName: DEFAULT_TARGET_MODEL, suppliers: ["tp1"], thinkingOptionIds: ["off", "low", "high", "xhigh"], highestThinkingOptionId: "xhigh" },
       { modelName: "glm-5.3", suppliers: ["tp2", "tp3"], thinkingOptionIds: ["low", "high", "max"], highestThinkingOptionId: "max" },
     ],
-    suppliers: [supplierStatus("tp1", DEFAULT_SETTINGS.targetModel)],
+    suppliers: [supplierStatus("tp1", DEFAULT_TARGET_MODEL)],
     recentJobs: [],
     discoveryError: null,
     ...overrides,
@@ -177,71 +171,33 @@ test("mergeSnapshot dedupes timestamps only within the same model", () => {
   assert.equal(mergeSnapshot(glmNew, qwenOld), qwenOld);
 });
 
-test("buildBreakerFilterOptions lists the default entry, catalog models and an unlisted fallback", () => {
+test("buildBreakerFilterOptions lists the auto-default entry, catalog models and an unlisted fallback", () => {
   const availableModels = makeSnapshot().availableModels;
-  const options = buildBreakerFilterOptions({ availableModels, inspectModel: "", targetModel: "qwen4-max" });
+  const options = buildBreakerFilterOptions({ availableModels, inspectModel: "", defaultModel: "qwen4-max" });
   assert.deepEqual(options, [
-    { value: "", label: "默认目标模型（qwen4-max）" },
+    { value: "", label: "自动默认（qwen4-max）" },
     { value: "qwen4-max", label: "qwen4-max（1 个供应商）" },
     { value: "glm-5.3", label: "glm-5.3（2 个供应商）" },
   ]);
 
-  const withFallback = buildBreakerFilterOptions({ availableModels, inspectModel: "custom-x", targetModel: "qwen4-max" });
+  const withoutDefault = buildBreakerFilterOptions({ availableModels, inspectModel: "" });
+  assert.deepEqual(withoutDefault[0], { value: "", label: "自动默认模型" });
+
+  const withFallback = buildBreakerFilterOptions({ availableModels, inspectModel: "custom-x", defaultModel: "qwen4-max" });
   assert.deepEqual(withFallback.at(-1), { value: "custom-x", label: "custom-x（未在当前模型目录中）" });
 
   // A listed inspectModel must not duplicate the fallback entry.
-  const listed = buildBreakerFilterOptions({ availableModels, inspectModel: "glm-5.3", targetModel: "qwen4-max" });
+  const listed = buildBreakerFilterOptions({ availableModels, inspectModel: "glm-5.3", defaultModel: "qwen4-max" });
   assert.equal(listed.length, 3);
 
-  const emptyCatalog = buildBreakerFilterOptions({ availableModels: [], inspectModel: "", targetModel: "qwen4-max" });
-  assert.deepEqual(emptyCatalog, [{ value: "", label: "默认目标模型（qwen4-max）" }]);
+  const emptyCatalog = buildBreakerFilterOptions({ availableModels: [], inspectModel: "", defaultModel: "qwen4-max" });
+  assert.deepEqual(emptyCatalog, [{ value: "", label: "自动默认（qwen4-max）" }]);
 });
 
 test("delegationModeHint gives the one-line boundary for each tier", () => {
   assert.equal(delegationModeHint("cost_first"), "仅问答或约15行内小改自理；读≥3文件/中等改造/跑测试交 DSH");
   assert.equal(delegationModeHint("balanced"), "约30~50行内或读1~4文件自理；多文件开发与测试交 DSH");
   assert.equal(delegationModeHint("heavy_only"), "仅大范围审计、独立模块开发与多路并行交 DSH 拆单");
-});
-
-test("model selection options and hints map the dynamic/locked boolean", () => {
-  assert.deepEqual(MODEL_SELECTION_OPTIONS, [
-    { value: "dynamic", label: "自动按任务选型（推荐）" },
-    { value: "locked", label: "固定模型与推理强度" },
-  ]);
-  assert.equal(modelSelectionHint("dynamic"), "按任务复杂度自动选型：检索用快模型，编码用 qwen4-max (high)，难题用 xhigh");
-  assert.equal(modelSelectionHint("locked"), "所有派发任务统一锁定下方指定的模型与推理档位");
-});
-
-test("buildModelSelectOptions appends the custom escape entry after catalog models", () => {
-  const options = buildModelSelectOptions(makeSnapshot().availableModels);
-  assert.equal(options.length, 3);
-  assert.equal(options[0]!.value, "qwen4-max");
-  assert.equal(options[0]!.label, "qwen4-max（1 个供应商 · 最高 xhigh）");
-  assert.deepEqual(options.at(-1), { value: CUSTOM_MODEL_VALUE, label: "自定义模型名…" });
-  // Empty catalog still offers the custom entry.
-  assert.deepEqual(buildModelSelectOptions([]), [{ value: CUSTOM_MODEL_VALUE, label: "自定义模型名…" }]);
-});
-
-test("resolveModelSelectValue maps unlisted models and empty catalogs to __custom__", () => {
-  const models = makeSnapshot().availableModels;
-  assert.equal(resolveModelSelectValue("qwen4-max", models), "qwen4-max");
-  assert.equal(resolveModelSelectValue("glm-5.3", models), "glm-5.3");
-  assert.equal(resolveModelSelectValue("custom-x", models), CUSTOM_MODEL_VALUE);
-  assert.equal(resolveModelSelectValue("qwen4-max", []), CUSTOM_MODEL_VALUE);
-});
-
-test("shouldShowCustomModelInput implements mutual exclusion rule B", () => {
-  const availableModels = makeSnapshot().availableModels;
-  // Listed model without an explicit custom request: input stays hidden.
-  assert.equal(shouldShowCustomModelInput({ customRequested: false, targetModel: "qwen4-max", availableModels }), false);
-  // Active __custom__ choice reveals the input even for a listed model.
-  assert.equal(shouldShowCustomModelInput({ customRequested: true, targetModel: "qwen4-max", availableModels }), true);
-  // Saved model missing from the catalog reveals the input automatically.
-  assert.equal(shouldShowCustomModelInput({ customRequested: false, targetModel: "custom-x", availableModels }), true);
-  // Empty or not-yet-loaded catalog reveals the input automatically.
-  assert.equal(shouldShowCustomModelInput({ customRequested: false, targetModel: "qwen4-max", availableModels: [] }), true);
-  assert.equal(shouldShowCustomModelInput({ customRequested: false, targetModel: "qwen4-max", availableModels: null }), true);
-  assert.equal(shouldShowCustomModelInput({ customRequested: false, targetModel: "qwen4-max", availableModels: undefined }), true);
 });
 
 test("supplierStateBadge maps breaker states to compact pills", () => {
