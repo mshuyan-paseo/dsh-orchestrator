@@ -1,7 +1,7 @@
 {
   "id": "dsh-orchestrator",
   "name": "DSH 智能调度",
-  "description": "v0.1.1 · 自动规划并委托任务给 DSH 子代理，支持多模型选择与默认自动最高推理强度、auto_accept、多供应商熔断切换、每月 1 日 00:00 自动恢复及全耗尽回退主代理。",
+  "description": "v0.1.2 · 自动规划并委托任务给 DSH 子代理，支持多模型选择与默认自动最高推理强度、auto_accept、多供应商熔断切换、每月 1 日 00:00 自动恢复及全耗尽回退主代理。",
   "requirements": {
     "paseo": ">=0.17.4"
   },
