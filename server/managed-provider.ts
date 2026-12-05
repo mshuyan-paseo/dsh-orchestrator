@@ -819,31 +819,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             );
             const initialSupplier = supplierFromModelId(input.config.model);
 
-            const { baseUrl } = await options.proxy.ensureStarted();
             const routeToken = randomUUID();
-            const reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
-            const reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
-            activePatchFiles.add(reservedPatchKey);
-
-            const effectiveDshHome =
-              nonEmptyEnvValue(options.dshHome) ??
-              nonEmptyEnvValue(input.config.env.DSH_HOME) ??
-              nonEmptyEnvValue(baseEnv.DSH_HOME);
-
-            let overlay: Awaited<ReturnType<typeof buildSessionPatchOverlay>>;
+            let patchFilePath: string | null = null;
+            let proxyBaseUrl: string | null = null;
             try {
-              overlay = await buildSessionPatchOverlay({
-                routeToken,
-                proxyBaseUrl: baseUrl,
-                dshHome: effectiveDshHome,
-                patchDir: resolvedPatchDir,
-              });
+              proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
             } catch (err) {
-              activePatchFiles.delete(reservedPatchKey);
-              throw err;
-            }
-            if (!overlay.patchFilePath) {
-              activePatchFiles.delete(reservedPatchKey);
+              console.warn(
+                `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${input.sessionId}:`,
+                err,
+              );
             }
 
             const nextEnv: Record<string, string> = { ...input.config.env };
@@ -856,14 +841,43 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               }
               nextEnv.ELECTRON_RUN_AS_NODE = "1";
             }
-            if (overlay.patchFilePath && overlay.routes.size > 0) {
-              options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
-              nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+
+            if (proxyBaseUrl !== null) {
+              const reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
+              const reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
+              activePatchFiles.add(reservedPatchKey);
+
+              const effectiveDshHome =
+                nonEmptyEnvValue(options.dshHome) ??
+                nonEmptyEnvValue(input.config.env.DSH_HOME) ??
+                nonEmptyEnvValue(baseEnv.DSH_HOME);
+
+              try {
+                const overlay = await buildSessionPatchOverlay({
+                  routeToken,
+                  proxyBaseUrl,
+                  dshHome: effectiveDshHome,
+                  patchDir: resolvedPatchDir,
+                });
+                if (overlay.patchFilePath && overlay.routes.size > 0) {
+                  patchFilePath = overlay.patchFilePath;
+                  options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
+                  nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                } else {
+                  activePatchFiles.delete(reservedPatchKey);
+                }
+              } catch (err) {
+                activePatchFiles.delete(reservedPatchKey);
+                console.warn(
+                  `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${input.sessionId}:`,
+                  err,
+                );
+              }
             }
 
             sessions.set(input.sessionId, {
               routeToken,
-              patchFilePath: overlay.patchFilePath,
+              patchFilePath,
               activeSupplier: initialSupplier,
               autoAccept,
               lastConfig: null,

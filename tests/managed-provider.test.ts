@@ -1248,3 +1248,121 @@ test("deferred handshake failure with no queued sends avoids unhandledRejection 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createManagedDshProvider falls back to direct connection when proxy fails to start or overlay creation throws", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-fallback-"));
+  const dshHome = join(dir, ".dsh");
+  const acpDir = join(dshHome, "profiles", "acp");
+  await mkdir(acpDir, { recursive: true });
+  await writeFile(
+    join(acpDir, "cordis.patch.yml"),
+    `- id: llm-pi-ai\n  config:\n    providers:\n      supplier-a:\n        baseURL: https://up1.invalid/v1\n`,
+    "utf8",
+  );
+
+  // Case 1: proxy.ensureStarted() rejects -> session.open proceeds directly without DSH_ORCH_PATCH_FILE
+  const closedProxy = new LocalUpstreamProxy();
+  await closedProxy.close();
+  try {
+    const sent1: ProviderInput[] = [];
+    const listeners1 = new Set<(e: ProviderEvent) => void>();
+    const provider1 = createManagedDshProvider({
+      proxy: closedProxy,
+      dshHome,
+      patchDir: join(dir, "patches-1"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => ({
+          version: 1,
+          capabilities: ["prompt.message"],
+          send: async (input) => {
+            sent1.push(input);
+            if (input.type === "session.open") {
+              for (const l of listeners1) l({ type: "request.completed", requestId: input.requestId });
+            }
+          },
+          onEvent: (l) => {
+            listeners1.add(l);
+            return () => listeners1.delete(l);
+          },
+          close: async () => undefined,
+        }),
+      }),
+    });
+
+    const conn1 = await provider1.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn1.send({
+      type: "session.open",
+      requestId: "open-direct-1",
+      sessionId: "sess-direct-1",
+      history: "skip",
+      config: { cwd: dir, env: { EXISTING: "1" }, mcpServers: {}, settings: {}, persist: true },
+    });
+    const openSent1 = sent1.find((m) => m.type === "session.open");
+    assert.ok(openSent1 && openSent1.type === "session.open");
+    assert.equal(openSent1.config.env.DSH_ORCH_PATCH_FILE, undefined);
+    assert.equal(openSent1.config.env.EXISTING, "1");
+    await conn1.send({ type: "session.close", requestId: "close-1", sessionId: "sess-direct-1" });
+    await conn1.close();
+
+    // Case 2: overlay build throws (patchDir becomes a regular file after connect) -> session.open still succeeds directly
+    const badPatchDir = join(dir, "patches-2");
+    const liveProxy = new LocalUpstreamProxy();
+    try {
+      const sent2: ProviderInput[] = [];
+      const listeners2 = new Set<(e: ProviderEvent) => void>();
+      const provider2 = createManagedDshProvider({
+        proxy: liveProxy,
+        dshHome,
+        patchDir: badPatchDir,
+        createBaseProvider: () => ({
+          id: "dsh-managed",
+          label: "DSH",
+          connect: async () => ({
+            version: 1,
+            capabilities: ["prompt.message"],
+            send: async (input) => {
+              sent2.push(input);
+              if (input.type === "session.open") {
+                for (const l of listeners2) l({ type: "request.completed", requestId: input.requestId });
+              }
+            },
+            onEvent: (l) => {
+              listeners2.add(l);
+              return () => listeners2.delete(l);
+            },
+            close: async () => undefined,
+          }),
+        }),
+      });
+
+      const conn2 = await provider2.connect({
+        launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+        versions: [1],
+        capabilities: ["prompt.message"],
+      });
+      await rm(badPatchDir, { recursive: true, force: true });
+      await writeFile(badPatchDir, "blocking-file", "utf8");
+      await conn2.send({
+        type: "session.open",
+        requestId: "open-direct-2",
+        sessionId: "sess-direct-2",
+        history: "skip",
+        config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+      });
+      const openSent2 = sent2.find((m) => m.type === "session.open");
+      assert.ok(openSent2 && openSent2.type === "session.open");
+      assert.equal(openSent2.config.env.DSH_ORCH_PATCH_FILE, undefined);
+      await conn2.close();
+    } finally {
+      await liveProxy.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

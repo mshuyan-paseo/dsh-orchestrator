@@ -405,3 +405,50 @@ test("LocalUpstreamProxy terminates truncated gzip responses without hanging and
     await upstream.close();
   }
 });
+
+test("LocalUpstreamProxy contains post-listen server errors, recovers if server closes unexpectedly, and stays closed after explicit close()", async () => {
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const serverErrors: Error[] = [];
+  const createdServers: ReturnType<typeof createServer>[] = [];
+  const proxy = new LocalUpstreamProxy({
+    onServerError: (err) => serverErrors.push(err),
+    createServer: (listener) => {
+      const server = createServer(listener);
+      createdServers.push(server);
+      return server;
+    },
+  });
+
+  try {
+    const first = await proxy.ensureStarted();
+    assert.equal(createdServers.length, 1);
+
+    // Post-listen error should be caught by onServerError without throwing unhandled 'error'.
+    createdServers[0]!.emit("error", new Error("synthetic listener error"));
+    assert.equal(serverErrors.length, 1);
+    assert.equal(serverErrors[0]?.message, "synthetic listener error");
+
+    // Simulate unexpected socket/server shutdown without explicit proxy.close().
+    await new Promise<void>((resolve) => createdServers[0]!.close(() => resolve()));
+    const second = await proxy.ensureStarted();
+    assert.equal(createdServers.length, 2);
+    assert.notEqual(second.port, 0);
+
+    proxy.registerSessionRoutes("tok-recover", "sess-recover", new Map([["s1", upstream.baseUrl]]));
+    const res = await fetch(`${second.baseUrl}/s/tok-recover/s1/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.ok(first.baseUrl.startsWith("http://127.0.0.1:"));
+
+    await proxy.close();
+    await assert.rejects(() => proxy.ensureStarted(), /LocalUpstreamProxy has been closed/);
+  } finally {
+    await proxy.close().catch(() => undefined);
+    await upstream.close();
+  }
+});

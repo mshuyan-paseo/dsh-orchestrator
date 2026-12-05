@@ -25,6 +25,8 @@ export interface LocalUpstreamProxyOptions {
   now?: () => number;
   requestTimeoutMs?: number;
   env?: Readonly<Record<string, string | undefined>>;
+  onServerError?: (error: Error) => void;
+  createServer?: (requestListener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
 }
 
 interface SessionRouteTable {
@@ -439,6 +441,10 @@ export class LocalUpstreamProxy {
   readonly #now: () => number;
   readonly #requestTimeoutMs: number;
   readonly #env?: Readonly<Record<string, string | undefined>>;
+  readonly #onServerError: (error: Error) => void;
+  readonly #createServer: (
+    requestListener: (req: IncomingMessage, res: ServerResponse) => void,
+  ) => Server;
   readonly #routeTables = new Map<string, SessionRouteTable>();
   readonly #sessionFailures = new Map<string, SessionUpstreamFailure>();
   readonly #sockets = new Set<Socket>();
@@ -454,6 +460,12 @@ export class LocalUpstreamProxy {
     this.#now = options?.now ?? (() => Date.now());
     this.#requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.#env = options?.env;
+    this.#onServerError =
+      options?.onServerError ??
+      ((error) => {
+        console.warn("[dsh-orchestrator] LocalUpstreamProxy server error:", error);
+      });
+    this.#createServer = options?.createServer ?? createServer;
   }
 
   get port(): number | null {
@@ -464,17 +476,37 @@ export class LocalUpstreamProxy {
     return this.#baseUrl;
   }
 
+  #resetServerState(server: Server): void {
+    if (this.#server !== server) return;
+    this.#server = null;
+    this.#port = null;
+    this.#baseUrl = null;
+    this.#startPromise = null;
+  }
+
   async ensureStarted(): Promise<{ port: number; baseUrl: string }> {
     if (this.#closed) {
       throw new Error("LocalUpstreamProxy has been closed.");
     }
-    if (this.#server && this.#port !== null && this.#baseUrl !== null) {
+    if (this.#server?.listening && this.#port !== null && this.#baseUrl !== null) {
       return { port: this.#port, baseUrl: this.#baseUrl };
+    }
+    if (this.#server && !this.#server.listening) {
+      this.#resetServerState(this.#server);
     }
     if (!this.#startPromise) {
       this.#startPromise = new Promise<{ port: number; baseUrl: string }>((resolve, reject) => {
-        const server = createServer((req, res) => {
-          this.#handleRequest(req, res);
+        const server = this.#createServer((req, res) => {
+          try {
+            this.#handleRequest(req, res);
+          } catch (err) {
+            this.#onServerError(err instanceof Error ? err : new Error(String(err)));
+            if (!res.headersSent) {
+              writeJsonError(res, 502, "upstream_proxy_error", "Unexpected proxy error.");
+            } else {
+              res.destroy();
+            }
+          }
         });
         server.on("connection", (socket) => {
           this.#sockets.add(socket);
@@ -503,6 +535,15 @@ export class LocalUpstreamProxy {
           this.#server = server;
           this.#port = addr.port;
           this.#baseUrl = `http://127.0.0.1:${addr.port}`;
+          server.on("error", (err) => {
+            this.#onServerError(err);
+            if (!server.listening) {
+              this.#resetServerState(server);
+            }
+          });
+          server.on("close", () => {
+            this.#resetServerState(server);
+          });
           resolve({ port: this.#port, baseUrl: this.#baseUrl });
         };
         server.once("error", onError);
