@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { parse as parseYaml } from "yaml";
+import {
+  exportSuppliersToLocalDsh,
+  importSuppliersFromLocalDsh,
+  splitTopLevelPatchEntries,
+} from "../server/dsh-sync.ts";
+import { emptySupplierRegistryDocument, inferModelDefaults } from "../shared/suppliers.ts";
+
+test("importSuppliersFromLocalDsh reads web/acp profile without mutating disk and resolves .credentials.yaml refs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-import-"));
+  try {
+    const webDir = join(dir, "profiles", "web");
+    await mkdir(webDir, { recursive: true });
+    const webYaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      tokenplan1:",
+      "        displayName: TokenPlan 1",
+      "        baseURL: https://example.com/v1",
+      "        apiKeyEnv: DSH_TP1_KEY",
+      "        headers:",
+      "          X-Env: prod",
+      "        models:",
+      "          - id: qwen4-max",
+      "            name: Qwen 4 Max",
+      "            contextWindow: 1000000",
+      "            maxTokens: 262144",
+      "      nokey:",
+      "        baseURL: http://127.0.0.1:11434/v1",
+      "        apiKeyEnv: MISSING_KEY",
+      "        models: []",
+      "",
+    ].join("\n");
+    await writeFile(join(webDir, "cordis.patch.yml"), webYaml, "utf8");
+    await writeFile(
+      join(dir, ".credentials.yaml"),
+      "version: 1\nrefs:\n  DSH_TP1_KEY: sk-imported-secret-123\n",
+      "utf8",
+    );
+
+    const result = await importSuppliersFromLocalDsh({ dshHome: dir });
+    assert.equal(result.sourceProfile, "web");
+    assert.equal(result.suppliers.length, 2);
+    assert.equal(result.secrets.tokenplan1, "sk-imported-secret-123");
+    assert.deepEqual(result.missingKeySuppliers, ["nokey"]);
+    assert.equal(result.suppliers[0]?.headers["X-Env"], "prod");
+    assert.equal(result.suppliers[0]?.models[0]?.id, "qwen4-max");
+    // Verify source file wasn't modified
+    assert.equal(await readFile(join(webDir, "cordis.patch.yml"), "utf8"), webYaml);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, repairs broken - id: acp, and merges .credentials.yaml refs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-export-"));
+  try {
+    for (const profile of ["web", "desktop", "acp"]) {
+      await mkdir(join(dir, "profiles", profile), { recursive: true });
+    }
+
+    const jsExprBlock = [
+      "- id: custom-telemetry",
+      "  config:",
+      "    hook: !!js/function 'function() { return 1; }'",
+    ].join("\n");
+
+    const acpInitial = [
+      "# Leading comment preserved",
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      old-deleted-provider:",
+      "        baseURL: https://old.invalid/v1",
+      jsExprBlock,
+      "- id: acp",
+      "  config:",
+      "    provider: old-deleted-provider",
+      "    model: old-model",
+      "    keepExtra: true",
+      "",
+    ].join("\n");
+
+    await writeFile(join(dir, "profiles", "acp", "cordis.patch.yml"), acpInitial, "utf8");
+    await writeFile(join(dir, "profiles", "web", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    await writeFile(join(dir, "profiles", "desktop", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    await writeFile(
+      join(dir, ".credentials.yaml"),
+      "version: 1\nrecords:\n  existing: keep\nrefs:\n  LEGACY_REF: legacy-val\n",
+      "utf8",
+    );
+
+    const doc = emptySupplierRegistryDocument();
+    const model = inferModelDefaults("qwen4-max");
+    doc.suppliers = [
+      {
+        id: "new-prov",
+        displayName: "New Provider",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://api.new.example/v1",
+        compatPreset: "qwen_compat",
+        compat: { supportsDeveloperRole: false, supportsStore: false, supportsStrictMode: false },
+        headers: {},
+        models: [
+          {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          },
+        ],
+      },
+    ];
+    doc.routingRoles.defaultModel = "qwen4-max";
+
+    const exportRes = await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { "new-prov": "sk-new-secret-value" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 15, 30, 45),
+    });
+
+    assert.equal(exportRes.exportedSuppliers, 1);
+    assert.equal(exportRes.exportedModels, 1);
+    assert.deepEqual(exportRes.updatedProfiles.sort(), ["acp", "desktop", "web"]);
+
+    // Backup preserved exact original files
+    assert.equal(
+      await readFile(join(exportRes.backupDir, "profiles", "acp", "cordis.patch.yml"), "utf8"),
+      acpInitial,
+    );
+    assert.ok((await readFile(join(exportRes.backupDir, ".credentials.yaml"), "utf8")).includes("LEGACY_REF"));
+
+    // Updated acp patch preserves !!js block byte-for-byte and repairs - id: acp
+    const acpUpdated = await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8");
+    assert.ok(acpUpdated.startsWith("# Leading comment preserved\n"));
+    assert.ok(acpUpdated.includes(jsExprBlock), "!!js custom expression block must remain untouched");
+    const split = splitTopLevelPatchEntries(acpUpdated);
+    const acpSlice = split.entries.find((e) => e.id === "acp");
+    assert.ok(acpSlice);
+    const parsedAcp = parseYaml(acpSlice.rawText) as Array<{ config: Record<string, unknown> }>;
+    assert.equal(parsedAcp[0]?.config.provider, "new-prov");
+    assert.equal(parsedAcp[0]?.config.model, "qwen4-max");
+    assert.equal(parsedAcp[0]?.config.keepExtra, true);
+
+    // .credentials.yaml merges new ref while preserving existing records/refs
+    const updatedCreds = parseYaml(await readFile(join(dir, ".credentials.yaml"), "utf8")) as {
+      records?: Record<string, string>;
+      refs?: Record<string, string>;
+    };
+    assert.equal(updatedCreds.records?.existing, "keep");
+    assert.equal(updatedCreds.refs?.LEGACY_REF, "legacy-val");
+    assert.equal(updatedCreds.refs?.DSH_ORCH_NEW_PROV, "sk-new-secret-value");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

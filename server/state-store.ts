@@ -558,6 +558,22 @@ export class StateStore {
     return true;
   }
 
+  /** Removes breaker entries whose `modelId` is no longer present in active managed suppliers. */
+  async pruneStaleBreakers(validModelIds: ReadonlySet<string>): Promise<number> {
+    const staleKeys = Object.keys(this.#state.breakers).filter((modelId) => !validModelIds.has(modelId));
+    if (staleKeys.length === 0) return 0;
+    let removed = 0;
+    await this.saveBreakerMutation((draft) => {
+      for (const modelId of Object.keys(draft)) {
+        if (!validModelIds.has(modelId)) {
+          delete draft[modelId];
+          removed += 1;
+        }
+      }
+    });
+    return removed;
+  }
+
   buildSupplierStatuses(candidates: readonly { modelId: string; supplier: string; modelName: string }[], nowMs = Date.now(), targetModel?: string): SupplierStatus[] {
     const statuses: SupplierStatus[] = [];
     const seen = new Set<string>();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,9 @@ import { gzipSync } from "node:zlib";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { classifyTurnFailure, extractRetryAfterMsFromText } from "../server/errors.ts";
 import { createManagedDshProvider } from "../server/managed-provider.ts";
+import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 
 async function waitForEvent(
   events: ProviderEvent[],
@@ -385,6 +387,215 @@ test(
       if (conn) {
         await conn.close().catch(() => undefined);
       }
+      await proxy.close();
+      mockOpenAi.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockOpenAi.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "real dsh --profile acp --patch E2E works from SupplierStore even when ~/.dsh acp/cordis.patch.yml has broken deleted-provider and leaks no secret",
+  { timeout: 120_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-managed-e2e-"));
+    const proxy = new LocalUpstreamProxy();
+    const realSecret = "sk-e2e-managed-secret-do-not-write";
+    const observedRequests: Array<{ path: string; auth: string | undefined; custom: string | undefined }> = [];
+
+    const mockOpenAi = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const urlPath = req.url ?? "";
+      if (req.method === "POST" && urlPath.endsWith("/chat/completions")) {
+        observedRequests.push({
+          path: urlPath,
+          auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          custom: typeof req.headers["x-managed-e2e"] === "string" ? req.headers["x-managed-e2e"] : undefined,
+        });
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+        });
+        const chunk1 = {
+          id: "chatcmpl-managed-1",
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model: "mock-deepseek",
+          choices: [{ index: 0, delta: { role: "assistant", content: "MANAGED_E2E_OK" }, finish_reason: null }],
+        };
+        const chunk2 = {
+          id: "chatcmpl-managed-1",
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model: "mock-deepseek",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        };
+        res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+        res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end('{"error":{"message":"Not found"}}');
+    });
+    await new Promise<void>((resolve) => mockOpenAi.listen(0, "127.0.0.1", () => resolve()));
+    const mockPort = (mockOpenAi.address() as AddressInfo).port;
+
+    let conn: Awaited<ReturnType<ReturnType<typeof createManagedDshProvider>["connect"]>> | null = null;
+    try {
+      const dshHome = join(dir, ".dsh");
+      const acpDir = join(dshHome, "profiles", "acp");
+      const patchDir = join(dir, "patches");
+      const workDir = join(dir, "workspace");
+      await mkdir(acpDir, { recursive: true });
+      await mkdir(workDir, { recursive: true });
+
+      // Simulate broken CC Switch acp config pointing to a deleted provider (reproduces user's screenshot scenario)
+      await writeFile(
+        join(acpDir, "cordis.patch.yml"),
+        [
+          "- id: llm-pi-ai",
+          "  config:",
+          "    providers: {}",
+          "- id: acp",
+          "  config:",
+          "    provider: deleted-provider-causing-internal-error",
+          "    model: nonexistent-model",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const store = new SupplierStore({
+        providersFilePath: join(dir, "providers.json"),
+        secretsFilePath: join(dir, "secrets.json"),
+      });
+      await store.load();
+      const baseModel = inferModelDefaults("deepseek-v4.1-flash-1017");
+      await store.upsertSupplier({
+        supplier: {
+          id: "managedmock",
+          displayName: "Managed Mock",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: `http://127.0.0.1:${mockPort}/managed/v1`,
+          compatPreset: "qwen_compat",
+          compat: compatForPreset("qwen_compat"),
+          headers: { "x-managed-e2e": "yes" },
+          models: [
+            {
+              id: "mock-deepseek",
+              name: "Mock Managed DeepSeek",
+              contextWindow: baseModel.contextWindow,
+              maxTokens: baseModel.maxTokens,
+              input: ["text"],
+              reasoningEfforts: { off: null, high: "high" },
+            },
+          ],
+        },
+        apiKey: realSecret,
+      });
+
+      const dshCmd = process.platform === "win32" ? "dsh.cmd" : "dsh";
+      const provider = createManagedDshProvider({
+        proxy,
+        supplierStore: store,
+        dshHome,
+        patchDir,
+      });
+
+      const launchEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (typeof v === "string") {
+          launchEnv[k] = v;
+        }
+      }
+      launchEnv.DSH_HOME = dshHome;
+      launchEnv.HTTP_PROXY = "";
+      launchEnv.HTTPS_PROXY = "";
+      launchEnv.ALL_PROXY = "";
+      launchEnv.http_proxy = "";
+      launchEnv.https_proxy = "";
+      launchEnv.all_proxy = "";
+      launchEnv.NO_PROXY = "127.0.0.1,localhost";
+      launchEnv.no_proxy = "127.0.0.1,localhost";
+
+      conn = await provider.connect({
+        launch: { command: dshCmd, args: ["--profile", "acp"], env: launchEnv },
+        versions: [1],
+        capabilities: ["prompt.message", "session.configure", "permission"],
+      });
+      const events: ProviderEvent[] = [];
+      conn.onEvent((event) => events.push(event));
+
+      // 1. Catalog returns instantly without Internal error despite broken ~/.dsh/profiles/acp/cordis.patch.yml
+      await conn.send({ type: "catalog", requestId: "cat-managed" });
+      const catEvent = (await waitForEvent(
+        events,
+        (e) => e.type === "catalog" && e.requestId === "cat-managed",
+        5_000,
+      )) as Extract<ProviderEvent, { type: "catalog" }>;
+      assert.equal(catEvent.catalog.models.length, 1);
+      assert.equal(catEvent.catalog.defaultModel, JSON.stringify(["managedmock", "mock-deepseek"]));
+
+      // 2. Real session boots with --patch overlay bypassing deleted-provider and routes through proxy
+      await conn.send({
+        type: "session.open",
+        requestId: "open-managed",
+        sessionId: "sess-managed-e2e",
+        history: "skip",
+        config: {
+          cwd: workDir,
+          env: {},
+          mcpServers: {},
+          model: JSON.stringify(["managedmock", "mock-deepseek"]),
+          providerOptions: { auto_accept: true },
+          settings: {},
+          persist: true,
+        },
+      });
+      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-managed-e2e", 45_000);
+
+      // Inspect patch file on disk: must use proxy placeholder env and NEVER contain realSecret
+      const activePatches = (await readdir(patchDir)).filter((n) => n.endsWith(".yml"));
+      assert.equal(activePatches.length, 1);
+      const patchText = await readFile(join(patchDir, activePatches[0]!), "utf8");
+      assert.equal(patchText.includes(realSecret), false, "Real secret leaked into patch file");
+      assert.ok(patchText.includes("DSH_ORCH_PROXY_KEY"));
+
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-managed-e2e",
+        prompt: {
+          clientMessageId: "managed-e2e-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Reply MANAGED_E2E_OK" }] },
+        },
+      });
+
+      const doneTurn = await waitForEvent(
+        events,
+        (e) => e.type === "session.turn" && e.sessionId === "sess-managed-e2e" && (e.state === "completed" || e.state === "failed"),
+        30_000,
+      );
+      assert.ok(doneTurn.type === "session.turn");
+      assert.equal(doneTurn.state, "completed", `Unexpected managed turn failure: ${doneTurn.error?.message}`);
+      assert.deepEqual(observedRequests, [
+        {
+          path: "/managed/v1/chat/completions",
+          auth: `Bearer ${realSecret}`,
+          custom: "yes",
+        },
+      ]);
+
+      await conn.send({ type: "session.close", requestId: "close-managed", sessionId: "sess-managed-e2e" });
+      await waitForEvent(events, (e) => e.type === "session.closed" && e.sessionId === "sess-managed-e2e", 20_000);
+      await conn.close();
+      conn = null;
+    } finally {
+      if (conn) await conn.close().catch(() => undefined);
       await proxy.close();
       mockOpenAi.closeAllConnections?.();
       await new Promise<void>((resolve) => mockOpenAi.close(() => resolve()));

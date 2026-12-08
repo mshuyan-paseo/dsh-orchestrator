@@ -1,0 +1,515 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
+import {
+  emptySupplierRegistryDocument,
+  ManagedSupplierConfigSchema,
+  maskApiKey,
+  modelThinkingOptions,
+  SupplierExportBundleSchema,
+  SupplierRegistryDocumentSchema,
+  type ManagedModelConfig,
+  type ManagedSupplierConfig,
+  type RoutingRoles,
+  type SupplierExportBundle,
+  type SupplierPublicView,
+  type SupplierRegistryDocument,
+} from "../shared/suppliers.ts";
+import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
+import { resolveHighestThinkingOption, type RawProviderModel } from "./models.ts";
+import { defaultStateFilePath } from "./state-store.ts";
+
+export interface SupplierStoreOptions {
+  providersFilePath?: string;
+  secretsFilePath?: string;
+  now?: () => number;
+}
+
+interface UpsertSupplierInput {
+  supplier: ManagedSupplierConfig;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  previousId?: string;
+}
+
+export function defaultProvidersFilePath(stateFilePath = defaultStateFilePath()): string {
+  return join(dirname(stateFilePath), "providers.json");
+}
+
+export function defaultSecretsFilePath(stateFilePath = defaultStateFilePath()): string {
+  return join(dirname(stateFilePath), "secrets.json");
+}
+
+function modelKey(supplierId: string, modelId: string): string {
+  return JSON.stringify([supplierId, modelId]);
+}
+
+function normalizeSecretsMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const root = raw as Record<string, unknown>;
+  const source =
+    root.secrets && typeof root.secrets === "object" && !Array.isArray(root.secrets)
+      ? (root.secrets as Record<string, unknown>)
+      : root;
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === "string" && value.trim()) {
+      normalized[key.trim()] = value.trim();
+    }
+  }
+  return normalized;
+}
+
+async function atomicWriteSecureJson(filePath: string, data: unknown): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+  const text = `${JSON.stringify(data, null, 2)}\n`;
+  await writeFile(tmpPath, text, { encoding: "utf8", mode: 0o600 });
+  try {
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+  if (process.platform !== "win32") {
+    await chmod(filePath, 0o600).catch(() => undefined);
+  }
+}
+
+export class SupplierStore {
+  readonly providersFilePath: string;
+  readonly secretsFilePath: string;
+  readonly #now: () => number;
+  #document: SupplierRegistryDocument = emptySupplierRegistryDocument();
+  #secrets: Record<string, string> = {};
+  #writeQueue: Promise<void> = Promise.resolve();
+  #loaded = false;
+  #loadPromise: Promise<void> | null = null;
+
+  constructor(options?: SupplierStoreOptions) {
+    this.providersFilePath = options?.providersFilePath ?? defaultProvidersFilePath();
+    this.secretsFilePath = options?.secretsFilePath ?? defaultSecretsFilePath();
+    this.#now = options?.now ?? (() => Date.now());
+  }
+
+  get isLoaded(): boolean {
+    return this.#loaded;
+  }
+
+  async load(): Promise<void> {
+    if (this.#loadPromise) {
+      return this.#loadPromise;
+    }
+    const promise = (async () => {
+      const [providersText, secretsText] = await Promise.all([
+        readFile(this.providersFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
+          if (err?.code === "ENOENT") return null;
+          throw err;
+        }),
+        readFile(this.secretsFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
+          if (err?.code === "ENOENT") return null;
+          throw err;
+        }),
+      ]);
+
+      if (providersText !== null && providersText.trim()) {
+        const parsed = JSON.parse(providersText) as unknown;
+        this.#document = SupplierRegistryDocumentSchema.parse(parsed);
+      } else {
+        this.#document = emptySupplierRegistryDocument();
+      }
+
+      if (secretsText !== null && secretsText.trim()) {
+        const parsedSecrets = JSON.parse(secretsText) as unknown;
+        this.#secrets = normalizeSecretsMap(parsedSecrets);
+      } else {
+        this.#secrets = {};
+      }
+
+      this.#loaded = true;
+    })().finally(() => {
+      if (this.#loadPromise === promise) {
+        this.#loadPromise = null;
+      }
+    });
+    this.#loadPromise = promise;
+    return promise;
+  }
+
+  async ensureLoaded(): Promise<void> {
+    if (this.#loaded) return;
+    if (this.#loadPromise) return this.#loadPromise;
+    return this.load();
+  }
+
+  getDocument(): SupplierRegistryDocument {
+    return structuredClone(this.#document);
+  }
+
+  getSecret(supplierId: string): string | undefined {
+    const value = this.#secrets[supplierId];
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  }
+
+  getSecretsSnapshot(): Record<string, string> {
+    return { ...this.#secrets };
+  }
+
+  hasConfiguredSuppliers(): boolean {
+    return this.#document.suppliers.length > 0;
+  }
+
+  hasActiveManagedSuppliers(): boolean {
+    return this.#document.suppliers.some((s) => s.enabled && s.models.length > 0);
+  }
+
+  getPublicView(): SupplierPublicView[] {
+    return this.#document.suppliers.map((supplier) => {
+      const secret = this.getSecret(supplier.id);
+      return {
+        ...structuredClone(supplier),
+        hasApiKey: Boolean(secret),
+        apiKeyMasked: maskApiKey(secret),
+      };
+    });
+  }
+
+  getRegistryState() {
+    return {
+      document: this.getDocument(),
+      suppliers: this.getPublicView(),
+      hasActiveManagedSuppliers: this.hasActiveManagedSuppliers(),
+      legacyFallbackActive: !this.hasConfiguredSuppliers(),
+    };
+  }
+
+  activeModelIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const supplier of this.#document.suppliers) {
+      if (!supplier.enabled) continue;
+      for (const model of supplier.models) {
+        ids.add(modelKey(supplier.id, model.id));
+      }
+    }
+    return ids;
+  }
+
+  catalogSignature(): string {
+    const enabled = this.#document.suppliers
+      .filter((s) => s.enabled && s.models.length > 0)
+      .map((s) => ({
+        id: s.id,
+        displayName: s.displayName,
+        models: s.models.map((m) => ({
+          id: m.id,
+          name: m.name,
+          contextWindow: m.contextWindow,
+          reasoningEfforts: Object.keys(m.reasoningEfforts),
+        })),
+      }));
+    if (enabled.length === 0) return "legacy";
+    return createHash("sha256")
+      .update(JSON.stringify({ enabled, routingRoles: this.#document.routingRoles }))
+      .digest("hex");
+  }
+
+  resolveEffectiveDefaultModelName(): string | null {
+    const enabledNames: string[] = [];
+    const seen = new Set<string>();
+    for (const supplier of this.#document.suppliers) {
+      if (!supplier.enabled) continue;
+      for (const model of supplier.models) {
+        if (!seen.has(model.id)) {
+          seen.add(model.id);
+          enabledNames.push(model.id);
+        }
+      }
+    }
+    if (enabledNames.length === 0) return null;
+    const configured = this.#document.routingRoles.defaultModel.trim();
+    if (configured && seen.has(configured)) return configured;
+    if (seen.has(DEFAULT_TARGET_MODEL)) return DEFAULT_TARGET_MODEL;
+    return enabledNames[0]!;
+  }
+
+  buildProviderCatalog(): ProviderCatalog {
+    const defaultModelName = this.resolveEffectiveDefaultModelName();
+    const models: ProviderModel[] = [];
+    let defaultCatalogModelId: string | undefined;
+
+    for (const supplier of this.#document.suppliers) {
+      if (!supplier.enabled) continue;
+      for (const model of supplier.models) {
+        const thinkingOptions = modelThinkingOptions(model);
+        const highestThinking = resolveHighestThinkingOption({
+          thinkingOptionIds: thinkingOptions.map((item) => item.id),
+          defaultThinkingOptionId: undefined,
+        });
+        const entryId = modelKey(supplier.id, model.id);
+        const isDefault = defaultCatalogModelId === undefined && defaultModelName !== null && model.id === defaultModelName;
+        if (isDefault) {
+          defaultCatalogModelId = entryId;
+        }
+        models.push({
+          id: entryId,
+          label: model.name || model.id,
+          ...(supplier.displayName && supplier.displayName !== supplier.id
+            ? { description: supplier.displayName }
+            : {}),
+          isDefault,
+          contextWindowMaxTokens: model.contextWindow,
+          metadata: { group: supplier.id },
+          ...(thinkingOptions.length > 0
+            ? {
+                thinkingOptions: thinkingOptions.map((item) => ({
+                  ...item,
+                  ...(item.id === highestThinking ? { isDefault: true } : {}),
+                })),
+                defaultThinkingOptionId: highestThinking,
+              }
+            : {}),
+        });
+      }
+    }
+
+    return {
+      models,
+      modes: [],
+      ...(defaultCatalogModelId ? { defaultModel: defaultCatalogModelId } : {}),
+    };
+  }
+
+  buildRawProviderModels(): RawProviderModel[] {
+    const catalog = this.buildProviderCatalog();
+    return catalog.models.map((item) => ({
+      id: item.id,
+      label: item.label,
+      description: item.description ?? null,
+      isDefault: Boolean(item.isDefault),
+      metadata: (item.metadata ?? null) as Record<string, unknown> | null,
+      thinkingOptions: item.thinkingOptions,
+      defaultThinkingOptionId: item.defaultThinkingOptionId ?? null,
+    }));
+  }
+
+  orderedEnabledSupplierIds(): string[] {
+    return this.#document.suppliers
+      .filter((supplier) => supplier.enabled && supplier.models.length > 0)
+      .map((supplier) => supplier.id);
+  }
+
+  #enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#writeQueue.then(fn, fn);
+    this.#writeQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async #persist(nextDoc: SupplierRegistryDocument, nextSecrets: Record<string, string>): Promise<void> {
+    const validatedDoc = SupplierRegistryDocumentSchema.parse(nextDoc);
+    const cleanedSecrets = normalizeSecretsMap(nextSecrets);
+    await Promise.all([
+      atomicWriteSecureJson(this.providersFilePath, validatedDoc),
+      atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets }),
+    ]);
+    this.#document = validatedDoc;
+    this.#secrets = cleanedSecrets;
+  }
+
+  async upsertSupplier(input: UpsertSupplierInput): Promise<SupplierRegistryDocument> {
+    return this.#enqueueMutation(async () => {
+      const normalized = ManagedSupplierConfigSchema.parse(input.supplier);
+      const nextDoc = this.getDocument();
+      const nextSecrets = this.getSecretsSnapshot();
+
+      const previousId = input.previousId?.trim() || "";
+      const targetIndex = previousId
+        ? nextDoc.suppliers.findIndex((s) => s.id === previousId)
+        : nextDoc.suppliers.findIndex((s) => s.id === normalized.id);
+
+      const collision = nextDoc.suppliers.findIndex((s) => s.id === normalized.id);
+      if (previousId && previousId !== normalized.id && collision !== -1) {
+        throw new Error(`供应商 ID "${normalized.id}" 已存在，请更换其他 ID`);
+      }
+
+      if (targetIndex >= 0) {
+        nextDoc.suppliers[targetIndex] = normalized;
+      } else {
+        nextDoc.suppliers.push(normalized);
+      }
+
+      const trimmedKey = input.apiKey?.trim();
+      if (input.clearApiKey) {
+        delete nextSecrets[normalized.id];
+        if (previousId && previousId !== normalized.id) delete nextSecrets[previousId];
+      } else if (trimmedKey) {
+        nextSecrets[normalized.id] = trimmedKey;
+        if (previousId && previousId !== normalized.id) delete nextSecrets[previousId];
+      } else if (previousId && previousId !== normalized.id && nextSecrets[previousId]) {
+        nextSecrets[normalized.id] = nextSecrets[previousId];
+        delete nextSecrets[previousId];
+      }
+
+      await this.#persist(nextDoc, nextSecrets);
+      return this.getDocument();
+    });
+  }
+
+  async deleteSupplier(supplierId: string): Promise<boolean> {
+    return this.#enqueueMutation(async () => {
+      const nextDoc = this.getDocument();
+      const before = nextDoc.suppliers.length;
+      nextDoc.suppliers = nextDoc.suppliers.filter((s) => s.id !== supplierId);
+      if (nextDoc.suppliers.length === before) return false;
+      const nextSecrets = this.getSecretsSnapshot();
+      delete nextSecrets[supplierId];
+      await this.#persist(nextDoc, nextSecrets);
+      return true;
+    });
+  }
+
+  async toggleSupplier(supplierId: string, enabled: boolean): Promise<boolean> {
+    return this.#enqueueMutation(async () => {
+      const nextDoc = this.getDocument();
+      const target = nextDoc.suppliers.find((s) => s.id === supplierId);
+      if (!target) return false;
+      if (target.enabled === enabled) return true;
+      target.enabled = enabled;
+      await this.#persist(nextDoc, this.getSecretsSnapshot());
+      return true;
+    });
+  }
+
+  async reorderSupplier(supplierId: string, direction: "up" | "down"): Promise<boolean> {
+    return this.#enqueueMutation(async () => {
+      const nextDoc = this.getDocument();
+      const index = nextDoc.suppliers.findIndex((s) => s.id === supplierId);
+      if (index === -1) return false;
+      const targetIndex = direction === "up" ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= nextDoc.suppliers.length) return false;
+      const [item] = nextDoc.suppliers.splice(index, 1);
+      nextDoc.suppliers.splice(targetIndex, 0, item!);
+      await this.#persist(nextDoc, this.getSecretsSnapshot());
+      return true;
+    });
+  }
+
+  async updateRoutingRoles(routingRoles: RoutingRoles): Promise<SupplierRegistryDocument> {
+    return this.#enqueueMutation(async () => {
+      const nextDoc = this.getDocument();
+      nextDoc.routingRoles = {
+        defaultModel: routingRoles.defaultModel.trim(),
+        fastModel: routingRoles.fastModel.trim(),
+        complexModel: routingRoles.complexModel.trim(),
+      };
+      await this.#persist(nextDoc, this.getSecretsSnapshot());
+      return this.getDocument();
+    });
+  }
+
+  exportBundle(includeSecrets = false): SupplierExportBundle {
+    const doc = this.getDocument();
+    const secrets: Record<string, string> = {};
+    if (includeSecrets) {
+      for (const supplier of doc.suppliers) {
+        const key = this.getSecret(supplier.id);
+        if (key) secrets[supplier.id] = key;
+      }
+    }
+    return {
+      version: 1,
+      exportedAt: this.#now(),
+      includeSecrets,
+      suppliers: doc.suppliers,
+      routingRoles: doc.routingRoles,
+      ...(includeSecrets ? { secrets } : {}),
+    };
+  }
+
+  async importSuppliers(params: {
+    suppliers: readonly ManagedSupplierConfig[];
+    secrets?: Readonly<Record<string, string>>;
+    routingRoles?: Partial<RoutingRoles>;
+    mode: "merge" | "replace";
+  }): Promise<{ importedCount: number }> {
+    return this.#enqueueMutation(async () => {
+      const validated = params.suppliers.map((item) => ManagedSupplierConfigSchema.parse(item));
+      const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
+      const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
+
+      for (const supplier of validated) {
+        const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
+        if (idx >= 0) {
+          nextDoc.suppliers[idx] = supplier;
+        } else {
+          nextDoc.suppliers.push(supplier);
+        }
+        const incomingSecret = params.secrets?.[supplier.id]?.trim();
+        if (incomingSecret) {
+          nextSecrets[supplier.id] = incomingSecret;
+        }
+      }
+
+      if (params.routingRoles) {
+        nextDoc.routingRoles = {
+          defaultModel: params.routingRoles.defaultModel?.trim() ?? nextDoc.routingRoles.defaultModel,
+          fastModel: params.routingRoles.fastModel?.trim() ?? nextDoc.routingRoles.fastModel,
+          complexModel: params.routingRoles.complexModel?.trim() ?? nextDoc.routingRoles.complexModel,
+        };
+      }
+
+      await this.#persist(nextDoc, nextSecrets);
+      return { importedCount: validated.length };
+    });
+  }
+
+  async importBundleJson(rawJson: string, mode: "merge" | "replace"): Promise<{ importedCount: number }> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw new Error("导入内容不是合法的 JSON 格式");
+    }
+    const bundle = SupplierExportBundleSchema.parse(parsed);
+    return this.importSuppliers({
+      suppliers: bundle.suppliers,
+      secrets: bundle.secrets,
+      routingRoles: bundle.routingRoles,
+      mode,
+    });
+  }
+}
+
+export function buildManagedProvidersPatchObject(
+  document: Pick<SupplierRegistryDocument, "suppliers">,
+  secrets: Readonly<Record<string, string>>,
+  rewriteBaseUrl?: (supplier: ManagedSupplierConfig) => string,
+  resolveApiKeyEnv?: (supplier: ManagedSupplierConfig, hasSecret: boolean) => string,
+): Record<string, unknown> {
+  const providers: Record<string, unknown> = {};
+  for (const supplier of document.suppliers) {
+    if (!supplier.enabled || supplier.models.length === 0) continue;
+    const hasSecret = Boolean(secrets[supplier.id]?.trim());
+    const apiKeyEnv = resolveApiKeyEnv
+      ? resolveApiKeyEnv(supplier, hasSecret)
+      : supplier.apiKeyEnv || "DSH_ORCH_PROXY_KEY";
+    providers[supplier.id] = {
+      api: supplier.api,
+      displayName: supplier.displayName,
+      baseURL: rewriteBaseUrl ? rewriteBaseUrl(supplier) : supplier.baseURL,
+      apiKeyEnv,
+      models: supplier.models.map((m: ManagedModelConfig) => ({
+        id: m.id,
+        name: m.name || m.id,
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+        input: [...m.input],
+        reasoningEfforts: { ...m.reasoningEfforts },
+      })),
+      compat: { ...supplier.compat },
+      headers: { ...supplier.headers },
+    };
+  }
+  return providers;
+}

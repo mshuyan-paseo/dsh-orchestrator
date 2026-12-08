@@ -1,0 +1,198 @@
+import { inferModelDefaults, type DiscoveredModel } from "../shared/suppliers.ts";
+import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
+
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const BLOCKED_FETCH_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding"]);
+
+export interface FetchUpstreamModelsOptions {
+  baseURL: string;
+  apiKey?: string;
+  headers?: Readonly<Record<string, string>>;
+  timeoutMs?: number;
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface FetchUpstreamModelsResult {
+  models: DiscoveredModel[];
+  latencyMs: number;
+}
+
+export function buildModelsEndpointUrl(baseURL: string): URL {
+  const parsed = new URL(baseURL.trim());
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`不支持的协议：${parsed.protocol}，仅支持 http:// 或 https://`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = cleanPath.endsWith("/models") ? cleanPath : `${cleanPath}/models`;
+  return parsed;
+}
+
+export function redactSecretFromError(message: string, secret?: string): string {
+  let clean = message;
+  if (secret && secret.trim()) {
+    clean = clean.replaceAll(secret.trim(), "[REDACTED]");
+  }
+  clean = clean.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
+  return clean;
+}
+
+export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("上游 /models 返回了非 JSON 响应，请检查 Base URL 是否正确（通常需包含 /v1）");
+  }
+
+  let items: unknown[] | null = null;
+  if (Array.isArray(parsed)) {
+    items = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.data)) items = obj.data;
+    else if (Array.isArray(obj.models)) items = obj.models;
+  }
+
+  if (!items) {
+    throw new Error("上游 /models 响应格式不符合 OpenAI 规范（缺少 data 模型数组）");
+  }
+
+  const seen = new Set<string>();
+  const discovered: DiscoveredModel[] = [];
+  for (const rawItem of items) {
+    if (typeof rawItem === "string") {
+      const id = rawItem.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      discovered.push(inferModelDefaults(id));
+      continue;
+    }
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const record = rawItem as Record<string, unknown>;
+    const rawId = typeof record.id === "string" ? record.id.trim() : typeof record.name === "string" ? record.name.trim() : "";
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    discovered.push(inferModelDefaults(rawId, record));
+  }
+
+  discovered.sort((a, b) => {
+    if (a.presetMatched !== b.presetMatched) return a.presetMatched ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+  return discovered;
+}
+
+/**
+ * Fetches `/models` from an OpenAI-compatible upstream using the shared proxy/tunnel helper.
+ * Never logs or exposes API keys in errors.
+ */
+export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): Promise<FetchUpstreamModelsResult> {
+  const startedAt = Date.now();
+  const targetUrl = buildModelsEndpointUrl(options.baseURL);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const apiKey = options.apiKey?.trim() || "";
+
+  const requestHeaders: Record<string, string> = {
+    accept: "application/json",
+    "accept-encoding": "gzip, deflate, br",
+  };
+  if (options.headers) {
+    for (const [key, value] of Object.entries(options.headers)) {
+      const lower = key.toLowerCase();
+      if (BLOCKED_FETCH_HEADERS.has(lower) || lower === "authorization") continue;
+      requestHeaders[key] = value;
+    }
+  }
+  if (apiKey) {
+    requestHeaders.authorization = `Bearer ${apiKey}`;
+  }
+
+  const rawBody = await new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
+    let settled = false;
+    let cancelOutbound: () => void = () => {};
+
+    const overallTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cancelOutbound();
+      reject(new Error(`请求模型列表超时（${timeoutMs}ms）`));
+    }, timeoutMs);
+    overallTimer.unref?.();
+
+    const finishError = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      cancelOutbound();
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      reject(new Error(redactSecretFromError(rawMsg, apiKey)));
+    };
+
+    const finishOk = (statusCode: number, bodyText: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      resolve({ statusCode, bodyText });
+    };
+
+    cancelOutbound = openProxiedHttpRequest({
+      targetUrl,
+      method: "GET",
+      headers: requestHeaders,
+      timeoutMs,
+      env: options.env ?? process.env,
+      selfPort: null,
+      onResponse: (res) => {
+        const statusCode = res.statusCode ?? 502;
+        const decompressor = createResponseDecompressor(res.headers);
+        const stream: NodeJS.ReadableStream = decompressor ? res.pipe(decompressor) : res;
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        stream.on("data", (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            res.destroy();
+            finishError(new Error("模型列表响应体积过大（超过 2MB）"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        stream.on("end", () => {
+          finishOk(statusCode, Buffer.concat(chunks).toString("utf8"));
+        });
+        stream.on("error", finishError);
+        if (decompressor) {
+          res.on("error", finishError);
+        }
+      },
+      onError: finishError,
+      onClientRequest: (clientReq) => {
+        clientReq.end();
+      },
+    });
+  });
+
+  if (rawBody.statusCode < 200 || rawBody.statusCode >= 300) {
+    let detail = rawBody.bodyText.trim().slice(0, 240);
+    try {
+      const parsed = JSON.parse(rawBody.bodyText) as { error?: { message?: unknown }; message?: unknown };
+      const msg = parsed?.error?.message ?? parsed?.message;
+      if (typeof msg === "string" && msg.trim()) detail = msg.trim();
+    } catch {
+      // Keep trimmed text snippet for non-JSON error responses.
+    }
+    const cleanDetail = redactSecretFromError(detail, apiKey);
+    throw new Error(
+      cleanDetail
+        ? `上游返回 HTTP ${rawBody.statusCode}：${cleanDetail}`
+        : `上游返回 HTTP ${rawBody.statusCode}`,
+    );
+  }
+
+  return {
+    models: parseUpstreamModelsPayload(rawBody.bodyText),
+    latencyMs: Math.max(0, Date.now() - startedAt),
+  };
+}

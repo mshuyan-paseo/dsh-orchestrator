@@ -9,7 +9,9 @@ import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
 import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
+import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1363,6 +1365,92 @@ test("createManagedDshProvider falls back to direct connection when proxy fails 
       await liveProxy.close();
     }
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createManagedDshProvider serves instant catalog from SupplierStore without spawning baseProvider and updates cache key cleanly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-store-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    const model = inferModelDefaults("qwen4-max");
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp-managed",
+        displayName: "Managed TP",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://tp.example.com/v1",
+        compatPreset: "qwen_compat",
+        compat: compatForPreset("qwen_compat"),
+        headers: {},
+        models: [
+          {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          },
+        ],
+      },
+      apiKey: "sk-store-key",
+    });
+
+    // Simulate fresh cold SupplierStore instance that hasn't awaited load() yet.
+    const coldStore = new SupplierStore({
+      providersFilePath: store.providersFilePath,
+      secretsFilePath: store.secretsFilePath,
+    });
+    let baseConnectCalls = 0;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: coldStore,
+      patchDir: join(dir, "patches"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        getCatalogCacheKey: async () => "legacy-cache-key",
+        connect: async () => {
+          baseConnectCalls += 1;
+          throw new Error("baseProvider.connect() must not be called for catalog discovery");
+        },
+      }),
+    });
+
+    const key1 = await provider.getCatalogCacheKey?.({ launch: { command: "dsh", args: ["--profile", "acp"], env: {} } } as never);
+    assert.ok(key1 && key1 !== "legacy-cache-key");
+    assert.equal(coldStore.isLoaded, true);
+
+    const startedAt = Date.now();
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({ type: "catalog", requestId: "cat-1" });
+    await waitFor(() => events.some((e) => e.type === "catalog" && e.requestId === "cat-1"), 1000, 5);
+    assert.ok(Date.now() - startedAt < 1000);
+    assert.equal(baseConnectCalls, 0);
+
+    const catEvent = events.find((e) => e.type === "catalog") as Extract<ProviderEvent, { type: "catalog" }>;
+    assert.equal(catEvent.catalog.defaultModel, JSON.stringify(["tp-managed", "qwen4-max"]));
+    await conn.close();
+
+    // Mutate catalog -> cache key changes; remove suppliers -> falls back to legacy key
+    await coldStore.toggleSupplier("tp-managed", false);
+    const key2 = await provider.getCatalogCacheKey?.({ launch: { command: "dsh", args: ["--profile", "acp"], env: {} } } as never);
+    assert.equal(key2, "legacy-cache-key");
+  } finally {
+    await proxy.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

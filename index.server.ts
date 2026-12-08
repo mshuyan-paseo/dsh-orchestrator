@@ -2,20 +2,41 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { cleanupStalePatchFiles, defaultPatchDir } from "./server/dsh-patch.ts";
+import { exportSuppliersToLocalDsh, importSuppliersFromLocalDsh } from "./server/dsh-sync.ts";
 import { createDshAclSkillCleanupScheduler, type DshAclSkillCleanupScheduler } from "./server/dsh-temp-cleanup.ts";
 import { DshOrchestrator } from "./server/engine.ts";
 import { LocalDaemonClient } from "./server/local-daemon.ts";
 import { createManagedDshProvider } from "./server/managed-provider.ts";
-import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache } from "./server/models.ts";
-import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, shouldInjectOrchestrator } from "./server/prompt.ts";
+import { fetchUpstreamModels } from "./server/model-fetcher.ts";
+import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache, summarizeAvailableModels } from "./server/models.ts";
+import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, shouldInjectOrchestrator, type DynamicPromptContext } from "./server/prompt.ts";
 import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
+import { SupplierStore } from "./server/supplier-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
-import { clearBreaker, getSnapshot, statusUpdates } from "./shared/contracts.ts";
+import {
+  clearBreaker,
+  deleteSupplier,
+  exportSuppliersJson,
+  exportToLocalDsh,
+  fetchSupplierModels,
+  getSnapshot,
+  getSupplierRegistry,
+  importFromLocalDsh,
+  importSuppliersJson,
+  reorderSupplier,
+  statusUpdates,
+  testSupplierConnection,
+  toggleSupplier,
+  updateRoutingRoles,
+  upsertSupplier,
+} from "./shared/contracts.ts";
 import { orchestratorSettings, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
 
 export interface ServerContributionOptions {
   createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
+  supplierStore?: SupplierStore;
+  dshHome?: string;
   recoveryDelaysMs?: readonly number[];
   notifyRetryDelaysMs?: readonly number[];
   closeDelayMs?: number;
@@ -29,7 +50,16 @@ const RECOVERY_TIMEOUT_MS = 15_000;
 export function createServerContribution(options?: ServerContributionOptions) {
   return function contribute(server: PluginServerContext) {
     const store = new StateStore();
-    const catalog = new ModelCatalogCache(30_000);
+    const supplierStore = options?.supplierStore ?? new SupplierStore();
+    const catalog = new ModelCatalogCache(30_000, {
+      localCatalogProvider: () => {
+        if (!supplierStore.hasActiveManagedSuppliers()) return null;
+        return {
+          models: supplierStore.buildRawProviderModels(),
+          defaultModel: supplierStore.resolveEffectiveDefaultModelName() ?? undefined,
+        };
+      },
+    });
     const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
     const proxy = new LocalUpstreamProxy();
     const patchDir = defaultPatchDir(store.filePath);
@@ -52,7 +82,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
     void cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles, maxMtimeMs: Date.now() }).catch(() => undefined);
     aclCleanup.schedule();
     server.registerProvider?.(
-      createManagedDshProvider({ proxy, patchDir, activePatchFiles, onProcessFinished: () => aclCleanup.schedule() }),
+      createManagedDshProvider({
+        proxy,
+        supplierStore,
+        dshHome: options?.dshHome,
+        patchDir,
+        activePatchFiles,
+        onProcessFinished: () => aclCleanup.schedule(),
+      }),
     );
 
     const notifySubscribers = () => {
@@ -68,6 +105,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       store,
       catalog,
       daemon,
+      supplierStore,
       managedProviderId: MANAGED_DSH_PROVIDER_ID,
       ...(options?.notifyRetryDelaysMs ? { notifyRetryDelaysMs: options.notifyRetryDelaysMs } : {}),
       onChanged: () => {
@@ -168,13 +206,51 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (becameReady) syncRecovery({ enableStartupFull: true, resetAttempts: true });
     });
 
-    const readyPromise = Promise.all([store.load(), settingsGate.refresh()])
+    const readyPromise = Promise.all([store.load(), supplierStore.load(), settingsGate.refresh()])
       .then(async () => {
         if (disposed) return;
         initialized = true;
+        if (supplierStore.hasActiveManagedSuppliers()) {
+          await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+        }
         syncRecovery({ enableStartupFull: true, resetAttempts: true });
       })
       .catch((error) => console.error("[dsh-orchestrator] Initialization error:", error));
+
+    const currentPromptContext = (): DynamicPromptContext | undefined => {
+      if (!supplierStore.hasActiveManagedSuppliers()) return undefined;
+      return {
+        availableModels: summarizeAvailableModels(supplierStore.buildRawProviderModels()),
+        routingRoles: supplierStore.getDocument().routingRoles,
+      };
+    };
+
+    const syncAfterSupplierMutation = async (paseo: PaseoApi): Promise<{ catalogRefreshed: boolean; warning: string | null }> => {
+      catalog.invalidate();
+      if (supplierStore.hasActiveManagedSuppliers()) {
+        await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+      }
+      let catalogRefreshed = false;
+      let warning: string | null = null;
+      try {
+        await paseo.providers.refresh?.({ providers: [MANAGED_DSH_PROVIDER_ID as never] });
+        catalogRefreshed = true;
+      } catch (err) {
+        warning = err instanceof Error ? err.message : String(err);
+      }
+      notifySubscribers();
+      syncRecovery();
+      return { catalogRefreshed, warning };
+    };
+
+    const resolveApiKeyForRequest = (input: { apiKey?: string; supplierId?: string }): string => {
+      const explicit = input.apiKey?.trim();
+      if (explicit) return explicit;
+      if (input.supplierId) {
+        return supplierStore.getSecret(input.supplierId) ?? "";
+      }
+      return "";
+    };
 
     /** Shared tool gate: initialized, not disposed, settings ready, plugin enabled. */
     const runGatedTool = async <T>(action: (latest: OrchestratorSettingsValues) => Promise<T>) => {
@@ -198,11 +274,11 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return { text: JSON.stringify(result), structuredContent: result };
     };
 
-    const dispatchTool = (settings: OrchestratorSettingsValues) =>
+    const dispatchTool = (settings: OrchestratorSettingsValues, promptCtx?: DynamicPromptContext) =>
       defineAgentTool({
         name: "dsh_dispatch",
         title: "委托任务给 DSH 子代理",
-        description: buildDispatchToolDescription(settings),
+        description: buildDispatchToolDescription(settings, promptCtx),
         input: z.object({
           title: z.string().trim().min(1).max(120).describe("简短任务标题（4~20字）"),
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
@@ -250,10 +326,11 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed || !settingsGate.isReady()) return;
       const settings = settingsGate.values;
       if (!shouldInjectOrchestrator(request, settings)) return;
+      const promptCtx = currentPromptContext();
       return {
         ...request,
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings, request.provider)],
-        tools: [...request.tools, dispatchTool(settings), followupTool(settings), statusTool()],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings, request.provider, promptCtx)],
+        tools: [...request.tools, dispatchTool(settings, promptCtx), followupTool(settings), statusTool()],
       };
     });
 
@@ -300,6 +377,155 @@ export function createServerContribution(options?: ServerContributionOptions) {
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel);
+    });
+
+    server.handle(getSupplierRegistry, async () => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return supplierStore.getRegistryState();
+    });
+
+    server.handle(upsertSupplier, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await supplierStore.upsertSupplier(input);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        catalogRefreshed: sync.catalogRefreshed,
+        warning: sync.warning,
+      };
+    });
+
+    server.handle(deleteSupplier, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await supplierStore.deleteSupplier(input.supplierId);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        catalogRefreshed: sync.catalogRefreshed,
+      };
+    });
+
+    server.handle(toggleSupplier, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await supplierStore.toggleSupplier(input.supplierId, input.enabled);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        catalogRefreshed: sync.catalogRefreshed,
+      };
+    });
+
+    server.handle(reorderSupplier, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await supplierStore.reorderSupplier(input.supplierId, input.direction);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        catalogRefreshed: sync.catalogRefreshed,
+      };
+    });
+
+    server.handle(updateRoutingRoles, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await supplierStore.updateRoutingRoles(input.routingRoles);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        catalogRefreshed: sync.catalogRefreshed,
+      };
+    });
+
+    server.handle(fetchSupplierModels, async (input) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return fetchUpstreamModels({
+        baseURL: input.baseURL,
+        apiKey: resolveApiKeyForRequest(input),
+        headers: input.headers,
+      });
+    });
+
+    server.handle(testSupplierConnection, async (input) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const started = Date.now();
+      try {
+        const res = await fetchUpstreamModels({
+          baseURL: input.baseURL,
+          apiKey: resolveApiKeyForRequest(input),
+          headers: input.headers,
+          timeoutMs: 10_000,
+        });
+        return { ok: true, latencyMs: res.latencyMs, modelCount: res.models.length, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          latencyMs: Math.max(0, Date.now() - started),
+          modelCount: 0,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+
+    server.handle(importFromLocalDsh, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const imported = await importSuppliersFromLocalDsh({ dshHome: options?.dshHome });
+      let importedCount = 0;
+      if (imported.suppliers.length > 0) {
+        const res = await supplierStore.importSuppliers({
+          suppliers: imported.suppliers,
+          secrets: imported.secrets,
+          mode: input.mode,
+        });
+        importedCount = res.importedCount;
+        await syncAfterSupplierMutation(context.paseo);
+      }
+      return {
+        registry: supplierStore.getRegistryState(),
+        importedCount,
+        missingKeySuppliers: imported.missingKeySuppliers,
+        sourceProfile: imported.sourceProfile,
+      };
+    });
+
+    server.handle(exportToLocalDsh, async () => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return exportSuppliersToLocalDsh({
+        document: supplierStore.getDocument(),
+        secrets: supplierStore.getSecretsSnapshot(),
+        dshHome: options?.dshHome,
+      });
+    });
+
+    server.handle(exportSuppliersJson, async (input) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const bundle = supplierStore.exportBundle(input.includeSecrets);
+      return {
+        json: `${JSON.stringify(bundle, null, 2)}\n`,
+        supplierCount: bundle.suppliers.length,
+        includesSecrets: input.includeSecrets,
+      };
+    });
+
+    server.handle(importSuppliersJson, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const res = await supplierStore.importBundleJson(input.json, input.mode);
+      const sync = await syncAfterSupplierMutation(context.paseo);
+      return {
+        registry: supplierStore.getRegistryState(),
+        importedCount: res.importedCount,
+        catalogRefreshed: sync.catalogRefreshed,
+      };
     });
 
     server.handle(statusUpdates, async (input, context) => {

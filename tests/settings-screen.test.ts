@@ -11,22 +11,39 @@ import {
   type RenderHandle,
   type TestElement,
 } from "./client-harness/runtime.ts";
-import type { JobSummary, Snapshot, SupplierStatus } from "../shared/contracts.ts";
+import {
+  deleteSupplier,
+  exportToLocalDsh,
+  fetchSupplierModels,
+  getSupplierRegistry,
+  updateRoutingRoles,
+  upsertSupplier,
+  type JobSummary,
+  type Snapshot,
+  type SupplierStatus,
+} from "../shared/contracts.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
 installClientTestHooks();
 const { OrchestratorSettingsScreen } = (await import("../client/settings-screen.tsx")) as {
   OrchestratorSettingsScreen: (props: any) => unknown;
 };
+const { SupplierManagerSection } = (await import("../client/supplier-manager.tsx")) as {
+  SupplierManagerSection: (props: any) => unknown;
+};
 
 const fakeTheme = {
   colors: {
+    accent: "#00aa66",
+    accentForeground: "#ffffff",
+    border: "#333333",
     foreground: "#000000",
     foregroundMuted: "#666666",
     statusDanger: "#ff0000",
     statusWarning: "#ffaa00",
     statusSuccess: "#00aa00",
     surface0: "#ffffff",
+    surface1: "#f5f5f5",
     surface2: "#eeeeee",
   },
 };
@@ -787,5 +804,145 @@ test("reset defaults clears unsaved supplier priority draft and refreshes the vi
   push(makeSnapshot({ targetModel: "custom-x", updatedAt: 99_999, suppliers: [supplierStatus("tpX", "custom-x")] }));
   handle.tree = handle.rerender();
   assert.equal(findByTestId(handle.tree, "dsh-supplier-tpX"), null);
+  handle.instance.unmount();
+});
+
+test("OrchestratorSettingsScreen mounts SupplierManagerSection in both enabled and disabled states", async () => {
+  for (const enabled of [true, false]) {
+    setupScreen({ enabled });
+    mockSnapshotRpc(makeSnapshot());
+    const handle = await renderReady();
+    const managers = findAllByType(handle.tree, SupplierManagerSection as any);
+    assert.equal(managers.length, 1, `expected SupplierManagerSection when enabled=${enabled}`);
+    handle.instance.unmount();
+  }
+});
+
+test("SupplierManagerSection supports add, fetch models, select, save, role routing, manual export confirm, and delete", async () => {
+  setupScreen();
+  const emptyReg = {
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  };
+  const savedSupplier = {
+    id: "tp-ui",
+    displayName: "UI Supplier",
+    enabled: true,
+    api: "openai-completions" as const,
+    baseURL: "https://ui.example.com/v1",
+    compatPreset: "qwen_compat" as const,
+    compat: { supportsDeveloperRole: false, supportsStore: false, supportsStrictMode: false },
+    headers: {},
+    models: [
+      { id: "qwen4-max", name: "qwen4-max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text", "image"] as ("text" | "image")[], reasoningEfforts: { off: null, high: "high", xhigh: "xhigh" } },
+      { id: "deepseek-v4.1-flash-1017", name: "deepseek-v4.1-flash-1017", contextWindow: 1_000_000, maxTokens: 384_000, input: ["text", "image"] as ("text" | "image")[], reasoningEfforts: { off: null, high: "high", max: "max" } },
+    ],
+    hasApiKey: true,
+    apiKeyMasked: "sk-12...34",
+  };
+  let currentRegistry: any = emptyReg;
+  const registryCallbacks: Array<{ active: boolean; mutated: boolean }> = [];
+
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => currentRegistry);
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 42,
+    models: savedSupplier.models.map((m) => ({ ...m, presetMatched: true })),
+  }));
+  clientMocks.rpcImpls.set(upsertSupplier.name, async (input: any) => {
+    const view = { ...input.supplier, hasApiKey: Boolean(input.apiKey), apiKeyMasked: "sk-12...34" };
+    currentRegistry = {
+      document: {
+        version: 1,
+        routingRoles: currentRegistry.document.routingRoles,
+        suppliers: [input.supplier],
+      },
+      suppliers: [view],
+      hasActiveManagedSuppliers: input.supplier.enabled && input.supplier.models.length > 0,
+      legacyFallbackActive: false,
+    };
+    return { registry: currentRegistry, catalogRefreshed: true, warning: null };
+  });
+  clientMocks.rpcImpls.set(updateRoutingRoles.name, async (input: any) => {
+    currentRegistry = {
+      ...currentRegistry,
+      document: { ...currentRegistry.document, routingRoles: input.routingRoles },
+    };
+    return { registry: currentRegistry, catalogRefreshed: true };
+  });
+  clientMocks.rpcImpls.set(exportToLocalDsh.name, async () => ({
+    backupDir: "C:/Users/test/.dsh/backups/export-1",
+    updatedProfiles: ["web", "desktop", "acp"],
+    exportedSuppliers: 1,
+    exportedModels: 2,
+  }));
+  clientMocks.rpcImpls.set(deleteSupplier.name, async () => {
+    currentRegistry = emptyReg;
+    return { registry: currentRegistry, catalogRefreshed: true };
+  });
+
+  const handle = renderComponent(SupplierManagerSection, {
+    theme: fakeTheme,
+    onRegistryChanged: (state: any, meta: { mutated: boolean }) => {
+      registryCallbacks.push({ active: state.hasActiveManagedSuppliers, mutated: meta.mutated });
+    },
+  });
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(registryCallbacks[0]?.mutated, false);
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-empty"));
+
+  // Open editor from empty CTA
+  press(handle, "dsh-empty-add-btn");
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"));
+
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("UI Supplier");
+  handle.tree = handle.rerender();
+  (findByTestId(handle.tree, "dsh-editor-id")!.props.onChangeText as (t: string) => void)("tp-ui");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://ui.example.com/v1");
+  (findByTestId(handle.tree, "dsh-editor-api-key")!.props.onChangeText as (t: string) => void)("sk-ui-secret-1234");
+  handle.tree = handle.rerender();
+
+  // Fetch /models then select both models and save
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-model-check-qwen4-max"));
+  press(handle, "dsh-editor-select-all-models");
+  assert.ok(textContent(handle.tree).includes("当前已勾选 2 个模型"));
+
+  press(handle, "dsh-editor-save");
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-supplier-editor"), null);
+  assert.ok(findByTestId(handle.tree, "dsh-managed-supplier-tp-ui"));
+  assert.equal(registryCallbacks.at(-1)?.mutated, true);
+  assert.equal(registryCallbacks.at(-1)?.active, true);
+
+  // Update routing role selector
+  changeSelect(handle, "dsh-role-fastModel", "deepseek-v4.1-flash-1017");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(clientMocks.rpcCalls.some((c) => c.name === updateRoutingRoles.name));
+
+  // Manual export requires explicit confirmation before calling export-to-local-dsh RPC
+  press(handle, "dsh-supplier-tools-toggle");
+  press(handle, "dsh-tools-export-dsh");
+  assert.ok(findByTestId(handle.tree, "dsh-export-dsh-confirm"));
+  assert.equal(clientMocks.rpcCalls.some((c) => c.name === exportToLocalDsh.name), false);
+  press(handle, "dsh-confirm-export-dsh-btn");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(clientMocks.rpcCalls.some((c) => c.name === exportToLocalDsh.name));
+
+  // Delete supplier via two-step confirm
+  press(handle, "dsh-delete-supplier-tp-ui");
+  press(handle, "dsh-confirm-delete-tp-ui");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-empty"));
   handle.instance.unmount();
 });

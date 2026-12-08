@@ -170,11 +170,19 @@ export function parseSupplierPriority(csv: string): string[] {
 }
 
 /** Resolves the automatic fallback target model from the live DSH catalog. */
-export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[]): string {
+export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[], preferredDefaultModel?: string): string {
   const candidates: DshModelCandidate[] = [];
   for (const raw of rawModels) {
     if (!raw || typeof raw.id !== "string") continue;
     candidates.push(parseDshModelEntry(raw));
+  }
+  const preferred = preferredDefaultModel?.trim() || "";
+  if (preferred) {
+    const exactPreferred = candidates.find((c) => c.modelName === preferred);
+    if (exactPreferred) return exactPreferred.modelName;
+    const preferredLower = preferred.toLowerCase();
+    const foldedPreferred = candidates.find((c) => c.modelName.toLowerCase() === preferredLower);
+    if (foldedPreferred) return foldedPreferred.modelName;
   }
   const exact = candidates.find((c) => c.modelName === DEFAULT_TARGET_MODEL);
   if (exact) return exact.modelName;
@@ -184,7 +192,7 @@ export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[]
   const flaggedDefault = rawModels.find((raw) => raw && typeof raw.id === "string" && raw.isDefault === true);
   if (flaggedDefault) return parseDshModelEntry(flaggedDefault).modelName;
   if (candidates.length > 0) return candidates[0]!.modelName;
-  return DEFAULT_TARGET_MODEL;
+  return preferred || DEFAULT_TARGET_MODEL;
 }
 
 /** Exact trimmed match first; only a miss falls back to case-insensitive matching. */
@@ -275,19 +283,31 @@ async function waitForCaller<T>(promise: Promise<T>, signal?: AbortSignal, timeo
  * Per-cwd catalog with last-known-good protection. A successful empty page never erases a
  * non-empty cache, and every caller waits on the shared fetch with its own timeout/abort budget.
  */
+export interface ModelCatalogCacheOptions {
+  providerId?: string;
+  fallbackProviderId?: string | null;
+  localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
+}
+
 export class ModelCatalogCache {
   readonly #ttlMs: number;
   readonly #providerId: string;
   readonly #fallbackProviderId: string | null;
+  readonly #localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
   readonly #buckets = new Map<string, CatalogBucket>();
   #accessSeq = 0;
 
-  constructor(ttlMs = 30_000, options?: { providerId?: string; fallbackProviderId?: string | null }) {
+  constructor(ttlMs = 30_000, options?: ModelCatalogCacheOptions) {
     this.#ttlMs = ttlMs;
     this.#providerId = options?.providerId ?? MANAGED_DSH_PROVIDER_ID;
     this.#fallbackProviderId = options?.fallbackProviderId !== undefined
       ? options.fallbackProviderId
       : this.#providerId === MANAGED_DSH_PROVIDER_ID ? DSH_PROVIDER_ID : null;
+    this.#localCatalogProvider = options?.localCatalogProvider;
+  }
+
+  invalidate(): void {
+    this.#buckets.clear();
   }
 
   #trimIdleBuckets(protectedKey?: string): void {
@@ -329,6 +349,22 @@ export class ModelCatalogCache {
   }
 
   async getModels(paseo: PaseoApi, options?: CatalogFetchOptions): Promise<CatalogFetchResult> {
+    const localSnapshot = this.#localCatalogProvider?.() ?? null;
+    if (localSnapshot) {
+      const bucket = this.#bucket(options?.cwd);
+      bucket.cached = [...localSnapshot.models];
+      bucket.providerId = this.#providerId;
+      bucket.fetchedAt = Date.now();
+      bucket.lastError = null;
+      if (options?.forceRefresh) {
+        const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
+        await paseo.providers
+          .refresh?.({ providers: [this.#providerId as never], ...(cwd ? { cwd } : {}) })
+          .catch(() => undefined);
+      }
+      return { models: [...localSnapshot.models], providerId: this.#providerId, error: null };
+    }
+
     const key = bucketKey(options?.cwd);
     const bucket = this.#bucket(options?.cwd);
     const timeoutMs = options?.timeoutMs ?? (options?.forceRefresh ? DEFAULT_FORCE_REFRESH_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);

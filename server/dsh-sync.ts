@@ -1,0 +1,439 @@
+import { chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import {
+  compatForPreset,
+  detectCompatPreset,
+  dshCredentialRefForSupplier,
+  inferModelDefaults,
+  ManagedSupplierConfigSchema,
+  slugifySupplierId,
+  type ManagedModelConfig,
+  type ManagedSupplierConfig,
+  type SupplierRegistryDocument,
+} from "../shared/suppliers.ts";
+import { defaultDshHome } from "./dsh-patch.ts";
+import { buildManagedProvidersPatchObject } from "./supplier-store.ts";
+
+export interface LocalDshImportResult {
+  suppliers: ManagedSupplierConfig[];
+  secrets: Record<string, string>;
+  missingKeySuppliers: string[];
+  sourceProfile: string | null;
+}
+
+export interface LocalDshExportResult {
+  backupDir: string;
+  updatedProfiles: string[];
+  exportedSuppliers: number;
+  exportedModels: number;
+}
+
+interface TopLevelYamlSlice {
+  id: string | null;
+  rawText: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Splits a YAML patch array into leading comment/header lines plus raw top-level `- ...` entry slices
+ * so unrelated blocks (including `!!js` custom expressions) survive edits byte-for-byte untouched.
+ */
+export function splitTopLevelPatchEntries(rawText: string): { header: string; entries: TopLevelYamlSlice[] } {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const starts: number[] = [];
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    if (/^- (?:\S|$)/.test(lines[idx]!)) {
+      starts.push(idx);
+    }
+  }
+  if (starts.length === 0) {
+    return { header: normalized, entries: [] };
+  }
+  const header = lines.slice(0, starts[0]!).join("\n");
+  const entries: TopLevelYamlSlice[] = [];
+  for (let i = 0; i < starts.length; i += 1) {
+    const start = starts[i]!;
+    const end = i + 1 < starts.length ? starts[i + 1]! : lines.length;
+    const rawSlice = lines.slice(start, end).join("\n").replace(/\n+$/, "");
+    const idMatch = /^- id:\s*["']?([^"'\s#]+)["']?/.exec(rawSlice) ?? /\n\s+id:\s*["']?([^"'\s#]+)["']?/.exec(rawSlice);
+    entries.push({
+      id: idMatch?.[1]?.trim() || null,
+      rawText: rawSlice,
+    });
+  }
+  return { header, entries };
+}
+
+function parseSliceObject(rawSlice: string): Record<string, unknown> | null {
+  try {
+    const parsed = parseYaml(rawSlice) as unknown;
+    if (Array.isArray(parsed) && parsed.length > 0 && isPlainRecord(parsed[0])) {
+      return parsed[0];
+    }
+  } catch {
+    // Custom YAML tags in unrelated blocks are handled cleanly by skipping non-target slices.
+  }
+  return null;
+}
+
+function formatTimestampForDir(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function readOptionalFile(filePath: string): Promise<string | null> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+async function atomicWriteFile(filePath: string, content: string, mode = 0o600): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+  await writeFile(tmpPath, content, { encoding: "utf8", mode });
+  try {
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+  if (process.platform !== "win32") {
+    await chmod(filePath, mode).catch(() => undefined);
+  }
+}
+
+async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
+  const raw = await readOptionalFile(join(dshHome, ".credentials.yaml"));
+  if (!raw || !raw.trim()) return {};
+  const parsed = parseYaml(raw) as unknown;
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.refs)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed.refs)) {
+    if (typeof v === "string" && v.trim()) {
+      out[k] = v.trim();
+    }
+  }
+  return out;
+}
+
+function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {
+  if (!Array.isArray(rawModels)) return [];
+  const seen = new Set<string>();
+  const models: ManagedModelConfig[] = [];
+  for (const entry of rawModels) {
+    if (!isPlainRecord(entry)) continue;
+    const rawId = typeof entry.id === "string" ? entry.id.trim() : typeof entry.name === "string" ? entry.name.trim() : "";
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const defaults = inferModelDefaults(rawId);
+    const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name;
+    const contextWindow =
+      typeof entry.contextWindow === "number" && Number.isInteger(entry.contextWindow) && entry.contextWindow >= 1024
+        ? entry.contextWindow
+        : defaults.contextWindow;
+    const maxTokens =
+      typeof entry.maxTokens === "number" && Number.isInteger(entry.maxTokens) && entry.maxTokens >= 256
+        ? entry.maxTokens
+        : defaults.maxTokens;
+    const inputRaw = Array.isArray(entry.input)
+      ? entry.input.filter((item): item is "text" | "image" => item === "text" || item === "image")
+      : [];
+    const input = inputRaw.length > 0 ? inputRaw : defaults.input;
+
+    let reasoningEfforts = defaults.reasoningEfforts;
+    if (isPlainRecord(entry.reasoningEfforts)) {
+      const nextEfforts: Record<string, string | null> = {};
+      for (const [k, v] of Object.entries(entry.reasoningEfforts)) {
+        if (v === null || typeof v === "string") {
+          nextEfforts[k] = v;
+        }
+      }
+      if (Object.keys(nextEfforts).length > 0) {
+        reasoningEfforts = nextEfforts;
+      }
+    }
+    models.push({ id: rawId, name, contextWindow, maxTokens, input, reasoningEfforts });
+  }
+  return models;
+}
+
+/**
+ * Read-only import of DSH suppliers and credentials from local `~/.dsh/profiles/*` and `.credentials.yaml`.
+ */
+export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }): Promise<LocalDshImportResult> {
+  const dshHome = options?.dshHome?.trim() || defaultDshHome();
+  const candidateProfiles = ["web", "acp", "desktop", "headless"];
+  let sourceProfile: string | null = null;
+  let providersRecord: Record<string, unknown> | null = null;
+
+  for (const profile of candidateProfiles) {
+    const filePath = join(dshHome, "profiles", profile, "cordis.patch.yml");
+    const raw = await readOptionalFile(filePath);
+    if (!raw || !raw.trim()) continue;
+    const { entries } = splitTopLevelPatchEntries(raw);
+    const llmSlice = entries.find((entry) => entry.id === "llm-pi-ai");
+    if (!llmSlice) continue;
+    const parsedSlice = parseSliceObject(llmSlice.rawText);
+    const config = parsedSlice && isPlainRecord(parsedSlice.config) ? parsedSlice.config : null;
+    const providers = config && isPlainRecord(config.providers) ? config.providers : null;
+    if (providers && Object.keys(providers).length > 0) {
+      sourceProfile = profile;
+      providersRecord = providers;
+      break;
+    }
+  }
+
+  if (!providersRecord) {
+    return { suppliers: [], secrets: {}, missingKeySuppliers: [], sourceProfile: null };
+  }
+
+  const credentialRefs = await readCredentialsRefs(dshHome).catch(() => ({} as Record<string, string>));
+  const suppliers: ManagedSupplierConfig[] = [];
+  const secrets: Record<string, string> = {};
+  const missingKeySuppliers: string[] = [];
+  const usedIds = new Set<string>();
+
+  for (const [rawId, rawProvider] of Object.entries(providersRecord)) {
+    if (!isPlainRecord(rawProvider)) continue;
+    const rawBaseUrl = typeof rawProvider.baseURL === "string" ? rawProvider.baseURL.trim() : "";
+    if (!rawBaseUrl) continue;
+    let validBaseUrl = true;
+    try {
+      const u = new URL(rawBaseUrl);
+      validBaseUrl = u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      validBaseUrl = false;
+    }
+    if (!validBaseUrl) continue;
+
+    const id = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawId) && !usedIds.has(rawId)
+      ? rawId
+      : slugifySupplierId(rawId, usedIds);
+    usedIds.add(id);
+
+    const displayName =
+      typeof rawProvider.displayName === "string" && rawProvider.displayName.trim()
+        ? rawProvider.displayName.trim()
+        : id;
+
+    const compatObj = isPlainRecord(rawProvider.compat)
+      ? {
+          ...(typeof rawProvider.compat.supportsDeveloperRole === "boolean"
+            ? { supportsDeveloperRole: rawProvider.compat.supportsDeveloperRole }
+            : {}),
+          ...(typeof rawProvider.compat.supportsStore === "boolean"
+            ? { supportsStore: rawProvider.compat.supportsStore }
+            : {}),
+          ...(typeof rawProvider.compat.supportsStrictMode === "boolean"
+            ? { supportsStrictMode: rawProvider.compat.supportsStrictMode }
+            : {}),
+          ...(typeof rawProvider.compat.supportsReasoningEffort === "boolean"
+            ? { supportsReasoningEffort: rawProvider.compat.supportsReasoningEffort }
+            : {}),
+          ...(typeof rawProvider.compat.thinkingFormat === "string" && rawProvider.compat.thinkingFormat.trim()
+            ? { thinkingFormat: rawProvider.compat.thinkingFormat.trim() }
+            : {}),
+        }
+      : compatForPreset("qwen_compat");
+
+    const headersObj: Record<string, string> = {};
+    if (isPlainRecord(rawProvider.headers)) {
+      for (const [hk, hv] of Object.entries(rawProvider.headers)) {
+        if (typeof hv === "string") headersObj[hk] = hv;
+      }
+    }
+
+    const apiKeyEnv =
+      typeof rawProvider.apiKeyEnv === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawProvider.apiKeyEnv.trim())
+        ? rawProvider.apiKeyEnv.trim()
+        : undefined;
+
+    const supplier = ManagedSupplierConfigSchema.parse({
+      id,
+      displayName,
+      enabled: true,
+      api: "openai-completions",
+      baseURL: rawBaseUrl,
+      compatPreset: detectCompatPreset(compatObj),
+      compat: compatObj,
+      headers: headersObj,
+      models: normalizeImportedModels(rawProvider.models),
+      ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    });
+    suppliers.push(supplier);
+
+    const resolvedKey =
+      (apiKeyEnv ? credentialRefs[apiKeyEnv] ?? process.env[apiKeyEnv]?.trim() : undefined) || "";
+    if (resolvedKey) {
+      secrets[supplier.id] = resolvedKey;
+    } else {
+      missingKeySuppliers.push(supplier.displayName);
+    }
+  }
+
+  return { suppliers, secrets, missingKeySuppliers, sourceProfile };
+}
+
+function buildLlmPiAiSliceText(providers: Record<string, unknown>): string {
+  const serialized = stringifyYaml([{ id: "llm-pi-ai", config: { providers } }], {
+    lineWidth: 0,
+  });
+  return serialized.trimEnd();
+}
+
+function resolveDefaultAcpSelection(document: SupplierRegistryDocument): { provider: string; model: string } | null {
+  const enabledSuppliers = document.suppliers.filter((s) => s.enabled && s.models.length > 0);
+  if (enabledSuppliers.length === 0) return null;
+
+  const preferred = document.routingRoles.defaultModel.trim();
+  if (preferred) {
+    for (const s of enabledSuppliers) {
+      const hit = s.models.find((m) => m.id === preferred);
+      if (hit) return { provider: s.id, model: hit.id };
+    }
+  }
+  const firstSupplier = enabledSuppliers[0]!;
+  return { provider: firstSupplier.id, model: firstSupplier.models[0]!.id };
+}
+
+/**
+ * Explicit manual export: backs up existing `~/.dsh` profile patches & `.credentials.yaml`, writes
+ * `llm-pi-ai` blocks across synced DSH profiles (preserving non-provider blocks and `!!js` tags),
+ * repairs stale `- id: acp` provider refs, and merges `DSH_ORCH_*` secrets into `.credentials.yaml`.
+ */
+export async function exportSuppliersToLocalDsh(options: {
+  document: SupplierRegistryDocument;
+  secrets: Readonly<Record<string, string>>;
+  dshHome?: string;
+  now?: Date;
+}): Promise<LocalDshExportResult> {
+  const dshHome = options.dshHome?.trim() || defaultDshHome();
+  const activeSuppliers = options.document.suppliers.filter((s) => s.enabled && s.models.length > 0);
+  if (activeSuppliers.length === 0) {
+    throw new Error("请至少启用一个包含已选模型的供应商后再导出到 ~/.dsh");
+  }
+
+  const exportedModels = activeSuppliers.reduce((sum, s) => sum + s.models.length, 0);
+  const providers = buildManagedProvidersPatchObject(
+    options.document,
+    options.secrets,
+    (supplier) => supplier.baseURL,
+    (supplier) => supplier.apiKeyEnv || dshCredentialRefForSupplier(supplier.id),
+  );
+  const llmSliceText = buildLlmPiAiSliceText(providers);
+  const defaultAcp = resolveDefaultAcpSelection(options.document)!;
+  const activeSupplierIds = new Set(activeSuppliers.map((s) => s.id));
+
+  const backupDir = join(dshHome, "backups", `dsh-orchestrator-export-${formatTimestampForDir(options.now ?? new Date())}`);
+  await mkdir(backupDir, { recursive: true });
+
+  const profilesToTouch = ["web", "desktop", "acp"];
+  const headlessPath = join(dshHome, "profiles", "headless", "cordis.patch.yml");
+  if ((await readOptionalFile(headlessPath)) !== null) {
+    profilesToTouch.push("headless");
+  }
+
+  for (const profile of profilesToTouch) {
+    const src = join(dshHome, "profiles", profile, "cordis.patch.yml");
+    const exists = await readOptionalFile(src);
+    if (exists !== null) {
+      const dst = join(backupDir, "profiles", profile, "cordis.patch.yml");
+      await mkdir(dirname(dst), { recursive: true });
+      await copyFile(src, dst);
+      const [srcStat, dstStat] = await Promise.all([stat(src), stat(dst)]);
+      if (srcStat.size !== dstStat.size) {
+        throw new Error(`备份 ${profile}/cordis.patch.yml 字节校验失败`);
+      }
+    }
+  }
+
+  const credsPath = join(dshHome, ".credentials.yaml");
+  const existingCredsRaw = await readOptionalFile(credsPath);
+  if (existingCredsRaw !== null) {
+    const credsBackup = join(backupDir, ".credentials.yaml");
+    await copyFile(credsPath, credsBackup);
+    const [srcStat, dstStat] = await Promise.all([stat(credsPath), stat(credsBackup)]);
+    if (srcStat.size !== dstStat.size) {
+      throw new Error("备份 .credentials.yaml 字节校验失败");
+    }
+  }
+
+  for (const profile of profilesToTouch) {
+    const filePath = join(dshHome, "profiles", profile, "cordis.patch.yml");
+    const existingRaw = (await readOptionalFile(filePath)) ?? "";
+    const { header, entries } = splitTopLevelPatchEntries(existingRaw);
+    const nextSlices = entries.map((slice) => ({ ...slice }));
+
+    const llmIdx = nextSlices.findIndex((slice) => slice.id === "llm-pi-ai");
+    if (llmIdx >= 0) {
+      nextSlices[llmIdx] = { id: "llm-pi-ai", rawText: llmSliceText };
+    } else {
+      nextSlices.unshift({ id: "llm-pi-ai", rawText: llmSliceText });
+    }
+
+    if (profile === "acp") {
+      const acpIdx = nextSlices.findIndex((slice) => slice.id === "acp");
+      if (acpIdx >= 0) {
+        const parsedAcp = parseSliceObject(nextSlices[acpIdx]!.rawText);
+        const cfg = parsedAcp && isPlainRecord(parsedAcp.config) ? parsedAcp.config : null;
+        const currentProvider = typeof cfg?.provider === "string" ? cfg.provider.trim() : "";
+        const currentModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
+        if (!currentProvider || !activeSupplierIds.has(currentProvider) || !currentModel) {
+          const updatedCfg = {
+            ...(cfg ?? {}),
+            provider: defaultAcp.provider,
+            model: defaultAcp.model,
+          };
+          nextSlices[acpIdx] = {
+            id: "acp",
+            rawText: stringifyYaml([{ id: "acp", config: updatedCfg }], { lineWidth: 0 }).trimEnd(),
+          };
+        }
+      } else {
+        nextSlices.push({
+          id: "acp",
+          rawText: stringifyYaml([{ id: "acp", config: defaultAcp }], { lineWidth: 0 }).trimEnd(),
+        });
+      }
+    }
+
+    const headerTrimmed = header.trimEnd();
+    const body = nextSlices.map((s) => s.rawText.trimEnd()).join("\n");
+    const nextContent = headerTrimmed ? `${headerTrimmed}\n${body}\n` : `${body}\n`;
+    await atomicWriteFile(filePath, nextContent, 0o600);
+  }
+
+  let credsDoc: Record<string, unknown> = { version: 1, records: {}, refs: {} };
+  if (existingCredsRaw && existingCredsRaw.trim()) {
+    const parsedCreds = parseYaml(existingCredsRaw) as unknown;
+    if (isPlainRecord(parsedCreds)) {
+      credsDoc = { ...parsedCreds };
+    }
+  }
+  const existingRefs = isPlainRecord(credsDoc.refs) ? { ...credsDoc.refs } : {};
+  for (const supplier of activeSuppliers) {
+    const secret = options.secrets[supplier.id]?.trim();
+    if (!secret) continue;
+    const refName = supplier.apiKeyEnv || dshCredentialRefForSupplier(supplier.id);
+    existingRefs[refName] = secret;
+  }
+  credsDoc.version = credsDoc.version ?? 1;
+  credsDoc.refs = existingRefs;
+  await atomicWriteFile(credsPath, stringifyYaml(credsDoc, { lineWidth: 0 }), 0o600);
+
+  return {
+    backupDir,
+    updatedProfiles: profilesToTouch,
+    exportedSuppliers: activeSuppliers.length,
+    exportedModels,
+  };
+}

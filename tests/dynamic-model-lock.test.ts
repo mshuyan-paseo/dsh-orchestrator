@@ -243,3 +243,26 @@ test("tool descriptions and orchestrator prompt expose automatic decision wordin
   assert.ok(!prompt.includes("模型与推理等级锁定"));
   assert.ok(!prompt.includes("可在设置页切换目标模型"));
 });
+
+test("dynamic prompt context reflects managed supplier models and routing roles without breaking legacy fallback", () => {
+  const ctx = {
+    availableModels: [
+      { modelName: "custom-fast", suppliers: ["tp1"], thinkingOptionIds: ["off", "high"], highestThinkingOptionId: "high" },
+      { modelName: "custom-pro", suppliers: ["tp1", "tp2"], thinkingOptionIds: ["off", "high", "xhigh"], highestThinkingOptionId: "xhigh" },
+    ],
+    routingRoles: {
+      defaultModel: "custom-pro",
+      fastModel: "custom-fast",
+      complexModel: "custom-pro",
+    },
+  };
+  const desc = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
+  assert.ok(desc.includes('model: "custom-fast", thinkingOptionId: "high"'));
+  assert.ok(desc.includes('model: "custom-pro", thinkingOptionId: "xhigh"'));
+  assert.ok(desc.includes("`custom-pro`（2 源，最高 `xhigh`）"));
+  assert.ok(desc.includes("`custom-fast`（1 源，最高 `high`）"));
+
+  const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", ctx);
+  assert.ok(prompt.includes("custom-fast"));
+  assert.ok(prompt.includes("custom-pro"));
+});

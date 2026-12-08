@@ -8,3 +8,5 @@ export const SettingsRow = "SettingsRow";
 export const SettingsSection = "SettingsSection";
 export const SettingsSelect = "SettingsSelect";
 export const SettingsSwitch = "SettingsSwitch";
+export const TextInput = "TextInput";
+export async function copyText(_text: string): Promise<void> {}

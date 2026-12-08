@@ -13,8 +13,9 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { clearBreaker, getSnapshot, statusUpdates, type Snapshot } from "../shared/contracts";
+import { clearBreaker, getSnapshot, statusUpdates, type Snapshot, type SupplierRegistryState } from "../shared/contracts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, orchestratorSettings, type DelegationMode } from "../shared/settings";
+import { SupplierManagerSection } from "./supplier-manager";
 import {
   acceptsSnapshotModel,
   buildBreakerFilterOptions,
@@ -63,6 +64,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const [snapshotStatus, setSnapshotStatus] = useState<"loading" | "ready" | "error">("loading");
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [hasManagedSuppliers, setHasManagedSuppliers] = useState(false);
   // Advanced options stay collapsed until the user asks for them.
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -344,6 +346,18 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const recentJobs = (snapshot?.recentJobs ?? []).slice(0, 5);
   const priorityDirty = (draftPriority ?? values.supplierPriority).trim() !== values.supplierPriority;
 
+  const handleRegistryChanged = (next: SupplierRegistryState, meta: { mutated: boolean }) => {
+    setHasManagedSuppliers(next.hasActiveManagedSuppliers);
+    if (meta.mutated) {
+      void readSnapshot({
+        refreshModels: true,
+        model: expectedViewModelRef.current || undefined,
+      })
+        .then(applySnapshot)
+        .catch(() => undefined);
+    }
+  };
+
   return (
     <View style={{ gap: 20, paddingBottom: 24 }}>
       <Text style={{ color: muted }}>
@@ -368,6 +382,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           设置保存失败：{settings.saveError}
         </Text>
       )}
+
+      <SupplierManagerSection theme={theme} onRegistryChanged={handleRegistryChanged} />
 
       {!values.enabled ? (
         <SettingsCard>
@@ -518,7 +534,11 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               ) : suppliers.length === 0 ? (
                 <SettingsRow
                   label={`未发现匹配模型 ${viewModel} 的供应商`}
-                  hint="请确认 CC Switch / DSH 已配置对应模型，或点击右上角刷新"
+                  hint={
+                    hasManagedSuppliers
+                      ? "请在上方「供应商与模型管理」为该模型启用至少一个供应商，或点击右上角刷新"
+                      : "请在上方「供应商与模型管理」添加供应商，或点击右上角刷新"
+                  }
                 />
               ) : (
                 suppliers.map((item, index) => {

@@ -3,7 +3,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { LocalUpstreamProxy, type UpstreamRouteConfig } from "../server/upstream-proxy.ts";
 
 async function startMockUpstream(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);
@@ -449,6 +449,71 @@ test("LocalUpstreamProxy contains post-listen server errors, recovers if server 
     await assert.rejects(() => proxy.ensureStarted(), /LocalUpstreamProxy has been closed/);
   } finally {
     await proxy.close().catch(() => undefined);
+    await upstream.close();
+  }
+});
+
+test("LocalUpstreamProxy injects route apiKey + custom headers and strips placeholder authorization for keyless routes", async () => {
+  const seenHeaders: Array<{ path: string; auth: string | undefined; custom: string | undefined }> = [];
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    seenHeaders.push({
+      path: req.url ?? "",
+      auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+      custom: typeof req.headers["x-custom-hdr"] === "string" ? req.headers["x-custom-hdr"] : undefined,
+    });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes(
+      "tok-auth",
+      "sess-auth",
+      new Map<string, UpstreamRouteConfig>([
+        [
+          "secured",
+          {
+            baseUrl: `${upstream.baseUrl}/secured/v1`,
+            apiKey: "sk-real-injected-999",
+            headers: { "x-custom-hdr": "from-route", authorization: "Bearer should-not-win" },
+          },
+        ],
+        [
+          "keyless",
+          {
+            baseUrl: `${upstream.baseUrl}/keyless/v1`,
+            stripAuthorization: true,
+            headers: { "x-custom-hdr": "ollama-local" },
+          },
+        ],
+      ]),
+    );
+
+    const resSecured = await fetch(`${baseUrl}/s/tok-auth/secured/chat/completions`, {
+      method: "POST",
+      headers: { authorization: "Bearer proxy-managed" },
+      body: "{}",
+    });
+    assert.equal(resSecured.status, 200);
+    await resSecured.text();
+
+    const resKeyless = await fetch(`${baseUrl}/s/tok-auth/keyless/chat/completions`, {
+      method: "POST",
+      headers: { authorization: "Bearer proxy-managed" },
+      body: "{}",
+    });
+    assert.equal(resKeyless.status, 200);
+    await resKeyless.text();
+
+    assert.deepEqual(seenHeaders, [
+      { path: "/compatible-mode/v1/secured/v1/chat/completions", auth: "Bearer sk-real-injected-999", custom: "from-route" },
+      { path: "/compatible-mode/v1/keyless/v1/chat/completions", auth: undefined, custom: "ollama-local" },
+    ]);
+  } finally {
+    await proxy.close();
     await upstream.close();
   }
 });

@@ -21,6 +21,13 @@ export interface SessionUpstreamFailure extends StructuredUpstreamFailure {
   seq: number;
 }
 
+export interface UpstreamRouteConfig {
+  baseUrl: string;
+  apiKey?: string;
+  stripAuthorization?: boolean;
+  headers?: Readonly<Record<string, string>>;
+}
+
 export interface LocalUpstreamProxyOptions {
   now?: () => number;
   requestTimeoutMs?: number;
@@ -29,9 +36,16 @@ export interface LocalUpstreamProxyOptions {
   createServer?: (requestListener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
 }
 
+interface ResolvedRouteEntry {
+  baseUrl: URL;
+  apiKey?: string;
+  stripAuthorization?: boolean;
+  headers?: Readonly<Record<string, string>>;
+}
+
 interface SessionRouteTable {
   sessionId: string;
-  routes: Map<string, URL>;
+  routes: Map<string, ResolvedRouteEntry>;
 }
 
 interface ParsedProxyRoute {
@@ -163,7 +177,7 @@ function joinUpstreamUrl(base: URL, restPath: string, search: string): URL {
   return joined;
 }
 
-function effectivePort(url: URL): string {
+export function effectivePort(url: URL): string {
   if (url.port) return url.port;
   return url.protocol === "https:" ? "443" : "80";
 }
@@ -239,7 +253,7 @@ function bypassesProxy(noProxy: string | undefined, targetUrl: URL): boolean {
   return false;
 }
 
-function resolveOutboundProxy(
+export function resolveOutboundProxy(
   targetUrl: URL,
   env: Readonly<Record<string, string | undefined>>,
   selfPort: number | null,
@@ -286,11 +300,163 @@ function resolveOutboundProxy(
   return selected;
 }
 
-function buildProxyAuthorization(proxyUrl: URL): string | undefined {
+export function buildProxyAuthorization(proxyUrl: URL): string | undefined {
   if (!proxyUrl.username && !proxyUrl.password) return undefined;
   const user = decodeURIComponent(proxyUrl.username);
   const pass = decodeURIComponent(proxyUrl.password);
   return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+}
+
+export interface ProxiedHttpRequestHandle {
+  destroy(error?: Error): void;
+}
+
+/**
+ * Opens an outbound HTTP/HTTPS request to `targetUrl`, automatically honoring `HTTP_PROXY` /
+ * `HTTPS_PROXY` / `NO_PROXY` and HTTPS `CONNECT` tunneling. Shared by `LocalUpstreamProxy` and
+ * the model catalog fetcher so proxy routing lives in one place.
+ */
+export function openProxiedHttpRequest(params: {
+  targetUrl: URL;
+  method: string;
+  headers: Readonly<Record<string, string | string[]>>;
+  timeoutMs: number;
+  env: Readonly<Record<string, string | undefined>>;
+  selfPort?: number | null;
+  onResponse: (res: IncomingMessage) => void;
+  onError: (err: Error) => void;
+  onClientRequest: (req: ClientRequest) => void;
+}): () => void {
+  const { targetUrl, method, headers, timeoutMs, env, selfPort = null, onResponse, onError, onClientRequest } = params;
+  let closed = false;
+  let connectReq: ClientRequest | null = null;
+  let tunnelSocket: Socket | null = null;
+  let tlsTunnelSocket: TLSSocket | null = null;
+  let upstreamReq: ClientRequest | null = null;
+
+  const cleanup = () => {
+    closed = true;
+    if (connectReq && !connectReq.destroyed) connectReq.destroy();
+    if (upstreamReq && !upstreamReq.destroyed) upstreamReq.destroy();
+    if (tlsTunnelSocket && !tlsTunnelSocket.destroyed) tlsTunnelSocket.destroy();
+    if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+  };
+
+  const attachReq = (clientReq: ClientRequest) => {
+    upstreamReq = clientReq;
+    clientReq.on("timeout", () => {
+      clientReq.destroy(new Error(`Upstream proxy request timed out after ${timeoutMs}ms`));
+    });
+    clientReq.on("error", onError);
+    if (closed) {
+      clientReq.destroy();
+      return;
+    }
+    onClientRequest(clientReq);
+  };
+
+  const outboundProxy = resolveOutboundProxy(targetUrl, env, selfPort);
+  if (!outboundProxy) {
+    const requestFn = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
+    attachReq(
+      requestFn(
+        targetUrl.toString(),
+        {
+          method,
+          headers: { ...headers },
+          timeout: timeoutMs,
+        },
+        onResponse,
+      ),
+    );
+    return cleanup;
+  }
+
+  const proxyAuth = buildProxyAuthorization(outboundProxy);
+  const proxyReqFn = outboundProxy.protocol === "https:" ? httpsRequest : httpRequest;
+  const proxyPort = Number(effectivePort(outboundProxy));
+
+  if (targetUrl.protocol === "http:") {
+    attachReq(
+      proxyReqFn(
+        {
+          protocol: outboundProxy.protocol,
+          hostname: outboundProxy.hostname,
+          port: proxyPort,
+          method,
+          path: targetUrl.toString(),
+          headers: {
+            ...headers,
+            host: targetUrl.host,
+            ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+          },
+          timeout: timeoutMs,
+        },
+        onResponse,
+      ),
+    );
+    return cleanup;
+  }
+
+  const connectAuthority = `${targetUrl.hostname}:${effectivePort(targetUrl)}`;
+  const cReq = proxyReqFn({
+    protocol: outboundProxy.protocol,
+    hostname: outboundProxy.hostname,
+    port: proxyPort,
+    method: "CONNECT",
+    path: connectAuthority,
+    headers: {
+      host: connectAuthority,
+      ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+    },
+    timeout: timeoutMs,
+  });
+  connectReq = cReq;
+
+  cReq.on("timeout", () => {
+    cReq.destroy(new Error(`Outbound proxy CONNECT timed out after ${timeoutMs}ms`));
+  });
+  cReq.on("error", onError);
+  cReq.on("connect", (connectRes, socket, head) => {
+    tunnelSocket = socket;
+    if (head.length > 0) {
+      socket.unshift(head);
+    }
+    if (closed) {
+      socket.destroy();
+      return;
+    }
+    const connectStatus = connectRes.statusCode ?? 502;
+    if (connectStatus < 200 || connectStatus >= 300) {
+      socket.destroy();
+      onError(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
+      return;
+    }
+    const tlsSock = tlsConnect({
+      socket,
+      servername: isIP(targetUrl.hostname) ? undefined : targetUrl.hostname,
+    });
+    tlsTunnelSocket = tlsSock;
+    tlsSock.on("error", () => {
+      // Error propagates via httpsRequest "error" listener when attached.
+    });
+
+    attachReq(
+      httpsRequest(
+        targetUrl.toString(),
+        {
+          method,
+          headers: { ...headers },
+          agent: false,
+          timeout: timeoutMs,
+          createConnection: () => tlsSock,
+        },
+        onResponse,
+      ),
+    );
+  });
+  cReq.end();
+  return cleanup;
 }
 
 function writeJsonError(res: ServerResponse, statusCode: number, code: string, message: string): void {
@@ -313,7 +479,7 @@ function headerFirstValue(
   return null;
 }
 
-function createResponseDecompressor(
+export function createResponseDecompressor(
   headers: Readonly<Record<string, string | string[] | undefined>>,
 ): Transform | null {
   const raw = headerFirstValue(headers, "content-encoding");
@@ -557,14 +723,26 @@ export class LocalUpstreamProxy {
     return this.#startPromise;
   }
 
-  registerSessionRoutes(routeToken: string, sessionId: string, routes: ReadonlyMap<string, string>): void {
-    const validated = new Map<string, URL>();
-    for (const [supplier, rawTarget] of routes) {
+  registerSessionRoutes(
+    routeToken: string,
+    sessionId: string,
+    routes: ReadonlyMap<string, string | UpstreamRouteConfig>,
+  ): void {
+    const validated = new Map<string, ResolvedRouteEntry>();
+    for (const [supplier, rawEntry] of routes) {
+      const rawTarget = typeof rawEntry === "string" ? rawEntry : rawEntry.baseUrl;
       const parsed = new URL(rawTarget);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         throw new Error(`Unsupported upstream protocol for supplier ${supplier}: ${parsed.protocol}`);
       }
-      validated.set(supplier, parsed);
+      validated.set(supplier, {
+        baseUrl: parsed,
+        ...(typeof rawEntry !== "string" && rawEntry.apiKey?.trim()
+          ? { apiKey: rawEntry.apiKey.trim() }
+          : {}),
+        ...(typeof rawEntry !== "string" && rawEntry.stripAuthorization ? { stripAuthorization: true } : {}),
+        ...(typeof rawEntry !== "string" && rawEntry.headers ? { headers: { ...rawEntry.headers } } : {}),
+      });
     }
     this.#routeTables.set(routeToken, { sessionId, routes: validated });
   }
@@ -663,13 +841,14 @@ export class LocalUpstreamProxy {
     }
 
     const table = this.#routeTables.get(parsed.routeToken);
-    const baseTarget = table?.routes.get(parsed.supplier);
-    if (!table || !baseTarget) {
+    const routeEntry = table?.routes.get(parsed.supplier);
+    if (!table || !routeEntry) {
       req.resume();
       writeJsonError(res, 404, "unknown_proxy_route", "Unknown session route or supplier.");
       return;
     }
 
+    const baseTarget = routeEntry.baseUrl;
     const targetUrl = joinUpstreamUrl(baseTarget, parsed.restPath, parsed.search);
     if (targetUrl.origin !== baseTarget.origin) {
       req.resume();
@@ -685,29 +864,32 @@ export class LocalUpstreamProxy {
       if (HOP_BY_HOP_REQUEST_HEADERS.has(lower) || value === undefined) {
         continue;
       }
+      if ((routeEntry.apiKey || routeEntry.stripAuthorization) && lower === "authorization") {
+        continue;
+      }
       forwardHeaders[name] = value;
+    }
+    if (routeEntry.headers) {
+      for (const [name, value] of Object.entries(routeEntry.headers)) {
+        const lower = name.toLowerCase();
+        if (HOP_BY_HOP_REQUEST_HEADERS.has(lower)) continue;
+        if (routeEntry.apiKey && lower === "authorization") continue;
+        for (const existing of Object.keys(forwardHeaders)) {
+          if (existing.toLowerCase() === lower) delete forwardHeaders[existing];
+        }
+        forwardHeaders[name] = value;
+      }
+    }
+    if (routeEntry.apiKey) {
+      forwardHeaders.authorization = `Bearer ${routeEntry.apiKey}`;
     }
     forwardHeaders["accept-encoding"] = "identity";
 
     let clientClosed = false;
-    let connectReq: ClientRequest | null = null;
-    let tunnelSocket: Socket | null = null;
-    let tlsTunnelSocket: TLSSocket | null = null;
-    let upstreamReq: ClientRequest | null = null;
+    let cancelOutbound: () => void = () => {};
 
     const cleanupTransport = () => {
-      if (connectReq && !connectReq.destroyed) {
-        connectReq.destroy();
-      }
-      if (upstreamReq && !upstreamReq.destroyed) {
-        upstreamReq.destroy();
-      }
-      if (tlsTunnelSocket && !tlsTunnelSocket.destroyed) {
-        tlsTunnelSocket.destroy();
-      }
-      if (tunnelSocket && !tunnelSocket.destroyed) {
-        tunnelSocket.destroy();
-      }
+      cancelOutbound();
     };
 
     const failProxyRequest = (err: Error) => {
@@ -988,19 +1170,6 @@ export class LocalUpstreamProxy {
       });
     };
 
-    const attachUpstreamReqHandlers = (clientReq: ClientRequest) => {
-      upstreamReq = clientReq;
-      clientReq.on("timeout", () => {
-        clientReq.destroy(new Error(`Upstream proxy request timed out after ${this.#requestTimeoutMs}ms`));
-      });
-      clientReq.on("error", failProxyRequest);
-      if (clientClosed) {
-        clientReq.destroy();
-        return;
-      }
-      req.pipe(clientReq);
-    };
-
     req.on("aborted", () => {
       clientClosed = true;
       cleanupTransport();
@@ -1022,107 +1191,23 @@ export class LocalUpstreamProxy {
       cleanupTransport();
     });
 
-    const outboundProxy = resolveOutboundProxy(targetUrl, this.#env ?? process.env, this.#port);
-    if (!outboundProxy) {
-      const requestFn = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
-      attachUpstreamReqHandlers(
-        requestFn(
-          targetUrl.toString(),
-          {
-            method: req.method ?? "POST",
-            headers: forwardHeaders,
-            timeout: this.#requestTimeoutMs,
-          },
-          onUpstreamResponse,
-        ),
-      );
-      return;
-    }
-
-    const proxyAuth = buildProxyAuthorization(outboundProxy);
-    const proxyReqFn = outboundProxy.protocol === "https:" ? httpsRequest : httpRequest;
-    const proxyPort = Number(effectivePort(outboundProxy));
-
-    if (targetUrl.protocol === "http:") {
-      attachUpstreamReqHandlers(
-        proxyReqFn(
-          {
-            protocol: outboundProxy.protocol,
-            hostname: outboundProxy.hostname,
-            port: proxyPort,
-            method: req.method ?? "POST",
-            path: targetUrl.toString(),
-            headers: {
-              ...forwardHeaders,
-              host: targetUrl.host,
-              ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
-            },
-            timeout: this.#requestTimeoutMs,
-          },
-          onUpstreamResponse,
-        ),
-      );
-      return;
-    }
-
-    const connectAuthority = `${targetUrl.hostname}:${effectivePort(targetUrl)}`;
-    const cReq = proxyReqFn({
-      protocol: outboundProxy.protocol,
-      hostname: outboundProxy.hostname,
-      port: proxyPort,
-      method: "CONNECT",
-      path: connectAuthority,
-      headers: {
-        host: connectAuthority,
-        ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+    cancelOutbound = openProxiedHttpRequest({
+      targetUrl,
+      method: req.method ?? "POST",
+      headers: forwardHeaders,
+      timeoutMs: this.#requestTimeoutMs,
+      env: this.#env ?? process.env,
+      selfPort: this.#port,
+      onResponse: onUpstreamResponse,
+      onError: failProxyRequest,
+      onClientRequest: (clientReq) => {
+        if (clientClosed) {
+          clientReq.destroy();
+          return;
+        }
+        req.pipe(clientReq);
       },
-      timeout: this.#requestTimeoutMs,
     });
-    connectReq = cReq;
-
-    cReq.on("timeout", () => {
-      cReq.destroy(new Error(`Outbound proxy CONNECT timed out after ${this.#requestTimeoutMs}ms`));
-    });
-    cReq.on("error", failProxyRequest);
-    cReq.on("connect", (connectRes, socket, head) => {
-      tunnelSocket = socket;
-      if (head.length > 0) {
-        socket.unshift(head);
-      }
-      if (clientClosed) {
-        socket.destroy();
-        return;
-      }
-      const connectStatus = connectRes.statusCode ?? 502;
-      if (connectStatus < 200 || connectStatus >= 300) {
-        socket.destroy();
-        failProxyRequest(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
-        return;
-      }
-      const tlsSock = tlsConnect({
-        socket,
-        servername: isIP(targetUrl.hostname) ? undefined : targetUrl.hostname,
-      });
-      tlsTunnelSocket = tlsSock;
-      tlsSock.on("error", () => {
-        // Error propagates via httpsRequest "error" listener when attached.
-      });
-
-      attachUpstreamReqHandlers(
-        httpsRequest(
-          targetUrl.toString(),
-          {
-            method: req.method ?? "POST",
-            headers: forwardHeaders,
-            agent: false,
-            timeout: this.#requestTimeoutMs,
-            createConnection: () => tlsSock,
-          },
-          onUpstreamResponse,
-        ),
-      );
-    });
-    cReq.end();
   }
 
   async close(): Promise<void> {

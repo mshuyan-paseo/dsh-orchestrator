@@ -1,6 +1,13 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { THINKING_LEVELS } from "./settings.ts";
+import {
+  DiscoveredModelSchema,
+  ManagedSupplierConfigSchema,
+  RoutingRolesSchema,
+  SupplierPublicViewSchema,
+  SupplierRegistryDocumentSchema,
+} from "./suppliers.ts";
 
 export const BreakerStateSchema = z.enum(["closed", "open", "half-open"]);
 export type BreakerState = z.infer<typeof BreakerStateSchema>;
@@ -110,4 +117,158 @@ export const statusUpdates = defineSubscription({
     model: z.string().trim().min(1).optional(),
   }),
   event: SnapshotSchema,
+});
+
+export const SupplierRegistryStateSchema = z.object({
+  document: SupplierRegistryDocumentSchema,
+  suppliers: z.array(SupplierPublicViewSchema),
+  hasActiveManagedSuppliers: z.boolean(),
+  legacyFallbackActive: z.boolean(),
+});
+export type SupplierRegistryState = z.infer<typeof SupplierRegistryStateSchema>;
+
+export const getSupplierRegistry = defineRpc({
+  name: "dsh-orchestrator.suppliers.get",
+  input: z.object({}),
+  output: SupplierRegistryStateSchema,
+});
+
+export const upsertSupplier = defineRpc({
+  name: "dsh-orchestrator.suppliers.upsert",
+  input: z.object({
+    supplier: ManagedSupplierConfigSchema,
+    apiKey: z.string().optional(),
+    clearApiKey: z.boolean().optional(),
+    previousId: z.string().trim().min(1).optional(),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    catalogRefreshed: z.boolean(),
+    warning: z.string().nullable(),
+  }),
+});
+
+export const deleteSupplier = defineRpc({
+  name: "dsh-orchestrator.suppliers.delete",
+  input: z.object({
+    supplierId: z.string().trim().min(1),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    catalogRefreshed: z.boolean(),
+  }),
+});
+
+export const toggleSupplier = defineRpc({
+  name: "dsh-orchestrator.suppliers.toggle",
+  input: z.object({
+    supplierId: z.string().trim().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    catalogRefreshed: z.boolean(),
+  }),
+});
+
+export const reorderSupplier = defineRpc({
+  name: "dsh-orchestrator.suppliers.reorder",
+  input: z.object({
+    supplierId: z.string().trim().min(1),
+    direction: z.enum(["up", "down"]),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    catalogRefreshed: z.boolean(),
+  }),
+});
+
+export const updateRoutingRoles = defineRpc({
+  name: "dsh-orchestrator.suppliers.routing-roles",
+  input: z.object({
+    routingRoles: RoutingRolesSchema,
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    catalogRefreshed: z.boolean(),
+  }),
+});
+
+export const fetchSupplierModels = defineRpc({
+  name: "dsh-orchestrator.suppliers.fetch-models",
+  input: z.object({
+    baseURL: z.string().trim().min(1),
+    apiKey: z.string().optional(),
+    supplierId: z.string().trim().min(1).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+  }),
+  output: z.object({
+    models: z.array(DiscoveredModelSchema),
+    latencyMs: z.number().nonnegative(),
+  }),
+});
+
+export const testSupplierConnection = defineRpc({
+  name: "dsh-orchestrator.suppliers.test",
+  input: z.object({
+    baseURL: z.string().trim().min(1),
+    apiKey: z.string().optional(),
+    supplierId: z.string().trim().min(1).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    latencyMs: z.number().nonnegative(),
+    modelCount: z.number().int().nonnegative(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const importFromLocalDsh = defineRpc({
+  name: "dsh-orchestrator.suppliers.import-local-dsh",
+  input: z.object({
+    mode: z.enum(["merge", "replace"]).default("merge"),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    importedCount: z.number().int().nonnegative(),
+    missingKeySuppliers: z.array(z.string()),
+    sourceProfile: z.string().nullable(),
+  }),
+});
+
+export const exportToLocalDsh = defineRpc({
+  name: "dsh-orchestrator.suppliers.export-local-dsh",
+  input: z.object({}),
+  output: z.object({
+    backupDir: z.string(),
+    updatedProfiles: z.array(z.string()),
+    exportedSuppliers: z.number().int().nonnegative(),
+    exportedModels: z.number().int().nonnegative(),
+  }),
+});
+
+export const exportSuppliersJson = defineRpc({
+  name: "dsh-orchestrator.suppliers.export-json",
+  input: z.object({
+    includeSecrets: z.boolean().default(false),
+  }),
+  output: z.object({
+    json: z.string(),
+    supplierCount: z.number().int().nonnegative(),
+    includesSecrets: z.boolean(),
+  }),
+});
+
+export const importSuppliersJson = defineRpc({
+  name: "dsh-orchestrator.suppliers.import-json",
+  input: z.object({
+    json: z.string().min(1),
+    mode: z.enum(["merge", "replace"]).default("merge"),
+  }),
+  output: z.object({
+    registry: SupplierRegistryStateSchema,
+    importedCount: z.number().int().nonnegative(),
+    catalogRefreshed: z.boolean(),
+  }),
 });

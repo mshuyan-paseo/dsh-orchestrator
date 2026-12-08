@@ -17,6 +17,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import {
+  buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
   cleanupPatchFile,
   defaultPatchDir,
@@ -29,6 +30,7 @@ import {
   type StructuredUpstreamFailure,
 } from "./errors.ts";
 import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
+import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
 
 export { DSH_LAUNCHER_SOURCE };
@@ -45,6 +47,7 @@ export type ManagedDshProviderRegistration = ProviderRegistration & {
 
 export interface ManagedDshProviderOptions {
   proxy: LocalUpstreamProxy;
+  supplierStore?: SupplierStore;
   dshHome?: string;
   patchDir?: string;
   launcherPath?: string;
@@ -345,6 +348,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
     // poll that would fan out across every workspace.
     catalogRefresh: "on_demand",
     async getCatalogCacheKey(catalogOptions) {
+      if (options.supplierStore) {
+        await options.supplierStore.ensureLoaded();
+      }
+      const storeSignature = options.supplierStore?.catalogSignature();
+      if (storeSignature && options.supplierStore?.hasActiveManagedSuppliers()) {
+        return createHash("sha256")
+          .update(JSON.stringify(["dsh-managed:store/1", storeSignature]))
+          .digest("hex");
+      }
       return baseProvider.getCatalogCacheKey
         ? await baseProvider.getCatalogCacheKey(catalogOptions)
         : buildManagedDshCatalogCacheKey(catalogOptions);
@@ -370,6 +382,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
     async connect(request: ProviderConnectRequest): Promise<ProviderConnection> {
       if (request.versions && !request.versions.includes(1)) {
         throw new Error("Managed DSH provider requires protocol version 1");
+      }
+      if (options.supplierStore) {
+        await options.supplierStore.ensureLoaded();
       }
       if (useManagedLauncherFile) {
         await ensureLauncherFile(launcherPath);
@@ -702,7 +717,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const ensureInner = (): Promise<ProviderConnection> => {
         if (activeInner) return Promise.resolve(activeInner);
         if (!innerPromise) {
-          const startedAt = attemptStartedAt;
+          const startedAt = Date.now();
+          attemptStartedAt = startedAt;
           innerPromise = baseProvider
             .connect({ ...request, launch: wrappedLaunch })
             .then(
@@ -853,18 +869,41 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 nonEmptyEnvValue(baseEnv.DSH_HOME);
 
               try {
-                const overlay = await buildSessionPatchOverlay({
-                  routeToken,
-                  proxyBaseUrl,
-                  dshHome: effectiveDshHome,
-                  patchDir: resolvedPatchDir,
-                });
-                if (overlay.patchFilePath && overlay.routes.size > 0) {
-                  patchFilePath = overlay.patchFilePath;
-                  options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
-                  nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                if (options.supplierStore) {
+                  await options.supplierStore.ensureLoaded();
+                }
+                const useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+                if (useManagedStore && options.supplierStore) {
+                  const overlay = await buildManagedSessionPatchOverlay({
+                    routeToken,
+                    proxyBaseUrl,
+                    document: options.supplierStore.getDocument(),
+                    secrets: options.supplierStore.getSecretsSnapshot(),
+                    selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
+                    patchDir: resolvedPatchDir,
+                  });
+                  if (overlay.patchFilePath && overlay.routes.size > 0) {
+                    patchFilePath = overlay.patchFilePath;
+                    options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
+                    nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                    Object.assign(nextEnv, overlay.extraEnv);
+                  } else {
+                    activePatchFiles.delete(reservedPatchKey);
+                  }
                 } else {
-                  activePatchFiles.delete(reservedPatchKey);
+                  const overlay = await buildSessionPatchOverlay({
+                    routeToken,
+                    proxyBaseUrl,
+                    dshHome: effectiveDshHome,
+                    patchDir: resolvedPatchDir,
+                  });
+                  if (overlay.patchFilePath && overlay.routes.size > 0) {
+                    patchFilePath = overlay.patchFilePath;
+                    options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
+                    nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                  } else {
+                    activePatchFiles.delete(reservedPatchKey);
+                  }
                 }
               } catch (err) {
                 activePatchFiles.delete(reservedPatchKey);
@@ -987,6 +1026,25 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         if (closed) {
           throw new Error("Managed DSH provider connection is closed.");
         }
+        if (input.type === "catalog") {
+          if (options.supplierStore) {
+            await options.supplierStore.ensureLoaded();
+            if (closed) return;
+          }
+          if (options.supplierStore?.hasActiveManagedSuppliers()) {
+            const catalog = sanitizeProviderCatalog(options.supplierStore.buildProviderCatalog());
+            queueMicrotask(() => {
+              if (closed) return;
+              emitToAll({
+                type: "catalog",
+                requestId: input.requestId,
+                catalog,
+              });
+              options.onProcessFinished?.();
+            });
+            return;
+          }
+        }
         if (activeInner && queuedCount === 0) {
           await dispatchWithInner(activeInner, input);
           return;
@@ -1050,6 +1108,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         await finishCleanup();
       };
 
+      const deferredCapabilities =
+        Array.isArray(request.capabilities) && request.capabilities.length > 0
+          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
+          : [...DEFAULT_DEFERRED_CAPABILITIES];
+
+      // When suppliers are managed by the plugin store, skip eager `dsh.cmd` spawning during
+      // connect() so catalog discovery is instant and child processes only boot on `session.open`.
+      if (options.supplierStore?.hasActiveManagedSuppliers()) {
+        deferredMode = true;
+        return {
+          version: 1,
+          capabilities: deferredCapabilities,
+          send,
+          onEvent,
+          close,
+        };
+      }
+
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
       const graceExpired = new Promise<"grace">((resolve) => {
         graceTimer = setTimeout(() => resolve("grace"), connectGraceMs);
@@ -1090,10 +1166,6 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       console.warn(
         `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${MANAGED_DSH_STARTUP_TIMEOUT_MS}, cmd=${baseCmd})`,
       );
-      const deferredCapabilities =
-        Array.isArray(request.capabilities) && request.capabilities.length > 0
-          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
-          : [...DEFAULT_DEFERRED_CAPABILITIES];
       return {
         version: 1,
         capabilities: deferredCapabilities,

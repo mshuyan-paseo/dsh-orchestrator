@@ -19,6 +19,7 @@ import {
   type ModelCatalogCache,
 } from "./models.ts";
 import { buildCompletionNotificationBody } from "./prompt.ts";
+import type { SupplierStore } from "./supplier-store.ts";
 import {
   ACTIVE_JOB_WATCHDOG_MS,
   isProbeLeaseActive,
@@ -100,6 +101,7 @@ export interface EngineDeps {
   store: StateStore;
   catalog: ModelCatalogCache;
   daemon: Pick<LocalDaemonClient, "switchAgentModelInPlace"> & Partial<Pick<LocalDaemonClient, "withPaseoApi">>;
+  supplierStore?: SupplierStore;
   managedProviderId?: string;
   now?: () => number;
   randomId?: () => string;
@@ -242,6 +244,7 @@ export class DshOrchestrator {
   readonly #store: StateStore;
   readonly #catalog: ModelCatalogCache;
   readonly #daemon: EngineDeps["daemon"];
+  readonly #supplierStore?: SupplierStore;
   readonly #providerId: string;
   readonly #now: () => number;
   readonly #randomId: () => string;
@@ -268,6 +271,7 @@ export class DshOrchestrator {
     this.#store = deps.store;
     this.#catalog = deps.catalog;
     this.#daemon = deps.daemon;
+    this.#supplierStore = deps.supplierStore;
     this.#providerId = deps.managedProviderId ?? MANAGED_DSH_PROVIDER_ID;
     this.#now = deps.now ?? (() => Date.now());
     this.#randomId = deps.randomId ?? (() => randomUUID());
@@ -589,6 +593,22 @@ export class DshOrchestrator {
     }
   }
 
+  #resolveDefaultModel(models: readonly CatalogFetchResult["models"][number][]): string {
+    const preferred = this.#supplierStore?.hasActiveManagedSuppliers()
+      ? this.#supplierStore.getDocument().routingRoles.defaultModel
+      : undefined;
+    return resolveDefaultTargetModel(models, preferred);
+  }
+
+  #effectiveSupplierPriority(settings: Pick<OrchestratorSettingsValues, "supplierPriority">): string {
+    const explicit = settings.supplierPriority.trim();
+    if (explicit) return explicit;
+    if (this.#supplierStore?.hasActiveManagedSuppliers()) {
+      return this.#supplierStore.orderedEnabledSupplierIds().join(",");
+    }
+    return "";
+  }
+
   async #fetchCatalog(
     paseo: PaseoApi,
     options?: { cwd?: string; forceRefresh?: boolean; signal?: AbortSignal },
@@ -623,10 +643,11 @@ export class DshOrchestrator {
     // Pin the caller's selection (or the automatic catalog default) onto the job so every later
     // failover / recovery path keeps the same choice instead of drifting across catalog updates.
     const explicitModel = input.model?.trim() || "";
-    let effectiveTargetModel = explicitModel || resolveDefaultTargetModel(catalog.models);
+    const priorityCsv = this.#effectiveSupplierPriority(settings);
+    let effectiveTargetModel = explicitModel || this.#resolveDefaultModel(catalog.models);
     const effectiveRequestedThinking: ThinkingLevel = input.thinkingOptionId ?? DEFAULT_THINKING_OPTION;
 
-    let candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
+    let candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, priorityCsv);
     let catalogRefreshed = false;
     if (!candidates.length) {
       catalogRefreshed = true;
@@ -634,8 +655,8 @@ export class DshOrchestrator {
       if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
       if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
       if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
-      if (!explicitModel) effectiveTargetModel = resolveDefaultTargetModel(catalog.models);
-      candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
+      if (!explicitModel) effectiveTargetModel = this.#resolveDefaultModel(catalog.models);
+      candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, priorityCsv);
     }
     if (!candidates.length) {
       return {
@@ -689,8 +710,8 @@ export class DshOrchestrator {
           if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
           if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
           if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
-          if (!explicitModel) effectiveTargetModel = resolveDefaultTargetModel(catalog.models);
-          candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, settings.supplierPriority);
+          if (!explicitModel) effectiveTargetModel = this.#resolveDefaultModel(catalog.models);
+          candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, priorityCsv);
           if (!candidates.length) {
             return {
               status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
@@ -1363,7 +1384,7 @@ export class DshOrchestrator {
 
     const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
     if (this.#disposed) return;
-    const candidates = filterMatchingCandidates(refreshed.models, params.targetModel, params.settings.supplierPriority);
+    const candidates = filterMatchingCandidates(refreshed.models, params.targetModel, this.#effectiveSupplierPriority(params.settings));
     if (!candidates.length) {
       const reason = refreshed.error ? `无法刷新 DSH 模型目录（${refreshed.error}）` : `刷新后未发现可用模型 "${params.targetModel}"`;
       await this.#terminateJob({
@@ -1477,10 +1498,11 @@ export class DshOrchestrator {
       // Default to the job's pinned selection (or automatic catalog default if missing); an explicit
       // input overrides it. Both are resolved here for candidate filtering/thinking, and the durable
       // job update happens via followupUpdate so a failed follow-up rolls back cleanly.
-      const targetModel = input.model?.trim() || job.targetModel || resolveDefaultTargetModel(catalog.models);
+      const targetModel = input.model?.trim() || job.targetModel || this.#resolveDefaultModel(catalog.models);
       const requestedThinking: ThinkingLevel = input.thinkingOptionId ?? job.requestedThinkingOptionId ?? DEFAULT_THINKING_OPTION;
       const explicitConfig = Boolean(input.model?.trim() || input.thinkingOptionId);
-      let candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+      const priorityCsv = this.#effectiveSupplierPriority(settings);
+      let candidates = filterMatchingCandidates(catalog.models, targetModel, priorityCsv);
       let catalogRefreshed = false;
       if (!candidates.length) {
         catalogRefreshed = true;
@@ -1488,7 +1510,7 @@ export class DshOrchestrator {
         if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
         if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
         if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-        candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+        candidates = filterMatchingCandidates(catalog.models, targetModel, priorityCsv);
       }
       if (!candidates.length) {
         return {
@@ -1539,7 +1561,7 @@ export class DshOrchestrator {
             if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
             if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
             if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-            candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+            candidates = filterMatchingCandidates(catalog.models, targetModel, priorityCsv);
             if (!candidates.length) {
               return {
                 status: "no_models", targetModel, discoveryError: catalog.error,
@@ -1629,8 +1651,8 @@ export class DshOrchestrator {
     let effectiveModel = rawModel || defaultCatalogModel;
     const effectiveModelName = effectiveModel
       ? parseDshModelEntry({ id: effectiveModel }).modelName
-      : resolveDefaultTargetModel(catalogModels);
-    const candidates = filterMatchingCandidates(catalogModels, effectiveModelName, settings.supplierPriority);
+      : this.#resolveDefaultModel(catalogModels);
+    const candidates = filterMatchingCandidates(catalogModels, effectiveModelName, this.#effectiveSupplierPriority(settings));
 
     if (!isManaged && effectiveModel) {
       const now = this.#now();
@@ -1903,8 +1925,8 @@ ${reason}
     const catalog = await this.#fetchCatalog(paseo, { cwd: options?.cwd, forceRefresh: options?.refreshModels });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     // Query a specific model's live availability when asked; otherwise resolve the automatic default.
-    const targetModel = options?.model?.trim() || resolveDefaultTargetModel(catalog.models);
-    const candidates = filterMatchingCandidates(catalog.models, targetModel, settings.supplierPriority);
+    const targetModel = options?.model?.trim() || this.#resolveDefaultModel(catalog.models);
+    const candidates = filterMatchingCandidates(catalog.models, targetModel, this.#effectiveSupplierPriority(settings));
     const availableModels = summarizeAvailableModels(catalog.models);
     // Live availability is derived from the current catalog filter only. Historical open breakers
     // appended by buildSupplierStatuses must not inflate the usable supplier list.

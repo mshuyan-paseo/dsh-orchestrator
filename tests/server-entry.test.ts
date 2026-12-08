@@ -6,6 +6,8 @@ import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
+import { exportSuppliersJson, exportToLocalDsh, getSnapshot, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
+import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
 
@@ -567,5 +569,92 @@ test("startup full reconcile resets after one pass and does not re-poll a health
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refresh catalog, and drive dynamic prompt injection", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-layer1-"));
+  const dshHome = await mkdtemp(join(tmpdir(), "dsh-entry-dshhome-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+
+  const fake = fakeServer({ ...DEFAULT_SETTINGS, enabled: false });
+  const daemon = {
+    async switchAgentModelInPlace() {},
+    async withPaseoApi<T>(fn: (paseoApi: PaseoApi, signal: AbortSignal) => Promise<T>) {
+      return fn(api, new AbortController().signal);
+    },
+    async dispose() {},
+  };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    dshHome,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    // 1. Even when auto-dispatch is disabled (enabled: false), supplier RPCs succeed and agent.open.before injects nothing
+    const disabledOpen = await fake.hooks.get("agent.open.before")!({ request: openRequest("claude") });
+    assert.equal(disabledOpen, undefined);
+
+    const modelA = inferModelDefaults("custom-fast-1");
+    const modelB = inferModelDefaults("qwen4-max");
+    const upsertRpc = fake.rpcs.get(upsertSupplier.name)!;
+    const upsertRes = await upsertRpc(
+      {
+        supplier: {
+          id: "tp-layer1",
+          displayName: "Layer 1 Source",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://layer1.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: compatForPreset("qwen_compat"),
+          headers: {},
+          models: [
+            { id: modelA.id, name: modelA.name, contextWindow: modelA.contextWindow, maxTokens: modelA.maxTokens, input: modelA.input, reasoningEfforts: modelA.reasoningEfforts },
+            { id: modelB.id, name: modelB.name, contextWindow: modelB.contextWindow, maxTokens: modelB.maxTokens, input: modelB.input, reasoningEfforts: modelB.reasoningEfforts },
+          ],
+        },
+        apiKey: "sk-layer1-secret",
+      },
+      { paseo: api },
+    );
+    assert.equal(upsertRes.catalogRefreshed, true);
+    assert.equal(upsertRes.registry.hasActiveManagedSuppliers, true);
+    assert.equal(upsertRes.registry.suppliers[0]?.hasApiKey, true);
+    assert.equal(paseo.refreshCalls, 1);
+
+    await fake.rpcs.get(updateRoutingRoles.name)!(
+      { routingRoles: { defaultModel: "qwen4-max", fastModel: "custom-fast-1", complexModel: "qwen4-max" } },
+      { paseo: api },
+    );
+
+    const exportedJson = await fake.rpcs.get(exportSuppliersJson.name)!({ includeSecrets: false }, { paseo: api });
+    assert.equal(exportedJson.supplierCount, 1);
+    assert.equal((exportedJson.json as string).includes("sk-layer1-secret"), false);
+
+    // 2. Manual export writes to isolated test dshHome only when explicitly called
+    const exportRes = await fake.rpcs.get(exportToLocalDsh.name)!({}, { paseo: api });
+    assert.equal(exportRes.exportedSuppliers, 1);
+    const acpWritten = await readFile(join(dshHome, "profiles", "acp", "cordis.patch.yml"), "utf8");
+    assert.ok(acpWritten.includes("tp-layer1"));
+
+    // 3. Re-enable orchestration (refresh settingsGate via getSnapshot) -> next agent.open.before injects dynamic models & roles cleanly
+    fake.setReady({ enabled: true });
+    await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+    const enabledOpen = await fake.hooks.get("agent.open.before")!({ request: openRequest("claude") });
+    assert.ok(enabledOpen);
+    const joinedPrompt = (enabledOpen.appendSystemPrompt as string[]).join("\n");
+    assert.ok(joinedPrompt.includes("custom-fast-1"));
+    assert.ok(joinedPrompt.includes("qwen4-max"));
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+    await rm(dshHome, { recursive: true, force: true });
   }
 });
