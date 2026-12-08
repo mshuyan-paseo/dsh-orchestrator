@@ -209,16 +209,20 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (becameReady) syncRecovery({ enableStartupFull: true, resetAttempts: true });
     });
 
-    const readyPromise = Promise.all([store.load(), supplierStore.load(), settingsGate.refresh()])
-      .then(async () => {
+    const readyPromise = Promise.allSettled([store.load(), supplierStore.load(), settingsGate.refresh()])
+      .then(async (results) => {
+        for (const result of results) {
+          if (result.status === "rejected") {
+            console.error("[dsh-orchestrator] Initialization error:", result.reason);
+          }
+        }
         if (disposed) return;
         initialized = true;
         if (supplierStore.hasActiveManagedSuppliers()) {
           await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
         }
         syncRecovery({ enableStartupFull: true, resetAttempts: true });
-      })
-      .catch((error) => console.error("[dsh-orchestrator] Initialization error:", error));
+      });
 
     const currentPromptContext = (): DynamicPromptContext | undefined => {
       if (!supplierStore.hasActiveManagedSuppliers()) return undefined;
@@ -244,6 +248,27 @@ export function createServerContribution(options?: ServerContributionOptions) {
       notifySubscribers();
       syncRecovery();
       return { catalogRefreshed, warning };
+    };
+
+    const refreshSupplierStoreIfUnloaded = async (paseo?: PaseoApi): Promise<boolean> => {
+      if (supplierStore.isLoaded) return true;
+      try {
+        await supplierStore.ensureLoaded();
+      } catch {
+        return false;
+      }
+      if (disposed) return false;
+      if (paseo) {
+        await syncAfterSupplierMutation(paseo);
+      } else {
+        catalog.invalidate();
+        if (supplierStore.hasActiveManagedSuppliers()) {
+          await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+        }
+        notifySubscribers();
+        syncRecovery();
+      }
+      return true;
     };
 
     const resolveApiKeyForRequest = (input: { apiKey?: string; supplierId?: string }): string => {
@@ -398,15 +423,17 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return engine.buildSnapshot(context.paseo, settings, { refreshModels: false, model: input.viewModel });
     });
 
-    server.handle(getSupplierRegistry, async () => {
+    server.handle(getSupplierRegistry, async (_input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       return supplierStore.getRegistryState();
     });
 
     server.handle(upsertSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       await supplierStore.upsertSupplier(input);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {
@@ -419,6 +446,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(deleteSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       await supplierStore.deleteSupplier(input.supplierId);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {
@@ -430,6 +458,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(toggleSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       await supplierStore.toggleSupplier(input.supplierId, input.enabled);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {
@@ -441,6 +470,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(reorderSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       await supplierStore.reorderSupplier(input.supplierId, input.direction);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {
@@ -452,6 +482,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(updateRoutingRoles, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       await supplierStore.updateRoutingRoles(input.routingRoles);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {
@@ -495,6 +526,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(importFromLocalDsh, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       const imported = await importSuppliersFromLocalDsh({ dshHome: options?.dshHome });
       let importedCount = 0;
       if (imported.suppliers.length > 0) {
@@ -514,9 +546,13 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(exportToLocalDsh, async () => {
+    server.handle(exportToLocalDsh, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
+      if (supplierStore.loadError !== null) {
+        throw new Error(supplierStore.loadError);
+      }
       return exportSuppliersToLocalDsh({
         document: supplierStore.getDocument(),
         secrets: supplierStore.getSecretsSnapshot(),
@@ -524,9 +560,13 @@ export function createServerContribution(options?: ServerContributionOptions) {
       });
     });
 
-    server.handle(exportSuppliersJson, async (input) => {
+    server.handle(exportSuppliersJson, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
+      if (supplierStore.loadError !== null) {
+        throw new Error(supplierStore.loadError);
+      }
       const bundle = supplierStore.exportBundle(input.includeSecrets);
       return {
         json: `${JSON.stringify(bundle, null, 2)}\n`,
@@ -538,6 +578,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(importSuppliersJson, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       const res = await supplierStore.importBundleJson(input.json, input.mode);
       const sync = await syncAfterSupplierMutation(context.paseo);
       return {

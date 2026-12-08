@@ -58,6 +58,48 @@ test("importSuppliersFromLocalDsh reads web/acp profile without mutating disk an
   }
 });
 
+test("importSuppliersFromLocalDsh does not treat missing apiKeyEnv as missing key when a sensitive custom header is present", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-header-key-"));
+  try {
+    const webDir = join(dir, "profiles", "web");
+    await mkdir(webDir, { recursive: true });
+    const webYaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      header-key:",
+      "        displayName: Header Key",
+      "        baseURL: https://example.com/v1",
+      "        headers:",
+      "          X-Api-Key: sk-header-key",
+      "        models:",
+      "          - id: qwen4-max",
+      "            name: Qwen 4 Max",
+      "            contextWindow: 1000000",
+      "            maxTokens: 262144",
+      "      trace-only:",
+      "        displayName: Trace Only",
+      "        baseURL: https://example.com/v1",
+      "        headers:",
+      "          X-Trace-Id: abc",
+      "        models:",
+      "          - id: qwen4-max",
+      "            name: Qwen 4 Max",
+      "            contextWindow: 1000000",
+      "            maxTokens: 262144",
+      "",
+    ].join("\n");
+    await writeFile(join(webDir, "cordis.patch.yml"), webYaml, "utf8");
+
+    const result = await importSuppliersFromLocalDsh({ dshHome: dir });
+    assert.equal(result.suppliers.length, 2);
+    assert.deepEqual(result.missingKeySuppliers, ["Trace Only"], "only the supplier without a sensitive header should be missing a key");
+    assert.equal(result.suppliers[0]?.headers["X-Api-Key"], "sk-header-key");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, repairs broken - id: acp, and merges .credentials.yaml refs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sync-export-"));
   try {

@@ -2834,3 +2834,273 @@ test("in-place configure to a supplier hot-added after open is rejected locally 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("in-place configure with a plain model id on a managed session is not misrejected as supplier \"default\"", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-plain-model-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir); // registers supplier "tp-ff"
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // Managed session reaches ready: registeredSuppliers is frozen to { "tp-ff" }.
+    await conn.send(managedOpenInput("open-plain", "sess-plain", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-plain"));
+    fake.emit({ type: "session.ready", requestId: "open-plain", sessionId: "sess-plain" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-plain"));
+
+    // A plain (non-tuple) model id carries no explicit supplier: the hot-add guard must not misread
+    // parseDshModelEntry's "default" fallback as an unregistered supplier and reject the configure.
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-plain",
+      sessionId: "sess-plain",
+      changes: { model: "deepseek-v4.1-flash-1017" },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-plain"));
+    const forwarded = fake.sent.find((i) => i.type === "session.configure" && i.requestId === "cfg-plain");
+    assert.ok(forwarded && forwarded.type === "session.configure");
+    assert.equal(forwarded.changes.model, "deepseek-v4.1-flash-1017");
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-plain"), false);
+
+    // The successful response still flows back to the host untouched.
+    fake.emit({ type: "request.completed", requestId: "cfg-plain" });
+    await waitFor(() => received.some((e) => e.type === "request.completed" && e.requestId === "cfg-plain"));
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy session opened before managed suppliers existed rejects in-place switch to a hot-added managed supplier", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-legacy-hot-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    // Empty store: no active managed suppliers at open time -> the session opens in legacy mode
+    // (registeredSuppliers === null). dshHome points at an empty temp dir, never the real ~/.dsh.
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    assert.equal(store.hasActiveManagedSuppliers(), false);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-legacy",
+      sessionId: "sess-legacy",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: "deepseek-v4.1-flash-1017",
+        settings: {},
+        persist: true,
+      },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-legacy"));
+    fake.emit({ type: "session.ready", requestId: "open-legacy", sessionId: "sess-legacy" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-legacy"));
+
+    // Plain model id on the legacy session passes through before any managed supplier exists.
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-legacy-plain",
+      sessionId: "sess-legacy",
+      changes: { model: "deepseek-v4.1-flash-1017" },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-legacy-plain"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-legacy-plain"), false);
+
+    // Hot-add an enabled managed supplier AFTER the legacy session opened.
+    const model = inferModelDefaults("qwen4-max");
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp-hot",
+        displayName: "Hot Managed",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://hot.invalid/v1",
+        compatPreset: "qwen_compat",
+        compat: compatForPreset("qwen_compat"),
+        headers: {},
+        models: [
+          {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          },
+        ],
+      },
+      apiKey: "sk-hot-test",
+    });
+    assert.equal(store.hasActiveManagedSuppliers(), true);
+
+    // In-place switch to the hot-added managed tuple must fail locally, never reach the inner SDK.
+    const sentBefore = fake.sent.length;
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-legacy-hot",
+      sessionId: "sess-legacy",
+      changes: { model: '["tp-hot","qwen4-max"]' },
+    });
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "cfg-legacy-hot"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "cfg-legacy-hot");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /旧版配置启动/);
+    assert.match(failed.error.message, /托管供应商 "tp-hot"/);
+    assert.equal(fake.sent.length, sentBefore);
+    assert.equal(fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-legacy-hot"), false);
+
+    // Plain id still passes after the hot-add: the guard keys off explicit tuples only.
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-legacy-plain-2",
+      sessionId: "sess-legacy",
+      changes: { model: "deepseek-v4.1-flash-1017" },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-legacy-plain-2"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-legacy-plain-2"), false);
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close request.failed rolls back the pending count: same-id reopen closes cleanly with session.closed forwarded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-auto-close-rollback-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // G1 opens, a close is parked mid-opening, ready triggers the internal auto-close.
+    await conn.send(managedOpenInput("open-rb-1", "sess-rollback", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-rb-1"));
+    await conn.send({ type: "session.close", requestId: "close-rb-1", sessionId: "sess-rollback" });
+    fake.emit({ type: "session.ready", requestId: "open-rb-1", sessionId: "sess-rollback" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-rollback"));
+    const autoClose = fake.sent.find((i) => i.type === "session.close" && i.sessionId === "sess-rollback");
+    assert.ok(autoClose && autoClose.type === "session.close");
+    const autoCloseRequestId = autoClose.requestId;
+    assert.ok(autoCloseRequestId.startsWith("dsh-orch-auto-close-"));
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-rb-1"));
+    await waitFor(() => activePatchFiles.size === 0);
+
+    // The inner SDK asynchronously FAILS the internal close: the host must never see that failure,
+    // and the expected late-close count must be rolled back (no session.closed will ever arrive).
+    fake.emit({
+      type: "request.failed",
+      requestId: autoCloseRequestId,
+      error: { message: "Unknown session" },
+    });
+    fake.emit({ type: "request.completed", requestId: "rb-external-flush" });
+    await waitFor(() => received.some((e) => e.type === "request.completed" && e.requestId === "rb-external-flush"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === autoCloseRequestId), false);
+
+    // G2 reopens with the SAME sessionId and reaches ready (a new generation / routeToken).
+    await conn.send(managedOpenInput("open-rb-2", "sess-rollback", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-rb-2"));
+    const g2Open = fake.sent.find((i) => i.type === "session.open" && i.requestId === "open-rb-2");
+    assert.ok(g2Open && g2Open.type === "session.open");
+    const g2PatchPath = g2Open.config.env.DSH_ORCH_PATCH_FILE!;
+    assert.ok(g2PatchPath);
+    const g2PatchJson = JSON.parse(await readFile(g2PatchPath, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const g2RouteUrl = g2PatchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    assert.ok(g2RouteUrl);
+    fake.emit({ type: "session.ready", requestId: "open-rb-2", sessionId: "sess-rollback" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-rb-2"));
+    assert.equal(activePatchFiles.size, 1);
+
+    // A normal close on the settled G2 session goes straight to the inner SDK.
+    await conn.send({ type: "session.close", requestId: "close-rb-2", sessionId: "sess-rollback" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.requestId === "close-rb-2"));
+    fake.emit({ type: "request.completed", requestId: "close-rb-2" });
+    fake.emit({ type: "session.closed", sessionId: "sess-rollback" });
+
+    // The REAL session.closed must reach the host (not swallowed by a leaked auto-close count)
+    // and the new generation must be fully cleaned up: patch removed, proxy route unregistered.
+    await waitFor(() => received.some((e) => e.type === "session.closed" && e.sessionId === "sess-rollback"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await waitForFileRemoved(g2PatchPath);
+    const routeRes = await fetch(`${g2RouteUrl}/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(routeRes.status, 404);
+    await routeRes.text();
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

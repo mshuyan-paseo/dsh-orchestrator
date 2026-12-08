@@ -1544,3 +1544,44 @@ test("SupplierManagerSection does not close a new draft started while a slow sav
   handle.instance.unmount();
 });
 
+test("registry loadError disables add button, hides empty state, reload button clears banner and toasts success", async () => {
+  setupScreen();
+  let loadError: string | null = "读取供应商配置失败，已禁止覆盖写入";
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+    loadError,
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-supplier-empty"), null, "empty state should be hidden when loadError is present");
+  const addBtn = findByTestId(handle.tree, "dsh-add-supplier-btn");
+  assert.ok(addBtn, "add supplier button should render");
+  assert.equal(addBtn!.props.disabled, true, "add supplier button should be disabled when loadError is present");
+  const reloadBtn = findByTestId(handle.tree, "dsh-registry-reload-btn");
+  assert.ok(reloadBtn, "reload button should render when loadError is present");
+
+  loadError = null;
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+
+  press(handle, "dsh-registry-reload-btn");
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-registry-load-error"), null, "load error banner should be cleared after reload");
+  assert.ok(
+    clientMocks.toasts.some((t) => t.message === "供应商配置已重新加载" && t.variant === "success"),
+    "success toast should be shown after reload",
+  );
+  handle.instance.unmount();
+});
+

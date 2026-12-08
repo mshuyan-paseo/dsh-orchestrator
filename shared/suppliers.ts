@@ -26,6 +26,10 @@ const SENSITIVE_SEGMENTS = new Set([
   "oauth",
   "session",
   "sessionid",
+  "csrf",
+  "xsrf",
+  "csrftoken",
+  "xsrftoken",
 ]);
 
 const EXACT_HEADER_WHITELIST = new Set([
@@ -51,7 +55,11 @@ const EXACT_HEADER_WHITELIST = new Set([
 const MEASURE_SEGMENTS = new Set(["max", "count", "limit", "usage", "budget", "window"]);
 
 export function isSecretBearingHeaderName(name: string): boolean {
-  const normalized = name.trim().replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+  const normalized = name
+    .trim()
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .toLowerCase();
   if (EXACT_HEADER_WHITELIST.has(normalized)) return true;
   const segments = normalized.split(/[-_.\s]+/).filter((s) => s.length > 0);
   let hasSingleToken = false;

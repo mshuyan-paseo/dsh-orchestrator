@@ -665,6 +665,27 @@ test("isSecretBearingHeaderName recognizes secret-bearing header names and rejec
   }
 });
 
+test("isSecretBearingHeaderName handles consecutive uppercase acronyms and CSRF/XSRF tokens", () => {
+  const positive = [
+    "XAPIKey",
+    "JWTToken",
+    "OAuth2Token",
+    "APISecret",
+    "X-CSRF",
+    "X-XSRF",
+    "csrftoken",
+    "xsrftoken",
+    "X-Max-Auth-Token",
+  ];
+  const negative = ["HTTPReferer", "HTTPSReferer", "X-Max-Tokens", "X-Author", "X-Keyboard-Layout", "X-Trace-Id"];
+  for (const name of positive) {
+    assert.equal(isSecretBearingHeaderName(name), true, `expected ${name} to be secret-bearing`);
+  }
+  for (const name of negative) {
+    assert.equal(isSecretBearingHeaderName(name), false, `expected ${name} not to be secret-bearing`);
+  }
+});
+
 test("exportBundle(false) redacts sensitive headers but preserves non-sensitive headers", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sup-export-redact-"));
   const providersFilePath = join(dir, "providers.json");

@@ -991,3 +991,170 @@ test("resetState RPC invalidates an in-flight recovery reconcile so the cleared 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("corrupt providers.json startup allows recovery and auto-reload after repair", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-corrupt-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    disposed = false;
+    calls = 0;
+    signals: AbortSignal[] = [];
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      this.calls += 1;
+      const controller = new AbortController();
+      this.signals.push(controller.signal);
+      return fn(api, controller.signal);
+    }
+    async dispose(): Promise<void> {
+      this.disposed = true;
+    }
+  }
+  const daemon = new EntryDaemon();
+  const fake = fakeServer();
+
+  const now = Date.now();
+  const modelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        seeded: {
+          jobId: "seeded",
+          title: "seeded",
+          prompt: "seeded prompt",
+          originalPrompt: "seeded prompt",
+          followupHistory: [],
+          followupCount: 0,
+          parentAgentId: "parent-1",
+          workspaceId: null,
+          cwd: process.cwd(),
+          targetModel: DEFAULT_TARGET_MODEL,
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now - 1_000,
+          phase: {
+            kind: "spawning",
+            reason: "failover",
+            replacingChildId: "old-child",
+            attempt: {
+              providerId: "dsh-managed",
+              modelId,
+              supplier: "tp1",
+              promptMessageId: "dsh-orch:prompt:seeded:1",
+              attempt: 1,
+              breakerTripCount: 0,
+              isProbe: false,
+              startedAt: now,
+            },
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  paseo.addAgent({
+    id: "recovered-child",
+    status: "running",
+    updatedAt: new Date().toISOString(),
+    labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": "seeded", "dsh-orchestrator.attempt": "1" },
+    metadata: { "dsh-orchestrator.jobId": "seeded", "dsh-orchestrator.attempt": "1" },
+  });
+  paseo.addAgent({ id: "old-child", status: "idle" });
+
+  const providersFilePath = join(stateDir, "providers.json");
+  const secretsFilePath = join(stateDir, "secrets.json");
+  await writeFile(providersFilePath, "{ not json", "utf8");
+  await writeFile(secretsFilePath, "{}", "utf8");
+
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10, 20],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.ok(daemon.calls >= 1, "recovery watchdog should run with corrupt providers.json");
+    assert.ok(paseo.archives.includes("old-child"), "old child should be archived during recovery");
+
+    const registry = (await fake.rpcs.get("dsh-orchestrator.suppliers.get")!({}, { paseo: api })) as {
+      loadError: string | null;
+      suppliers: unknown[];
+    };
+    assert.ok(registry.loadError, "getSupplierRegistry should report loadError when providers.json is corrupt");
+    assert.equal(registry.suppliers.length, 0, "suppliers should be empty when providers.json is corrupt");
+
+    await assert.rejects(
+      () => fake.rpcs.get("dsh-orchestrator.suppliers.export-json")!({ includeSecrets: false }, { paseo: api }),
+      /读取供应商配置失败/,
+      "exportSuppliersJson should reject while providers.json is corrupt",
+    );
+
+    const validDoc = {
+      version: 1,
+      suppliers: [
+        {
+          id: "tp1",
+          displayName: "Test Provider",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://tp1.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: {},
+          headers: {},
+          models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+        },
+      ],
+      routingRoles: { defaultModel: "qwen4-max", fastModel: "", complexModel: "" },
+    };
+    await writeFile(providersFilePath, JSON.stringify(validDoc), "utf8");
+
+    const registryAfter = (await fake.rpcs.get("dsh-orchestrator.suppliers.get")!({}, { paseo: api })) as {
+      loadError: string | null;
+      suppliers: { id: string }[];
+      hasActiveManagedSuppliers: boolean;
+    };
+    assert.equal(registryAfter.loadError, null, "loadError should be cleared after repair");
+    assert.equal(registryAfter.suppliers.length, 1, "repaired supplier should be returned");
+    assert.equal(registryAfter.suppliers[0]!.id, "tp1");
+    assert.equal(registryAfter.hasActiveManagedSuppliers, true);
+
+    const upsertRes = (await fake.rpcs.get("dsh-orchestrator.suppliers.upsert")!(
+      {
+        supplier: {
+          id: "tp2",
+          displayName: "Second Provider",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://tp2.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: {},
+          headers: {},
+          models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+        },
+        apiKey: "sk-test",
+      },
+      { paseo: api },
+    )) as { registry: { suppliers: unknown[] } };
+    assert.equal(upsertRes.registry.suppliers.length, 2, "upsertSupplier should add a new supplier after repair");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});

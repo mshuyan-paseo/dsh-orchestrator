@@ -207,6 +207,8 @@ export function SupplierManagerSection({
   onRegistryChanged?: (state: SupplierRegistryState, meta: { mutated: boolean }) => void;
 }) {
   const toast = useToast();
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
   const rpcGetRegistry = useRpc(getSupplierRegistry);
   const rpcUpsertSupplier = useRpc(upsertSupplier);
   const rpcDeleteSupplier = useRpc(deleteSupplier);
@@ -313,15 +315,35 @@ export function SupplierManagerSection({
     [],
   );
 
-  const reloadRegistry = useCallback(async () => {
+  const registryRef = useRef(registry);
+  registryRef.current = registry;
+  const reloadingRef = useRef(false);
+
+  const reloadRegistry = useCallback(async (options?: { notifyOnResult?: boolean }) => {
+    if (reloadingRef.current) return;
+    reloadingRef.current = true;
     setLoading(true);
+    const wasLoadError = Boolean(registryRef.current?.loadError);
     try {
       const next = await rpcGetRegistry({});
       applyRegistry(next, false);
+      if (!mountedRef.current) return;
+      if (options?.notifyOnResult) {
+        if (next.loadError) {
+          toastRef.current.show("配置文件仍存在错误，请修复后再试", { variant: "warning" });
+        } else if (wasLoadError) {
+          toastRef.current.show("供应商配置已重新加载", { variant: "success" });
+        }
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setLoading(false);
       setLoadError(err instanceof Error ? err.message : "读取供应商配置失败");
+      if (options?.notifyOnResult) {
+        toastRef.current.show("配置文件仍存在错误，请修复后再试", { variant: "warning" });
+      }
+    } finally {
+      reloadingRef.current = false;
     }
   }, [rpcGetRegistry, applyRegistry]);
 
@@ -657,9 +679,13 @@ export function SupplierManagerSection({
     setDraft({ ...draft, models: [...map.values()] });
   };
 
-  const modeSummary = registry?.hasActiveManagedSuppliers
-    ? `插件托管中 · ${suppliers.filter((s) => s.enabled && s.models.length > 0).length} 活跃源 · 0 侵入 ~/.dsh`
-    : "尚未启用插件供应商 · 当前兼容本机 ~/.dsh";
+  const hasRegistryLoadError = Boolean(registry?.loadError);
+
+  const modeSummary = hasRegistryLoadError
+    ? "配置读取异常 · 只读保护中"
+    : registry?.hasActiveManagedSuppliers
+      ? `插件托管中 · ${suppliers.filter((s) => s.enabled && s.models.length > 0).length} 活跃源 · 0 侵入 ~/.dsh`
+      : "尚未启用插件供应商 · 当前兼容本机 ~/.dsh";
 
   return (
     <SettingsSection
@@ -672,7 +698,7 @@ export function SupplierManagerSection({
           label="添加供应商"
           icon="Plus"
           tone="accent"
-          disabled={isLocked}
+          disabled={isLocked || hasRegistryLoadError}
           theme={theme}
           onPress={openAddDraft}
         />
@@ -687,13 +713,23 @@ export function SupplierManagerSection({
               borderColor: theme.colors.statusDanger,
               borderRadius: 6,
               padding: 10,
-              gap: 4,
+              gap: 8,
             }}
           >
             <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
               配置读取异常，当前处于只读保护状态，请避免误覆盖
             </Text>
             <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{registry.loadError}</Text>
+            <CompactButton
+              testID="dsh-registry-reload-btn"
+              label="重新读取"
+              icon="RefreshCw"
+              disabled={loading || isLocked}
+              theme={theme}
+              onPress={() => {
+                void reloadRegistry({ notifyOnResult: true });
+              }}
+            />
           </View>
         ) : null}
         {loading && !registry ? (
@@ -709,7 +745,7 @@ export function SupplierManagerSection({
             }}
             disabled={isLocked}
           />
-        ) : suppliers.length === 0 && !draft ? (
+        ) : suppliers.length === 0 && !draft && !hasRegistryLoadError ? (
           <View style={{ gap: 10 }}>
             <SettingsRow
               testID="dsh-supplier-empty"
@@ -1608,7 +1644,7 @@ export function SupplierManagerSection({
                   testID="dsh-tools-import-dsh"
                   label="从本机 ~/.dsh 导入"
                   icon="Download"
-                  disabled={isLocked}
+                  disabled={isLocked || hasRegistryLoadError}
                   theme={theme}
                   onPress={() => {
                     if (isLockedNow() || isPendingNow("import")) return;
@@ -1640,7 +1676,7 @@ export function SupplierManagerSection({
                   testID="dsh-tools-json-toggle"
                   label="跨主机 JSON 导入 / 导出"
                   icon="FileCode"
-                  disabled={isLocked}
+                  disabled={isLocked || hasRegistryLoadError}
                   theme={theme}
                   onPress={() => setJsonPanelOpen((prev) => !prev)}
                 />
@@ -1648,7 +1684,7 @@ export function SupplierManagerSection({
                   testID="dsh-tools-export-dsh"
                   label="手动导出到 ~/.dsh"
                   icon="Upload"
-                  disabled={isLocked || !registry?.hasActiveManagedSuppliers}
+                  disabled={isLocked || !registry?.hasActiveManagedSuppliers || hasRegistryLoadError}
                   theme={theme}
                   onPress={() => setConfirmExportDsh(true)}
                 />
@@ -1721,7 +1757,7 @@ export function SupplierManagerSection({
                       testID="dsh-json-export-btn"
                       label="生成并复制 JSON"
                       icon="Copy"
-                      disabled={isLocked}
+                      disabled={isLocked || hasRegistryLoadError}
                       theme={theme}
                       onPress={() => {
                         if (isLockedNow() || isPendingNow("export")) return;
@@ -1744,7 +1780,7 @@ export function SupplierManagerSection({
                     <CompactButton
                       testID="dsh-json-import-merge-btn"
                       label="合并导入"
-                      disabled={isLocked || !jsonText.trim()}
+                      disabled={isLocked || !jsonText.trim() || hasRegistryLoadError}
                       theme={theme}
                       onPress={() => {
                         if (isLockedNow() || isPendingNow("import")) return;
@@ -1771,7 +1807,7 @@ export function SupplierManagerSection({
                       testID="dsh-json-import-replace-btn"
                       label="覆盖导入"
                       tone="danger"
-                      disabled={isLocked || !jsonText.trim()}
+                      disabled={isLocked || !jsonText.trim() || hasRegistryLoadError}
                       theme={theme}
                       onPress={() => setConfirmJsonReplace(true)}
                     />
@@ -1796,7 +1832,7 @@ export function SupplierManagerSection({
                           testID="dsh-confirm-json-replace-btn"
                           label="确认覆盖"
                           tone="danger"
-                          disabled={isLocked}
+                          disabled={isLocked || hasRegistryLoadError}
                           theme={theme}
                           onPress={() => {
                             if (isLockedNow() || isPendingNow("import")) return;

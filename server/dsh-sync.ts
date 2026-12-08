@@ -7,6 +7,7 @@ import {
   compatForPreset,
   detectCompatPreset,
   inferModelDefaults,
+  isSecretBearingHeaderName,
   ManagedSupplierConfigSchema,
   normalizeReasoningEffortsForDsh,
   resolveSupplierCredentialRefs,
@@ -269,9 +270,12 @@ export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }
 
     const resolvedKey =
       (apiKeyEnv ? credentialRefs[apiKeyEnv] ?? process.env[apiKeyEnv]?.trim() : undefined) || "";
+    const hasSecretHeader = Object.entries(headersObj).some(
+      ([key, value]) => isSecretBearingHeaderName(key) && value.trim().length > 0,
+    );
     if (resolvedKey) {
       secrets[supplier.id] = resolvedKey;
-    } else {
+    } else if (!hasSecretHeader) {
       missingKeySuppliers.push(supplier.displayName);
     }
   }

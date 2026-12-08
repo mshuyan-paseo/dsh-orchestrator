@@ -169,6 +169,25 @@ function supplierFromModelId(modelId: unknown): string {
   return parseDshModelEntry({ id: modelId }).supplier;
 }
 
+/**
+ * Supplier identity carried by an EXPLICIT `["supplier","model"]` JSON tuple model id, or `null`
+ * for plain model ids / non-array JSON. Unlike `supplierFromModelId`, this never falls back to
+ * `parseDshModelEntry`'s "default" bucket: hot-add guards must only key off a real declared
+ * supplier, otherwise a plain id would be misrejected as an unregistered supplier "default".
+ */
+function explicitSupplierFromModelId(modelId: unknown): string | null {
+  if (typeof modelId !== "string" || !modelId.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(modelId);
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && parsed[0].trim()) {
+      return parsed[0].trim();
+    }
+  } catch {
+    // Plain model ids are expected and carry no explicit supplier.
+  }
+  return null;
+}
+
 function nonEmptyEnvValue(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -457,11 +476,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const pendingOpenRequests = new Map<string, string>();
       const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
       const pendingTransientRequests = new Set<string>();
-      const internalAutoCloseRequestIds = new Set<string>();
+      // closeRequestId -> sessionId, so an async `request.failed` for an internal auto-close can roll
+      // back the expected late-close count of the right session instead of leaking it.
+      const internalAutoCloseRequestIds = new Map<string, string>();
       // Per-session count of auto-closes whose `session.close` was dispatched and whose late
       // `session.closed` we still expect. The old generation is already cleaned by routeToken, so a
       // matching late `session.closed` must not run cleanup again nor kill a same-id reopened session.
       const pendingAutoClosedSessionCounts = new Map<string, number>();
+      const decrementPendingAutoCloseCount = (sessionId: string): void => {
+        const remaining = (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) - 1;
+        if (remaining > 0) pendingAutoClosedSessionCounts.set(sessionId, remaining);
+        else pendingAutoClosedSessionCounts.delete(sessionId);
+      };
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
       let activeInner: ProviderConnection | null = null;
@@ -514,7 +540,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         expectedRouteToken: string,
       ) => {
         const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
-        internalAutoCloseRequestIds.add(closeRequestId);
+        internalAutoCloseRequestIds.set(closeRequestId, sessionId);
         pendingAutoClosedSessionCounts.set(
           sessionId,
           (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) + 1,
@@ -535,9 +561,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             }
             // Retries exhausted without delivering `session.close`: no late `session.closed` will
             // arrive for this auto-close, so roll the expected count back.
-            const remaining = (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) - 1;
-            if (remaining > 0) pendingAutoClosedSessionCounts.set(sessionId, remaining);
-            else pendingAutoClosedSessionCounts.delete(sessionId);
+            decrementPendingAutoCloseCount(sessionId);
             internalAutoCloseRequestIds.delete(closeRequestId);
             console.warn(
               `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
@@ -923,7 +947,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "request.failed") {
-          if (internalAutoCloseRequestIds.delete(event.requestId)) return;
+          const failedAutoCloseSessionId = internalAutoCloseRequestIds.get(event.requestId);
+          if (failedAutoCloseSessionId !== undefined) {
+            internalAutoCloseRequestIds.delete(event.requestId);
+            decrementPendingAutoCloseCount(failedAutoCloseSessionId);
+            console.warn(
+              `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${failedAutoCloseSessionId}:`,
+              event.error,
+            );
+            return;
+          }
           pendingConfigRequests.delete(event.requestId);
           const wasTransient = pendingTransientRequests.delete(event.requestId);
           const failedOpenSessionId = pendingOpenRequests.get(event.requestId);
@@ -938,6 +971,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "session.runtime_failed") {
+          // An auto-closed old generation may terminate via runtime_failed without ever emitting
+          // session.closed: roll back its expected count so residue cannot swallow a later real close.
+          if (
+            !sessions.has(event.sessionId) &&
+            !openingSessions.has(event.sessionId) &&
+            (pendingAutoClosedSessionCounts.get(event.sessionId) ?? 0) > 0
+          ) {
+            decrementPendingAutoCloseCount(event.sessionId);
+          }
           const session = sessions.get(event.sessionId);
           const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
           const lastErrText = session?.lastTurnErrorText ?? "";
@@ -959,9 +1001,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           if (pendingAutoClosed > 0) {
             // This is the late `session.closed` for an auto-canceled opening. That old generation was
             // already cleaned by routeToken in autoCloseCanceledOpening, so do NOT clean up again.
-            const remaining = pendingAutoClosed - 1;
-            if (remaining > 0) pendingAutoClosedSessionCounts.set(event.sessionId, remaining);
-            else pendingAutoClosedSessionCounts.delete(event.sessionId);
+            decrementPendingAutoCloseCount(event.sessionId);
             // A same-id session has already been reopened / is opening: swallow the stale event so the
             // host never sees a `session.closed` that would kill the new generation.
             if (sessions.has(event.sessionId) || openingSessions.has(event.sessionId)) return;
@@ -1309,22 +1349,44 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             const pendingSupplier =
               typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
 
-            // Reject an in-place switch to a supplier hot-added to the store after this session opened:
-            // it has no route/patch in this session's generation. Only managed sessions (non-null,
-            // non-empty registeredSuppliers) are guarded; switches between already-registered suppliers
-            // and non-managed sessions pass through untouched.
+            // The hot-add guards below key off an EXPLICIT `["supplier","model"]` tuple only. Plain
+            // model ids yield null and pass through untouched in both managed and legacy sessions:
+            // supplierFromModelId's "default" fallback is activeSupplier bookkeeping, not a real
+            // supplier identity, and must never drive a rejection.
+            const explicitSupplier =
+              typeof strippedChanges.model === "string" ? explicitSupplierFromModelId(strippedChanges.model) : null;
             const registeredSuppliers = session?.registeredSuppliers;
+            // Branch A: managed session with a frozen open-time supplier snapshot — reject an in-place
+            // switch to a supplier hot-added to the store after this session opened (it has no
+            // route/patch in this generation). Switches between already-registered suppliers pass.
             if (
-              pendingSupplier &&
+              explicitSupplier &&
               registeredSuppliers &&
               registeredSuppliers.size > 0 &&
-              !registeredSuppliers.has(pendingSupplier)
+              !registeredSuppliers.has(explicitSupplier)
             ) {
               emitToAll({
                 type: "request.failed",
                 requestId: input.requestId,
                 error: {
-                  message: `当前会话启动时未注册供应商 "${pendingSupplier}"，请新建会话以加载最新供应商配置`,
+                  message: `当前会话启动时未注册供应商 "${explicitSupplier}"，请新建会话以加载最新供应商配置`,
+                },
+              });
+              return;
+            }
+            // Branch B: legacy session opened before any managed supplier existed — a managed supplier
+            // hot-added to the store since open cannot be loaded in place; require a new session.
+            if (
+              explicitSupplier &&
+              session &&
+              registeredSuppliers === null &&
+              options.supplierStore?.hasActiveManagedSuppliers()
+            ) {
+              emitToAll({
+                type: "request.failed",
+                requestId: input.requestId,
+                error: {
+                  message: `当前会话以旧版配置启动，无法就地切换到托管供应商 "${explicitSupplier}"，请新建会话以加载托管配置`,
                 },
               });
               return;
