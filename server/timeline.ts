@@ -19,7 +19,7 @@ export interface TimelineLikeEntry {
   } | null;
 }
 
-export interface TimelineReadOptions { allowLatestFallback?: boolean }
+export interface TimelineReadOptions { allowLatestFallback?: boolean; includeUnattributed?: boolean }
 
 export function isNormalAssistantItem(item: TimelineLikeEntry["item"]): boolean {
   if (item?.type !== "assistant_message" || typeof item.text !== "string") return false;
@@ -54,10 +54,14 @@ export function extractToolCallFailureText(item: TimelineLikeEntry["item"]): str
 
 export function entriesForTurn(entries: readonly TimelineLikeEntry[], turnId: string | null | undefined, options?: TimelineReadOptions): TimelineLikeEntry[] {
   if (!entries.length) return [];
-  if (typeof turnId === "string" && turnId.length > 0) return entries.filter((entry) => entry.turnId === turnId);
+  if (typeof turnId === "string" && turnId.length > 0) {
+    return entries.filter((entry) => entry.turnId === turnId || (options?.includeUnattributed === true && !entry.turnId));
+  }
   if (!options?.allowLatestFallback) return [];
   const latest = [...entries].reverse().find((entry) => typeof entry.turnId === "string" && entry.turnId)?.turnId;
-  return latest ? entries.filter((entry) => entry.turnId === latest) : [...entries];
+  return latest
+    ? entries.filter((entry) => entry.turnId === latest || (options?.includeUnattributed === true && !entry.turnId))
+    : [...entries];
 }
 
 export function extractErrorItemsFromTimeline(entries: readonly TimelineLikeEntry[], turnId: string | null | undefined, options?: TimelineReadOptions): string[] {
@@ -325,12 +329,13 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
       if (text) toolFailureErrors.push(text);
     }
   }
+  const readOptions: TimelineReadOptions = { allowLatestFallback: sliced.resolvedTurnId === null, includeUnattributed: sliced.foundAnchor };
   const unrecoveredErrors = [
-    ...extractUnrecoveredErrorItemsFromTimeline(scoped, turnId, { allowLatestFallback: sliced.resolvedTurnId === null }),
+    ...extractUnrecoveredErrorItemsFromTimeline(scoped, turnId, readOptions),
     ...toolFailureErrors,
   ];
   const isPureToolTurn = scoped.length > 0 && hasNonUserItem && !hasNormalAssistant && !hasRunningToolCall && unrecoveredErrors.length === 0;
-  const summary = summarizeTimeline(scoped, turnId, options?.summaryMaxChars ?? 12_000, { allowLatestFallback: sliced.resolvedTurnId === null });
+  const summary = summarizeTimeline(scoped, turnId, options?.summaryMaxChars ?? 12_000, readOptions);
   return {
     hasTail: true, rawEntries, scopedEntries: scoped, resolvedTurnId: sliced.resolvedTurnId,
     foundAnchor: sliced.foundAnchor, hasNormalAssistant, isPureToolTurn, unrecoveredErrors, summary,

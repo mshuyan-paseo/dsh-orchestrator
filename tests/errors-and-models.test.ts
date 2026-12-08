@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   classifyStructuredUpstreamFailure,
   classifySupplierFailure,
+  classifyTurnFailure,
   extractRetryAfterMsFromText,
   formatHttpFailureTag,
   inspectAttemptTimeline,
@@ -734,4 +735,117 @@ test("SettingsGate.refresh ignores a stale concurrent read that resolves after a
   assert.equal(gate2.status, "ready");
   assert.equal(gate2.error, null);
   assert.equal(gate2.values.enabled, true);
+});
+
+test("plain-text English authentication failures classify as supplier_unavailable", () => {
+  const messages = [
+    "Incorrect API key provided: sk-xxx",
+    "Invalid API key",
+    "authentication failed",
+  ];
+  for (const message of messages) {
+    assert.equal(classifySupplierFailure({ message }), "supplier_unavailable", message);
+    assert.equal(
+      classifyTurnFailure({ outcomeMessage: message, entries: [], turnId: null }),
+      "supplier_unavailable",
+      message,
+    );
+  }
+});
+
+test("widened fallback and unattributed-anchor slices keep inspectAttemptTimeline and classifyTurnFailure consistent", async () => {
+  const runningJob = (promptMessageId: string) => ({
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "child", providerId: "p", modelId: "m", supplier: "s" },
+      activeAttempt: { promptMessageId, attempt: 1 },
+      resumeMessageId: null,
+      afterSeq: null,
+      priorTurnIds: [],
+    },
+  });
+  const timelinePaseo = (entries: Array<{ turnId: string | null; seqEnd: number; item: Record<string, unknown> }>) =>
+    ({ agents: { ref: () => ({ timeline: { refetch: async () => ({ entries }) } }) } }) as never;
+  const errorCases = [
+    ["429 rate limit exceeded, retry in 10 seconds", "rate_limit_burst"],
+    ["Incorrect API key provided: sk-xxx", "supplier_unavailable"],
+  ] as const;
+
+  // 1. Widened initial-turn fallback (resolvedTurnId === null, anchor scrolled out of the window):
+  //    a trailing unattributed 429/auth error must fail the turn in both readers, never be swallowed.
+  for (const [errorText, expectedKind] of errorCases) {
+    const entries = [
+      ...Array.from({ length: 79 }, (_, index) => ({
+        turnId: null,
+        seqEnd: index + 1,
+        item: { type: "assistant_message", text: `part-${index}` },
+      })),
+      { turnId: null, seqEnd: 80, item: { type: "error", message: errorText } },
+    ];
+    const inspection = await inspectAttemptTimeline(timelinePaseo(entries), "child", runningJob("anchor-scrolled-out"));
+    assert.ok(inspection);
+    assert.equal(inspection.resolvedTurnId, null);
+    assert.equal(inspection.foundAnchor, false);
+    assert.equal(inspection.judgment, "failed");
+    assert.ok(inspection.unrecoveredErrors.includes(errorText));
+    assert.equal(
+      classifyTurnFailure({
+        entries: inspection.scopedEntries,
+        turnId: inspection.resolvedTurnId,
+        options: { allowLatestFallback: inspection.resolvedTurnId === null, includeUnattributed: inspection.foundAnchor },
+        fallbackToAllTurnErrors: true,
+      }),
+      expectedKind,
+    );
+  }
+
+  // 2. Anchor user_message without a turnId (foundAnchor: true): an unattributed error mixed with a
+  //    turnId-attributed completed tool resolves to that single turnId; the unattributed error must
+  //    still be included instead of being filtered out by the exact-turnId slice.
+  for (const [errorText, expectedKind] of errorCases) {
+    const entries = [
+      { turnId: null, seqEnd: 1, item: { type: "user_message", messageId: "pm-anchor" } },
+      { turnId: null, seqEnd: 2, item: { type: "error", message: errorText } },
+      { turnId: "turn-a", seqEnd: 3, item: { type: "tool_call", status: "completed", name: "read" } },
+    ];
+    const inspection = await inspectAttemptTimeline(timelinePaseo(entries), "child", runningJob("pm-anchor"));
+    assert.ok(inspection);
+    assert.equal(inspection.foundAnchor, true);
+    assert.equal(inspection.resolvedTurnId, "turn-a");
+    assert.equal(inspection.judgment, "failed");
+    assert.ok(inspection.unrecoveredErrors.includes(errorText));
+    assert.equal(
+      classifyTurnFailure({
+        entries: inspection.scopedEntries,
+        turnId: inspection.resolvedTurnId,
+        options: { allowLatestFallback: inspection.resolvedTurnId === null, includeUnattributed: inspection.foundAnchor },
+        fallbackToAllTurnErrors: true,
+      }),
+      expectedKind,
+    );
+  }
+
+  // 3. Anchor without turnId and two distinct attributed turnIds: resolvedTurnId stays null with
+  //    foundAnchor true, so the latest-turn fallback plus unattributed inclusion must keep the error.
+  const mixedEntries = [
+    { turnId: null, seqEnd: 1, item: { type: "user_message", messageId: "pm-anchor" } },
+    { turnId: null, seqEnd: 2, item: { type: "error", message: "authentication failed" } },
+    { turnId: "turn-a", seqEnd: 3, item: { type: "tool_call", status: "completed", name: "read" } },
+    { turnId: "turn-b", seqEnd: 4, item: { type: "tool_call", status: "completed", name: "grep" } },
+  ];
+  const mixed = await inspectAttemptTimeline(timelinePaseo(mixedEntries), "child", runningJob("pm-anchor"));
+  assert.ok(mixed);
+  assert.equal(mixed.foundAnchor, true);
+  assert.equal(mixed.resolvedTurnId, null);
+  assert.equal(mixed.judgment, "failed");
+  assert.ok(mixed.unrecoveredErrors.includes("authentication failed"));
+  assert.equal(
+    classifyTurnFailure({
+      entries: mixed.scopedEntries,
+      turnId: mixed.resolvedTurnId,
+      options: { allowLatestFallback: mixed.resolvedTurnId === null, includeUnattributed: mixed.foundAnchor },
+      fallbackToAllTurnErrors: true,
+    }),
+    "supplier_unavailable",
+  );
 });

@@ -56,6 +56,8 @@ const NON_SOURCE_TEXT_PATTERNS: readonly RegExp[] = [
 const SUPPLIER_UNAVAILABLE_TEXT_PATTERNS: readonly RegExp[] = [
   /\b(?:overloaded(?:_error)?|service[\s_-]+(?:is\s+)?(?:temporarily\s+|currently\s+)?unavailable|temporarily[\s_-]+unavailable|bad[\s_-]+gateway|gateway[\s_-]+timeout|(?:server|provider|model|service)\s+(?:is\s+)?(?:temporarily\s+)?at capacity)\b/i,
   /\b(?:unauthorized|authentication[_ ]error|permission[_ ]denied|model[_ ]not[_ ]found|model\s+(?:does\s+not\s+exist|not\s+found)|no\s+such\s+model)\b/i,
+  /\b(?:invalid|incorrect|bad)[\s_-]+api[\s_-]+key\b/i,
+  /\bauthentication\s+(?:failed|failure)\b/i,
   /模型(?:不存在|未找到)|无权限|认证失败|密钥无效|服务不可用/iu,
 ];
 const HARD_QUOTA_TEXT_PATTERNS: readonly RegExp[] = [

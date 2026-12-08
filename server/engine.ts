@@ -730,6 +730,7 @@ export class DshOrchestrator {
       const begun = await this.#withSelectionLock(() => {
         if (this.#disposed) return { kind: "none" as const };
         if (this.#inflight(context.agent.id) >= MAX_INFLIGHT) return { kind: "rate_limited" as const };
+        const epoch = this.#resetEpoch;
         const now = this.#now();
         const selected = this.#store.selectCandidate(candidates, new Set(triedModelIds), now);
         if (!selected) return { kind: "none" as const };
@@ -746,7 +747,7 @@ export class DshOrchestrator {
         };
         this.#store.upsertJob(job);
         this.#spawning.add(job.jobId);
-        return { kind: "ok" as const, job, picked: { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount: tripCount } };
+        return { kind: "ok" as const, job, epoch, picked: { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount: tripCount } };
       });
 
       if (begun.kind === "rate_limited") {
@@ -779,15 +780,24 @@ export class DshOrchestrator {
         return this.#noCandidate(candidates, new Set(triedModelIds), effectiveTargetModel, false);
       }
 
-      const { job, picked } = begun;
+      const { job, picked, epoch } = begun;
+      const epochStale = (): boolean => this.#disposed || epoch !== this.#resetEpoch;
       const thinkingOptionId = resolveThinkingOptionForCandidate(effectiveRequestedThinking, picked.candidate);
       try {
         await this.#store.save(picked.now);
       } catch (error) {
         this.#spawning.delete(job.jobId);
-        this.#store.removeJob(job.jobId);
-        this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+        // A reset during the save already wiped the store: never write the pre-reset job or a
+        // stale breaker release back into it.
+        if (!epochStale()) {
+          this.#store.removeJob(job.jobId);
+          this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+        }
         throw error;
+      }
+      if (epochStale()) {
+        this.#spawning.delete(job.jobId);
+        return { status: "canceled", message: "任务在派发落盘期间因状态重置已取消。" };
       }
 
       try {
@@ -799,6 +809,13 @@ export class DshOrchestrator {
           cwd: target.cwd, workspaceId: target.workspaceId,
           useWorkspace: target.useWorkspace, title: job.title, prompt: input.prompt, signal: context.signal,
         });
+        if (epochStale()) {
+          // The reset wiped the store while the child was being created: release the probe lease
+          // and archive the orphan instead of binding it to a job that no longer exists.
+          this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+          await this.#archiveAgent(context.paseo, handle.id);
+          return { status: "canceled", message: "任务在创建子代理期间因状态重置已取消。" };
+        }
         job.phase = {
           kind: "running",
           runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier, thinkingOptionId },
@@ -806,13 +823,22 @@ export class DshOrchestrator {
           resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
         };
         job.updatedAt = this.#now();
-        await this.#commitJob(job, "dispatched job");
-        this.#consumeEarlyTurn(job.jobId);
+        await this.#commitJob(job, "dispatched job", true, epoch);
+        if (epochStale()) {
+          await this.#archiveAgent(context.paseo, handle.id);
+          return { status: "canceled", message: "任务在创建子代理期间因状态重置已取消。" };
+        }
+        this.#consumeEarlyTurn(job.jobId, epoch);
         return {
           status: "dispatched", jobId: job.jobId, agentId: handle.id, supplier: picked.candidate.supplier,
           modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept, isProbe: picked.isProbe,
         };
       } catch (error) {
+        if (epochStale()) {
+          // A reset during the spawn invalidates both the canceling record and any breaker
+          // write-back: the freshly cleared store must not receive either.
+          return { status: "canceled", message: "任务在创建子代理期间因状态重置已取消。" };
+        }
         const aborted = this.#disposed || context.signal?.aborted;
         const uncertain = isUncertainTransportError(error) || isAbortError(error);
         const now = this.#now();
@@ -824,7 +850,7 @@ export class DshOrchestrator {
           // The spawn may have claimed a half-open probe; a retained canceling record must
           // release it immediately instead of waiting for reconcile to sweep the breaker.
           this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
-          await this.#commitJob(job, "dispatch uncertain spawn retained");
+          await this.#commitJob(job, "dispatch uncertain spawn retained", true, epoch);
           if (aborted) {
             return { status: "canceled", archivePending: true, message: "任务在创建子代理时被取消或遇到传输异常；已保留跟踪记录，后续对账会自动找回并归档可能已创建的会话。" };
           }
@@ -2032,6 +2058,10 @@ ${reason}
         ...(payload.outcome.kind === "failed" ? { outcomeCode: payload.outcome.error.code, outcomeMessage } : {}),
         entries: inspection.scopedEntries,
         turnId: inspection.resolvedTurnId ?? explicitTurnId,
+        options: {
+          allowLatestFallback: (inspection.resolvedTurnId ?? explicitTurnId) === null,
+          includeUnattributed: Boolean(inspection?.foundAnchor),
+        },
         fallbackToAllTurnErrors: payload.outcome.kind === "failed",
       });
 
@@ -2397,10 +2427,12 @@ ${reason}
       // Do not pre-empt an armed local retry timer; it delivers on its own schedule.
       if (this.#notifyTimers.has(job.jobId)) continue;
       const sent = await this.#withJobLock(job.jobId, async () => {
+        const epoch = this.#resetEpoch;
+        if (this.#disposed || epoch !== this.#resetEpoch) return false;
         const current = this.#store.getJob(job.jobId);
         if (!current || current.phase.kind !== "terminal" || !current.phase.notification) return false;
         // Dead-letter convergence lives in #deliverNotification so every caller shares it.
-        return this.#deliverNotification(current, paseo);
+        return this.#deliverNotification(current, paseo, epoch);
       });
       if (sent) delivered += 1;
     }
@@ -2581,6 +2613,10 @@ ${reason}
             outcomeMessage: rawAgentError,
             entries: inspection?.scopedEntries ?? [],
             turnId: inspection?.resolvedTurnId ?? null,
+            options: {
+              allowLatestFallback: (inspection?.resolvedTurnId ?? null) === null,
+              includeUnattributed: Boolean(inspection?.foundAnchor),
+            },
             fallbackToAllTurnErrors: true,
           });
         await this.#settleObservedTurn({
@@ -2619,6 +2655,10 @@ ${reason}
             outcomeMessage: rawAgentError,
             entries: inspection?.scopedEntries ?? [],
             turnId: inspection?.resolvedTurnId ?? null,
+            options: {
+              allowLatestFallback: (inspection?.resolvedTurnId ?? null) === null,
+              includeUnattributed: Boolean(inspection?.foundAnchor),
+            },
             fallbackToAllTurnErrors: false,
           });
           await this.#settleObservedTurn({

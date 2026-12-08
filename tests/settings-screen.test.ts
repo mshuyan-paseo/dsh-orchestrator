@@ -1328,6 +1328,94 @@ test("SupplierManagerSection disables model controls while locked", async () => 
   handle.instance.unmount();
 });
 
+test("SupplierManagerSection save debounces a double click so upsertSupplier is called once", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 10,
+    models: [{ id: "dbl-model", name: "dbl-model", contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }],
+  }));
+  let callCount = 0;
+  clientMocks.rpcImpls.set(upsertSupplier.name, async () => {
+    callCount += 1;
+    return {
+      registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true },
+      catalogRefreshed: true,
+      warning: null,
+    };
+  });
+
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Double Click");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://dbl.example.com/v1");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-check-dbl-model");
+  handle.tree = handle.rerender();
+
+  // Double-click save synchronously within the same synchronous batch.
+  const saveBtn = findByTestId(handle.tree, "dsh-editor-save")!;
+  (saveBtn.props.onPress as () => void)();
+  (saveBtn.props.onPress as () => void)();
+  handle.tree = handle.rerender();
+
+  await flush();
+  assert.equal(callCount, 1, "upsertSupplier should only be called once after a double click");
+  handle.instance.unmount();
+});
+
+test("settings-screen clear breaker and reset state debounce double clicks", async () => {
+  setupScreen();
+  const snapshot = makeSnapshot({
+    persistenceError: "bad file",
+    suppliers: [supplierStatus("tp1", DEFAULT_TARGET_MODEL, "open")],
+  });
+  mockSnapshotRpc(snapshot);
+  let clearCount = 0;
+  let resetCount = 0;
+  clientMocks.rpcImpls.set("dsh-orchestrator.clear-breaker", async () => {
+    clearCount += 1;
+    return snapshot;
+  });
+  clientMocks.rpcImpls.set("dsh-orchestrator.reset-state", async () => {
+    resetCount += 1;
+    return snapshot;
+  });
+
+  const handle = await renderReady();
+
+  // Double-click clear-all-breakers synchronously.
+  const clearAllBtn = findByTestId(handle.tree, "dsh-clear-all-breakers")!;
+  (clearAllBtn.props.onPress as () => void)();
+  (clearAllBtn.props.onPress as () => void)();
+  await flush();
+  handle.tree = handle.rerender();
+  assert.equal(clearCount, 1, "clear-breaker should only be called once after a double click");
+
+  // Double-click reset-state confirmation.
+  press(handle, "dsh-reset-state-btn");
+  handle.tree = handle.rerender();
+  const confirmBtn = findByTestId(handle.tree, "dsh-reset-state-confirm-yes")!;
+  (confirmBtn.props.onPress as () => void)();
+  (confirmBtn.props.onPress as () => void)();
+  await flush();
+  handle.tree = handle.rerender();
+  assert.equal(resetCount, 1, "reset-state should only be called once after a double click");
+
+  handle.instance.unmount();
+});
+
 test("SupplierManagerSection does not close a new draft started while a slow save is in flight", async () => {
   setupScreen();
   clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({

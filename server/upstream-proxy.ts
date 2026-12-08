@@ -822,15 +822,15 @@ export function createResponseDecompressor(
 
 /**
  * Detects top-level error envelopes without a nested `error` object, e.g. `{"code":429,"message":...}`
- * or `{"status":"error","message":...}`. Numeric codes are only treated as error-like when they look
- * like HTTP statuses (within 100-599, excluding 200) so success envelopes such as `{"code":0}` and
- * large vendor success codes like `{"code":20000,"message":"success"}` are not misclassified.
+ * or `{"status":"error","message":...}`. Only numeric codes within the HTTP error range 400-599 are
+ * treated as error-like, so success envelopes such as `{"code":0}`, 2xx/3xx business codes like
+ * `{"code":201}` / `{"code":302}`, and large vendor success codes like `{"code":20000,"message":"success"}`
+ * are not misclassified.
  */
 function hasTopLevelErrorShape(root: Record<string, unknown>): boolean {
   const code = root.code;
   if (typeof code === "number" && Number.isFinite(code)) {
     if (code >= 400 && code <= 599) return true;
-    if (code !== 200 && code >= 100 && code <= 599) return true;
   }
   if (root.status === "error" && typeof root.message === "string" && root.message.trim()) return true;
   return false;

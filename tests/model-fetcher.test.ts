@@ -286,6 +286,37 @@ test("fetchUpstreamModels retries once on transient network errors when budget a
   }
 });
 
+test("fetchUpstreamModels redacts bare Bearer token echoed in upstream error without apiKey", async () => {
+  const bareToken = "custom-secret-token-99";
+  const customAuth = `Bearer ${bareToken}`;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `unauthorized: ${bareToken}` } }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { Authorization: customAuth },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.equal(err.message.includes(bareToken), false, "bare token leaked");
+        assert.equal(err.message.includes("[REDACTED]"), true, "bare token should be redacted");
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("fetchUpstreamModels redacts custom header secrets such as x-api-key", async () => {
   let capturedAuth: string | undefined;
   let capturedApiKey: string | undefined;

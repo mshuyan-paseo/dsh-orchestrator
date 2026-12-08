@@ -282,7 +282,15 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   }
 
   if (customAuthorization) {
-    extraSecrets.push(customAuthorization);
+    const trimmedCustomAuth = customAuthorization.trim();
+    extraSecrets.push(trimmedCustomAuth);
+    const bearerMatch = /^Bearer\s+(.+)$/i.exec(trimmedCustomAuth);
+    if (bearerMatch) {
+      const bareToken = bearerMatch[1];
+      if (bareToken.length >= 6) {
+        extraSecrets.push(bareToken);
+      }
+    }
   }
 
   let rawBody: { statusCode: number; bodyText: string };

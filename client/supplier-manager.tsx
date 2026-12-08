@@ -264,15 +264,28 @@ export function SupplierManagerSection({
   // discarded instead of writing stale discovery/test results back into the current draft.
   const draftSessionRef = useRef(0);
 
+  // Ref-backed operation counter used for synchronous re-entrancy guards within a single frame.
+  // pendingOps state still drives disabled UI state; the ref lets us block double clicks immediately.
+  const pendingOpsRef = useRef<Record<OpKey, number>>({ fetch: 0, test: 0, save: 0, delete: 0, export: 0, import: 0 });
+
   const beginOp = useCallback((op: OpKey) => {
+    pendingOpsRef.current[op] += 1;
     setPendingOps((prev) => ({ ...prev, [op]: prev[op] + 1 }));
   }, []);
 
   const endOp = useCallback((op: OpKey) => {
+    pendingOpsRef.current[op] = Math.max(0, pendingOpsRef.current[op] - 1);
     setPendingOps((prev) => ({ ...prev, [op]: Math.max(0, prev[op] - 1) }));
   }, []);
 
   const isPending = useCallback((op: OpKey) => pendingOps[op] > 0, [pendingOps]);
+
+  const isPendingNow = useCallback((op: OpKey) => pendingOpsRef.current[op] > 0, []);
+
+  const isLockedNow = useCallback(
+    () => pendingOpsRef.current.save > 0 || pendingOpsRef.current.delete > 0 || pendingOpsRef.current.import > 0 || pendingOpsRef.current.export > 0,
+    [],
+  );
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [confirmExportDsh, setConfirmExportDsh] = useState(false);
@@ -445,7 +458,7 @@ export function SupplierManagerSection({
   };
 
   const handleFetchModels = async () => {
-    if (!draft || isPending("fetch") || isLocked) return;
+    if (!draft || isPendingNow("fetch") || isLockedNow()) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
@@ -475,7 +488,7 @@ export function SupplierManagerSection({
   };
 
   const handleTestDraft = async () => {
-    if (!draft || isPending("test") || isLocked) return;
+    if (!draft || isPendingNow("test") || isLockedNow()) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
@@ -508,7 +521,7 @@ export function SupplierManagerSection({
   };
 
   const handleTestSavedSupplier = async (supplier: SupplierPublicView) => {
-    if (isPending("test") || isLocked) return;
+    if (isPendingNow("test") || isLockedNow()) return;
     beginOp("test");
     try {
       const res = await rpcTestConn({
@@ -557,7 +570,7 @@ export function SupplierManagerSection({
   };
 
   const handleSaveDraft = async () => {
-    if (!draft || isLocked || isPending("save")) return;
+    if (!draft || isLockedNow() || isPendingNow("save")) return;
     const sessionToken = draftSessionRef.current;
     const displayName = draft.displayName.trim();
     const baseURL = draft.baseURL.trim();
@@ -703,7 +716,7 @@ export function SupplierManagerSection({
                 disabled={isLocked}
                 theme={theme}
                 onPress={() => {
-                  if (isLocked) return;
+                  if (isLockedNow() || isPendingNow("import")) return;
                   beginOp("import");
                   void rpcImportDsh({ mode: "merge" })
                     .then((res) => {
@@ -771,6 +784,7 @@ export function SupplierManagerSection({
                       value={supplier.enabled}
                       disabled={isLocked}
                       onValueChange={(enabled) => {
+                        if (isLockedNow() || isPendingNow("save")) return;
                         beginOp("save");
                         void rpcToggleSupplier({ supplierId: supplier.id, enabled })
                           .then((res) => {
@@ -811,6 +825,7 @@ export function SupplierManagerSection({
                         disabled={isLocked}
                         theme={theme}
                         onPress={() => {
+                          if (isLockedNow() || isPendingNow("save")) return;
                           beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "up" })
                             .then((res) => {
@@ -833,6 +848,7 @@ export function SupplierManagerSection({
                         disabled={isLocked}
                         theme={theme}
                         onPress={() => {
+                          if (isLockedNow() || isPendingNow("save")) return;
                           beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "down" })
                             .then((res) => {
@@ -856,6 +872,7 @@ export function SupplierManagerSection({
                           disabled={isLocked}
                           theme={theme}
                           onPress={() => {
+                            if (isLockedNow() || isPendingNow("delete")) return;
                             beginOp("delete");
                             void rpcDeleteSupplier({ supplierId: supplier.id })
                               .then((res) => {
@@ -1532,6 +1549,7 @@ export function SupplierManagerSection({
                 options={enabledModelOptions}
                 disabled={isLocked}
                 onValueChange={(value) => {
+                  if (isLockedNow() || isPendingNow("save")) return;
                   const nextRoles: RoutingRoles = {
                     ...registry.document.routingRoles,
                     [field]: value,
@@ -1576,6 +1594,7 @@ export function SupplierManagerSection({
                   disabled={isLocked}
                   theme={theme}
                   onPress={() => {
+                    if (isLockedNow() || isPendingNow("import")) return;
                     beginOp("import");
                     void rpcImportDsh({ mode: "merge" })
                       .then((res) => {
@@ -1643,6 +1662,7 @@ export function SupplierManagerSection({
                       disabled={isLocked}
                       theme={theme}
                       onPress={() => {
+                        if (isLockedNow() || isPendingNow("export")) return;
                         beginOp("export");
                         void rpcExportDsh({})
                           .then((res) => {
@@ -1687,6 +1707,7 @@ export function SupplierManagerSection({
                       disabled={isLocked}
                       theme={theme}
                       onPress={() => {
+                        if (isLockedNow() || isPendingNow("export")) return;
                         beginOp("export");
                         void rpcExportJson({ includeSecrets: includeSecretsExport })
                           .then(async (res) => {
@@ -1709,6 +1730,7 @@ export function SupplierManagerSection({
                       disabled={isLocked || !jsonText.trim()}
                       theme={theme}
                       onPress={() => {
+                        if (isLockedNow() || isPendingNow("import")) return;
                         beginOp("import");
                         void rpcImportJson({ json: jsonText, mode: "merge" })
                           .then((res) => {
@@ -1756,6 +1778,7 @@ export function SupplierManagerSection({
                           disabled={isLocked}
                           theme={theme}
                           onPress={() => {
+                            if (isLockedNow() || isPendingNow("import")) return;
                             beginOp("import");
                             void rpcImportJson({ json: jsonText, mode: "replace" })
                               .then((res) => {

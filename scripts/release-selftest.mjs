@@ -233,3 +233,13 @@ test('releases update shared/version.ts and repeating the same version skips wit
   assert.equal(git('tag', '--list'), 'v0.2.4');
   assert.equal(readText('shared/version.ts'), 'export const PLUGIN_VERSION = "0.2.4";\n');
 });
+
+test('rejects malformed shared/version.ts and leaves worktree, HEAD and tags untouched', (t) => {
+  const { run, unchanged } = fixture(t, {
+    versionTs: 'export const PLUGIN_VERSION = `0.2.3`;',
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PLUGIN_VERSION/);
+  unchanged();
+});

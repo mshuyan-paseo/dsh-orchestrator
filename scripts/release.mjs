@@ -155,6 +155,10 @@ function prepareMetadata(base, input) {
   }
   const versionTsText = readOptionalText(base, VERSION_TS);
   if (versionTsText !== null) {
+    const versionPattern = /(PLUGIN_VERSION\s*=\s*)["'][^"']+["']/;
+    if (!versionPattern.test(versionTsText)) {
+      throw new Error('Cannot locate PLUGIN_VERSION constant in ' + VERSION_TS);
+    }
     const updatedVersionTs = versionTsText.replace(
       /(PLUGIN_VERSION\s*=\s*)["'][^"']+["']/,
       `$1"${version}"`,

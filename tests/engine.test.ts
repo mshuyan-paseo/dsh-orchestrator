@@ -2872,3 +2872,112 @@ test("resetEpoch: handleTurnAfter suspended on timeline inspection never resurre
     await harness.cleanup();
   }
 });
+
+test("resetEpoch: dispatch suspended on child spawn cancels, never resurrects the job, and archives the orphan", async () => {
+  let releaseSpawn!: () => void;
+  const spawnGate = new Promise<void>((resolve) => { releaseSpawn = resolve; });
+  const harness = await createEngineHarness({ spawnGate });
+  try {
+    // Record every archive RPC while delegating to the fake's real archive implementation.
+    const archivedIds: string[] = [];
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      const original = handle.archive as unknown as (() => Promise<unknown>) | undefined;
+      handle.archive = (async () => {
+        archivedIds.push(id);
+        return original ? original.call(handle) : true;
+      }) as typeof handle.archive;
+      return handle;
+    };
+    const beforeIds = new Set(harness.paseo.agents.keys());
+
+    const dispatchPromise = harness.engine.dispatchJob(
+      { title: "reset-spawn", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    await waitFor(() => harness.paseo.created.length >= 1);
+
+    // The reset lands while the create RPC is suspended: epoch bump + store wipe.
+    harness.engine.clearTransientStateForReset();
+    await harness.store.resetAfterCorruption();
+    releaseSpawn();
+    const result = await dispatchPromise;
+
+    assert.equal(result.status, "canceled");
+    assert.equal(result.status === "canceled" ? result.message : "", "任务在创建子代理期间因状态重置已取消。");
+    // The pre-reset spawning job must not be written back into the freshly cleared store.
+    assert.deepEqual(harness.store.listJobs(), []);
+    // The child really was created while the spawn was suspended: it must be archived as an orphan.
+    const newIds = [...harness.paseo.agents.keys()].filter((id) => !beforeIds.has(id));
+    assert.equal(newIds.length, 1);
+    assert.ok(archivedIds.includes(newIds[0]!), "the orphaned child agent must be archived");
+  } finally {
+    releaseSpawn();
+    await harness.cleanup();
+  }
+});
+
+test("resetEpoch: flushNotifications suspended on the parent send never resurrects the terminal job or re-arms the retry timer", async () => {
+  const harness = await createEngineHarness({ notifyRetryDelaysMs: [30] });
+  let sendAttempts = 0;
+  let releaseSend: (() => void) | undefined;
+  try {
+    const seed = makeTerminalJob("reset-flush-job");
+    if (seed.phase.kind === "terminal") {
+      seed.phase.notification = {
+        parentAgentId: "parent-1",
+        sourceAgentId: "child-terminal",
+        text: "notify after reset",
+        messageId: "msg-reset-flush",
+        attempts: 0,
+        lastAttemptAt: null,
+        lastError: null,
+      };
+    }
+    harness.store.upsertJob(seed);
+    await harness.store.save();
+
+    // Suspend the flush delivery inside the parent notification send RPC.
+    const sendGate = new Promise<void>((_resolve, reject) => {
+      releaseSend = () => reject(new Error("stale handle closed by host"));
+    });
+    sendGate.catch(() => undefined);
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "parent-1") {
+        handle.send = async () => {
+          sendAttempts += 1;
+          await sendGate;
+        };
+      }
+      return handle;
+    };
+
+    const reconcilePromise = harness.engine.reconcile(harness.api, harness.settings, { force: true });
+    await waitFor(() => sendAttempts >= 1);
+
+    // The reset lands while the send is suspended; the late rejection must not burn an attempt,
+    // commit the pre-reset terminal job back into the cleared store, or arm a retry timer for it.
+    harness.engine.clearTransientStateForReset();
+    await harness.store.resetAfterCorruption();
+    releaseSend!();
+    const changed = await reconcilePromise;
+
+    assert.equal(changed, 0);
+    assert.equal(sendAttempts, 1);
+    assert.equal(harness.store.getJob(seed.jobId), undefined);
+    assert.deepEqual(harness.store.listJobs(), []);
+    assert.equal(harness.paseo.sends.some((send) => send.agentId === "parent-1"), false);
+
+    // Past the retry delay nothing may fire again for the wiped job.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(sendAttempts, 1);
+    assert.deepEqual(harness.store.listJobs(), []);
+  } finally {
+    releaseSend?.();
+    await harness.cleanup();
+  }
+});

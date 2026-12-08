@@ -66,6 +66,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [modelSwitchError, setModelSwitchError] = useState<{ model: string; message: string } | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const busyActionRef = useRef(false);
   const [hasManagedSuppliers, setHasManagedSuppliers] = useState(false);
   const [confirmResetState, setConfirmResetState] = useState(false);
   // Advanced options stay collapsed until the user asks for them.
@@ -257,10 +258,11 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const handleRefreshCatalog = async (options?: { silent?: boolean }) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
     if (subscriptionDisconnected) {
       triggerSubscriptionReconnect();
     }
+    busyActionRef.current = true;
     setBusyAction(true);
     setSnapshotStatus("loading");
     setSnapshotError(null);
@@ -291,6 +293,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       setModelSwitchError({ model: inspectModel, message });
       toast.error(message);
     } finally {
+      busyActionRef.current = false;
       if (mountedRef.current) {
         setBusyAction(false);
       }
@@ -298,7 +301,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const handleClearBreaker = async (modelId?: string, supplierLabel?: string) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       const next = await invokeClearBreaker({ modelId, viewModel: inspectModel || undefined });
@@ -312,6 +316,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "清除熔断状态失败");
     } finally {
+      busyActionRef.current = false;
       if (mountedRef.current) {
         setBusyAction(false);
       }
@@ -355,7 +360,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const handleResetState = async () => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       const next = await rpcResetState({ viewModel: inspectModel || undefined });
@@ -366,6 +372,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "重建状态失败");
     } finally {
+      busyActionRef.current = false;
       setConfirmResetState(false);
       if (mountedRef.current) setBusyAction(false);
     }

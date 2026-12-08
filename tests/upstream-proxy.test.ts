@@ -1092,3 +1092,46 @@ test("consumeLatestFailure honors minObservedAt to exclude failures older than t
     await upstream.close();
   }
 });
+
+test("top-level numeric code window: 200 JSON with code 201/302 is not a session failure, while 429/503 still are", async () => {
+  let body = '{"code":201,"message":"created"}';
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(body);
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-window", "sess-window", new Map([["sup", upstream.baseUrl]]));
+    const run = async () => {
+      const r = await fetch(`${baseUrl}/s/tok-window/sup/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(r.status, 200);
+      await r.text();
+    };
+
+    // 2xx/3xx business codes inside a 200 JSON envelope are success-like: no session failure is
+    // recorded, and a clean response clears any stale failure.
+    body = '{"code":201,"message":"created"}';
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-window", "sup"), null);
+    body = '{"code":302,"message":"ok"}';
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-window", "sup"), null);
+
+    // Genuine HTTP error codes within 400-599 are still captured.
+    body = '{"code":429}';
+    await run();
+    const f429 = proxy.consumeLatestFailure("sess-window", "sup");
+    assert.equal(f429?.rawCode, "429");
+    assert.equal(f429?.failureKind, "rate_limit_burst");
+    body = '{"code":503}';
+    await run();
+    const f503 = proxy.consumeLatestFailure("sess-window", "sup");
+    assert.equal(f503?.rawCode, "503");
+    assert.equal(f503?.failureKind, "supplier_unavailable");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
