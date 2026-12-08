@@ -109,6 +109,8 @@ export const DEFAULT_DEFERRED_CAPABILITIES = [
   "permission",
   "prompt.image",
   "session.list",
+  "session.launch_wrap",
+  "request.cancel",
 ] as const;
 const DEFAULT_DEFERRED_CAPABILITIES_SET = new Set<string>(DEFAULT_DEFERRED_CAPABILITIES);
 
@@ -418,6 +420,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       let unsubscribeInner: (() => void) | null = null;
       let innerPromise: Promise<ProviderConnection> | null = null;
       let innerClosePromise: Promise<void> | null = null;
+      const deferredCapabilities =
+        Array.isArray(request.capabilities) && request.capabilities.length > 0
+          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
+          : [...DEFAULT_DEFERRED_CAPABILITIES];
+      let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
       let queueChain: Promise<void> = Promise.resolve();
       let queuedCount = 0;
@@ -504,6 +511,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             if (sid === event.sessionId) {
               pendingOpenRequests.delete(reqId);
             }
+          }
+          if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
+            emitToAll({
+              ...event,
+              capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
+            });
+            return;
           }
           emitToAll(event);
           return;
@@ -720,7 +734,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           const startedAt = Date.now();
           attemptStartedAt = startedAt;
           innerPromise = baseProvider
-            .connect({ ...request, launch: wrappedLaunch })
+            .connect({
+              ...request,
+              ...(deferredMode ? { capabilities: deferredCapabilities } : {}),
+              launch: wrappedLaunch,
+            })
             .then(
               (inner) => {
                 const elapsedMs = Date.now() - startedAt;
@@ -796,6 +814,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       };
 
       const emitDeferredSendFailure = (input: ProviderInput, err: unknown) => {
+        if ((input as { type: string }).type === "request.cancel") return;
         const message = err instanceof Error ? err.message : String(err);
         if (input.type === "session.prompt") {
           emitToAll({
@@ -1108,15 +1127,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         await finishCleanup();
       };
 
-      const deferredCapabilities =
-        Array.isArray(request.capabilities) && request.capabilities.length > 0
-          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
-          : [...DEFAULT_DEFERRED_CAPABILITIES];
-
       // When suppliers are managed by the plugin store, skip eager `dsh.cmd` spawning during
       // connect() so catalog discovery is instant and child processes only boot on `session.open`.
       if (options.supplierStore?.hasActiveManagedSuppliers()) {
         deferredMode = true;
+        advertisedCapabilitiesSet = new Set(deferredCapabilities);
         return {
           version: 1,
           capabilities: deferredCapabilities,
@@ -1153,6 +1168,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       }
 
       if (raced.kind === "inner") {
+        advertisedCapabilitiesSet = new Set(raced.inner.capabilities);
         return {
           version: raced.inner.version,
           capabilities: raced.inner.capabilities,
@@ -1163,6 +1179,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       }
 
       deferredMode = true;
+      advertisedCapabilitiesSet = new Set(deferredCapabilities);
       console.warn(
         `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${MANAGED_DSH_STARTUP_TIMEOUT_MS}, cmd=${baseCmd})`,
       );

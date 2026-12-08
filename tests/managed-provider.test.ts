@@ -1454,3 +1454,235 @@ test("createManagedDshProvider serves instant catalog from SupplierStore without
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("managed SupplierStore deferred connect negotiates session.launch_wrap and request.cancel and clips unoffered capabilities", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-cap-bound-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    const model = inferModelDefaults("deepseek-v4.1-flash-1017");
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp-cap",
+        displayName: "TokenPlan Cap",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://cap.invalid/v1",
+        compatPreset: "deepseek_official",
+        compat: compatForPreset("deepseek_official"),
+        headers: {},
+        models: [
+          {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          },
+        ],
+      },
+      apiKey: "sk-cap-test",
+    });
+
+    const fake = makeFakeInner();
+    let seenInnerCapabilities: readonly string[] | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (req: ProviderConnectRequest): Promise<ProviderConnection> => {
+          seenInnerCapabilities = req.capabilities;
+          return {
+            ...fake.inner,
+            capabilities: [...req.capabilities],
+          };
+        },
+      }),
+    });
+
+    const offered = [
+      "prompt.message",
+      "prompt.command",
+      "session.configure",
+      "permission",
+      "prompt.image",
+      "session.list",
+      "session.launch_wrap",
+      "request.cancel",
+      "session.future_cap",
+    ];
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: offered,
+    });
+
+    assert.ok(conn.capabilities.includes("session.launch_wrap"));
+    assert.ok(conn.capabilities.includes("request.cancel"));
+    assert.equal(conn.capabilities.includes("session.future_cap"), false);
+
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-cap-1",
+      sessionId: "sess-cap-1",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["tp-cap","deepseek-v4.1-flash-1017"]',
+        settings: {},
+        persist: true,
+      },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    assert.deepEqual(seenInnerCapabilities, conn.capabilities);
+
+    // Even if inner forcefully emits unoffered capabilities in session.opened, clip them to conn.capabilities.
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-cap-1",
+      sessionId: "sess-cap-1",
+      capabilities: [...conn.capabilities, "session.persistence", "session.future_cap"],
+      restoration: "core",
+      cwd: dir,
+    });
+
+    const opened = received.find((e) => e.type === "session.opened") as Extract<ProviderEvent, { type: "session.opened" }>;
+    assert.ok(opened);
+    assert.deepEqual(opened.capabilities, conn.capabilities);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("slow-start deferred grace fallback clips extra capabilities emitted by late inner session.opened", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-grace-clip-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const fake = makeFakeInner();
+    let resolveInner!: (conn: ProviderConnection) => void;
+    const innerPromise = new Promise<ProviderConnection>((resolve) => {
+      resolveInner = resolve;
+    });
+
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      connectGraceMs: 30,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () => innerPromise,
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission", "session.launch_wrap"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-grace-1",
+      sessionId: "sess-grace-1",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        persist: true,
+      },
+    });
+
+    resolveInner(fake.inner);
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-grace-1",
+      sessionId: "sess-grace-1",
+      capabilities: ["prompt.message", "session.launch_wrap", "session.persistence", "session.future_cap"],
+      restoration: "core",
+      cwd: dir,
+    });
+
+    const opened = received.find((e) => e.type === "session.opened") as Extract<ProviderEvent, { type: "session.opened" }>;
+    assert.ok(opened);
+    assert.deepEqual(opened.capabilities, ["prompt.message", "session.launch_wrap"]);
+    for (const cap of opened.capabilities) {
+      assert.ok(conn.capabilities.includes(cap));
+    }
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy host capability intersection excludes newer deferred caps and request.cancel skips duplicate failure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-legacy-cancel-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    let rejectInner!: (err: Error) => void;
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      connectGraceMs: 30,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: () =>
+          new Promise<ProviderConnection>((_, reject) => {
+            rejectInner = reject;
+          }),
+      }),
+    });
+
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    assert.deepEqual(conn.capabilities, ["prompt.message", "session.configure", "permission"]);
+    assert.equal(conn.capabilities.includes("session.launch_wrap"), false);
+    assert.equal(conn.capabilities.includes("request.cancel"), false);
+
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({ type: "catalog", requestId: "cat-cancel-target" });
+    await conn.send({ type: "request.cancel", requestId: "cat-cancel-target" } as unknown as ProviderInput);
+    rejectInner(new Error("boom: connect aborted"));
+
+    await waitFor(() => received.some((e) => e.type === "request.failed"));
+    await new Promise((r) => setTimeout(r, 30));
+    const failures = received.filter(
+      (e) => e.type === "request.failed" && e.requestId === "cat-cancel-target",
+    );
+    assert.equal(failures.length, 1);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
