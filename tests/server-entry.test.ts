@@ -718,3 +718,151 @@ test("resetState RPC archives corrupt state, clears degradation and returns a he
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("background recovery passes the 90s connection budget to withPaseoApi", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-budget-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const modelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  paseo.models = [{ id: modelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    budgets: Array<number | undefined> = [];
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>, options?: { timeoutMs?: number }): Promise<T> {
+      this.budgets.push(options?.timeoutMs);
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+  const daemon = new EntryDaemon();
+
+  // Seed a spawning job that startup recovery must bind, so a real recovery pass runs.
+  const now = Date.now();
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        seeded: {
+          jobId: "seeded",
+          title: "seeded",
+          prompt: "seeded prompt",
+          originalPrompt: "seeded prompt",
+          followupHistory: [],
+          followupCount: 0,
+          parentAgentId: "parent-1",
+          workspaceId: null,
+          cwd: process.cwd(),
+          targetModel: DEFAULT_TARGET_MODEL,
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now - 1_000,
+          phase: {
+            kind: "spawning",
+            reason: "failover",
+            replacingChildId: "old-child",
+            attempt: {
+              providerId: "dsh-managed",
+              modelId,
+              supplier: "tp1",
+              promptMessageId: "dsh-orch:prompt:seeded:1",
+              attempt: 1,
+              breakerTripCount: 0,
+              isProbe: false,
+              startedAt: now,
+            },
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  paseo.addAgent({
+    id: "recovered-child",
+    status: "running",
+    updatedAt: new Date().toISOString(),
+    labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": "seeded", "dsh-orchestrator.attempt": "1" },
+    metadata: { "dsh-orchestrator.jobId": "seeded", "dsh-orchestrator.attempt": "1" },
+  });
+  paseo.addAgent({ id: "old-child", status: "idle" });
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10, 20],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  try {
+    await waitFor(() => daemon.budgets.length >= 1);
+    // One full probe + timeline + catalog refresh + create must fit in the recovery budget.
+    assert.ok(daemon.budgets.includes(90_000));
+    await waitFor(() => paseo.archives.includes("old-child"));
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("resetState RPC serializes concurrent resets without losing backups", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-reset-concurrent-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "state.json"), "{ concurrent corrupt seed", "utf8");
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  const resetRpc = fake.rpcs.get("dsh-orchestrator.reset-state")!;
+  try {
+    const [first, second] = (await Promise.all([resetRpc({}, { paseo: api }), resetRpc({}, { paseo: api })])) as Array<{
+      canDispatch: boolean;
+      persistenceError?: string | null;
+      recentJobs: unknown[];
+    }>;
+    for (const snapshot of [first, second]) {
+      assert.equal(snapshot.canDispatch, true);
+      assert.equal(snapshot.persistenceError ?? null, null);
+      assert.deepEqual(snapshot.recentJobs, []);
+    }
+    // Both resets archived their input: the corrupt seed and the clean state written by the first.
+    const files = await readdir(stateDir);
+    const resetBackups = files.filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+    assert.equal(resetBackups.length, 2);
+    const contents = await Promise.all(resetBackups.map((name) => readFile(join(stateDir, name), "utf8")));
+    assert.ok(contents.some((content) => /concurrent corrupt seed/.test(content)));
+    const written = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as { jobs: Record<string, unknown>; breakers: Record<string, unknown> };
+    assert.deepEqual(written.jobs, {});
+    assert.deepEqual(written.breakers, {});
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});

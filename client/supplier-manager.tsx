@@ -231,10 +231,6 @@ export function SupplierManagerSection({
   const [registry, setRegistry] = useState<SupplierRegistryState | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [busyOp, setBusyOp] = useState<
-    "fetch" | "test" | "save" | "delete" | "export" | "import" | null
-  >(null);
-
   const [draft, setDraft] = useState<SupplierDraft | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
@@ -250,6 +246,33 @@ export function SupplierManagerSection({
   const [numericDrafts, setNumericDrafts] = useState<
     Record<string, { contextWindow: string; maxTokens: string }>
   >({});
+
+  // Concurrent operations are tracked independently so fetch/test/save/delete/export/import
+  // do not clobber each other.  A ref counter is used so the same op key can be entered by
+  // multiple async branches without prematurely clearing the lock.
+  type OpKey = "fetch" | "test" | "save" | "delete" | "export" | "import";
+  const [pendingOps, setPendingOps] = useState<Readonly<Record<OpKey, number>>>({
+    fetch: 0,
+    test: 0,
+    save: 0,
+    delete: 0,
+    export: 0,
+    import: 0,
+  });
+
+  // Monotonically increasing draft session token.  Async callbacks from a previous draft are
+  // discarded instead of writing stale discovery/test results back into the current draft.
+  const draftSessionRef = useRef(0);
+
+  const beginOp = useCallback((op: OpKey) => {
+    setPendingOps((prev) => ({ ...prev, [op]: prev[op] + 1 }));
+  }, []);
+
+  const endOp = useCallback((op: OpKey) => {
+    setPendingOps((prev) => ({ ...prev, [op]: Math.max(0, prev[op] - 1) }));
+  }, []);
+
+  const isPending = useCallback((op: OpKey) => pendingOps[op] > 0, [pendingOps]);
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [confirmExportDsh, setConfirmExportDsh] = useState(false);
@@ -317,11 +340,7 @@ export function SupplierManagerSection({
     }
   }, [draft?.headersText]);
 
-  const isLocked =
-    busyOp === "save" ||
-    busyOp === "delete" ||
-    busyOp === "import" ||
-    busyOp === "export";
+  const isLocked = pendingOps.save > 0 || pendingOps.delete > 0 || pendingOps.import > 0 || pendingOps.export > 0;
 
   const suppliers = registry?.suppliers ?? [];
   const enabledModelOptions = useMemo(() => {
@@ -339,6 +358,7 @@ export function SupplierManagerSection({
   }, [suppliers]);
 
   const openAddDraft = () => {
+    draftSessionRef.current += 1;
     setDraft(emptyDraft());
     setDiscoveredModels([]);
     setModelSearch("");
@@ -347,9 +367,11 @@ export function SupplierManagerSection({
     setEditingModelId(null);
     setShowAllThinkingModelId(null);
     setTestOutcome(null);
+    setNumericDrafts({});
   };
 
   const openEditDraft = (supplier: SupplierPublicView) => {
+    draftSessionRef.current += 1;
     const nextDraft = draftFromSupplier(supplier);
     setDraft(nextDraft);
     setDiscoveredModels(supplier.models.map((m) => ({ ...m, presetMatched: true })));
@@ -359,6 +381,7 @@ export function SupplierManagerSection({
     setEditingModelId(null);
     setShowAllThinkingModelId(null);
     setTestOutcome(null);
+    setNumericDrafts({});
   };
 
   const combinedCatalogForDraft = useMemo(() => {
@@ -400,6 +423,11 @@ export function SupplierManagerSection({
         ...draft,
         models: draft.models.filter((m) => m.id !== entry.config.id),
       });
+      setNumericDrafts((prev) => {
+        const next = { ...prev };
+        delete next[entry.config.id];
+        return next;
+      });
     } else {
       setDraft({
         ...draft,
@@ -417,12 +445,13 @@ export function SupplierManagerSection({
   };
 
   const handleFetchModels = async () => {
-    if (!draft || busyOp === "fetch" || isLocked) return;
+    if (!draft || isPending("fetch") || isLocked) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
     }
-    setBusyOp("fetch");
+    const sessionToken = draftSessionRef.current;
+    beginOp("fetch");
     setTestOutcome(null);
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -433,23 +462,26 @@ export function SupplierManagerSection({
         headers,
       });
       if (!mountedRef.current) return;
+      if (draftSessionRef.current !== sessionToken) return;
       setDiscoveredModels(res.models);
       toast.show(`获取到 ${res.models.length} 个模型（${res.latencyMs}ms）`, { variant: "success" });
     } catch (err) {
       if (!mountedRef.current) return;
+      if (draftSessionRef.current !== sessionToken) return;
       toast.error(err instanceof Error ? err.message : "获取模型列表失败");
     } finally {
-      if (mountedRef.current) setBusyOp(null);
+      if (mountedRef.current) endOp("fetch");
     }
   };
 
   const handleTestDraft = async () => {
-    if (!draft || busyOp === "test" || isLocked) return;
+    if (!draft || isPending("test") || isLocked) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
     }
-    setBusyOp("test");
+    const sessionToken = draftSessionRef.current;
+    beginOp("test");
     setTestOutcome(null);
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -460,6 +492,7 @@ export function SupplierManagerSection({
         headers,
       });
       if (!mountedRef.current) return;
+      if (draftSessionRef.current !== sessionToken) return;
       if (res.ok) {
         setTestOutcome({ ok: true, text: `连通正常 · 发现 ${res.modelCount} 个模型（${res.latencyMs}ms）` });
       } else {
@@ -467,15 +500,16 @@ export function SupplierManagerSection({
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      if (draftSessionRef.current !== sessionToken) return;
       setTestOutcome({ ok: false, text: err instanceof Error ? err.message : "测试连接失败" });
     } finally {
-      if (mountedRef.current) setBusyOp(null);
+      if (mountedRef.current) endOp("test");
     }
   };
 
   const handleTestSavedSupplier = async (supplier: SupplierPublicView) => {
-    if (busyOp === "test" || isLocked) return;
-    setBusyOp("test");
+    if (isPending("test") || isLocked) return;
+    beginOp("test");
     try {
       const res = await rpcTestConn({
         baseURL: supplier.baseURL,
@@ -492,7 +526,7 @@ export function SupplierManagerSection({
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "测试连接失败");
     } finally {
-      if (mountedRef.current) setBusyOp(null);
+      if (mountedRef.current) endOp("test");
     }
   };
 
@@ -523,7 +557,7 @@ export function SupplierManagerSection({
   };
 
   const handleSaveDraft = async () => {
-    if (!draft || isLocked) return;
+    if (!draft || isLocked || isPending("save")) return;
     const displayName = draft.displayName.trim();
     const baseURL = draft.baseURL.trim();
     if (!displayName || !baseURL) {
@@ -558,7 +592,7 @@ export function SupplierManagerSection({
       };
     });
 
-    setBusyOp("save");
+    beginOp("save");
     try {
       const headers = parseHeadersText(draft.headersText);
       const supplier: ManagedSupplierConfig = {
@@ -581,7 +615,9 @@ export function SupplierManagerSection({
       });
       if (!mountedRef.current) return;
       applyRegistry(res.registry);
+      draftSessionRef.current += 1;
       setDraft(null);
+      setNumericDrafts({});
       if (res.warning) {
         toast.show(`供应商已保存，但目录同步提示：${res.warning}`, { variant: "warning" });
       } else {
@@ -591,7 +627,7 @@ export function SupplierManagerSection({
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "保存供应商失败");
     } finally {
-      if (mountedRef.current) setBusyOp(null);
+      if (mountedRef.current) endOp("save");
     }
   };
 
@@ -666,7 +702,7 @@ export function SupplierManagerSection({
                 theme={theme}
                 onPress={() => {
                   if (isLocked) return;
-                  setBusyOp("import");
+                  beginOp("import");
                   void rpcImportDsh({ mode: "merge" })
                     .then((res) => {
                       if (!mountedRef.current) return;
@@ -686,7 +722,7 @@ export function SupplierManagerSection({
                       if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导入失败");
                     })
                     .finally(() => {
-                      if (mountedRef.current) setBusyOp(null);
+                      if (mountedRef.current) endOp("import");
                     });
                 }}
               />
@@ -733,7 +769,7 @@ export function SupplierManagerSection({
                       value={supplier.enabled}
                       disabled={isLocked}
                       onValueChange={(enabled) => {
-                        setBusyOp("save");
+                        beginOp("save");
                         void rpcToggleSupplier({ supplierId: supplier.id, enabled })
                           .then((res) => {
                             if (mountedRef.current) applyRegistry(res.registry);
@@ -742,7 +778,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "切换状态失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusyOp(null);
+                            if (mountedRef.current) endOp("save");
                           });
                       }}
                     />
@@ -773,13 +809,13 @@ export function SupplierManagerSection({
                         disabled={isLocked}
                         theme={theme}
                         onPress={() => {
-                          setBusyOp("save");
+                          beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "up" })
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
                             })
                             .finally(() => {
-                              if (mountedRef.current) setBusyOp(null);
+                              if (mountedRef.current) endOp("save");
                             });
                         }}
                       />
@@ -792,13 +828,13 @@ export function SupplierManagerSection({
                         disabled={isLocked}
                         theme={theme}
                         onPress={() => {
-                          setBusyOp("save");
+                          beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "down" })
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
                             })
                             .finally(() => {
-                              if (mountedRef.current) setBusyOp(null);
+                              if (mountedRef.current) endOp("save");
                             });
                         }}
                       />
@@ -812,20 +848,24 @@ export function SupplierManagerSection({
                           disabled={isLocked}
                           theme={theme}
                           onPress={() => {
-                            setBusyOp("delete");
+                            beginOp("delete");
                             void rpcDeleteSupplier({ supplierId: supplier.id })
                               .then((res) => {
                                 if (!mountedRef.current) return;
                                 applyRegistry(res.registry);
                                 setConfirmDeleteId(null);
-                                if (draft?.previousId === supplier.id) setDraft(null);
+                                if (draft?.previousId === supplier.id) {
+                                  draftSessionRef.current += 1;
+                                  setDraft(null);
+                                  setNumericDrafts({});
+                                }
                                 toast.show(`已删除供应商 ${supplier.displayName}`, { variant: "success" });
                               })
                               .catch((err) => {
                                 if (mountedRef.current) toast.error(err instanceof Error ? err.message : "删除失败");
                               })
                               .finally(() => {
-                                if (mountedRef.current) setBusyOp(null);
+                                if (mountedRef.current) endOp("delete");
                               });
                           }}
                         />
@@ -1120,6 +1160,7 @@ export function SupplierManagerSection({
                         <Pressable
                           testID={`dsh-model-check-${entry.config.id}`}
                           accessibilityRole="checkbox"
+                          accessibilityState={{ checked: entry.selected }}
                           onPress={() => toggleDraftModel(entry)}
                           style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}
                         >
@@ -1438,11 +1479,15 @@ export function SupplierManagerSection({
                 label="取消"
                 disabled={isLocked}
                 theme={theme}
-                onPress={() => setDraft(null)}
+                onPress={() => {
+                  draftSessionRef.current += 1;
+                  setDraft(null);
+                  setNumericDrafts({});
+                }}
               />
               <CompactButton
                 testID="dsh-editor-save"
-                label={busyOp === "save" ? "保存中..." : "保存并立即生效"}
+                label={isPending("save") ? "保存中..." : "保存并立即生效"}
                 tone="accent"
                 disabled={isLocked}
                 theme={theme}
@@ -1475,7 +1520,7 @@ export function SupplierManagerSection({
                     ...registry.document.routingRoles,
                     [field]: value,
                   };
-                  setBusyOp("save");
+                  beginOp("save");
                   void rpcUpdateRoles({ routingRoles: nextRoles })
                     .then((res) => {
                       if (!mountedRef.current) return;
@@ -1486,7 +1531,7 @@ export function SupplierManagerSection({
                       if (mountedRef.current) toast.error(err instanceof Error ? err.message : "更新角色失败");
                     })
                     .finally(() => {
-                      if (mountedRef.current) setBusyOp(null);
+                      if (mountedRef.current) endOp("save");
                     });
                 }}
               />
@@ -1515,7 +1560,7 @@ export function SupplierManagerSection({
                   disabled={isLocked}
                   theme={theme}
                   onPress={() => {
-                    setBusyOp("import");
+                    beginOp("import");
                     void rpcImportDsh({ mode: "merge" })
                       .then((res) => {
                         if (!mountedRef.current) return;
@@ -1535,7 +1580,7 @@ export function SupplierManagerSection({
                         if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导入失败");
                       })
                       .finally(() => {
-                        if (mountedRef.current) setBusyOp(null);
+                        if (mountedRef.current) endOp("import");
                       });
                   }}
                 />
@@ -1582,7 +1627,7 @@ export function SupplierManagerSection({
                       disabled={isLocked}
                       theme={theme}
                       onPress={() => {
-                        setBusyOp("export");
+                        beginOp("export");
                         void rpcExportDsh({})
                           .then((res) => {
                             if (!mountedRef.current) return;
@@ -1596,7 +1641,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导出到 ~/.dsh 失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusyOp(null);
+                            if (mountedRef.current) endOp("export");
                           });
                       }}
                     />
@@ -1626,7 +1671,7 @@ export function SupplierManagerSection({
                       disabled={isLocked}
                       theme={theme}
                       onPress={() => {
-                        setBusyOp("export");
+                        beginOp("export");
                         void rpcExportJson({ includeSecrets: includeSecretsExport })
                           .then(async (res) => {
                             if (!mountedRef.current) return;
@@ -1638,7 +1683,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导出 JSON 失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusyOp(null);
+                            if (mountedRef.current) endOp("export");
                           });
                       }}
                     />
@@ -1648,7 +1693,7 @@ export function SupplierManagerSection({
                       disabled={isLocked || !jsonText.trim()}
                       theme={theme}
                       onPress={() => {
-                        setBusyOp("import");
+                        beginOp("import");
                         void rpcImportJson({ json: jsonText, mode: "merge" })
                           .then((res) => {
                             if (!mountedRef.current) return;
@@ -1659,7 +1704,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusyOp(null);
+                            if (mountedRef.current) endOp("import");
                           });
                       }}
                     />
@@ -1695,7 +1740,7 @@ export function SupplierManagerSection({
                           disabled={isLocked}
                           theme={theme}
                           onPress={() => {
-                            setBusyOp("import");
+                            beginOp("import");
                             void rpcImportJson({ json: jsonText, mode: "replace" })
                               .then((res) => {
                                 if (!mountedRef.current) return;
@@ -1707,7 +1752,7 @@ export function SupplierManagerSection({
                                 if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
                               })
                               .finally(() => {
-                                if (mountedRef.current) setBusyOp(null);
+                                if (mountedRef.current) endOp("import");
                               });
                           }}
                         />

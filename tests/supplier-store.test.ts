@@ -469,3 +469,66 @@ test("SupplierStore.load self-heals legacy maxTokens === contextWindow from disk
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("routingRoles are pruned after upsert/delete/import when model is removed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-store-routing-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+
+  try {
+    const store = new SupplierStore({ providersFilePath, secretsFilePath, now: () => 123_456 });
+    await store.load();
+
+    await store.upsertSupplier({
+      supplier: { ...makeSupplier("tp1", ["qwen4-max", "deepseek-v4.1-flash-1017"]), enabled: true },
+      apiKey: "sk-1",
+    });
+    await store.upsertSupplier({
+      supplier: { ...makeSupplier("tp2", ["glm-5.3"]), enabled: true },
+      apiKey: "sk-2",
+    });
+    await store.updateRoutingRoles({
+      defaultModel: "qwen4-max",
+      fastModel: "deepseek-v4.1-flash-1017",
+      complexModel: "glm-5.3",
+    });
+
+    // Delete the only supplier hosting qwen4-max and deepseek model → roles should clear.
+    await store.deleteSupplier("tp1");
+    let doc = store.getDocument();
+    assert.equal(doc.routingRoles.defaultModel, "");
+    assert.equal(doc.routingRoles.fastModel, "");
+    assert.equal(doc.routingRoles.complexModel, "glm-5.3");
+
+    // Re-add tp1 with only qwen4-max, then toggle tp1 disabled; complexModel remains untouched
+    // because another supplier still has the model.
+    await store.upsertSupplier({
+      supplier: { ...makeSupplier("tp1", ["qwen4-max"]), enabled: true },
+      apiKey: "sk-1",
+    });
+    await store.updateRoutingRoles({
+      defaultModel: "qwen4-max",
+      fastModel: "",
+      complexModel: "glm-5.3",
+    });
+    await store.toggleSupplier("tp1", false);
+    doc = store.getDocument();
+    assert.equal(doc.routingRoles.defaultModel, "qwen4-max", "role stays while any supplier still hosts the model");
+    assert.equal(doc.routingRoles.complexModel, "glm-5.3");
+
+    // Replace imports prune roles for removed models.
+    await store.importSuppliers({
+      suppliers: [makeSupplier("tp3", ["new-model"])],
+      mode: "replace",
+      secrets: { tp3: "sk-3" },
+    });
+    doc = store.getDocument();
+    assert.equal(doc.suppliers.length, 1);
+    assert.equal(doc.suppliers[0]?.id, "tp3");
+    assert.equal(doc.routingRoles.defaultModel, "");
+    assert.equal(doc.routingRoles.fastModel, "");
+    assert.equal(doc.routingRoles.complexModel, "");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

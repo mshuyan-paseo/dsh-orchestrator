@@ -2440,3 +2440,303 @@ test("handleAgentCloseAfter falls back to the captured handle without withPaseoA
     await failingHarness.cleanup();
   }
 });
+
+test("background recovery budget expiry during replacement spawn keeps spawning and never cancels the job", async () => {
+  const harness = await createEngineHarness();
+  const controller = new AbortController();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "budget-spawn", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(Date.now() - 60_000).toISOString();
+
+    // Force the replacement path (in-place switch fails) and hold the create RPC until the
+    // background recovery budget aborts it.
+    harness.daemon.failSwitch = true;
+    const spawnGate = new Promise<void>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => reject(Object.assign(new Error("recovery budget expired"), { name: "AbortError", code: "ABORT_ERR" })),
+        { once: true },
+      );
+    });
+    spawnGate.catch(() => undefined);
+    harness.paseo.spawnGate = spawnGate;
+
+    const reconciling = harness.engine.reconcile(harness.api, harness.settings, {
+      force: true, jobId, reconcileFresh: true, signal: controller.signal,
+    });
+    // The initial dispatch already created one child; the replacement spawn is the second create.
+    await waitFor(() => harness.paseo.created.length >= 2);
+    controller.abort();
+    await reconciling;
+
+    // The job must stay tracked as spawning with a short recheck — never canceling/terminal.
+    const retained = harness.store.getJob(jobId)!;
+    assert.equal(retained.phase.kind, "spawning");
+    assert.equal(retained.lastError !== null, true);
+    if (retained.phase.kind === "spawning") {
+      assert.ok(typeof retained.phase.recheckAt === "number");
+      assert.ok(retained.phase.recheckAt! <= Date.now() + 5_500);
+      assert.ok(retained.phase.recheckAt! > Date.now() - 1_000);
+    }
+    assert.equal(retained.attempts, 2);
+
+    // The daemon may really have created the child before the budget expired: the next reconcile
+    // pass must bind it instead of losing the task.
+    harness.paseo.spawnGate = null;
+    harness.paseo.addAgent({
+      id: "late-budget-child",
+      status: "running",
+      labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId, "dsh-orchestrator.attempt": "2" },
+      metadata: { "dsh-orchestrator.jobId": jobId, "dsh-orchestrator.attempt": "2" },
+    });
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const bound = harness.store.getJob(jobId)!;
+    assert.equal(bound.phase.kind, "running");
+    if (bound.phase.kind === "running") assert.equal(bound.phase.runtime.childAgentId, "late-budget-child");
+  } finally {
+    harness.daemon.failSwitch = false;
+    harness.paseo.spawnGate = null;
+    await harness.cleanup();
+  }
+});
+
+test("background recovery budget expiry during resume send retains running state with a recorded error", async () => {
+  const harness = await createEngineHarness();
+  const controller = new AbortController();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "budget-send", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(Date.now() - 60_000).toISOString();
+
+    // The in-place switch succeeds; the resume send then hangs until the budget aborts it.
+    let sendCalls = 0;
+    const sendGate = new Promise<void>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => reject(Object.assign(new Error("recovery budget expired"), { name: "AbortError", code: "ABORT_ERR" })),
+        { once: true },
+      );
+    });
+    sendGate.catch(() => undefined);
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        handle.send = async () => {
+          sendCalls += 1;
+          await sendGate;
+        };
+      }
+      return handle;
+    };
+
+    const reconciling = harness.engine.reconcile(harness.api, harness.settings, {
+      force: true, jobId, reconcileFresh: true, signal: controller.signal,
+    });
+    await waitFor(() => sendCalls >= 1);
+    controller.abort();
+    await reconciling;
+
+    // Write-ahead running state survives with the error recorded — not a silent fake success.
+    const retained = harness.store.getJob(jobId)!;
+    assert.equal(retained.phase.kind, "running");
+    assert.equal(retained.lastError !== null, true);
+    if (retained.phase.kind === "running") {
+      assert.equal(retained.phase.runtime.supplier, "tp2");
+      assert.equal(retained.phase.pendingTimelineCheck, true);
+      assert.ok(typeof retained.phase.recheckAt === "number");
+    }
+
+    // The next recovery pass settles the job normally once the child's real output is readable.
+    child.status = "idle";
+    child.activeTurn = null;
+    child.lastError = "";
+    const resumeMessageId = retained.phase.kind === "running" ? retained.phase.resumeMessageId : null;
+    assert.ok(resumeMessageId);
+    child.timeline = assistantTimeline(resumeMessageId!, "recovered final answer");
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("notification retry entering the job lock with an aborted signal consumes no attempts", async () => {
+  let onChangedCount = 0;
+  const harness = await createEngineHarness({
+    notifyRetryDelaysMs: [30],
+    onChanged: () => { onChangedCount += 1; },
+  });
+  try {
+    let staleSends = 0;
+    const staleApi = parentSendFailingApi(harness.paseo, () => { staleSends += 1; });
+    const freshApi = harness.paseo.asApi();
+    // The fresh connection's budget is already expired when the retry timer fires.
+    harness.daemon.withPaseoApi = async (run) => {
+      const expired = new AbortController();
+      expired.abort();
+      return run(freshApi, expired.signal);
+    };
+
+    const dispatched = await harness.engine.dispatchJob({ title: "notify-aborted", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: staleApi, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const terminal = harness.store.getJob(jobId)!;
+    assert.equal(terminal.phase.kind, "terminal");
+    if (terminal.phase.kind === "terminal") assert.equal(terminal.phase.notification?.attempts, 1);
+    assert.equal(staleSends, 1);
+    const changedBeforeRetry = onChangedCount;
+
+    // The aborted retry must hand the long tail back to the recovery scheduler without burning
+    // an attempt on the dead handle.
+    await waitFor(() => onChangedCount > changedBeforeRetry);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "terminal");
+    if (after.phase.kind === "terminal") {
+      assert.equal(after.phase.notification?.attempts, 1);
+      assert.equal(after.phase.notificationFailedAt, null);
+    }
+    assert.equal(staleSends, 1);
+    assert.equal(harness.paseo.sends.some((send) => send.agentId === "parent-1"), false);
+    assert.ok(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }).includes(`${jobId}|terminal`));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("clearTransientStateForReset disarms notify timers and re-exposes pending notifications to recovery", async () => {
+  let onChangedCount = 0;
+  const harness = await createEngineHarness({
+    notifyRetryDelaysMs: [5_000],
+    onChanged: () => { onChangedCount += 1; },
+  });
+  try {
+    const staleApi = parentSendFailingApi(harness.paseo, () => undefined);
+    const dispatched = await harness.engine.dispatchJob({ title: "reset-timers", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: staleApi, signal: new AbortController().signal },
+      harness.settings,
+    );
+    // The armed local retry timer shields the job from the recovery signature.
+    assert.equal(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }), "");
+    const changedBeforeReset = onChangedCount;
+
+    harness.engine.clearTransientStateForReset();
+
+    assert.ok(onChangedCount > changedBeforeReset);
+    assert.ok(harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true }).includes(`${jobId}|terminal`));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("archiveAgent returns false when both archive and refresh time out, and true when refresh confirms archival", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const jobId = "archive-double-timeout";
+    const seed = makeTerminalJob(jobId, {
+      phase: { kind: "canceling", childAgentId: "child-archive-hang", runtime: null, pendingArchiveChildIds: [], recheckAt: null },
+    });
+    harness.store.upsertJob(seed);
+    const hangAgent = harness.paseo.addAgent({ id: "child-archive-hang", status: "idle" });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-archive-hang") {
+        // Both RPCs hang past their race budgets: archive 5s, refresh 3s.
+        handle.archive = () => new Promise<never>(() => {});
+        handle.refresh = () => new Promise<never>(() => {});
+      }
+      return handle;
+    };
+
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const retained = harness.store.getJob(jobId)!;
+    // Missing evidence must never be reported as "archived": the job stays canceling with a defer.
+    assert.equal(retained.phase.kind, "canceling");
+    if (retained.phase.kind === "canceling") {
+      assert.ok(typeof retained.phase.recheckAt === "number");
+      assert.ok(retained.phase.recheckAt! > Date.now() + 10_000);
+    }
+
+    // Positive control: archive fails fast but refresh confirms archivedAt -> terminal canceled.
+    hangAgent.archivedAt = new Date().toISOString();
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-archive-hang") {
+        handle.archive = async () => { throw new Error("archive rpc failed"); };
+      }
+      return handle;
+    };
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a turn ending on a failed tool call without a final reply settles as failed, not completed", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "tool-failure", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    const promptMessageId = job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "";
+    child.timeline = [
+      { turnId: "turn-1", seqEnd: 1, item: { type: "user_message", messageId: promptMessageId } },
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "failed", name: "bash", error: "ENOENT: no such file or directory" } },
+    ];
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "failed");
+      assert.match(settled.lastError ?? "", /ENOENT/);
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});

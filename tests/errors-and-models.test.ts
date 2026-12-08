@@ -487,7 +487,8 @@ test("role-model fallbacks match token boundaries: max never hits minimax, mini 
     routingRoles: {},
   };
   const desc = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
-  // The complex tier's "max" fallback must not substring-match minimax-m2; it falls back to the first model.
+  // The complex tier's "max" fallback must not substring-match minimax-m2; with no token match it
+  // falls back to the first model (pickRoleModel's last resort), never to a substring hit.
   assert.ok(desc.includes('严苛算法边界：`model: "gemini-2.5-pro"'));
   assert.ok(!desc.includes('严苛算法边界：`model: "minimax-m2"'));
   // The fast tier's "mini" fallback must not substring-match gemini, but boundary-matches qwen4-mini.
@@ -503,6 +504,149 @@ test("role-model fallbacks match token boundaries: max never hits minimax, mini 
     routingRoles: {},
   });
   assert.ok(positive.includes('严苛算法边界：`model: "custom-max-preview"'));
+});
+
+test("qwen family fallback matches digit-suffixed models while generic suffixes stay strict", () => {
+  // Catalog with only qwen3-coder-plus: the "qwen" family fallback must hit it (family + digit).
+  const onlyQwen = buildDispatchToolDescription(DEFAULT_SETTINGS, {
+    availableModels: [
+      { modelName: "qwen3-coder-plus", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+    ],
+    routingRoles: {},
+  });
+  assert.ok(onlyQwen.includes('model: "qwen3-coder-plus"'));
+
+  // Mixed catalog: "max" must still never hit minimax, and "mini" must never hit gemini/minimax.
+  // With qwen3-coder-plus first, every tier resolves to it (family match or first-model last
+  // resort) — a substring regression on "max"/"mini" would surface minimax-m2 or gemini instead.
+  const mixed = buildDispatchToolDescription(DEFAULT_SETTINGS, {
+    availableModels: [
+      { modelName: "qwen3-coder-plus", suppliers: ["tp3"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+      { modelName: "minimax-m2", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+      { modelName: "gemini-2.5-pro", suppliers: ["tp2"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+    ],
+    routingRoles: {},
+  });
+  assert.ok(mixed.includes('严苛算法边界：`model: "qwen3-coder-plus"'));
+  assert.ok(!mixed.includes('严苛算法边界：`model: "minimax-m2"'));
+  assert.ok(mixed.includes('简单机械修改：`model: "qwen3-coder-plus"'));
+  assert.ok(!mixed.includes('简单机械修改：`model: "gemini-2.5-pro"'));
+  assert.ok(!mixed.includes('简单机械修改：`model: "minimax-m2"'));
+});
+
+/** Minimal timeline harness for attempt-inspection judgment tests. */
+function toolTimelinePaseo(entries: Array<{ turnId: string; seqEnd: number; item: Record<string, unknown> }>) {
+  return {
+    agents: { ref: () => ({ timeline: { refetch: async () => ({ entries }) } }) },
+  } as never;
+}
+const toolAttemptJob = {
+  phase: {
+    kind: "running",
+    runtime: { childAgentId: "child", providerId: "p", modelId: "m", supplier: "s" },
+    activeAttempt: { promptMessageId: "pm-tool", attempt: 1 },
+    resumeMessageId: null,
+    afterSeq: null,
+    priorTurnIds: [],
+  },
+};
+const toolUserEntry = { turnId: "turn-1", seqEnd: 1, item: { type: "user_message", messageId: "pm-tool" } };
+
+test("timeline judges a turn ending on a failed/canceled tool call as failed, never completed", async () => {
+  const failed = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "failed", name: "bash", error: "ENOENT: no such file or directory" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(failed);
+  assert.equal(failed.judgment, "failed");
+  assert.equal(failed.isPureToolTurn, false);
+  assert.ok(failed.unrecoveredErrors.some((text) => text.includes("ENOENT")));
+
+  // A canceled last tool call without any error payload still forces failed via the fallback label.
+  const canceled = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "canceled", name: "bash" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(canceled);
+  assert.equal(canceled.judgment, "failed");
+  assert.equal(canceled.isPureToolTurn, false);
+  assert.ok(canceled.unrecoveredErrors.some((text) => /bash/.test(text) && /canceled/.test(text)));
+
+  // Structured error objects are unwrapped to their message.
+  const objectError = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "failed", error: { message: "permission denied" } } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(objectError);
+  assert.equal(objectError.judgment, "failed");
+  assert.ok(objectError.unrecoveredErrors.some((text) => text.includes("permission denied")));
+});
+
+test("a normal final reply after a failed tool call self-heals to completed; earlier text does not", async () => {
+  const healed = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "failed", name: "bash", error: "transient glitch" } },
+      { turnId: "turn-1", seqEnd: 3, item: { type: "assistant_message", text: "已改用其他方式完成任务，结果如下。" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(healed);
+  assert.equal(healed.judgment, "completed");
+  assert.deepEqual(healed.unrecoveredErrors, []);
+
+  // Normal text BEFORE the failed tool call is not self-healing: the turn ends broken.
+  const notHealed = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "assistant_message", text: "我先检查一下文件。" } },
+      { turnId: "turn-1", seqEnd: 3, item: { type: "tool_call", status: "failed", name: "bash", error: "ENOENT" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(notHealed);
+  assert.equal(notHealed.judgment, "failed");
+  assert.ok(notHealed.unrecoveredErrors.some((text) => text.includes("ENOENT")));
+});
+
+test("clean pure-tool turns still complete and running tool calls still defer", async () => {
+  const pureTool = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "completed", name: "read" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(pureTool);
+  assert.equal(pureTool.judgment, "completed");
+  assert.equal(pureTool.isPureToolTurn, true);
+
+  const runningTool = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "running", name: "bash" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(runningTool);
+  assert.equal(runningTool.judgment, "defer");
+  assert.equal(runningTool.isPureToolTurn, false);
 });
 
 test("SettingsGate.refresh ignores a stale concurrent read that resolves after a newer one", async () => {

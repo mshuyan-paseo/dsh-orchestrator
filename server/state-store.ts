@@ -1,6 +1,6 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import {
@@ -187,6 +187,7 @@ export class StateStore {
           this.#loadBlockedError = null;
           this.#runtimeWriteDegradedError = null;
           this.#consecutiveWriteFailures = 0;
+          void this.#cleanupOrphanArtifacts().catch(() => undefined);
           return this.#state;
         }
         if (isRetryableFsError(error) && attempt < this.#retryDelaysMs.length) {
@@ -196,6 +197,7 @@ export class StateStore {
         this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${describeError(error)}`;
         this.#state = emptyState();
         console.warn("[dsh-orchestrator] Failed to read state file, enabling write protection:", error);
+        void this.#cleanupOrphanArtifacts().catch(() => undefined);
         return this.#state;
       }
     }
@@ -246,28 +248,34 @@ export class StateStore {
       next.quotaResetPolicy = QUOTA_RESET_POLICY.id;
 
       // Historical null leases normalize from a deterministic baseline, never `Date.now()`.
+      let normalizedProbeLeases = 0;
       for (const entry of Object.values(next.breakers)) {
         const probeJob = entry.probeInFlightJobId ? next.jobs[entry.probeInFlightJobId] : undefined;
         if (!probeJob || probeJob.phase.kind === "terminal" || !jobProbeModelIds(probeJob).includes(entry.modelId)) {
+          if (entry.probeInFlightJobId !== null || entry.probeLeaseExpiresAt !== null) normalizedProbeLeases += 1;
           entry.probeInFlightJobId = null;
           entry.probeLeaseExpiresAt = null;
         } else if (entry.probeLeaseExpiresAt === null) {
           entry.probeLeaseExpiresAt = Math.max(probeJob.updatedAt, entry.trippedAt ?? 0, entry.resetAt ?? 0) + DEFAULT_PROBE_LEASE_TTL_MS;
+          normalizedProbeLeases += 1;
         }
       }
       this.#state = next;
       this.#loadBlockedError = null;
       this.#runtimeWriteDegradedError = null;
       this.#consecutiveWriteFailures = 0;
-      if (migratedQuotaBreakers > 0) {
+      // Persist every load-time sanitization (dropped entries, normalized leases, quota migration)
+      // exactly once, so later restarts neither re-warn nor keep re-normalizing the same file.
+      if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0) {
         await this.save().catch((saveError) => {
-          console.warn("[dsh-orchestrator] Failed to persist migrated quota reset state:", saveError);
+          console.warn("[dsh-orchestrator] Failed to persist sanitized state after load:", saveError);
         });
       }
     } catch (error) {
       await this.#quarantine(raw, error);
       this.#state = emptyState();
     }
+    void this.#cleanupOrphanArtifacts().catch(() => undefined);
     return this.#state;
   }
 
@@ -275,27 +283,88 @@ export class StateStore {
    * Explicit recovery reset (the `resetState` RPC path): archive the current on-disk file, if any,
    * to a `.corrupt-reset-*.bak` backup, clear every degradation flag, and write back a clean empty
    * state. Unlike `load()`, this never leaves the store write-protected — it is the way out of it.
+   *
+   * The generation bump happens FIRST so any in-flight old-generation write aborts at its rename
+   * gate; read → backup → clear → atomic write then run as ONE serialized queue task, so concurrent
+   * resets/saves can never interleave and lose a backup or resurrect stale state.
    */
   async resetAfterCorruption(): Promise<PersistedState> {
     if (this.#disposed) throw new Error("StateStore has been disposed.");
-    let raw: string | null = null;
-    try {
-      raw = await this.#readFile(this.filePath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
-    }
-    if (raw !== null) {
-      const backup = `${this.filePath}.corrupt-reset-${Date.now()}-${++this.#tmpSeq}.bak`;
-      await mkdir(dirname(this.filePath), { recursive: true });
-      await this.#writeFile(backup, raw, "utf8");
-    }
     this.#generation += 1;
-    this.#loadBlockedError = null;
-    this.#runtimeWriteDegradedError = null;
-    this.#consecutiveWriteFailures = 0;
-    this.#state = emptyState();
-    await this.save();
-    return this.#state;
+    return this.#enqueue(async () => {
+      if (this.#disposed) throw new Error("StateStore has been disposed.");
+      let raw: string | null = null;
+      try {
+        raw = await this.#readFile(this.filePath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
+      }
+      if (raw !== null) {
+        const backup = `${this.filePath}.corrupt-reset-${Date.now()}-${++this.#tmpSeq}.bak`;
+        await mkdir(dirname(this.filePath), { recursive: true });
+        await this.#writeFile(backup, raw, "utf8");
+      }
+      this.#loadBlockedError = null;
+      this.#runtimeWriteDegradedError = null;
+      this.#consecutiveWriteFailures = 0;
+      this.#state = emptyState();
+      // Capture the generation HERE, inside the serialized task: a concurrent reset may have
+      // bumped it again while this task waited in the queue, and that newer generation is the
+      // authoritative one for this write.
+      const generation = this.#generation;
+      try {
+        // Direct snapshot write: calling save() here would deadlock on the queue we already hold.
+        await this.#writeSnapshot(structuredClone(this.#state), generation);
+        this.#consecutiveWriteFailures = 0;
+        this.#runtimeWriteDegradedError = null;
+      } catch (error) {
+        this.#noteWriteFailure(error);
+        throw error;
+      }
+      return this.#state;
+    });
+  }
+
+  /**
+   * Best-effort load-time hygiene (never blocks or fails the load): remove orphaned `state.json.*.tmp`
+   * files whose mtime is older than 24 hours, and keep only the 10 newest `.corrupt-*.bak` /
+   * `.corrupt-reset-*.bak` backups by mtime. Fresh tmp files belonging to in-flight writes survive.
+   */
+  async #cleanupOrphanArtifacts(): Promise<void> {
+    const dir = dirname(this.filePath);
+    const base = basename(this.filePath);
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    const backups: Array<{ name: string; mtimeMs: number }> = [];
+    for (const name of names) {
+      const full = join(dir, name);
+      if (name.startsWith(`${base}.`) && name.endsWith(".tmp")) {
+        try {
+          const info = await stat(full);
+          if (now - info.mtimeMs > 24 * 60 * 60_000) await unlink(full).catch(() => undefined);
+        } catch {
+          // Vanished or unreadable entries are nothing to clean.
+        }
+        continue;
+      }
+      if (name.startsWith(`${base}.corrupt-`) && name.endsWith(".bak")) {
+        try {
+          const info = await stat(full);
+          backups.push({ name, mtimeMs: info.mtimeMs });
+        } catch {
+          // Ignore unreadable backups.
+        }
+      }
+    }
+    backups.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    for (const stale of backups.slice(10)) {
+      await unlink(join(dir, stale.name)).catch(() => undefined);
+    }
   }
 
   #assertWritable(generation: number, allowRetry = false): void {

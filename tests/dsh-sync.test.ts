@@ -309,3 +309,31 @@ test("exportSuppliersToLocalDsh keeps only the 10 most recent backups", async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("exportSuppliersToLocalDsh uses millisecond and random suffix to avoid same-second backup collisions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-backup-"));
+  try {
+    for (const profile of ["web", "desktop", "acp"]) {
+      await mkdir(join(dir, "profiles", profile), { recursive: true });
+      await writeFile(join(dir, "profiles", profile, "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    }
+
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("single")];
+
+    const results = new Set<string>();
+    for (let i = 0; i < 5; i += 1) {
+      const result = await exportSuppliersToLocalDsh({
+        document: doc,
+        secrets: { single: "secret" },
+        dshHome: dir,
+        now: new Date(2026, 11, 8, 18, 0, 0, 123),
+      });
+      results.add(result.backupDir);
+    }
+
+    assert.equal(results.size, 5, "each export within the same second gets a distinct backup directory");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

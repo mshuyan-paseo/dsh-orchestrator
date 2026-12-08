@@ -323,6 +323,21 @@ export class DshOrchestrator {
     return this.#store.listJobs().find((job) => job.phase.kind === "running" && job.phase.runtime.childAgentId === childAgentId)?.jobId;
   }
 
+  /**
+   * Clears in-memory transient tracking after an explicit state reset (`resetState` RPC). Stale
+   * close/notify timers and save-failure/unreadable backoffs must not fire against jobs that no
+   * longer exist, and the recovery scheduler must re-evaluate the now-empty store immediately.
+   */
+  clearTransientStateForReset(): void {
+    for (const timer of this.#closeTimers.values()) clearTimeout(timer);
+    for (const timer of this.#notifyTimers.values()) clearTimeout(timer);
+    this.#closeTimers.clear();
+    this.#notifyTimers.clear();
+    this.#saveFailures.clear();
+    this.#unreadableSince.clear();
+    this.#onChanged?.();
+  }
+
   #clearCloseTimer(jobId: string): void {
     const timer = this.#closeTimers.get(jobId);
     if (timer) clearTimeout(timer);
@@ -610,7 +625,9 @@ export class DshOrchestrator {
       if (isAbortError(error) || signal?.aborted) return false;
       try {
         const snapshot = await raceTimeout(paseo.agents.ref(agentId).refresh(), 3_000);
-        return !snapshot?.agent || Boolean(snapshot.agent.archivedAt);
+        // A timed-out refresh proves nothing: never claim the agent is archived on missing evidence.
+        if (snapshot === null) return false;
+        return !snapshot.agent || Boolean(snapshot.agent.archivedAt);
       } catch {
         return false;
       }
@@ -873,8 +890,11 @@ export class DshOrchestrator {
       this.#notifyTimers.delete(jobId);
       if (this.#disposed) return;
 
-      const deliverOnce = async (activePaseo: PaseoApi): Promise<void> => {
+      const deliverOnce = async (activePaseo: PaseoApi, signal?: AbortSignal): Promise<void> => {
         await this.#withJobLock(jobId, async () => {
+          // The connection budget may have expired while this delivery waited for the job lock
+          // (or the plugin was disposed). Never burn an attempt on a dead/aborted handle.
+          if (this.#disposed || signal?.aborted) return;
           const job = this.#store.getJob(jobId);
           if (!job || job.phase.kind !== "terminal" || !job.phase.notification) return;
           await this.#deliverNotification(job, activePaseo);
@@ -894,7 +914,7 @@ export class DshOrchestrator {
       // connection, and a short-lived `withPaseoApi` handle is invalid outside its callback.
       if (this.#daemon.withPaseoApi) {
         void this.#daemon
-          .withPaseoApi((activePaseo) => deliverOnce(activePaseo), { timeoutMs: this.#timeouts.create })
+          .withPaseoApi((activePaseo, signal) => deliverOnce(activePaseo, signal), { timeoutMs: this.#timeouts.create })
           .catch((error) => console.error("[dsh-orchestrator] Failed to retry parent notification via fresh connection:", error))
           .finally(handOffIfStillPending);
         return;
@@ -1043,6 +1063,8 @@ export class DshOrchestrator {
     source: "turn" | "reconcile";
     preSwitchSeq?: number | null;
     failedTurnId?: string | null;
+    /** False for background reconciliation: signal abort is a budget expiry, not a user cancel. */
+    cancelOnAbort?: boolean;
   }): Promise<void> {
     if (params.failureKind !== "none" && params.allowFailover) {
       await this.#failover({
@@ -1058,6 +1080,7 @@ export class DshOrchestrator {
         failedTurnId: params.failedTurnId ?? params.inspection?.resolvedTurnId ?? null,
         retryAfterMs: extractRetryAfterMsFromText(params.combinedError),
         signal: params.signal,
+        cancelOnAbort: params.cancelOnAbort,
       });
       return;
     }
@@ -1151,6 +1174,12 @@ export class DshOrchestrator {
     /** A follow-up round's first hop resets the tried history; intra-round failover keeps appending. */
     resetTriedModelIds?: boolean;
     signal?: AbortSignal;
+    /**
+     * True (default) for interactive dispatch/follow-up: an aborted signal means the user canceled.
+     * False for background recovery: an aborted signal only means the connection budget expired,
+     * which must never cancel or silently drop the job.
+     */
+    cancelOnAbort?: boolean;
   }): Promise<boolean> {
     const { job, paseo, candidate } = params;
     this.#switching.add(job.jobId);
@@ -1239,7 +1268,22 @@ export class DshOrchestrator {
         );
         if (sent === null) throw Object.assign(new Error("resume send timed out"), { code: "ETIMEDOUT" });
       } catch (error) {
-        if (this.#disposed || params.signal?.aborted) return true;
+        if (this.#disposed) return true;
+        if (params.signal?.aborted) {
+          if (params.cancelOnAbort === false) {
+            // Background recovery budget expired after the write-ahead: the send may or may not
+            // have landed. Keep the running phase, record the error, and let the next reconcile
+            // settle it — never pretend the send succeeded without a trace.
+            job.lastError = errorMessage(error);
+            job.updatedAt = this.#now();
+            if (job.phase.kind === "running") {
+              job.phase.pendingTimelineCheck = true;
+              job.phase.recheckAt = this.#now() + TURN_RECHECK_MS;
+            }
+            await this.#commitJob(job, "resume uncertain send retained (recovery budget)");
+          }
+          return true;
+        }
         if (isUncertainTransportError(error)) {
           job.lastError = errorMessage(error);
           job.updatedAt = this.#now();
@@ -1279,6 +1323,8 @@ export class DshOrchestrator {
     /** A follow-up round's first hop resets the tried history; intra-round failover keeps appending. */
     resetTriedModelIds?: boolean;
     signal?: AbortSignal;
+    /** See #resumeInPlace: false marks a background recovery budget, not a user cancellation. */
+    cancelOnAbort?: boolean;
   }): Promise<{ ok: boolean; newChildAgentId?: string; aborted?: boolean; uncertain?: boolean; error?: string }> {
     const { job, candidate, attempt } = params;
     const before = snapshotJob(job);
@@ -1349,8 +1395,8 @@ export class DshOrchestrator {
       this.#consumeEarlyTurn(job.jobId);
       return { ok: true, newChildAgentId: handle.id };
     } catch (error) {
-      const aborted = this.#disposed || params.signal?.aborted;
-      if (aborted) {
+      const userAborted = this.#disposed || (params.cancelOnAbort !== false && Boolean(params.signal?.aborted));
+      if (userAborted) {
         job.phase = {
           kind: "canceling",
           childAgentId: null,
@@ -1369,6 +1415,16 @@ export class DshOrchestrator {
         job.updatedAt = this.#now();
         await this.#commitJob(job, "replacement aborted");
         return { ok: false, aborted: true, error: errorMessage(error) };
+      }
+      if (params.signal?.aborted) {
+        // Background recovery budget expired mid-spawn: the replacement child may already exist.
+        // Keep the spawning phase with a short recheck so the next reconcile binds or settles it;
+        // turning this into `canceling` would silently drop a possibly-running task.
+        if (job.phase.kind === "spawning") job.phase.recheckAt = this.#now() + 5_000;
+        job.lastError = errorMessage(error);
+        job.updatedAt = this.#now();
+        await this.#commitJob(job, "replacement budget-expired spawn retained", false);
+        return { ok: false, uncertain: true, error: errorMessage(error) };
       }
       if (isUncertainTransportError(error) || isAbortError(error)) {
         const found = await this.#findChildAgentByJobId(params.paseo, job.jobId, attempt);
@@ -1424,8 +1480,13 @@ export class DshOrchestrator {
     failedTurnId: string | null;
     retryAfterMs?: number | null;
     signal?: AbortSignal;
+    /** See #resumeInPlace: false marks a background recovery budget, not a user cancellation. */
+    cancelOnAbort?: boolean;
   }): Promise<void> {
     if (this.#disposed) return;
+    // A background recovery budget expiry must abort this retry round safely: no termination, no
+    // cancellation — the next syncRecovery pass re-observes the failure and retries.
+    if (params.signal?.aborted && params.cancelOnAbort === false) return;
     this.#recordFailure(
       {
         modelId: currentModelId(params.job),
@@ -1442,6 +1503,7 @@ export class DshOrchestrator {
 
     const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
     if (this.#disposed) return;
+    if (params.signal?.aborted && params.cancelOnAbort === false) return;
     const candidates = filterMatchingCandidates(refreshed.models, params.targetModel, this.#effectiveSupplierPriority(params.settings));
     if (!candidates.length) {
       const reason = refreshed.error ? `无法刷新 DSH 模型目录（${refreshed.error}）` : `刷新后未发现可用模型 "${params.targetModel}"`;
@@ -1458,6 +1520,7 @@ export class DshOrchestrator {
     let attempt = params.job.attempts;
     for (;;) {
       if (this.#disposed) return;
+      if (params.signal?.aborted && params.cancelOnAbort === false) return;
       const picked = await this.#pickCandidate(candidates, excluded, params.job.jobId);
       if (!picked) {
         const exhausted = this.#noCandidate(candidates, excluded, params.targetModel, false);
@@ -1483,14 +1546,17 @@ export class DshOrchestrator {
         priorTurnIds: [...priorTurnIds],
         switchedSupplier: picked.candidate.modelId !== currentModelId(params.job),
         signal: params.signal,
+        cancelOnAbort: params.cancelOnAbort,
       });
       if (resumed) return;
+      if (params.signal?.aborted && params.cancelOnAbort === false) return;
 
       const replacement = await this.#spawnReplacement({
         job: params.job, paseo: params.paseo, failedChildAgentId: params.failedChildAgentId, candidate: picked.candidate,
         providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
         settings: params.settings, requestedThinking: params.requestedThinking, title: `${params.job.title} (${picked.candidate.supplier})`,
         prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.originalPrompt), reason: "failover", signal: params.signal,
+        cancelOnAbort: params.cancelOnAbort,
       });
       if (replacement.ok) return;
       if (replacement.aborted || this.#disposed) {
@@ -2407,7 +2473,7 @@ ${reason}
           });
         await this.#settleObservedTurn({
           job, paseo, settings, childAgentId: targetChildId, inspection, combinedError, failureKind,
-          allowFailover, signal, source: "reconcile",
+          allowFailover, signal, source: "reconcile", cancelOnAbort: false,
         });
         return true;
       }
@@ -2443,7 +2509,7 @@ ${reason}
           });
           await this.#settleObservedTurn({
             job, paseo, settings, childAgentId: targetChildId, inspection, combinedError, failureKind,
-            allowFailover, signal, source: "reconcile",
+            allowFailover, signal, source: "reconcile", cancelOnAbort: false,
           });
           return true;
         }

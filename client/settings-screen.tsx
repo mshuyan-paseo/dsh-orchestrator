@@ -74,6 +74,10 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const priorityInputRef = useRef<SettingsInputHandle>(null);
   const hasSnapshotRef = useRef(false);
   const [draftPriority, setDraftPriority] = useState<string | null>(null);
+  const draftPriorityRef = useRef<string | null>(draftPriority);
+  useEffect(() => {
+    draftPriorityRef.current = draftPriority;
+  }, [draftPriority]);
 
   // Per-model breaker viewer: "" tracks the automatic default model. The ref always holds the
   // model the user currently expects to see, so late responses/pushes for another model are dropped.
@@ -96,6 +100,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     hasSnapshotRef.current = true;
     setSnapshotStatus("ready");
     setSnapshotError(null);
+    setModelSwitchError(null);
     // Timestamp comparison only applies within the same model; a model switch must never drop the
     // new model's snapshot just because its updatedAt is older than the previous model's cache.
     setSnapshot((prev) => mergeSnapshot(prev, next));
@@ -166,7 +171,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       // aligned with the previous synced value (or on first load).
       const prevSynced = lastSyncedPriorityRef.current;
       lastSyncedPriorityRef.current = syncedPriorityValue;
-      if (draftPriority === null || prevSynced === null || draftPriority === prevSynced) {
+      const currentDraft = draftPriorityRef.current;
+      if (currentDraft === null || prevSynced === null || currentDraft === prevSynced) {
         setDraftPriority(syncedPriorityValue);
         priorityInputRef.current?.replaceText(syncedPriorityValue);
       }
@@ -355,12 +361,12 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       const next = await rpcResetState({ viewModel: inspectModel || undefined });
       if (!mountedRef.current) return;
       applySnapshot(next);
-      setConfirmResetState(false);
       toast.show("已隔离损坏文件并重建空状态", { variant: "success" });
     } catch (err) {
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "重建状态失败");
     } finally {
+      setConfirmResetState(false);
       if (mountedRef.current) setBusyAction(false);
     }
   };

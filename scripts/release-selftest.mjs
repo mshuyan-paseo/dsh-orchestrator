@@ -170,3 +170,35 @@ test('completes release when typecheck and test scripts pass', (t) => {
   assert.equal(read('package.json').version, '0.2.4');
   assert.equal(git('tag', '--list'), 'v0.2.4');
 });
+
+test('re-releasing an already released version skips workspace checks', (t) => {
+  const { run, git } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const first = run('patch', ['--skip-checks']);
+  assert.equal(first.status, 0, first.stderr);
+  const commit = git('rev-parse', 'HEAD');
+  const tag = git('rev-parse', 'v0.2.4');
+
+  const second = run('0.2.4');
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /already released/);
+  assert.equal(git('rev-parse', 'HEAD'), commit);
+  assert.equal(git('rev-parse', 'v0.2.4'), tag);
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('npm run scripts do not emit DEP0190 warnings', (t) => {
+  const { run } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr.includes('DEP0190'), false, 'release should not produce DEP0190 warnings');
+});

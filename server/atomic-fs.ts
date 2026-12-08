@@ -72,6 +72,20 @@ export async function atomicWriteFileWithRetry(
 
     if (process.platform !== "win32") {
       await chmod(filePath, mode).catch(() => undefined);
+      if (options?.fsync) {
+        // Persist the rename itself: fsync the parent directory so the new directory entry survives
+        // a power loss. Some filesystems do not support directory sync; ignore those failures.
+        try {
+          const dirHandle = await open(dirname(filePath), "r");
+          try {
+            await dirHandle.sync();
+          } finally {
+            await dirHandle.close();
+          }
+        } catch {
+          // Best-effort only; the file content is already durable.
+        }
+      }
     }
   } catch (error) {
     await unlink(tmpPath).catch(() => undefined);

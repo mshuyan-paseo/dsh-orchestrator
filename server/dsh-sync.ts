@@ -1,4 +1,5 @@
 import { copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
@@ -329,7 +330,12 @@ export async function exportSuppliersToLocalDsh(options: {
   const defaultAcp = resolveDefaultAcpSelection(options.document)!;
   const activeSupplierIds = new Set(activeSuppliers.map((s) => s.id));
 
-  const backupDir = join(dshHome, "backups", `dsh-orchestrator-export-${formatTimestampForDir(options.now ?? new Date())}`);
+  const now = options.now ?? new Date();
+  const backupDir = join(
+    dshHome,
+    "backups",
+    `dsh-orchestrator-export-${formatTimestampForDir(now)}-${String(now.getMilliseconds()).padStart(3, "0")}-${randomUUID().slice(0, 4)}`,
+  );
   await mkdir(backupDir, { recursive: true });
 
   const profilesToTouch = ["web", "desktop", "acp"];

@@ -4,7 +4,19 @@ export interface TimelineLikeEntry {
   turnId?: string | null;
   seqStart?: number;
   seqEnd?: number;
-  item?: { type?: string; status?: unknown; message?: unknown; text?: unknown; level?: unknown; messageId?: unknown; clientMessageId?: unknown } | null;
+  item?: {
+    type?: string;
+    status?: unknown;
+    message?: unknown;
+    text?: unknown;
+    level?: unknown;
+    messageId?: unknown;
+    clientMessageId?: unknown;
+    /** Tool-call failure payload (string or { message }); only meaningful for tool_call items. */
+    error?: unknown;
+    /** Tool name used for a descriptive fallback when a failed/canceled call carries no error text. */
+    name?: unknown;
+  } | null;
 }
 
 export interface TimelineReadOptions { allowLatestFallback?: boolean }
@@ -21,6 +33,23 @@ export function extractItemErrorText(item: TimelineLikeEntry["item"]): string | 
   if (item.type === "notification" && item.level === "error" && typeof item.message === "string" && item.message.trim()) return item.message.trim();
   if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trimStart().startsWith("[System Error]")) return item.text.trim();
   return null;
+}
+
+/**
+ * A failed/canceled tool call is a failure even when the timeline carries no explicit error item.
+ * Prefer the call's own error payload; fall back to a descriptive label so the judgment can never
+ * silently report "completed" for a turn that ended on a broken tool call.
+ */
+export function extractToolCallFailureText(item: TimelineLikeEntry["item"]): string | null {
+  if (item?.type !== "tool_call" || (item.status !== "failed" && item.status !== "canceled")) return null;
+  const raw = item.error;
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (raw && typeof raw === "object") {
+    const message = (raw as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message.trim();
+  }
+  const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "tool";
+  return item.status === "failed" ? `工具调用 ${name} 执行失败（failed）` : `工具调用 ${name} 被取消（canceled）`;
 }
 
 export function entriesForTurn(entries: readonly TimelineLikeEntry[], turnId: string | null | undefined, options?: TimelineReadOptions): TimelineLikeEntry[] {
@@ -271,7 +300,28 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
   const hasNormalAssistant = scoped.some((entry) => isNormalAssistantItem(entry.item));
   const hasRunningToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running");
   const hasNonUserItem = scoped.some((entry) => entry.item && entry.item.type !== "user_message");
-  const unrecoveredErrors = extractUnrecoveredErrorItemsFromTimeline(scoped, turnId, { allowLatestFallback: sliced.resolvedTurnId === null });
+  const hasFailedToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && (entry.item.status === "failed" || entry.item.status === "canceled"));
+  // A failed/canceled tool call self-heals only when a normal assistant reply follows it. Anything
+  // after the last normal reply (or everything, when no normal reply exists) stays unrecovered; a
+  // later normal final reply still wins and keeps the judgment "completed".
+  const toolFailureErrors: string[] = [];
+  if (hasFailedToolCall) {
+    let lastNormal = -1;
+    for (let index = scoped.length - 1; index >= 0; index -= 1) {
+      if (isNormalAssistantItem(scoped[index]?.item)) {
+        lastNormal = index;
+        break;
+      }
+    }
+    for (let index = lastNormal + 1; index < scoped.length; index += 1) {
+      const text = extractToolCallFailureText(scoped[index]?.item);
+      if (text) toolFailureErrors.push(text);
+    }
+  }
+  const unrecoveredErrors = [
+    ...extractUnrecoveredErrorItemsFromTimeline(scoped, turnId, { allowLatestFallback: sliced.resolvedTurnId === null }),
+    ...toolFailureErrors,
+  ];
   const isPureToolTurn = scoped.length > 0 && hasNonUserItem && !hasNormalAssistant && !hasRunningToolCall && unrecoveredErrors.length === 0;
   const summary = summarizeTimeline(scoped, turnId, options?.summaryMaxChars ?? 12_000, { allowLatestFallback: sliced.resolvedTurnId === null });
   return {

@@ -1,5 +1,18 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { inferModelDefaults, type DiscoveredModel } from "../shared/suppliers.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
+
+function resolvePluginVersion(): string {
+  try {
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    return pkg.version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
@@ -200,7 +213,8 @@ async function executeSingleModelsFetch(params: {
           totalBytes += chunk.length;
           if (totalBytes > MAX_RESPONSE_BYTES) {
             res.destroy();
-            finishError(new Error("模型列表响应体积过大（超过 2MB）"));
+            const mb = Math.round(MAX_RESPONSE_BYTES / (1024 * 1024));
+            finishError(new Error(`模型列表响应体积过大（超过 ${mb}MB）`));
             return;
           }
           chunks.push(chunk);
@@ -245,9 +259,10 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   const requestHeaders: Record<string, string> = {
     accept: "application/json",
     "accept-encoding": "gzip, deflate, br",
-    "user-agent": "dsh-orchestrator/0.3.0",
+    "user-agent": `dsh-orchestrator/${resolvePluginVersion()}`,
   };
   let customAuthorization: string | undefined;
+  const extraSecrets: string[] = [];
   if (options.headers) {
     for (const [key, value] of Object.entries(options.headers)) {
       const lower = key.toLowerCase();
@@ -255,6 +270,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       if (lower === "authorization") {
         customAuthorization = value;
         continue;
+      }
+      if (/key|token|secret|auth/i.test(key) && value.trim()) {
+        extraSecrets.push(value.trim());
       }
       for (const existingKey of Object.keys(requestHeaders)) {
         if (existingKey.toLowerCase() === lower) {
@@ -270,7 +288,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
     requestHeaders.authorization = customAuthorization;
   }
 
-  const extraSecrets = customAuthorization ? [customAuthorization] : undefined;
+  if (customAuthorization) {
+    extraSecrets.push(customAuthorization);
+  }
 
   let rawBody: { statusCode: number; bodyText: string };
   try {

@@ -1969,7 +1969,7 @@ test("single-flight: duplicate open mid-opening is rejected; parked close auto-c
   }
 });
 
-test("single-flight: interrupt during opening is parked and auto-closes the session once opened", async () => {
+test("single-flight: interrupt during opening is parked, acknowledged on ready, and keeps the session alive", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-int-"));
   const proxy = new LocalUpstreamProxy();
   const activePatchFiles = new Set<string>();
@@ -1998,8 +1998,11 @@ test("single-flight: interrupt during opening is parked and auto-closes the sess
 
     await conn.send(managedOpenInput("open-int", "sess-int", dir));
     await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    // Interrupt mid-opening is parked (not forwarded to a not-yet-ready session) and must NOT be
+    // treated as a close: it may not kill the session.
     await conn.send({ type: "session.interrupt", requestId: "int-early", sessionId: "sess-int" });
     assert.equal(fake.sent.length, 1);
+    assert.equal(received.some((e) => e.type === "request.completed" && e.requestId === "int-early"), false);
 
     fake.emit({
       type: "session.opened",
@@ -2009,8 +2012,22 @@ test("single-flight: interrupt during opening is parked and auto-closes the sess
       restoration: "core",
       cwd: dir,
     });
-    await waitFor(() => fake.sent.some((i) => i.type === "session.close"));
-    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "int-early"));
+    fake.emit({ type: "session.ready", requestId: "open-int", sessionId: "sess-int" });
+
+    // The parked interrupt is acknowledged, but no session.close is auto-forwarded: the session
+    // stays alive (patch/routes intact) and can continue the conversation.
+    await waitFor(() => received.some((e) => e.type === "request.completed" && e.requestId === "int-early"));
+    assert.equal(fake.sent.some((i) => i.type === "session.close"), false);
+    assert.equal(activePatchFiles.size, 1);
+
+    // Session remains interactive: a follow-up interrupt now goes straight to the inner SDK.
+    await conn.send({ type: "session.interrupt", requestId: "int-late", sessionId: "sess-int" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.interrupt" && i.requestId === "int-late"));
+
+    // An explicit close still terminates and cleans up normally.
+    await conn.send({ type: "session.close", requestId: "close-int", sessionId: "sess-int" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-int"));
+    fake.emit({ type: "session.closed", sessionId: "sess-int" });
     await waitFor(() => activePatchFiles.size === 0);
     await conn.close();
   } finally {
@@ -2065,6 +2082,239 @@ test("single-flight: open failure completes the parked close request and release
     await waitForFileRemoved(patchPath);
     await conn.close();
   } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight: close in the opened -> ready gap is parked and honored on ready without leaking", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-gap-close-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-gap", "sess-gap", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    const openSent = fake.sent.find((i) => i.type === "session.open");
+    assert.ok(openSent && openSent.type === "session.open");
+    const patchPath = openSent.config.env.DSH_ORCH_PATCH_FILE!;
+    assert.ok(patchPath);
+
+    // Opened arrives with no close parked yet: opening bookkeeping is retained until session.ready.
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-gap",
+      sessionId: "sess-gap",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    assert.ok(received.some((e) => e.type === "session.opened" && e.sessionId === "sess-gap"));
+
+    // Close arrives in the opened -> ready gap: it must be parked, not dropped or forwarded early.
+    await conn.send({ type: "session.close", requestId: "close-gap", sessionId: "sess-gap" });
+    assert.equal(fake.sent.some((i) => i.type === "session.close"), false);
+    assert.equal(received.some((e) => e.type === "request.completed" && e.requestId === "close-gap"), false);
+
+    // Ready settles the open: the parked close is honored -> auto-close + full cleanup, no leak.
+    fake.emit({ type: "session.ready", requestId: "open-gap", sessionId: "sess-gap" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-gap"));
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-gap"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await waitForFileRemoved(patchPath);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("failManagedOpen completes a close parked mid-open and releases reserved patch state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-ff-parked-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const patchDir = join(dir, "patches");
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir,
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // First open succeeds and connects the inner so later sends use the non-queued fast path.
+    await conn.send(managedOpenInput("open-a", "sess-a", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === "sess-a"));
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-a",
+      sessionId: "sess-a",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    fake.emit({ type: "session.ready", requestId: "open-a", sessionId: "sess-a" });
+
+    // Sabotage patchDir so the next managed overlay build throws -> failManagedOpen.
+    await rm(patchDir, { recursive: true, force: true });
+    await writeFile(patchDir, "blocking-file", "utf8");
+
+    // Start open B (fast path) without awaiting yet; it parks at an await inside dispatch. Then park
+    // a close for B while it is still opening (before the failure is reached).
+    const openBPromise = conn.send(managedOpenInput("open-b", "sess-b", dir));
+    await conn.send({ type: "session.close", requestId: "close-b", sessionId: "sess-b" });
+    assert.equal(received.some((e) => e.type === "request.completed" && e.requestId === "close-b"), false);
+    await openBPromise;
+
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-b"));
+    // failManagedOpen must complete the parked close (no hang) and never forward an unpatched open.
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-b"));
+    assert.equal(fake.sent.some((i) => i.type === "session.open" && i.sessionId === "sess-b"), false);
+
+    // Release session A so no reserved patch state remains.
+    fake.emit({ type: "session.closed", sessionId: "sess-a" });
+    await waitFor(() => activePatchFiles.size === 0);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("turn attribution: a failure observed before the current turn started cannot flip a completed turn", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-turn-attr-"));
+  let fakeNow = Date.now();
+  const proxy = new LocalUpstreamProxy({ now: () => fakeNow });
+  const upstream = await import("node:http").then(async ({ createServer }) => {
+    const srv = createServer((req, res) => {
+      req.resume();
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "60" });
+      res.end(JSON.stringify({ error: { code: "Throttling.RateQuota", message: "stale burst" } }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    return srv;
+  });
+  try {
+    const upPort = (upstream.address() as { port: number }).port;
+    const dshHome = join(dir, ".dsh");
+    const patchDir = join(dir, "patches");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      `- id: llm-pi-ai\n  config:\n    providers:\n      tpattr:\n        baseURL: http://127.0.0.1:${upPort}/v1\n`,
+      "utf8",
+    );
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir,
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-attr",
+      sessionId: "sess-attr",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["tpattr","deepseek-v4.1-flash-1017"]',
+        settings: {},
+        persist: true,
+      },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    const openSent = fake.sent.find((i) => i.type === "session.open");
+    assert.ok(openSent && openSent.type === "session.open");
+    const patchJson = JSON.parse(await readFile(openSent.config.env.DSH_ORCH_PATCH_FILE!, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const proxyTarget = patchJson[0]?.config?.providers?.tpattr?.baseURL ?? "";
+    assert.ok(proxyTarget);
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-attr",
+      sessionId: "sess-attr",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    fake.emit({ type: "session.ready", requestId: "open-attr", sessionId: "sess-attr" });
+
+    // Start the current turn: records activeTurnStartedAt and clears the failure cache.
+    fake.emit({ type: "session.turn", sessionId: "sess-attr", turnId: "t-attr", state: "started" });
+    const turnStartedAt = Date.now();
+
+    // Record a failure whose observedAt is BEFORE the turn started (stale/unrelated) by rewinding the
+    // proxy clock. It is recorded after `started`, so it survives the turn-start clear.
+    fakeNow = turnStartedAt - 120_000;
+    await (await fetch(`${proxyTarget}/chat/completions`, { method: "POST", body: "{}" })).text();
+    fakeNow = Date.now();
+
+    // The turn genuinely completes; the stale failure must NOT re-judge it as failed.
+    fake.emit({ type: "session.turn", sessionId: "sess-attr", turnId: "t-attr", state: "completed" });
+    const settled = received.find(
+      (e) => e.type === "session.turn" && e.turnId === "t-attr" && e.state !== "started",
+    );
+    assert.ok(settled && settled.type === "session.turn");
+    assert.equal(settled.state, "completed");
+
+    fake.emit({ type: "session.closed", sessionId: "sess-attr" });
+    await conn.close();
+  } finally {
+    upstream.closeAllConnections?.();
+    await new Promise<void>((r) => upstream.close(() => r()));
     await proxy.close();
     await rm(dir, { recursive: true, force: true });
   }

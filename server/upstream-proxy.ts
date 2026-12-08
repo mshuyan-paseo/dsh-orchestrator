@@ -65,6 +65,11 @@ interface ParsedProxyRoute {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
 const MAX_ERROR_BODY_BYTES = 16_384;
 const MAX_SSE_LINE_CHARS = 65_536;
+// Bounds for the side-channel SSE inspection buffer of a single event (many `data:` lines joined at
+// the blank-line boundary). oversized events are skipped for error inspection only; main HTTP
+// forwarding is never affected.
+const MAX_SSE_EVENT_BYTES = 64 * 1024;
+const MAX_SSE_EVENT_LINES = 512;
 
 function ipv4ToBytes(text: string): Uint8Array | null {
   const parts = text.split(".");
@@ -489,6 +494,10 @@ export function openProxiedHttpRequest(params: {
   const handleResponse = (res: IncomingMessage) => {
     if (clearTimeoutOnResponse && upstreamReq && !upstreamReq.destroyed) {
       upstreamReq.setTimeout(0);
+      // With the idle timeout disabled for long-thinking SSE, enable TCP keep-alive probes so a
+      // half-open dead connection is eventually detected instead of hanging forever. This does not
+      // affect healthy idle SSE streams (keep-alive only probes an otherwise silent socket).
+      upstreamReq.socket?.setKeepAlive?.(true, 60_000);
     }
     onResponse(res);
   };
@@ -648,14 +657,28 @@ function createDeflateDecoderWithRawFallback(): Transform {
   let decided = false;
   let inputEnded = false;
   let inner: Transform = createInflate({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  // A transform callback parked on the current inner stream's "drain". If a raw-deflate fallback
+  // destroys that stream before "drain" fires, the callback must be handed to the replacement
+  // decoder (or released outright) or the Transform write lane / chunked response hangs forever.
+  let pendingCallback: (() => void) | null = null;
 
   const wrapper = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (!decided) pending.push(Buffer.from(chunk));
       const target = inner;
       const canContinue = target.write(chunk);
-      if (canContinue) callback();
-      else target.once("drain", () => callback());
+      if (canContinue) {
+        callback();
+      } else {
+        pendingCallback = callback;
+        target.once("drain", () => {
+          // Identity guard: a fallback may already have released/handed off this callback.
+          if (pendingCallback === callback) {
+            pendingCallback = null;
+            callback();
+          }
+        });
+      }
     },
     flush(callback) {
       inputEnded = true;
@@ -693,8 +716,20 @@ function createDeflateDecoderWithRawFallback(): Transform {
         stream.destroy();
         const rawDecoder = createInflateRaw({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
         attach(rawDecoder, false);
-        for (const chunk of replay) rawDecoder.write(chunk);
+        let rawNeedsDrain = false;
+        for (const chunk of replay) {
+          if (!rawDecoder.write(chunk)) rawNeedsDrain = true;
+        }
         if (inputEnded && !rawDecoder.writableEnded) rawDecoder.end();
+        // The destroyed stream will never emit "drain"; release the parked transform callback so
+        // the outer pipeline resumes. If replay backpressured the raw decoder, hand the callback
+        // to its "drain" instead. Clearing pendingCallback first guarantees a single invocation.
+        const parked = pendingCallback;
+        pendingCallback = null;
+        if (parked) {
+          if (rawNeedsDrain) rawDecoder.once("drain", () => parked());
+          else parked();
+        }
         return;
       }
       if (!wrapper.destroyed) wrapper.destroy(err);
@@ -788,13 +823,13 @@ export function createResponseDecompressor(
 /**
  * Detects top-level error envelopes without a nested `error` object, e.g. `{"code":429,"message":...}`
  * or `{"status":"error","message":...}`. Numeric codes are only treated as error-like when they look
- * like HTTP statuses (>=400, or 100-599 other than 200) so success envelopes such as `{"code":0}`
- * are not misclassified.
+ * like HTTP statuses (within 100-599, excluding 200) so success envelopes such as `{"code":0}` and
+ * large vendor success codes like `{"code":20000,"message":"success"}` are not misclassified.
  */
 function hasTopLevelErrorShape(root: Record<string, unknown>): boolean {
   const code = root.code;
   if (typeof code === "number" && Number.isFinite(code)) {
-    if (code >= 400) return true;
+    if (code >= 400 && code <= 599) return true;
     if (code !== 200 && code >= 100 && code <= 599) return true;
   }
   if (root.status === "error" && typeof root.message === "string" && root.message.trim()) return true;
@@ -1105,12 +1140,15 @@ export class LocalUpstreamProxy {
   #findLatestFailureEntry(
     sessionId: string,
     supplier?: string | null,
+    minObservedAt?: number,
   ): [string, SessionUpstreamFailure] | null {
+    const freshEnough = (entry: SessionUpstreamFailure): boolean =>
+      minObservedAt === undefined || entry.observedAt >= minObservedAt;
     const cleanSupplier = typeof supplier === "string" ? supplier.trim() : "";
     if (cleanSupplier) {
       const key = failureKey(sessionId, cleanSupplier);
       const exact = this.#sessionFailures.get(key);
-      if (exact) {
+      if (exact && freshEnough(exact)) {
         return [key, exact];
       }
     }
@@ -1118,6 +1156,7 @@ export class LocalUpstreamProxy {
     let latest: [string, SessionUpstreamFailure] | null = null;
     for (const entry of this.#sessionFailures) {
       if (!entry[0].startsWith(prefix)) continue;
+      if (!freshEnough(entry[1])) continue;
       if (!latest || entry[1].seq >= latest[1].seq) {
         latest = entry;
       }
@@ -1129,8 +1168,17 @@ export class LocalUpstreamProxy {
     return this.#findLatestFailureEntry(sessionId, supplier)?.[1] ?? null;
   }
 
-  consumeLatestFailure(sessionId: string, supplier?: string | null): SessionUpstreamFailure | null {
-    const found = this.#findLatestFailureEntry(sessionId, supplier);
+  /**
+   * Consumes the latest failure for the session (preferring `supplier`). When `minObservedAt` is
+   * provided, only failures observed at/after that timestamp are eligible, so a stale or unrelated
+   * failure cached before the current turn started cannot flip an already-successful turn.
+   */
+  consumeLatestFailure(
+    sessionId: string,
+    supplier?: string | null,
+    minObservedAt?: number,
+  ): SessionUpstreamFailure | null {
+    const found = this.#findLatestFailureEntry(sessionId, supplier, minObservedAt);
     if (!found) return null;
     this.#sessionFailures.delete(found[0]);
     return found[1];
@@ -1283,6 +1331,11 @@ export class LocalUpstreamProxy {
       // Incremental UTF-8 decoding keeps multi-byte characters (e.g. Chinese) intact across TCP chunks.
       const sseDecoder = new StringDecoder("utf8");
       const sseDataLines: string[] = [];
+      // Per-event inspection bounds: a pathological event (huge / endless `data:` lines with no blank
+      // line) must not grow the side-channel buffer without limit. Once over the cap the event is
+      // skipped for error inspection until the next blank line starts a fresh event.
+      let sseEventBytes = 0;
+      let sseEventOverLimit = false;
 
       const inspectSseFrame = (dataText: string, eventType: string) => {
         const trimmed = dataText.trim();
@@ -1331,9 +1384,13 @@ export class LocalUpstreamProxy {
       const flushSseEvent = () => {
         const eventType = sseCurrentEvent;
         sseCurrentEvent = "";
-        if (sseDataLines.length === 0) return;
-        const dataText = sseDataLines.join("\n");
+        const overLimit = sseEventOverLimit;
+        const hadLines = sseDataLines.length > 0;
+        const dataText = overLimit ? "" : sseDataLines.join("\n");
         sseDataLines.length = 0;
+        sseEventBytes = 0;
+        sseEventOverLimit = false;
+        if (overLimit || !hadLines) return;
         inspectSseFrame(dataText, eventType);
       };
 
@@ -1359,7 +1416,15 @@ export class LocalUpstreamProxy {
           flushSseEvent();
           return;
         }
+        // Drop further lines of an event already flagged over-limit; the blank line resets it.
+        if (sseEventOverLimit) return;
+        sseEventBytes += Buffer.byteLength(value, "utf8");
         sseDataLines.push(value);
+        if (sseEventBytes > MAX_SSE_EVENT_BYTES || sseDataLines.length > MAX_SSE_EVENT_LINES) {
+          sseEventOverLimit = true;
+          sseDataLines.length = 0;
+          sseEventBytes = 0;
+        }
       };
 
       const onInspectChunk = (chunk: Buffer) => {

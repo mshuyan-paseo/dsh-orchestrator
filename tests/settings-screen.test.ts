@@ -1141,3 +1141,107 @@ test("persistence error offers reset-state with confirmation and refreshes snaps
   assert.equal(findByTestId(handle.tree, "dsh-persistence-degraded"), null, "persistence error should be cleared after reset");
   handle.instance.unmount();
 });
+
+test("applySnapshot clears model switch error when snapshot is accepted", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set("dsh-orchestrator.snapshot", async (input: any) => {
+    if (input.model === "unavailable-model") {
+      throw new Error("目标模型不可用");
+    }
+    return makeSnapshot({ targetModel: input.model ?? DEFAULT_TARGET_MODEL });
+  });
+  const handle = await renderReady();
+
+  changeSelect(handle, "dsh-breaker-model-filter", "unavailable-model");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-suppliers-error"), "model switch error should be shown");
+
+  clientMocks.rpcImpls.set("dsh-orchestrator.snapshot", async (input: any) =>
+    makeSnapshot({ targetModel: input.model ?? DEFAULT_TARGET_MODEL }),
+  );
+  press(handle, "dsh-retry-snapshot");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-suppliers-error"), null, "model switch error should be cleared after accepted snapshot");
+  handle.instance.unmount();
+});
+
+test("handleResetState closes confirmation dialog even on error", async () => {
+  setupScreen();
+  const snapshot = makeSnapshot({ persistenceError: "bad file" });
+  mockSnapshotRpc(snapshot);
+  clientMocks.rpcImpls.set("dsh-orchestrator.reset-state", async () => {
+    throw new Error("reset boom");
+  });
+  const handle = await renderReady();
+
+  press(handle, "dsh-reset-state-btn");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-reset-state-confirm"));
+
+  press(handle, "dsh-reset-state-confirm-yes");
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-reset-state-confirm"), null, "confirmation dialog should be closed in finally");
+  handle.instance.unmount();
+});
+
+test("SupplierManagerSection resets numeric drafts and stale sessions when opening/closing drafts", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 10,
+    models: [
+      { id: "draft-model", name: "draft-model", contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoningEfforts: { off: null, high: "high" } },
+    ],
+  }));
+  clientMocks.rpcImpls.set(upsertSupplier.name, async (input: any) => ({
+    registry: {
+      document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [input.supplier] },
+      suppliers: [input.supplier],
+      hasActiveManagedSuppliers: input.supplier.enabled && input.supplier.models.length > 0,
+      legacyFallbackActive: false,
+    },
+    catalogRefreshed: true,
+    warning: null,
+  }));
+
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://draft.example.com/v1");
+  handle.tree = handle.rerender();
+
+  // Fetch and select a model to make its numeric input appear.
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-check-draft-model");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-config-toggle-draft-model");
+  handle.tree = handle.rerender();
+
+  // Type a custom value into the numeric draft input.
+  const contextInput = findByTestId(handle.tree, "dsh-model-context-window-draft-model")!;
+  (contextInput.props.onChangeText as (t: string) => void)("99999");
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-model-context-window-draft-model")!.props.value, "99999");
+
+  // Cancel the draft and reopen add: the numeric draft should be gone.
+  press(handle, "dsh-editor-cancel");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-empty-add-btn");
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-model-context-window-draft-model"), null, "numeric draft should be cleared after cancel");
+
+  handle.instance.unmount();
+});

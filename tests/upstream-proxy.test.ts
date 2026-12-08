@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -6,6 +7,7 @@ import test from "node:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   LocalUpstreamProxy,
+  createResponseDecompressor,
   isLoopbackHost,
   resolveOutboundProxy,
   type UpstreamRouteConfig,
@@ -903,4 +905,190 @@ test("close() does not hang on a never-settling startup promise (bounded 2s wait
   assert.ok(elapsed >= 1_900, `close should wait for the bounded race, took ${elapsed}ms`);
   assert.ok(elapsed < 2_600, `close must not hang on pending startup, took ${elapsed}ms`);
   await assert.rejects(() => proxy.ensureStarted(), /LocalUpstreamProxy has been closed/);
+});
+
+test("raw-deflate fallback releases a parked drain callback instead of hanging (backpressure + Z_DATA_ERROR)", { timeout: 8_000 }, async () => {
+  // Incompressible payload so the bare RFC1951 stream is large enough to backpressure the inner
+  // inflate stream on the very first write (write() returns false -> callback parked on "drain").
+  const payload = randomBytes(96 * 1024);
+  const raw = deflateRawSync(payload);
+  const decoder = createResponseDecompressor({ "content-encoding": "deflate" });
+  assert.ok(decoder);
+  const chunks: Buffer[] = [];
+  decoder.on("data", (c: Buffer) => chunks.push(c));
+  const settled = new Promise<void>((resolve, reject) => {
+    decoder.on("end", () => resolve());
+    decoder.on("error", reject);
+  });
+  // One oversized chunk parks the transform callback on the inflate stream's "drain"; the first
+  // packet then fails Z_DATA_ERROR and the fallback destroys that stream. The callback must be
+  // handed to the raw decoder (or released) rather than lost, or the pipeline hangs forever.
+  decoder.write(raw);
+  decoder.end();
+  await settled;
+  assert.deepEqual(Buffer.concat(chunks), payload);
+});
+
+test("chunked large raw-deflate 200/429 responses terminate without hanging and 429 extracts the structured error", { timeout: 15_000 }, async () => {
+  let mode: "200" | "429-bounded" | "429-oversized" = "200";
+  const bigJson = JSON.stringify({ data: randomBytes(48 * 1024).toString("hex") });
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (mode === "200") {
+      // No Content-Length -> chunked transfer; bare raw-deflate body (no zlib header).
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
+      res.end(deflateRawSync(bigJson));
+      return;
+    }
+    const payloadSize = mode === "429-bounded" ? 5 * 1024 : 32 * 1024;
+    const errJson = JSON.stringify({
+      error: { code: "Throttling.RateQuota", message: randomBytes(payloadSize).toString("hex") },
+    });
+    res.writeHead(429, { "content-type": "application/json", "content-encoding": "deflate", "retry-after": "45" });
+    const compressed = deflateRawSync(errJson);
+    const mid = Math.floor(compressed.length / 2);
+    res.write(compressed.subarray(0, mid));
+    res.end(compressed.subarray(mid));
+  });
+  const proxy = new LocalUpstreamProxy({ requestTimeoutMs: 8_000 });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-raw", "sess-raw", new Map([["sup", upstream.baseUrl]]));
+
+    // 200: a large chunked raw-deflate body must terminate promptly (no hang) and keep status 200.
+    mode = "200";
+    const r200 = await fetch(`${baseUrl}/s/tok-raw/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(r200.status, 200);
+    await r200.arrayBuffer();
+    assert.equal(proxy.consumeLatestFailure("sess-raw", "sup"), null);
+
+    // 429 within MAX_ERROR_BODY_BYTES: terminates without hanging and extracts full JSON error fields.
+    mode = "429-bounded";
+    const r429Bounded = await fetch(`${baseUrl}/s/tok-raw/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(r429Bounded.status, 429);
+    await r429Bounded.arrayBuffer();
+    const fBounded = proxy.consumeLatestFailure("sess-raw", "sup");
+    assert.equal(fBounded?.httpStatus, 429);
+    assert.equal(fBounded?.rawCode, "Throttling.RateQuota");
+    assert.equal(fBounded?.retryAfterMs, 45_000);
+    assert.equal(fBounded?.failureKind, "rate_limit_burst");
+
+    // 429 larger than MAX_ERROR_BODY_BYTES: still terminates without hanging and preserves HTTP 429 baseline.
+    mode = "429-oversized";
+    const r429Large = await fetch(`${baseUrl}/s/tok-raw/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(r429Large.status, 429);
+    await r429Large.arrayBuffer();
+    const fLarge = proxy.consumeLatestFailure("sess-raw", "sup");
+    assert.equal(fLarge?.httpStatus, 429);
+    assert.equal(fLarge?.retryAfterMs, 45_000);
+    assert.equal(fLarge?.failureKind, "rate_limit_burst");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("oversized SSE events are skipped for inspection (bounded) while forwarding and later events stay intact", async () => {
+  let scenario: "many-lines" | "many-bytes" = "many-lines";
+  const shortLines: string[] = [];
+  for (let i = 0; i < 600; i++) shortLines.push(`data: {"choices":[{"delta":{"content":"l${i}"}}]}`);
+  const manyLinesEvent = shortLines.join("\n") + "\n\n";
+  const fatLines: string[] = [];
+  for (let i = 0; i < 100; i++) fatLines.push("data: " + "x".repeat(1000));
+  const manyBytesEvent = fatLines.join("\n") + "\n\n";
+  const errorEvent = 'event: error\ndata: {"error":{"code":"insufficient_quota","message":"after oversized"}}\n\n';
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(scenario === "many-lines" ? manyLinesEvent : manyBytesEvent);
+    res.write(errorEvent);
+    res.end();
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-big", "sess-big", new Map([["sup", upstream.baseUrl]]));
+    for (const mode of ["many-lines", "many-bytes"] as const) {
+      scenario = mode;
+      const res = await fetch(`${baseUrl}/s/tok-big/sup/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      const expected = (mode === "many-lines" ? manyLinesEvent : manyBytesEvent) + errorEvent;
+      // Main HTTP forwarding is unaffected: the full oversized body is delivered verbatim.
+      assert.equal(text, expected, `forwarding intact for ${mode}`);
+      // The oversized event is skipped, but the next normal error event is still caught (the blank
+      // line reset inspection), proving the protection does not permanently disable the side-channel.
+      const f = proxy.consumeLatestFailure("sess-big", "sup");
+      assert.equal(f?.rawCode, "insufficient_quota", `later error caught for ${mode}`);
+      assert.equal(f?.rawMessage, "after oversized");
+      assert.equal(f?.fromStream, true);
+    }
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("top-level numeric code bound: 20000 success is not flagged, while 429/500 within HTTP range still are", async () => {
+  let body = '{"code":429,"message":"rate limited"}';
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(body);
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-code", "sess-code", new Map([["sup", upstream.baseUrl]]));
+    const run = async () => {
+      const r = await fetch(`${baseUrl}/s/tok-code/sup/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(r.status, 200);
+      await r.text();
+    };
+
+    // A genuine HTTP-range code is still captured.
+    body = '{"code":429,"message":"rate limited"}';
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-code", "sup")?.rawCode, "429");
+
+    // A large vendor success code must NOT be misclassified; it even clears the stale failure.
+    body = '{"code":20000,"message":"success"}';
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-code", "sup"), null);
+
+    // 500 within range is still error-like.
+    body = '{"code":500,"message":"internal"}';
+    await run();
+    assert.ok(proxy.consumeLatestFailure("sess-code", "sup"));
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("consumeLatestFailure honors minObservedAt to exclude failures older than the turn start", async () => {
+  let now = 1_000_000;
+  const proxy = new LocalUpstreamProxy({ now: () => now });
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(429, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "Throttling.RateQuota", message: "burst" } }));
+  });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-min", "sess-min", new Map([["sup", upstream.baseUrl]]));
+    await (await fetch(`${baseUrl}/s/tok-min/sup/chat/completions`, { method: "POST", body: "{}" })).text();
+    assert.equal(proxy.peekLatestFailure("sess-min", "sup")?.observedAt, now);
+
+    // A turn that started AFTER the failure was observed must not consume it.
+    assert.equal(proxy.consumeLatestFailure("sess-min", "sup", now + 1_000), null);
+    assert.ok(proxy.peekLatestFailure("sess-min", "sup"));
+
+    // A turn that started BEFORE the failure was observed consumes it normally.
+    assert.ok(proxy.consumeLatestFailure("sess-min", "sup", now - 1_000));
+    assert.equal(proxy.peekLatestFailure("sess-min", "sup"), null);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
 });

@@ -46,7 +46,9 @@ export interface ServerContributionOptions {
 }
 
 const RECOVERY_DELAYS: readonly number[] = [1_500, 5_000, 15_000, 30_000, 60_000];
-const RECOVERY_TIMEOUT_MS = 15_000;
+// One background recovery pass may need a full probe + timeline read + forced catalog refresh +
+// replacement create; 15s routinely expired mid-failover and aborted healthy recovery work.
+const RECOVERY_TIMEOUT_MS = 90_000;
 
 export function createServerContribution(options?: ServerContributionOptions) {
   return function contribute(server: PluginServerContext) {
@@ -385,6 +387,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await store.resetAfterCorruption();
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      // The store is clean now; drop stale close/notify timers and failure backoffs so they cannot
+      // fire against jobs that no longer exist, then broadcast the recovered state.
+      engine.clearTransientStateForReset();
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       notifySubscribers();

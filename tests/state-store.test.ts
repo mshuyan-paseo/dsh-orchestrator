@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -737,4 +737,274 @@ test("resetAfterCorruption works without an existing file and archives a healthy
   assert.match(await readFile(join(dir, backups[0]!), "utf8"), /"m"/);
   store.dispose();
   await rm(dir, { recursive: true, force: true });
+});
+
+test("load persists dropped-entry sanitization once and later loads stay silent", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const now = Date.now();
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      breakers: {
+        good: {
+          modelId: "good", supplier: "s1", modelName: "deepseek-v4.1-flash-1017",
+          state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null,
+          tripCount: 0, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+        },
+        bad: { supplier: "s2", state: "open" },
+      },
+      jobs: {
+        good: {
+          jobId: "good", parentAgentId: "parent-1", cwd: "C:/work", prompt: "p", originalPrompt: "p",
+          followupHistory: [], followupCount: 0, attempts: 1, triedModelIds: [modelId], triedSuppliers: ["tp1"],
+          lastError: null, createdAt: now, updatedAt: now,
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: "c", providerId: "dsh-managed", modelId, supplier: "tp1" },
+            activeAttempt: { providerId: "dsh-managed", modelId, supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: now },
+            resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
+          },
+        },
+        bad: { jobId: "bad", parentAgentId: "parent-1", phase: { kind: "running", runtime: null, activeAttempt: null } },
+      },
+    }),
+    "utf8",
+  );
+
+  const writes: string[] = [];
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (message?: unknown) => { warnings.push(String(message)); };
+  const trackedWrite = async (path: string, data: string, encoding: "utf8") => {
+    writes.push(data);
+    await writeFile(path, data, encoding);
+  };
+  try {
+    const store = new StateStore(filePath, { writeFile: trackedWrite });
+    await store.load();
+    // The sanitization is persisted immediately: exactly one write during load.
+    assert.equal(writes.length, 1);
+    assert.ok(warnings.some((warning) => /dropped 1 breaker\(s\)/.test(warning)));
+    const persisted = JSON.parse(await readFile(filePath, "utf8")) as { breakers: Record<string, unknown>; jobs: Record<string, unknown> };
+    assert.equal(persisted.breakers.bad, undefined);
+    assert.equal(persisted.jobs.bad, undefined);
+    assert.ok(persisted.breakers.good);
+    assert.ok(persisted.jobs.good);
+    store.dispose();
+
+    // A second load sees an already-clean file: no rewrite and no repeated drop warning.
+    warnings.length = 0;
+    const second = new StateStore(filePath, { writeFile: trackedWrite });
+    await second.load();
+    assert.equal(writes.length, 1);
+    assert.equal(warnings.some((warning) => /dropped/.test(warning)), false);
+    second.dispose();
+  } finally {
+    console.warn = originalWarn;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("load normalizes stale and null probe leases and persists the normalization once", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const now = Date.now();
+  const holderModelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      quotaResetPolicy: QUOTA_RESET_POLICY_ID,
+      breakers: {
+        stale: {
+          modelId: "stale", supplier: "s1", modelName: "deepseek-v4.1-flash-1017",
+          state: "open", tripKind: "rate_limit", trippedAt: now - 1_000, resetAt: now - 1, lastError: "429",
+          tripCount: 1, consecutiveBurstTrips: 1,
+          // Owner job does not exist: the lease must be cleared and persisted.
+          probeInFlightJobId: "gone-job", probeLeaseExpiresAt: now + 60_000, lastSuccessAt: null,
+        },
+        [holderModelId]: {
+          modelId: holderModelId, supplier: "tp1", modelName: "deepseek-v4.1-flash-1017",
+          state: "open", tripKind: "quota", trippedAt: now - 10_000, resetAt: now - 1, lastError: "quota",
+          tripCount: 1, consecutiveBurstTrips: 0,
+          // Valid running owner but a historical null lease: deterministic normalization.
+          probeInFlightJobId: "probe-holder", probeLeaseExpiresAt: null, lastSuccessAt: null,
+        },
+      },
+      jobs: {
+        "probe-holder": {
+          jobId: "probe-holder", parentAgentId: "parent-1", cwd: "C:/work", prompt: "p", originalPrompt: "p",
+          followupHistory: [], followupCount: 0, attempts: 1, triedModelIds: [holderModelId], triedSuppliers: ["tp1"],
+          lastError: null, createdAt: now, updatedAt: now,
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: "c", providerId: "dsh-managed", modelId: holderModelId, supplier: "tp1" },
+            activeAttempt: { providerId: "dsh-managed", modelId: holderModelId, supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 1, isProbe: true, startedAt: now },
+            resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const writes: string[] = [];
+  const trackedWrite = async (path: string, data: string, encoding: "utf8") => {
+    writes.push(data);
+    await writeFile(path, data, encoding);
+  };
+  const store = new StateStore(filePath, { writeFile: trackedWrite });
+  const state = await store.load();
+  assert.equal(writes.length, 1);
+  assert.equal(state.breakers.stale?.probeInFlightJobId, null);
+  assert.equal(state.breakers.stale?.probeLeaseExpiresAt, null);
+  const expectedExpiry = Math.max(now, now - 10_000, now - 1) + DEFAULT_PROBE_LEASE_TTL_MS;
+  assert.equal(state.breakers[holderModelId]?.probeInFlightJobId, "probe-holder");
+  assert.equal(state.breakers[holderModelId]?.probeLeaseExpiresAt, expectedExpiry);
+
+  const persisted = JSON.parse(await readFile(filePath, "utf8")) as { breakers: Record<string, { probeInFlightJobId: string | null; probeLeaseExpiresAt: number | null }> };
+  assert.equal(persisted.breakers.stale?.probeInFlightJobId, null);
+  assert.equal(persisted.breakers[holderModelId]?.probeLeaseExpiresAt, expectedExpiry);
+  store.dispose();
+
+  // Already normalized on disk: the next load must not rewrite.
+  const second = new StateStore(filePath, { writeFile: trackedWrite });
+  await second.load();
+  assert.equal(writes.length, 1);
+  second.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("load cleanup removes >24h orphan tmp files and keeps only the 10 newest corrupt backups", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  await writeFile(filePath, JSON.stringify({ version: 1, breakers: {}, jobs: {} }), "utf8");
+
+  const now = Date.now();
+  const oldTmp = join(dir, "state.json.999.111.1.tmp");
+  const freshTmp = join(dir, "state.json.999.222.2.tmp");
+  await writeFile(oldTmp, "{}", "utf8");
+  await writeFile(freshTmp, "{}", "utf8");
+  const oldDate = new Date(now - 25 * 60 * 60_000);
+  await utimes(oldTmp, oldDate, oldDate);
+
+  // 12 backups with staggered mtimes: the newest 10 must survive, the oldest 2 must go.
+  const backupNames: string[] = [];
+  for (let index = 0; index < 12; index += 1) {
+    const name = `state.json.corrupt-${now - index * 60_000}-${index}.bak`;
+    backupNames.push(name);
+    await writeFile(join(dir, name), `backup-${index}`, "utf8");
+    const when = new Date(now - index * 60_000);
+    await utimes(join(dir, name), when, when);
+  }
+  // A reset-style backup counts into the same retention pool (5.5m old: inside the newest 10).
+  const resetBackup = `state.json.corrupt-reset-${now - 330_000}-99.bak`;
+  await writeFile(join(dir, resetBackup), "reset-backup", "utf8");
+  const resetWhen = new Date(now - 330_000);
+  await utimes(join(dir, resetBackup), resetWhen, resetWhen);
+
+  const store = new StateStore(filePath);
+  await store.load();
+  try {
+    // The cleanup is fire-and-forget; poll until it has converged.
+    const deadline = Date.now() + 3_000;
+    for (;;) {
+      const files = await readdir(dir);
+      const backupsLeft = files.filter((name) => name.startsWith("state.json.corrupt-") && name.endsWith(".bak"));
+      if (!files.includes("state.json.999.111.1.tmp") && backupsLeft.length === 10) break;
+      if (Date.now() > deadline) throw new Error("orphan cleanup did not converge");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const files = await readdir(dir);
+    // Fresh tmp belonging to a possible in-flight write survives.
+    assert.ok(files.includes("state.json.999.222.2.tmp"));
+    assert.equal(files.includes("state.json.999.111.1.tmp"), false);
+    const backupsLeft = files.filter((name) => name.startsWith("state.json.corrupt-") && name.endsWith(".bak")).sort();
+    assert.equal(backupsLeft.length, 10);
+    // The oldest corrupt backups (index 10, 11) are gone; the reset backup (5.5m old) survives.
+    assert.equal(backupsLeft.includes(backupNames[10]!), false);
+    assert.equal(backupsLeft.includes(backupNames[11]!), false);
+    assert.ok(backupsLeft.includes(resetBackup));
+    assert.ok(backupsLeft.includes(backupNames[0]!));
+    // The state file itself is untouched.
+    assert.equal(JSON.parse(await readFile(filePath, "utf8")).version, 1);
+  } finally {
+    store.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resetAfterCorruption aborts an in-flight old-generation write and serializes concurrent resets", async () => {
+  // Part A: an in-flight save must abort at its rename gate once the reset bumps the generation.
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const seedBreaker = {
+    modelId: "seed-m", supplier: "s", modelName: "deepseek-v4.1-flash-1017",
+    state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null,
+    tripCount: 0, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+  };
+  await writeFile(filePath, JSON.stringify({ version: 1, breakers: { "seed-m": seedBreaker }, jobs: {} }), "utf8");
+
+  let releaseFirstWrite!: () => void;
+  const firstWriteGate = new Promise<void>((resolve) => { releaseFirstWrite = resolve; });
+  let holdingWrite = false;
+  const store = new StateStore(filePath, {
+    writeFile: async (path, data, encoding) => {
+      if (!holdingWrite) {
+        holdingWrite = true;
+        await firstWriteGate;
+      }
+      await writeFile(path, data, encoding);
+    },
+  });
+  await store.load();
+  store.recordFailure({ modelId: "new-m", supplier: "s", modelName: "deepseek-v4.1-flash-1017" }, "rate_limit_burst", "429", Date.now());
+  const inflight = store.save();
+  await waitUntil(() => holdingWrite);
+  const resetting = store.resetAfterCorruption();
+  releaseFirstWrite();
+  await assert.rejects(() => inflight, /generation changed/);
+  const reset = await resetting;
+  assert.deepEqual(reset.breakers, {});
+  assert.deepEqual(reset.jobs, {});
+  assert.equal(store.isDegraded, false);
+  const files = await readdir(dir);
+  const resetBackups = files.filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+  assert.equal(resetBackups.length, 1);
+  assert.match(await readFile(join(dir, resetBackups[0]!), "utf8"), /seed-m/);
+  const persisted = JSON.parse(await readFile(filePath, "utf8")) as { breakers: Record<string, unknown> };
+  assert.deepEqual(persisted.breakers, {});
+  store.dispose();
+  await rm(dir, { recursive: true, force: true });
+
+  // Part B: two concurrent resets serialize; neither loses its backup nor resurrects stale state.
+  const dir2 = await tempDir();
+  const filePath2 = join(dir2, "state.json");
+  await writeFile(filePath2, "{ not json", "utf8");
+  const store2 = new StateStore(filePath2, { retryDelaysMs: [0] });
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    await store2.load();
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(store2.isDegraded, true);
+  const [first, second] = await Promise.all([store2.resetAfterCorruption(), store2.resetAfterCorruption()]);
+  assert.deepEqual(first.breakers, {});
+  assert.deepEqual(second.breakers, {});
+  assert.equal(store2.isDegraded, false);
+  const files2 = await readdir(dir2);
+  const backups2 = files2.filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+  assert.equal(backups2.length, 2);
+  const contents = await Promise.all(backups2.map((name) => readFile(join(dir2, name), "utf8")));
+  assert.ok(contents.some((content) => /not json/.test(content)));
+  const persisted2 = JSON.parse(await readFile(filePath2, "utf8")) as { breakers: Record<string, unknown>; jobs: Record<string, unknown> };
+  assert.deepEqual(persisted2.breakers, {});
+  assert.deepEqual(persisted2.jobs, {});
+  store2.dispose();
+  await rm(dir2, { recursive: true, force: true });
 });

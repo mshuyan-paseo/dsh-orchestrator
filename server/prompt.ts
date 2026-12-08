@@ -46,11 +46,19 @@ const MODEL_SELECTION_TIERS =
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * Separator-boundary token match: "max" must not hit "minimax-*" and "mini" must not hit
- * "gemini-*"; only a whole token delimited by start/end or -_./ whitespace counts.
+ * Generic suffix tokens must keep strict separator boundaries on BOTH sides: "max" must never hit
+ * "minimax-*" and "mini" must never hit "gemini-*". Pure-letter family words (qwen/deepseek/glm/
+ * kimi/claude/gemini/llama/minimax/gpt/o/...) additionally allow a version digit right after the
+ * family prefix, so "qwen" matches "qwen4-max" / "qwen3-coder-plus" while the leading boundary
+ * stays strict for every token.
  */
+const GENERIC_SUFFIX_TOKENS = new Set(["max", "mini", "flash", "pro", "reasoner", "lite", "turbo", "plus", "air", "nano", "ultra"]);
+
 function matchesModelToken(modelName: string, token: string): boolean {
-  const pattern = new RegExp(`(?:^|[-_./\\s])${escapeRegExp(token.toLowerCase())}(?:$|[-_./\\s])`);
+  const normalized = token.toLowerCase();
+  const familyPrefix = /^[a-z]+$/.test(normalized) && !GENERIC_SUFFIX_TOKENS.has(normalized);
+  const tailBoundary = familyPrefix ? "(?:$|[-_./\\s]|\\d)" : "(?:$|[-_./\\s])";
+  const pattern = new RegExp(`(?:^|[-_./\\s])${escapeRegExp(normalized)}${tailBoundary}`);
   return pattern.test(modelName.toLowerCase());
 }
 

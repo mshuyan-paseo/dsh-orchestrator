@@ -83,6 +83,7 @@ interface ManagedSessionState {
   lastConfig: ProviderConfigState | null;
   activeTurnId: string | null;
   lastTurnErrorText: string;
+  activeTurnStartedAt: number | null;
 }
 
 interface PendingConfigUpdate {
@@ -93,12 +94,17 @@ interface PendingConfigUpdate {
 
 /**
  * Single-flight bookkeeping for a `session.open` that has been dispatched to the inner SDK but
- * has not produced `session.opened` / `request.completed` yet. Close/interrupt requests arriving
+ * has not produced `session.ready` / `request.completed` yet. Close/interrupt requests arriving
  * during this window are parked here instead of hitting a not-yet-ready session ("Unknown session").
+ *
+ * `closeRequested` is set ONLY by `session.close` and means "terminate the session once it opens".
+ * `session.interrupt` never sets it: an interrupt must not kill the session, so its request ids are
+ * parked separately and acknowledged (request.completed) once the open settles, keeping the session
+ * alive for further conversation.
  */
 interface OpeningSessionState {
   requestId: string;
-  cancelRequested: boolean;
+  closeRequested: boolean;
   closeRequestIds: string[];
   interruptRequestIds: string[];
 }
@@ -458,7 +464,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       };
 
       const completeOpeningCancelRequests = (opening: OpeningSessionState) => {
-        for (const requestId of [...opening.closeRequestIds, ...opening.interruptRequestIds]) {
+        const requestIds = [...opening.closeRequestIds, ...opening.interruptRequestIds];
+        // Clear first so a second settle signal (opened -> ready) cannot double-complete a request.
+        opening.closeRequestIds.length = 0;
+        opening.interruptRequestIds.length = 0;
+        for (const requestId of requestIds) {
           emitToAll({ type: "request.completed", requestId });
         }
       };
@@ -517,6 +527,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         if (!session) return;
         session.activeTurnId = null;
         session.lastTurnErrorText = "";
+        session.activeTurnStartedAt = null;
       };
 
       const attachInner = (inner: ProviderConnection) => {
@@ -557,9 +568,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
           const opening = openingSessions.get(event.sessionId);
           if (opening) {
-            if (opening.cancelRequested) {
-              // Open completed but a close/interrupt was parked mid-open: forward the event, then
-              // immediately terminate the freshly spawned child and release routes/patch files.
+            if (opening.closeRequested) {
+              // A close was parked mid-open: forward the event, then immediately terminate the
+              // freshly spawned child and release routes/patch files. Act on session.opened already
+              // (some SDK fakes emit only opened, never ready) as well as on session.ready.
               if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
                 emitToAll({
                   ...event,
@@ -571,7 +583,29 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               autoCloseCanceledOpening(event.sessionId, inner);
               return;
             }
-            openingSessions.delete(event.sessionId);
+            // No close parked. Parked interrupts must NOT kill the session: acknowledge them and
+            // keep the session alive for further conversation.
+            if (event.type === "session.ready") {
+              // Open fully settled: release the opening bookkeeping so subsequent close/interrupt
+              // requests go straight to the inner SDK instead of being parked.
+              openingSessions.delete(event.sessionId);
+              completeOpeningCancelRequests(opening);
+              emitToAll(event);
+              return;
+            }
+            // session.opened without a parked close: acknowledge any parked interrupts now, but
+            // retain openingSessions until session.ready so a close arriving in the opened -> ready
+            // gap is still parked and honored instead of hitting a not-yet-ready session.
+            completeOpeningCancelRequests(opening);
+            if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
+              emitToAll({
+                ...event,
+                capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
+              });
+            } else {
+              emitToAll(event);
+            }
+            return;
           }
           if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
             emitToAll({
@@ -674,6 +708,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             if (session) {
               session.activeTurnId = event.turnId;
               session.lastTurnErrorText = "";
+              // Anchor failure-cache consumption to this turn's start so stale/unrelated failures
+              // cached before it cannot flip an already-successful turn.
+              session.activeTurnStartedAt = Date.now();
             }
             emitToAll(event);
             return;
@@ -687,7 +724,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
 
           if (event.state === "failed") {
-            const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
+            const structured = options.proxy.consumeLatestFailure(
+              event.sessionId,
+              session?.activeSupplier,
+              session?.activeTurnStartedAt ?? undefined,
+            );
             const lastErrText = session?.lastTurnErrorText ?? "";
             resetSessionTurnState(session);
             if (structured) {
@@ -702,7 +743,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
 
           if (event.state === "completed") {
-            const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
+            // Only consume a failure observed at/after this turn started (and prefer the active
+            // supplier) so a concurrent or stale failure cannot re-judge a successful turn as failed.
+            const structured = options.proxy.consumeLatestFailure(
+              event.sessionId,
+              session?.activeSupplier,
+              session?.activeTurnStartedAt ?? undefined,
+            );
             const lastErrText = session?.lastTurnErrorText ?? "";
             resetSessionTurnState(session);
             if (structured) {
@@ -724,9 +771,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           pendingOpenRequests.delete(event.requestId);
           for (const [sid, opening] of openingSessions) {
             if (opening.requestId === event.requestId) {
-              if (opening.cancelRequested) {
+              if (opening.closeRequested) {
                 autoCloseCanceledOpening(sid, inner);
               } else {
+                // Open settled via request.completed (no session.ready will follow): acknowledge any
+                // parked interrupts and release the opening bookkeeping.
+                completeOpeningCancelRequests(opening);
                 openingSessions.delete(sid);
               }
               break;
@@ -926,7 +976,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             }
             openingSessions.set(input.sessionId, {
               requestId: input.requestId,
-              cancelRequested: false,
+              closeRequested: false,
               closeRequestIds: [],
               interruptRequestIds: [],
             });
@@ -944,7 +994,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             let proxyBaseUrl: string | null = null;
             let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
             const failManagedOpen = (reason: string, cause?: unknown) => {
-              openingSessions.delete(input.sessionId);
+              const opening = openingSessions.get(input.sessionId);
+              if (opening) {
+                // Complete any close/interrupt parked while this open was in flight so they do not
+                // hang waiting for a session that will never settle.
+                completeOpeningCancelRequests(opening);
+                openingSessions.delete(input.sessionId);
+              }
               const causeText =
                 cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : "";
               emitToAll({
@@ -1060,6 +1116,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               lastConfig: null,
               activeTurnId: null,
               lastTurnErrorText: "",
+              activeTurnStartedAt: null,
             });
             pendingOpenRequests.set(input.requestId, input.sessionId);
 
@@ -1090,13 +1147,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           if (input.type === "session.close" || input.type === "session.interrupt") {
             const opening = openingSessions.get(input.sessionId);
             if (opening) {
-              // The session is still opening in the inner SDK: park the cancel intent instead of
-              // sending it to a not-yet-ready session (which would fail with "Unknown session" and
-              // lose the close intent). It is replayed as soon as the open settles.
-              opening.cancelRequested = true;
+              // The session is still opening in the inner SDK: park the intent instead of sending it
+              // to a not-yet-ready session (which would fail with "Unknown session" and lose it).
               if (input.type === "session.close") {
+                // A close terminates the session once the open settles.
+                opening.closeRequested = true;
                 opening.closeRequestIds.push(input.requestId);
               } else {
+                // An interrupt must NOT kill the session: only park its request id to be acknowledged
+                // once the open settles, keeping the session alive for further conversation.
                 opening.interruptRequestIds.push(input.requestId);
               }
               return;

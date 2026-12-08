@@ -284,3 +284,97 @@ test("fetchUpstreamModels retries once on transient network errors when budget a
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("fetchUpstreamModels redacts custom header secrets such as x-api-key", async () => {
+  let capturedAuth: string | undefined;
+  let capturedApiKey: string | undefined;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    capturedAuth = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    capturedApiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "unauthorized", message: "Bearer sk-auth-token; x-api-key=sk-from-header-key; api-key=sk-from-api-key" }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          apiKey: "sk-from-api-key",
+          headers: {
+            "x-api-key": "sk-from-header-key",
+            Authorization: "Bearer sk-auth-token",
+            "x-tenant": "acme",
+          },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.equal(err.message.includes("sk-from-header-key"), false, "x-api-key header leaked");
+        assert.equal(err.message.includes("sk-auth-token"), false, "authorization header leaked");
+        assert.equal(err.message.includes("sk-from-api-key"), false, "apiKey leaked");
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+    assert.equal(capturedApiKey, "sk-from-header-key");
+    assert.equal(capturedAuth, "Bearer sk-from-api-key");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels reports dynamic size limit in error message", async () => {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    const big = "x".repeat(9 * 1024 * 1024);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: big }] }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          env: {},
+        }),
+      (err: Error) => {
+        assert.match(err.message, /超过 8MB/);
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels sends a user-agent with the package version", async () => {
+  let userAgent: string | undefined;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "qwen4-max" }] }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await fetchUpstreamModels({
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      env: {},
+    });
+    assert.ok(userAgent);
+    assert.match(userAgent!, /dsh-orchestrator\/\d+\.\d+\.\d+/);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

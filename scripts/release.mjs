@@ -22,14 +22,33 @@ function git(args, { input, env = process.env } = {}) {
 }
 
 function runNpmScript(scriptName) {
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const result = spawnSync(npmCmd, ['run', scriptName], {
-    cwd,
-    shell: true,
-    stdio: 'pipe',
-    encoding: 'utf8',
-    windowsHide: true,
-  });
+  const npmExecPath = process.env.npm_execpath;
+  let result;
+  if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
+    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else if (process.platform === 'win32') {
+    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else {
+    result = spawnSync('npm', ['run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  }
   if (result.stdout) console.log(result.stdout);
   if (result.stderr) console.error(result.stderr);
   if (result.status !== 0) {
@@ -189,7 +208,6 @@ function release(input, { skipChecks } = {}) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
-  if (!skipChecks) runWorkspaceChecks();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
@@ -206,6 +224,7 @@ function release(input, { skipChecks } = {}) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
+  if (!skipChecks) runWorkspaceChecks();
   const tree = createTree(base, edits);
   const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);

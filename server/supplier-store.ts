@@ -44,6 +44,24 @@ export function defaultSecretsFilePath(stateFilePath = defaultStateFilePath()): 
   return join(dirname(stateFilePath), "secrets.json");
 }
 
+function pruneRoutingRoles(doc: SupplierRegistryDocument): void {
+  const remainingModelIds = new Set<string>();
+  for (const supplier of doc.suppliers) {
+    for (const model of supplier.models) {
+      remainingModelIds.add(model.id);
+    }
+  }
+  if (doc.routingRoles.defaultModel && !remainingModelIds.has(doc.routingRoles.defaultModel)) {
+    doc.routingRoles.defaultModel = "";
+  }
+  if (doc.routingRoles.fastModel && !remainingModelIds.has(doc.routingRoles.fastModel)) {
+    doc.routingRoles.fastModel = "";
+  }
+  if (doc.routingRoles.complexModel && !remainingModelIds.has(doc.routingRoles.complexModel)) {
+    doc.routingRoles.complexModel = "";
+  }
+}
+
 function normalizeSupplierForStore(raw: ManagedSupplierConfig): ManagedSupplierConfig {
   const parsed = ManagedSupplierConfigSchema.parse(raw);
   return {
@@ -349,6 +367,8 @@ export class SupplierStore {
         nextDoc.suppliers.push(normalized);
       }
 
+      pruneRoutingRoles(nextDoc);
+
       const trimmedKey = input.apiKey?.trim();
       if (input.clearApiKey) {
         delete nextSecrets[normalized.id];
@@ -376,21 +396,7 @@ export class SupplierStore {
       delete nextSecrets[supplierId];
 
       // 清理指向已不存在 model.id 的 routingRoles，保持配置干净一致
-      const remainingModelIds = new Set<string>();
-      for (const supplier of nextDoc.suppliers) {
-        for (const model of supplier.models) {
-          remainingModelIds.add(model.id);
-        }
-      }
-      if (nextDoc.routingRoles.defaultModel && !remainingModelIds.has(nextDoc.routingRoles.defaultModel)) {
-        nextDoc.routingRoles.defaultModel = "";
-      }
-      if (nextDoc.routingRoles.fastModel && !remainingModelIds.has(nextDoc.routingRoles.fastModel)) {
-        nextDoc.routingRoles.fastModel = "";
-      }
-      if (nextDoc.routingRoles.complexModel && !remainingModelIds.has(nextDoc.routingRoles.complexModel)) {
-        nextDoc.routingRoles.complexModel = "";
-      }
+      pruneRoutingRoles(nextDoc);
 
       await this.#persist(nextDoc, nextSecrets);
       return true;
@@ -404,6 +410,9 @@ export class SupplierStore {
       if (!target) return false;
       if (target.enabled === enabled) return true;
       target.enabled = enabled;
+      // 当某模型在所有供应商（含已禁用）中都不存在时，清理路由角色选择，
+      // 避免临时禁用源再恢复后丢失路由选择。
+      pruneRoutingRoles(nextDoc);
       await this.#persist(nextDoc, this.getSecretsSnapshot());
       return true;
     });
@@ -486,6 +495,9 @@ export class SupplierStore {
           complexModel: params.routingRoles.complexModel?.trim() ?? nextDoc.routingRoles.complexModel,
         };
       }
+
+      // 导入尤其是 mode: "replace" 后，清理指向已不存在 model.id 的路由角色。
+      pruneRoutingRoles(nextDoc);
 
       await this.#persist(nextDoc, nextSecrets);
       return { importedCount: validated.length };
