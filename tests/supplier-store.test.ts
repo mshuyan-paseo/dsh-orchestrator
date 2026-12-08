@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { StateStore } from "../server/state-store.ts";
 import { buildManagedProvidersPatchObject, SupplierStore } from "../server/supplier-store.ts";
 import {
+  clampMaxTokensForContextWindow,
   compatForPreset,
   inferModelDefaults,
   inferOfficialThinkingProfile,
+  ManagedModelConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
@@ -258,4 +260,113 @@ test("official thinking profiles, DSH reasoningEfforts normalization, and non-re
     {},
   ) as Record<string, { models: Array<{ id: string; reasoningEfforts: unknown }> }>;
   assert.equal(patch["tp-nor"]?.models[0]?.reasoningEfforts, false);
+});
+
+test("kimi-k2 defaults and full-chain maxTokens < contextWindow guard", async () => {
+  // 1) kimi-k2 默认值修复：contextWindow 保持 262144，maxTokens 修正为 65536
+  const kimi = inferModelDefaults("kimi-k2.7-code");
+  assert.equal(kimi.contextWindow, 262_144);
+  assert.equal(kimi.maxTokens, 65_536);
+  assert.ok(kimi.maxTokens < kimi.contextWindow);
+
+  // 2) remoteMeta 覆盖后自动钳制（相等与超出两种情形）
+  const equalMeta = inferModelDefaults("custom-m", { context_length: 262144, max_tokens: 262144 });
+  assert.equal(equalMeta.contextWindow, 262_144);
+  assert.ok(equalMeta.maxTokens < equalMeta.contextWindow);
+  const overMeta = inferModelDefaults("custom-m", { context_length: 262144, max_tokens: 300000 });
+  assert.equal(overMeta.contextWindow, 262_144);
+  assert.ok(overMeta.maxTokens < overMeta.contextWindow);
+
+  // 3) 纯函数边界：相等/超出钳制为半窗，合法值原样，最小窗口仍严格小于
+  assert.equal(clampMaxTokensForContextWindow(262144, 262144), 131072);
+  assert.equal(clampMaxTokensForContextWindow(262144, 300000), 131072);
+  assert.equal(clampMaxTokensForContextWindow(262144, 65536), 65536);
+  assert.ok(clampMaxTokensForContextWindow(1024, 1024) < 1024);
+  assert.ok(clampMaxTokensForContextWindow(1024, 999999) < 1024);
+
+  // 4) ManagedModelConfigSchema.parse 对旧配置自动自愈
+  const parsed = ManagedModelConfigSchema.parse({
+    id: "legacy-m",
+    name: "legacy-m",
+    contextWindow: 262144,
+    maxTokens: 262144,
+  });
+  assert.equal(parsed.contextWindow, 262144);
+  assert.ok(parsed.maxTokens < parsed.contextWindow);
+
+  // 5) buildManagedProvidersPatchObject 导出时同样保证 maxTokens < contextWindow
+  const legacySupplier: ManagedSupplierConfig = {
+    ...makeSupplier("tp-clamp", []),
+    models: [
+      {
+        id: "legacy-m",
+        name: "legacy-m",
+        contextWindow: 262144,
+        maxTokens: 262144,
+        input: ["text"],
+        reasoningEfforts: false,
+      },
+    ],
+  };
+  const patch = buildManagedProvidersPatchObject({ suppliers: [legacySupplier] }, {}) as Record<
+    string,
+    { models: Array<{ maxTokens: number; contextWindow: number }> }
+  >;
+  const exported = patch["tp-clamp"]?.models[0];
+  assert.ok(exported);
+  assert.equal(exported.contextWindow, 262144);
+  assert.ok(exported.maxTokens < exported.contextWindow);
+});
+
+test("SupplierStore.load self-heals legacy maxTokens === contextWindow from disk", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-legacy-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const legacyDoc = {
+      version: 1,
+      suppliers: [
+        {
+          id: "legacy",
+          displayName: "legacy",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://legacy.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: compatForPreset("qwen_compat"),
+          headers: {},
+          models: [
+            {
+              id: "kimi-k2.7-code",
+              name: "kimi-k2.7-code",
+              contextWindow: 262144,
+              maxTokens: 262144,
+              input: ["text", "image"],
+              reasoningEfforts: { off: null, low: "low", medium: "medium", high: "high" },
+            },
+          ],
+        },
+      ],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    await writeFile(providersFilePath, JSON.stringify(legacyDoc, null, 2), "utf8");
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    const model = store.getDocument().suppliers[0]?.models[0];
+    assert.ok(model);
+    assert.equal(model.contextWindow, 262144);
+    assert.ok(model.maxTokens < model.contextWindow);
+
+    // 从磁盘自愈后的文档再导出补丁，依旧满足守卫
+    const patch = buildManagedProvidersPatchObject(store.getDocument(), {}) as Record<
+      string,
+      { models: Array<{ maxTokens: number; contextWindow: number }> }
+    >;
+    const exported = patch["legacy"]?.models[0];
+    assert.ok(exported);
+    assert.ok(exported.maxTokens < exported.contextWindow);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

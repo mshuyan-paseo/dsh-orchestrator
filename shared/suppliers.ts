@@ -84,7 +84,26 @@ export const ReasoningEffortsValueSchema = z.union([
 ]);
 export type ReasoningEffortsValue = z.infer<typeof ReasoningEffortsValueSchema>;
 
-export const ManagedModelConfigSchema = z.object({
+/**
+ * 全链路守卫：保证 maxTokens 严格小于 contextWindow。
+ * - contextWindow 非法（非有限正数）时回退到合理默认 128_000；合法时取不小于 1024 的整数下界。
+ * - maxTokens < safeWindow：保持原合法整数（下界 256）。
+ * - maxTokens >= safeWindow：钳制为 floor(safeWindow / 2)（下界 256）。
+ *   对任何 >= 1024 的 contextWindow 都严格满足 maxTokens < contextWindow。
+ */
+export function clampMaxTokensForContextWindow(contextWindow: number, maxTokens: number): number {
+  const safeWindow =
+    Number.isFinite(contextWindow) && contextWindow > 0
+      ? Math.max(1024, Math.trunc(contextWindow))
+      : 128_000;
+  const truncatedMax = Number.isFinite(maxTokens) ? Math.trunc(maxTokens) : 0;
+  if (truncatedMax >= safeWindow) {
+    return Math.max(256, Math.floor(safeWindow / 2));
+  }
+  return Math.max(256, truncatedMax);
+}
+
+const ManagedModelConfigObjectSchema = z.object({
   id: z.string().trim().min(1),
   name: z.string().trim().min(1),
   contextWindow: z.number().int().min(1024).max(10_000_000).default(128_000),
@@ -92,6 +111,12 @@ export const ManagedModelConfigSchema = z.object({
   input: z.array(z.enum(["text", "image"])).min(1).default(["text"]),
   reasoningEfforts: ReasoningEffortsValueSchema.default(() => ({ off: null, low: "low", medium: "medium", high: "high" })),
 });
+
+// 加载旧配置 / 导入时自动自愈：任何 maxTokens >= contextWindow 的模型在 parse 阶段即被钳制。
+export const ManagedModelConfigSchema = ManagedModelConfigObjectSchema.transform((m) => ({
+  ...m,
+  maxTokens: clampMaxTokensForContextWindow(m.contextWindow, m.maxTokens),
+}));
 export type ManagedModelConfig = z.infer<typeof ManagedModelConfigSchema>;
 
 export interface OfficialThinkingProfile {
@@ -320,9 +345,12 @@ export const SupplierPublicViewSchema = ManagedSupplierConfigSchema.extend({
 });
 export type SupplierPublicView = z.infer<typeof SupplierPublicViewSchema>;
 
-export const DiscoveredModelSchema = ManagedModelConfigSchema.extend({
+export const DiscoveredModelSchema = ManagedModelConfigObjectSchema.extend({
   presetMatched: z.boolean(),
-});
+}).transform((m) => ({
+  ...m,
+  maxTokens: clampMaxTokensForContextWindow(m.contextWindow, m.maxTokens),
+}));
 export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
 
 export const SupplierExportBundleSchema = z.object({
@@ -415,7 +443,7 @@ export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, 
     input = /glm-5\.3/i.test(cleanId) ? ["text"] : ["text", "image"];
   } else if (/^kimi-k2/i.test(cleanId)) {
     contextWindow = 262_144;
-    maxTokens = 262_144;
+    maxTokens = 65_536;
     input = ["text", "image"];
   } else if (/^minimax-m2/i.test(cleanId)) {
     contextWindow = 1_000_000;
@@ -439,6 +467,9 @@ export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, 
       maxTokens = remoteMax;
     }
   }
+
+  // remoteMeta 覆盖后统一守卫，确保任何来源都满足 maxTokens < contextWindow。
+  maxTokens = clampMaxTokensForContextWindow(contextWindow, maxTokens);
 
   return {
     id: cleanId,

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
+  clampMaxTokensForContextWindow,
   compatForPreset,
   detectCompatPreset,
   dshCredentialRefForSupplier,
@@ -141,10 +142,12 @@ function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {
       typeof entry.contextWindow === "number" && Number.isInteger(entry.contextWindow) && entry.contextWindow >= 1024
         ? entry.contextWindow
         : defaults.contextWindow;
-    const maxTokens =
+    const maxTokens = clampMaxTokensForContextWindow(
+      contextWindow,
       typeof entry.maxTokens === "number" && Number.isInteger(entry.maxTokens) && entry.maxTokens >= 256
         ? entry.maxTokens
-        : defaults.maxTokens;
+        : defaults.maxTokens,
+    );
     const inputRaw = Array.isArray(entry.input)
       ? entry.input.filter((item): item is "text" | "image" => item === "text" || item === "image")
       : [];

@@ -188,6 +188,25 @@ function buildReplacementPrompt(supplier: string, originalPrompt: string): strin
   return [`[自动故障转移续跑] 前置供应商因额度或限流未能完成该任务，现已切换至 ${supplier}。请先检查工作区当前已有改动，然后继续完成以下任务：`, "", originalPrompt].join("\n");
 }
 
+/**
+ * 子目录派发时向子代理声明目标绝对路径：宿主可能把运行时默认工作目录继承成父工作区根目录，
+ * 导致子代理误在根目录查找相对路径。仅在「非工作区根目录派发 + 有 workspaceId + cwd 非空」时注入，
+ * 且 prompt 已含 [目标工作目录提示] 时不重复拼接（幂等）。工作区根目录派发或无 workspaceId 时原文返回。
+ * 只影响发给子代理的 prompt，不改动 job.prompt / job.originalPrompt。
+ */
+export function buildChildPrompt(params: {
+  prompt: string;
+  cwd: string;
+  workspaceId: string | null;
+  useWorkspace: boolean;
+}): string {
+  const { prompt, cwd, workspaceId, useWorkspace } = params;
+  if (useWorkspace || !workspaceId || !cwd.trim() || prompt.includes("[目标工作目录提示]")) {
+    return prompt;
+  }
+  return `[目标工作目录提示] 本任务指定的目标子目录为：${cwd}。若运行时默认工作目录落在父工作区根目录，请以该绝对路径或其下的文件为准，避免误在父工作区根目录查找相对路径。\n\n${prompt}`;
+}
+
 /** Exact pre-mutation snapshot used by write-ahead failure and definite rejection rollbacks. */
 function snapshotJob(job: ManagedJob): JobRollback {
   return {
@@ -549,7 +568,12 @@ export class DshOrchestrator {
     const attempt = String(params.attempt.attempt);
     const options = {
       title: params.title,
-      prompt: params.prompt,
+      prompt: buildChildPrompt({
+        prompt: params.prompt,
+        cwd: params.cwd,
+        workspaceId: params.workspaceId,
+        useWorkspace: params.useWorkspace,
+      }),
       clientMessageId: params.attempt.promptMessageId,
       parent: params.job.parentAgentId,
       idempotencyKey: `dsh-orch:spawn:${params.job.jobId}:${params.attempt.attempt}`,

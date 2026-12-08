@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { AddressInfo } from "node:net";
 import type { PaseoApi } from "@getpaseo/client";
-import { DshOrchestrator } from "../server/engine.ts";
+import { buildChildPrompt, DshOrchestrator } from "../server/engine.ts";
 import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { ModelCatalogCache } from "../server/models.ts";
 import { ACTIVE_JOB_WATCHDOG_MS, DEFAULT_PROBE_LEASE_TTL_MS, QUOTA_RESET_POLICY, StateStore, type ManagedJob } from "../server/state-store.ts";
@@ -173,10 +173,34 @@ test("dispatch uses workspace-root creation for the root and cwd creation for a 
     assert.equal(harness.paseo.workspaceCreated.length, 1);
     assert.equal(harness.paseo.created.length, 1);
     assert.equal(harness.paseo.created[0]?.cwd, sub);
+
+    // 根目录派发：传给子代理的 prompt 原文一字不改，不含目标工作目录提示
+    assert.equal(harness.paseo.workspaceCreated[0]?.prompt, "do root");
+    assert.equal(String(harness.paseo.workspaceCreated[0]?.prompt).includes("[目标工作目录提示]"), false);
+    // 子目录派发：prompt 开头注入提示且包含子目录绝对路径，原任务正文保留在末尾
+    const subPrompt = String(harness.paseo.created[0]?.prompt);
+    assert.ok(subPrompt.startsWith("[目标工作目录提示]"));
+    assert.ok(subPrompt.includes(sub));
+    assert.ok(subPrompt.endsWith("do sub"));
   } finally {
     await harness.cleanup();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("buildChildPrompt injects the target-directory hint once and is idempotent", async () => {
+  const cwd = join(tmpdir(), "dsh-child-cwd", "packages", "child");
+  const base = { cwd, workspaceId: "ws-1", useWorkspace: false };
+  const injected = buildChildPrompt({ ...base, prompt: "do work" });
+  assert.ok(injected.startsWith("[目标工作目录提示]"));
+  assert.ok(injected.includes(cwd));
+  assert.ok(injected.endsWith("do work"));
+  // 幂等：prompt 已含提示前缀时不重复拼接
+  assert.equal(buildChildPrompt({ ...base, prompt: injected }), injected);
+  // 工作区根目录派发 / 无 workspaceId / 空 cwd：原文一字不改
+  assert.equal(buildChildPrompt({ prompt: "do work", cwd, workspaceId: "ws-1", useWorkspace: true }), "do work");
+  assert.equal(buildChildPrompt({ prompt: "do work", cwd, workspaceId: null, useWorkspace: false }), "do work");
+  assert.equal(buildChildPrompt({ prompt: "do work", cwd: "   ", workspaceId: "ws-1", useWorkspace: false }), "do work");
 });
 
 test("dispatch rejects recursion, cross-workspace requests and out-of-root cwd", async () => {

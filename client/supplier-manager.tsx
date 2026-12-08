@@ -31,6 +31,7 @@ import {
 import {
   ALL_THINKING_LEVELS,
   THINKING_LABELS,
+  clampMaxTokensForContextWindow,
   cloneReasoningEfforts,
   compatForPreset,
   inferModelDefaults,
@@ -1097,6 +1098,13 @@ export function SupplierManagerSection({
                               />
                             </View>
                           </View>
+
+                          {entry.config.maxTokens >= entry.config.contextWindow && (
+                            <Text style={{ color: theme.colors.accent, fontSize: 11 }}>
+                              最大输出需小于上下文窗口，保存时将自动调整为{" "}
+                              {clampMaxTokensForContextWindow(entry.config.contextWindow, entry.config.maxTokens)}
+                            </Text>
+                          )}
 
                           {(() => {
                             const profile = inferOfficialThinkingProfile(entry.config.id);

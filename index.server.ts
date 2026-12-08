@@ -282,7 +282,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         input: z.object({
           title: z.string().trim().min(1).max(120).describe("简短任务标题（4~20字）"),
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
-          cwd: z.string().trim().min(1).optional().describe("可选工作目录，省略则继承当前会话目录"),
+          cwd: z.string().trim().min(1).optional().describe("可选工作子目录，省略则继承当前会话目录；传入工作区子目录时会自动向子代理声明目标绝对路径"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
           model: z.string().trim().min(1).optional().describe("可选目标模型名（如 qwen4-max / deepseek-v4.1-flash-1017 / glm-5.3），省略则由插件自动选择默认模型"),
           thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），省略则自动使用所选模型的最高推理等级"),

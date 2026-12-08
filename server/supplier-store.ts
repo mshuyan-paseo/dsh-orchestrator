@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promi
 import { dirname, join } from "node:path";
 import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
 import {
+  clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
   ManagedSupplierConfigSchema,
   maskApiKey,
@@ -517,7 +518,7 @@ export function buildManagedProvidersPatchObject(
           id: m.id,
           name: m.name || m.id,
           contextWindow: m.contextWindow,
-          maxTokens: m.maxTokens,
+          maxTokens: clampMaxTokensForContextWindow(m.contextWindow, m.maxTokens),
           input: [...m.input],
           reasoningEfforts: normalizedEfforts === false ? false : { ...normalizedEfforts },
         };
