@@ -1,4 +1,4 @@
-import { inferModelDefaults, type DiscoveredModel } from "../shared/suppliers.ts";
+import { inferModelDefaults, isSecretBearingHeaderName, type DiscoveredModel } from "../shared/suppliers.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
 import { PLUGIN_VERSION } from "../shared/version.ts";
 
@@ -262,7 +262,7 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
         continue;
       }
       if (
-        /key|token|secret|auth/i.test(key) &&
+        isSecretBearingHeaderName(key) &&
         value.trim().length >= MIN_REDACTABLE_CUSTOM_SECRET_LENGTH
       ) {
         extraSecrets.push(value.trim());

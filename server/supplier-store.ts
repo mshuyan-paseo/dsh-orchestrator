@@ -6,10 +6,13 @@ import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/pro
 import {
   clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
+  isSecretBearingHeaderName,
   ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
+  REDACTED_SECRET_PLACEHOLDER,
+  redactSecretHeaders,
   SupplierExportBundleSchema,
   SupplierRegistryDocumentSchema,
   type ManagedModelConfig,
@@ -465,7 +468,7 @@ export class SupplierStore {
       version: 1,
       exportedAt: this.#now(),
       includeSecrets,
-      suppliers: doc.suppliers,
+      suppliers: includeSecrets ? doc.suppliers : doc.suppliers.map((s) => ({ ...s, headers: redactSecretHeaders(s.headers) })),
       routingRoles: doc.routingRoles,
       ...(includeSecrets ? { secrets } : {}),
     };
@@ -485,6 +488,15 @@ export class SupplierStore {
       for (const supplier of validated) {
         const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
         if (idx >= 0) {
+          const existingHeaders = nextDoc.suppliers[idx]!.headers;
+          for (const [key, value] of Object.entries(supplier.headers)) {
+            if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
+              const existingKey = Object.keys(existingHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
+              if (existingKey && existingHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
+                supplier.headers[key] = existingHeaders[existingKey]!;
+              }
+            }
+          }
           nextDoc.suppliers[idx] = supplier;
         } else {
           nextDoc.suppliers.push(supplier);
@@ -533,6 +545,7 @@ export function buildManagedProvidersPatchObject(
   secrets: Readonly<Record<string, string>>,
   rewriteBaseUrl?: (supplier: ManagedSupplierConfig) => string,
   resolveApiKeyEnv?: (supplier: ManagedSupplierConfig, hasSecret: boolean) => string,
+  options?: { stripHeaders?: boolean },
 ): Record<string, unknown> {
   const providers: Record<string, unknown> = {};
   for (const supplier of document.suppliers) {
@@ -558,7 +571,7 @@ export function buildManagedProvidersPatchObject(
         };
       }),
       compat: { ...supplier.compat },
-      headers: { ...supplier.headers },
+      headers: options?.stripHeaders ? {} : { ...supplier.headers },
     };
   }
   return providers;

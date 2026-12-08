@@ -1695,7 +1695,7 @@ export function SupplierManagerSection({
                 <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, gap: 8 }}>
                   <SettingsSwitch
                     label="导出 JSON 时包含 API Key 密钥"
-                    hint="默认关闭；仅在信任的个人设备间复制同步时开启"
+                    hint="默认关闭（会同时遮罩敏感自定义请求头）；仅在信任的个人设备间复制同步时开启"
                     value={includeSecretsExport}
                     onValueChange={setIncludeSecretsExport}
                   />

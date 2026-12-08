@@ -1969,6 +1969,95 @@ test("single-flight: duplicate open mid-opening is rejected; parked close auto-c
   }
 });
 
+test("internal dsh-orch-auto-close-* request.completed and request.failed are swallowed and not forwarded to listeners", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-auto-close-swallow-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-auto-close-fail", "sess-auto-close-fail", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === "sess-auto-close-fail"));
+
+    // Close arrives mid-opening so it will be auto-closed once the session opens.
+    await conn.send({ type: "session.close", requestId: "close-auto-close-fail", sessionId: "sess-auto-close-fail" });
+
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-auto-close-fail",
+      sessionId: "sess-auto-close-fail",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-auto-close-fail"));
+    const autoCloseFail = fake.sent.find((i) => i.type === "session.close" && i.sessionId === "sess-auto-close-fail");
+    assert.ok(autoCloseFail);
+    const autoCloseFailRequestId = (autoCloseFail as { requestId: string }).requestId;
+    assert.ok(autoCloseFailRequestId.startsWith("dsh-orch-auto-close-"));
+
+    // Emit request.failed for the first internal auto-close request; it must be swallowed.
+    fake.emit({
+      type: "request.failed",
+      requestId: autoCloseFailRequestId,
+      error: { message: "auto-close failed" },
+    });
+
+    // Trigger a second canceled opening session to verify request.completed swallowing too.
+    await conn.send(managedOpenInput("open-auto-close-ok", "sess-auto-close-ok", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === "sess-auto-close-ok"));
+    await conn.send({ type: "session.close", requestId: "close-auto-close-ok", sessionId: "sess-auto-close-ok" });
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-auto-close-ok",
+      sessionId: "sess-auto-close-ok",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-auto-close-ok"));
+    const autoCloseOk = fake.sent.find((i) => i.type === "session.close" && i.sessionId === "sess-auto-close-ok");
+    assert.ok(autoCloseOk);
+    const autoCloseOkRequestId = (autoCloseOk as { requestId: string }).requestId;
+    assert.ok(autoCloseOkRequestId.startsWith("dsh-orch-auto-close-"));
+    assert.notEqual(autoCloseOkRequestId, autoCloseFailRequestId);
+
+    fake.emit({ type: "request.completed", requestId: autoCloseOkRequestId });
+
+    // A fresh external request still flows through (ordered after both internal emissions).
+    fake.emit({ type: "request.completed", requestId: "external-completed" });
+    await waitFor(() => received.some((e) => e.type === "request.completed" && e.requestId === "external-completed"));
+
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === autoCloseFailRequestId), false);
+    assert.equal(received.some((e) => e.type === "request.completed" && e.requestId === autoCloseOkRequestId), false);
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("single-flight: strict-admission SDK — parked close waits for ready, then retries bounded until registration admits it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-strict-close-"));
   const proxy = new LocalUpstreamProxy();

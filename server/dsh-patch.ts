@@ -297,6 +297,7 @@ export async function buildManagedSessionPatchOverlay(
     options.secrets,
     (supplier) => `${baseNormalized}/s/${encodeURIComponent(options.routeToken)}/${encodeURIComponent(supplier.id)}`,
     (supplier, hasSecret) => (hasSecret ? "DSH_ORCH_PROXY_KEY" : supplier.apiKeyEnv || "DSH_ORCH_PROXY_KEY"),
+    { stripHeaders: true },
   );
 
   const patchEntries = [

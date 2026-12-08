@@ -147,14 +147,32 @@ test("SupplierStore JSON export/import and StateStore.pruneStaleBreakers respect
     });
     await storeA.load();
     await storeA.upsertSupplier({
-      supplier: makeSupplier("alpha", ["qwen4-max", "glm-5.3"]),
+      supplier: makeSupplier("alpha", ["qwen4-max", "glm-5.3"], {
+        headers: {
+          "api-key": "secret-alpha-header",
+          "X-Auth-Token": "token-alpha",
+          Authorization: "Bearer alpha-token",
+          "X-Trace-Id": "trace-123",
+        },
+      }),
       apiKey: "secret-alpha-1111",
     });
 
     const withoutSecretsJson = JSON.stringify(storeA.exportBundle(false));
     assert.equal(withoutSecretsJson.includes("secret-alpha-1111"), false);
+    assert.equal(withoutSecretsJson.includes("secret-alpha-header"), false);
+    assert.equal(withoutSecretsJson.includes("token-alpha"), false);
+    assert.equal(withoutSecretsJson.includes("alpha-token"), false);
+    assert.equal(withoutSecretsJson.includes("trace-123"), true);
+    const alphaHeaders = storeA.exportBundle(false).suppliers.find((s) => s.id === "alpha")!.headers;
+    assert.equal(alphaHeaders["api-key"], "[REDACTED]");
+    assert.equal(alphaHeaders["X-Auth-Token"], "[REDACTED]");
+    assert.equal(alphaHeaders.Authorization, "[REDACTED]");
+    assert.equal(alphaHeaders["X-Trace-Id"], "trace-123");
     const withSecretsJson = JSON.stringify(storeA.exportBundle(true));
     assert.equal(withSecretsJson.includes("secret-alpha-1111"), true);
+    assert.equal(withSecretsJson.includes("secret-alpha-header"), true);
+    assert.equal(storeA.exportBundle(true).suppliers.find((s) => s.id === "alpha")!.headers["api-key"], "secret-alpha-header");
 
     const storeB = new SupplierStore({
       providersFilePath: join(dir, "b-providers.json"),
@@ -162,7 +180,14 @@ test("SupplierStore JSON export/import and StateStore.pruneStaleBreakers respect
     });
     await storeB.load();
     await storeB.upsertSupplier({
-      supplier: makeSupplier("existing", ["deepseek-v4.1-flash-1017"]),
+      supplier: makeSupplier("existing", ["deepseek-v4.1-flash-1017"], {
+        headers: {
+          "api-key": "secret-existing-header",
+          "X-Auth-Token": "secret-existing-token",
+          Authorization: "Bearer existing-token",
+          "X-Trace-Id": "existing-trace",
+        },
+      }),
       apiKey: "secret-existing",
     });
 
@@ -170,6 +195,30 @@ test("SupplierStore JSON export/import and StateStore.pruneStaleBreakers respect
     assert.equal(storeB.hasConfiguredSuppliers(), true);
     assert.equal(storeB.getDocument().suppliers.length, 2);
     assert.equal(storeB.getSecret("alpha"), undefined);
+
+    // Importing a bundle with [REDACTED] sensitive headers preserves locally saved real values.
+    const redactedExistingBundle = JSON.stringify({
+      version: 1,
+      exportedAt: 9999,
+      includeSecrets: false,
+      suppliers: [
+        makeSupplier("existing", ["deepseek-v4.1-flash-1017"], {
+          headers: {
+            "api-key": "[REDACTED]",
+            "X-Auth-Token": "[REDACTED]",
+            Authorization: "[REDACTED]",
+            "X-Trace-Id": "new-trace",
+          },
+        }),
+      ],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    });
+    await storeB.importBundleJson(redactedExistingBundle, "merge");
+    const mergedExisting = storeB.getDocument().suppliers.find((s) => s.id === "existing")!;
+    assert.equal(mergedExisting.headers["api-key"], "secret-existing-header");
+    assert.equal(mergedExisting.headers["X-Auth-Token"], "secret-existing-token");
+    assert.equal(mergedExisting.headers.Authorization, "Bearer existing-token");
+    assert.equal(mergedExisting.headers["X-Trace-Id"], "new-trace");
 
     await storeB.importBundleJson(withSecretsJson, "replace");
     assert.equal(storeB.getDocument().suppliers.length, 1);

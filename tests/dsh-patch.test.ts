@@ -5,12 +5,72 @@ import { join } from "node:path";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
 import {
+  buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
   cleanupPatchFile,
   cleanupStalePatchFiles,
   normalizePatchPathKey,
   resolveSessionPatchFilePath,
 } from "../server/dsh-patch.ts";
+import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+
+test("buildManagedSessionPatchOverlay keeps headers in memory routes but strips them from the patch file on disk", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-patch-"));
+  try {
+    const patchDir = join(dir, "patches");
+    const qwenDefaults = inferModelDefaults("qwen4-max");
+    const res = await buildManagedSessionPatchOverlay({
+      routeToken: "managed-route-123",
+      proxyBaseUrl: "http://127.0.0.1:49999",
+      document: {
+        version: 1,
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+        suppliers: [
+          {
+            id: "managed-supplier",
+            displayName: "Managed Supplier",
+            enabled: true,
+            api: "openai-completions",
+            baseURL: "https://managed.example.com/v1",
+            compatPreset: "qwen_compat",
+            compat: compatForPreset("qwen_compat"),
+            headers: { "X-Auth-Token": "secret-token", "X-Trace-Id": "trace-abc" },
+            models: [
+              {
+                id: "qwen4-max",
+                name: "qwen4-max",
+                contextWindow: qwenDefaults.contextWindow,
+                maxTokens: qwenDefaults.maxTokens,
+                input: qwenDefaults.input,
+                reasoningEfforts: qwenDefaults.reasoningEfforts,
+              },
+            ],
+          },
+        ],
+      },
+      secrets: {},
+      patchDir,
+    });
+
+    assert.ok(res.patchFilePath);
+    const route = res.routes.get("managed-supplier");
+    assert.equal(route?.headers?.["X-Auth-Token"], "secret-token");
+    assert.equal(route?.headers?.["X-Trace-Id"], "trace-abc");
+
+    const written = JSON.parse(await readFile(res.patchFilePath!, "utf8")) as Array<{
+      id: string;
+      config: { providers: Record<string, Record<string, unknown>> };
+    }>;
+    const llmEntry = written.find((e) => e.id === "llm-pi-ai");
+    const provider = llmEntry!.config.providers["managed-supplier"]!;
+    assert.deepEqual(provider.headers, {});
+    assert.equal((provider.headers as Record<string, string>)?.["X-Auth-Token"], undefined);
+
+    await cleanupPatchFile(res.patchFilePath);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("buildSessionPatchOverlay clones complete llm-pi-ai config, respects home precedence, avoids loops, and cleans up", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-patch-test-"));

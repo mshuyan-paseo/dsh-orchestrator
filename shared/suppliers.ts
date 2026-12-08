@@ -1,6 +1,20 @@
 import { z } from "zod";
 import { MODEL_THINKING_ORDER } from "./settings.ts";
 
+export const REDACTED_SECRET_PLACEHOLDER = "[REDACTED]" as const;
+
+export function isSecretBearingHeaderName(name: string): boolean {
+  return /key|token|secret|auth/i.test(name.trim());
+}
+
+export function redactSecretHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    result[key] = isSecretBearingHeaderName(key) && value.trim().length > 0 ? REDACTED_SECRET_PLACEHOLDER : value;
+  }
+  return result;
+}
+
 export const COMPAT_PRESETS = ["qwen_compat", "openai_standard", "deepseek_official", "custom"] as const;
 export type CompatPreset = (typeof COMPAT_PRESETS)[number];
 

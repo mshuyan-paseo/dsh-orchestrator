@@ -444,6 +444,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const pendingOpenRequests = new Map<string, string>();
       const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
       const pendingTransientRequests = new Set<string>();
+      const internalAutoCloseRequestIds = new Set<string>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
       let activeInner: ProviderConnection | null = null;
@@ -492,6 +493,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
        */
       const autoCloseCanceledOpening = (sessionId: string, innerConn: ProviderConnection) => {
         const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
+        internalAutoCloseRequestIds.add(closeRequestId);
         const attemptClose = async (attempt: number): Promise<void> => {
           try {
             await innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId });
@@ -506,6 +508,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               await attemptClose(attempt + 1);
               return;
             }
+            internalAutoCloseRequestIds.delete(closeRequestId);
             console.warn(
               `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
               err,
@@ -818,6 +821,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "request.completed") {
+          if (internalAutoCloseRequestIds.delete(event.requestId)) return;
           pendingOpenRequests.delete(event.requestId);
           for (const [sid, opening] of openingSessions) {
             if (opening.requestId === event.requestId) {
@@ -859,6 +863,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "request.failed") {
+          if (internalAutoCloseRequestIds.delete(event.requestId)) return;
           pendingConfigRequests.delete(event.requestId);
           const wasTransient = pendingTransientRequests.delete(event.requestId);
           const failedOpenSessionId = pendingOpenRequests.get(event.requestId);
@@ -1349,6 +1354,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         pendingOpenRequests.clear();
         pendingConfigRequests.clear();
         pendingTransientRequests.clear();
+        internalAutoCloseRequestIds.clear();
         const activeSessionIds = Array.from(sessions.keys());
         const finishCleanup = async () => {
           await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
