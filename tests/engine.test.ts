@@ -201,6 +201,12 @@ test("buildChildPrompt injects the target-directory hint once and is idempotent"
   assert.equal(buildChildPrompt({ prompt: "do work", cwd, workspaceId: "ws-1", useWorkspace: true }), "do work");
   assert.equal(buildChildPrompt({ prompt: "do work", cwd, workspaceId: null, useWorkspace: false }), "do work");
   assert.equal(buildChildPrompt({ prompt: "do work", cwd: "   ", workspaceId: "ws-1", useWorkspace: false }), "do work");
+  // 正文中间提及提示关键词但不是以它开头时，仍正常注入前缀
+  const midMention = '请检查用户输入：\n"说明你是否看到了 [目标工作目录提示]"\n然后继续任务';
+  const midInjected = buildChildPrompt({ ...base, prompt: midMention });
+  assert.ok(midInjected.startsWith("[目标工作目录提示]"));
+  assert.ok(midInjected.includes(midMention));
+  assert.equal(buildChildPrompt({ ...base, prompt: midInjected }), midInjected);
 });
 
 test("dispatch rejects recursion, cross-workspace requests and out-of-root cwd", async () => {

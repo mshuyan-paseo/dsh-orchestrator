@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { DispatchInput } from "../server/engine.ts";
-import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt } from "../server/prompt.ts";
+import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, inferModelSpecialty } from "../server/prompt.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, orchestratorSettingsSchema } from "../shared/settings.ts";
 import { assistantTimeline, createEngineHarness, toolContext, type EngineHarness } from "./helpers.ts";
 
@@ -265,4 +265,45 @@ test("dynamic prompt context reflects managed supplier models and routing roles 
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", ctx);
   assert.ok(prompt.includes("custom-fast"));
   assert.ok(prompt.includes("custom-pro"));
+});
+
+test("quality-first dynamic model selection with inferred specialties", () => {
+  const ctx = {
+    availableModels: [
+      { modelName: "deepseek-v4.1-flash-1017", suppliers: ["tp1"], thinkingOptionIds: ["low", "high", "max"], highestThinkingOptionId: "max" },
+      { modelName: "kimi-k2.7-code", suppliers: ["tp2"], thinkingOptionIds: ["low", "medium", "high", "max"], highestThinkingOptionId: "max" },
+      { modelName: "qwen4-max", suppliers: ["tp3"], thinkingOptionIds: ["minimal", "low", "medium", "high", "xhigh", "max"], highestThinkingOptionId: "max" },
+      { modelName: "glm-5.4", suppliers: ["tp4"], thinkingOptionIds: ["low", "medium", "high", "max"], highestThinkingOptionId: "max" },
+    ],
+    routingRoles: {},
+  };
+
+  const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
+  const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
+  const orchestrator = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", ctx);
+
+  for (const text of [dispatch, followup, orchestrator]) {
+    assert.ok(text.includes("优先保证质量，其次保证速度"), `expected quality-first wording in ${text.slice(0, 80)}`);
+    assert.ok(text.includes("无需顾虑调用费用"), `expected ample-quota wording in ${text.slice(0, 80)}`);
+  }
+
+  // 每个模型的完整档位与特长均展示
+  for (const model of ctx.availableModels) {
+    assert.ok(orchestrator.includes(`[档位: ${model.thinkingOptionIds.join("/")}`));
+    assert.ok(orchestrator.includes(`擅长: ${inferModelSpecialty(model.modelName)}`));
+  }
+
+  // 留空 routingRoles 时的推荐
+  assert.ok(dispatch.includes('model: "kimi-k2.7-code", thinkingOptionId: "max"'));
+  assert.ok(dispatch.includes('model: "qwen4-max", thinkingOptionId: "max"'));
+  assert.ok(dispatch.includes('model: "deepseek-v4.1-flash-1017", thinkingOptionId: "high"'));
+
+  // 显式 defaultModel 指向 glm-5.4 时，中等任务应尊重用户选择
+  const customCtx = {
+    ...ctx,
+    routingRoles: { defaultModel: "glm-5.4" },
+  };
+  const customDispatch = buildDispatchToolDescription(DEFAULT_SETTINGS, customCtx);
+  assert.ok(customDispatch.includes('model: "glm-5.4", thinkingOptionId: "max"'));
+  assert.ok(!customDispatch.includes('model: "kimi-k2.7-code"'));
 });

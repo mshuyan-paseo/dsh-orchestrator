@@ -201,7 +201,7 @@ export function buildChildPrompt(params: {
   useWorkspace: boolean;
 }): string {
   const { prompt, cwd, workspaceId, useWorkspace } = params;
-  if (useWorkspace || !workspaceId || !cwd.trim() || prompt.includes("[目标工作目录提示]")) {
+  if (useWorkspace || !workspaceId || !cwd.trim() || prompt.trimStart().startsWith("[目标工作目录提示]")) {
     return prompt;
   }
   return `[目标工作目录提示] 本任务指定的目标子目录为：${cwd}。若运行时默认工作目录落在父工作区根目录，请以该绝对路径或其下的文件为准，避免误在父工作区根目录查找相对路径。\n\n${prompt}`;

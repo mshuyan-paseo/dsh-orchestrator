@@ -284,8 +284,8 @@ export function createServerContribution(options?: ServerContributionOptions) {
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
           cwd: z.string().trim().min(1).optional().describe("可选工作子目录，省略则继承当前会话目录；传入工作区子目录时会自动向子代理声明目标绝对路径"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
-          model: z.string().trim().min(1).optional().describe("可选目标模型名（如 qwen4-max / deepseek-v4.1-flash-1017 / glm-5.3），省略则由插件自动选择默认模型"),
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），省略则自动使用所选模型的最高推理等级"),
+          model: z.string().trim().min(1).optional().describe("可选目标模型名（从 dsh_pool_status 的 availableModels 中按质量优先、速度其次自主选择，如 qwen4-max / kimi-k2.7-code / glm-5.4 / deepseek-v4.1-flash-1017），省略则由插件自动选择默认模型"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max）；优先保证质量、其次保证速度，编码实现与复杂问题建议直接选高/最高档，省略则自动使用所选模型的最高推理等级"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });
