@@ -580,7 +580,7 @@ export class DshOrchestrator {
       config: {
         provider: `${params.attempt.providerId}/${params.candidate.modelId}`,
         thinkingOptionId,
-        ...(params.settings.autoAccept ? { options: { auto_accept: true } } : {}),
+        ...(params.settings.autoAccept ? { providerOptions: { auto_accept: true } } : {}),
       },
       labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": params.job.jobId, "dsh-orchestrator.attempt": attempt },
       metadata: {
@@ -1086,6 +1086,9 @@ export class DshOrchestrator {
     afterSeq: number | null;
     priorTurnIds: string[];
     nowMs: number;
+    /** A follow-up round's first hop starts a fresh tried history so sources that recovered to
+     *  `closed` since an earlier round are not permanently excluded from later failover. */
+    resetTriedModelIds?: boolean;
   }): void {
     const { job, attempt, runtime, nowMs } = params;
     job.phase = {
@@ -1099,8 +1102,13 @@ export class DshOrchestrator {
       recheckAt: null,
     };
     job.attempts = Math.max(job.attempts, attempt.attempt);
-    if (!job.triedModelIds.includes(attempt.modelId)) job.triedModelIds.push(attempt.modelId);
-    if (!job.triedSuppliers.includes(attempt.supplier)) job.triedSuppliers.push(attempt.supplier);
+    if (params.resetTriedModelIds) {
+      job.triedModelIds = [attempt.modelId];
+      job.triedSuppliers = [attempt.supplier];
+    } else {
+      if (!job.triedModelIds.includes(attempt.modelId)) job.triedModelIds.push(attempt.modelId);
+      if (!job.triedSuppliers.includes(attempt.supplier)) job.triedSuppliers.push(attempt.supplier);
+    }
     job.lastError = null;
     job.updatedAt = nowMs;
   }
@@ -1140,10 +1148,15 @@ export class DshOrchestrator {
      *  thinking level gets the new config applied instead of being silently reused unchanged. */
     forceConfigApply?: boolean;
     followupUpdate?: FollowupUpdate;
+    /** A follow-up round's first hop resets the tried history; intra-round failover keeps appending. */
+    resetTriedModelIds?: boolean;
     signal?: AbortSignal;
   }): Promise<boolean> {
     const { job, paseo, candidate } = params;
     this.#switching.add(job.jobId);
+    // Once the daemon confirms the in-place switch, the child really runs this config. A later
+    // write-ahead/send rollback must not report the stale pre-switch runtime for that same child.
+    let appliedRuntime: RuntimeBinding | null = null;
     try {
       // Reusing the child must really apply BOTH a new model and a new reasoning level. A
       // thinking-only change (same model) still needs the in-place config apply; never ignore it.
@@ -1158,6 +1171,13 @@ export class DshOrchestrator {
           if (switched === null) {
             throw Object.assign(new Error("switch model timed out"), { code: "ETIMEDOUT" });
           }
+          appliedRuntime = {
+            childAgentId: params.childAgentId,
+            providerId: params.providerId,
+            modelId: candidate.modelId,
+            supplier: candidate.supplier,
+            thinkingOptionId: params.thinkingOptionId,
+          };
         } catch (error) {
           if (isAbortError(error) && !this.#disposed) {
             console.warn(
@@ -1185,15 +1205,24 @@ export class DshOrchestrator {
         afterSeq: params.afterSeq,
         priorTurnIds: params.priorTurnIds,
         nowMs: now,
+        resetTriedModelIds: params.resetTriedModelIds,
       });
       // The follow-up counters/prompt land in the same durable write as the running phase.
       applyFollowupUpdate(job, params.followupUpdate);
       job.updatedAt = now;
       this.#store.upsertJob(job);
+      // After a rollback to a terminal phase that still names the same child, keep the runtime the
+      // daemon actually applied instead of resurrecting the stale pre-switch binding.
+      const preserveAppliedRuntime = (): void => {
+        if (appliedRuntime && job.phase.kind === "terminal" && job.phase.runtime?.childAgentId === params.childAgentId) {
+          job.phase.runtime = appliedRuntime;
+        }
+      };
       try {
         await this.#store.save(now); // Write-ahead: a crash after send leaves a resumable running phase.
       } catch (error) {
         restoreJob(job, before);
+        preserveAppliedRuntime();
         this.#store.upsertJob(job);
         this.#store.releaseProbe(candidate.modelId, job.jobId);
         throw error;
@@ -1220,6 +1249,7 @@ export class DshOrchestrator {
         // Definite rejection: undo mutations, but keep the probe lease so the outer replacement
         // inherit/releases it atomically instead of opening a concurrent-probe window.
         restoreJob(job, before);
+        preserveAppliedRuntime();
         await this.#commitJob(job, "resume rejected rollback", false);
         return false;
       }
@@ -1246,6 +1276,8 @@ export class DshOrchestrator {
     prompt: string;
     reason: "failover" | "followup";
     followupUpdate?: FollowupUpdate;
+    /** A follow-up round's first hop resets the tried history; intra-round failover keeps appending. */
+    resetTriedModelIds?: boolean;
     signal?: AbortSignal;
   }): Promise<{ ok: boolean; newChildAgentId?: string; aborted?: boolean; uncertain?: boolean; error?: string }> {
     const { job, candidate, attempt } = params;
@@ -1308,6 +1340,7 @@ export class DshOrchestrator {
         afterSeq: null,
         priorTurnIds: [],
         nowMs: confirmedAt,
+        resetTriedModelIds: params.resetTriedModelIds,
       });
       await this.#commitJob(job, "replacement bound");
       if (params.failedChildAgentId && params.failedChildAgentId !== handle.id) {
@@ -1355,6 +1388,7 @@ export class DshOrchestrator {
             afterSeq: null,
             priorTurnIds: [],
             nowMs: confirmedAt,
+            resetTriedModelIds: params.resetTriedModelIds,
           });
           await this.#commitJob(job, "replacement recovered via uncertain create");
           this.#consumeEarlyTurn(job.jobId);
@@ -1576,6 +1610,9 @@ export class DshOrchestrator {
       const excluded = new Set<string>();
       const preferredModelId = job.phase.runtime?.modelId ?? null;
       let reusedChild = canReuse;
+      // Only this round's first hop resets the tried history; a failed hop's intra-round failover
+      // keeps appending so a recovered historical source is never permanently excluded.
+      let firstHop = true;
       for (;;) {
         const picked = await this.#pickCandidate(candidates, excluded, jobId, preferredModelId);
         if (!picked) {
@@ -1602,13 +1639,16 @@ export class DshOrchestrator {
         const thinkingOptionId = resolveThinkingOptionForCandidate(requestedThinking, picked.candidate);
         const switchedSupplier = picked.candidate.modelId !== preferredModelId;
         const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
+        const resetTriedModelIds = firstHop;
+        firstHop = false;
 
         if (reusedChild && childAgentId) {
           const resumed = await this.#resumeInPlace({
             job, paseo: context.paseo, childAgentId, candidate: picked.candidate, providerId: this.#providerId,
             attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
             thinkingOptionId, messageId, messageText: `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`,
-            afterSeq, priorTurnIds, switchedSupplier, forceConfigApply: explicitConfig, followupUpdate, signal: context.signal,
+            afterSeq, priorTurnIds, switchedSupplier, forceConfigApply: explicitConfig, followupUpdate,
+            resetTriedModelIds, signal: context.signal,
           });
           if (resumed && !this.#disposed) {
             return {
@@ -1625,7 +1665,7 @@ export class DshOrchestrator {
           providerId: this.#providerId, attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount,
           isProbe: picked.isProbe, settings, requestedThinking,
           title: job.title, prompt, reason: "followup",
-          followupUpdate, signal: context.signal,
+          followupUpdate, resetTriedModelIds, signal: context.signal,
         });
         if (replacement.ok) {
           return {
@@ -1694,16 +1734,27 @@ export class DshOrchestrator {
         }
       }
     }
-    if (isManaged || settings.enforceManualDeepSeekHigh) {
+    // A manual session's explicit concrete level (non-empty, not "auto") is the user's deliberate
+    // choice: keep it and only validate it against the selected model's supported range. Only an
+    // omitted/"auto" level is auto-filled to the model's highest level under enforceManualDeepSeekHigh.
+    const explicitManualThinking = !isManaged
+      && typeof request.config.thinkingOptionId === "string"
+      && request.config.thinkingOptionId.trim() !== ""
+      && request.config.thinkingOptionId.trim() !== "auto"
+      ? request.config.thinkingOptionId.trim()
+      : null;
+    if (isManaged || explicitManualThinking !== null || settings.enforceManualDeepSeekHigh) {
       const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
       const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
       // Managed children retain their job-pinned selection; manual DSH sessions default to "auto"
       // so they automatically lock to the selected model's highest reasoning level.
-      let requestedThinking: ThinkingLevel = DEFAULT_THINKING_OPTION;
+      let requestedThinking: string = DEFAULT_THINKING_OPTION;
       if (isManaged) {
         const metaJobId = request.metadata?.["dsh-orchestrator.jobId"];
         const managedJob = typeof metaJobId === "string" ? this.#store.getJob(metaJobId) : undefined;
         requestedThinking = managedJob?.requestedThinkingOptionId ?? DEFAULT_THINKING_OPTION;
+      } else if (explicitManualThinking !== null) {
+        requestedThinking = explicitManualThinking;
       }
       const resolvedThinking = resolveThinkingOptionForCandidate(requestedThinking, matched);
       if (nextConfig.thinkingOptionId !== resolvedThinking) {
@@ -1889,13 +1940,30 @@ ${reason}
     const timer = setTimeout(() => {
       this.#closeTimers.delete(job.jobId);
       if (this.#disposed) return;
-      void this.reconcile(paseo, getSettings(), {
+      const reconcileOptions = {
         force: true,
         reconcileFresh: true,
         jobId: job.jobId,
         expectedChildAgentId: agent.id,
         allowFailover: options?.allowFailover ? options.allowFailover() : true,
-      }).catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
+      };
+      const reconcileWith = (activePaseo: PaseoApi): Promise<number> => this.reconcile(activePaseo, getSettings(), reconcileOptions);
+      // The handle captured at close time may already be stale; prefer a fresh daemon connection.
+      if (this.#daemon.withPaseoApi) {
+        let acquired = false;
+        void this.#daemon
+          .withPaseoApi((freshPaseo) => { acquired = true; return reconcileWith(freshPaseo); }, { timeoutMs: this.#timeouts.create })
+          .catch((error) => {
+            // Only a failed connection acquisition falls back to the captured handle; a reconcile
+            // failure on a live fresh connection must not double-run on the stale one.
+            if (!acquired && !this.#disposed) return reconcileWith(paseo);
+            throw error;
+          })
+          .catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
+        return;
+      }
+      // Only a pure unit-test stub without withPaseoApi may reuse the captured handle.
+      void reconcileWith(paseo).catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
     }, Math.max(0, delayMs));
     timer.unref?.();
     this.#closeTimers.set(job.jobId, timer);

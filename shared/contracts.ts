@@ -110,6 +110,14 @@ export const clearBreaker = defineRpc({
   output: SnapshotSchema,
 });
 
+export const resetState = defineRpc({
+  name: "dsh-orchestrator.reset-state",
+  input: z.object({
+    viewModel: z.string().trim().min(1).optional(),
+  }),
+  output: SnapshotSchema,
+});
+
 export const statusUpdates = defineSubscription({
   name: "dsh-orchestrator.updates",
   input: z.object({

@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { EventEmitter } from "node:events";
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
-import { LocalUpstreamProxy, type UpstreamRouteConfig } from "../server/upstream-proxy.ts";
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
+import {
+  LocalUpstreamProxy,
+  isLoopbackHost,
+  resolveOutboundProxy,
+  type UpstreamRouteConfig,
+} from "../server/upstream-proxy.ts";
 
 async function startMockUpstream(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);
@@ -516,4 +522,385 @@ test("LocalUpstreamProxy injects route apiKey + custom headers and strips placeh
     await proxy.close();
     await upstream.close();
   }
+});
+
+test("joinUpstreamUrl preserves Azure api-version / gateway key query params, merges request overrides, and omits bare '?'", async () => {
+  let seenUrl = "";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    seenUrl = req.url ?? "";
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end('{"ok":true}');
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes(
+      "tok-q",
+      "sess-q",
+      new Map([
+        ["azure", `${upstream.baseUrl}?api-version=2024-06-01&key=base-key`],
+        ["plain", upstream.baseUrl],
+      ]),
+    );
+
+    // Request params override same-name base params; other base params survive.
+    const r1 = await fetch(`${baseUrl}/s/tok-q/azure/chat/completions?api-version=override&extra=1`, {
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    const u1 = new URL(seenUrl, "http://upstream.invalid");
+    assert.equal(u1.pathname, "/compatible-mode/v1/chat/completions");
+    assert.equal(u1.searchParams.get("api-version"), "override");
+    assert.equal(u1.searchParams.get("key"), "base-key");
+    assert.equal(u1.searchParams.get("extra"), "1");
+
+    // No request query -> base query fully preserved.
+    const r2 = await fetch(`${baseUrl}/s/tok-q/azure/chat/completions`, { method: "POST", body: "{}" });
+    await r2.text();
+    const u2 = new URL(seenUrl, "http://upstream.invalid");
+    assert.equal(u2.searchParams.get("api-version"), "2024-06-01");
+    assert.equal(u2.searchParams.get("key"), "base-key");
+
+    // Multi-value request params are all kept.
+    const r3 = await fetch(`${baseUrl}/s/tok-q/azure/chat/completions?tag=a&tag=b`, { method: "POST", body: "{}" });
+    await r3.text();
+    const u3 = new URL(seenUrl, "http://upstream.invalid");
+    assert.deepEqual(u3.searchParams.getAll("tag"), ["a", "b"]);
+
+    // Neither side has params -> no bare "?" appended.
+    const r4 = await fetch(`${baseUrl}/s/tok-q/plain/chat/completions`, { method: "POST", body: "{}" });
+    await r4.text();
+    assert.equal(seenUrl, "/compatible-mode/v1/chat/completions");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("NO_PROXY honors IPv4/IPv6 CIDR plus legacy domain/wildcard/port rules, and loopback normalization covers expanded IPv6", () => {
+  const proxyEnv = { http_proxy: "http://127.0.0.1:9", https_proxy: "http://127.0.0.1:9" };
+  const withNoProxy = (noProxy: string) => ({ ...proxyEnv, no_proxy: noProxy });
+
+  // IPv4 CIDR
+  assert.equal(resolveOutboundProxy(new URL("http://10.1.2.3/v1"), withNoProxy("10.0.0.0/8"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://11.1.2.3/v1"), withNoProxy("10.0.0.0/8"), null));
+  assert.equal(resolveOutboundProxy(new URL("http://192.168.5.9/"), withNoProxy("192.168.0.0/16"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://192.169.0.1/"), withNoProxy("192.168.0.0/16"), null));
+  // IPv6 CIDR (ULA fc00::/7 and fd00::/8)
+  assert.equal(resolveOutboundProxy(new URL("http://[fd12:3456::1]/"), withNoProxy("fc00::/7"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://[2001:db8::1]/"), withNoProxy("fc00::/7"), null));
+  assert.equal(resolveOutboundProxy(new URL("http://[fd00::1]/"), withNoProxy("fd00::/8"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://[fe80::1]/"), withNoProxy("fd00::/8"), null));
+  // IPv4-mapped IPv6 target matches an IPv4 CIDR entry.
+  assert.equal(resolveOutboundProxy(new URL("http://[::ffff:10.1.2.3]/"), withNoProxy("10.0.0.0/8"), null), null);
+  // Legacy domain / wildcard / port behavior preserved.
+  assert.equal(resolveOutboundProxy(new URL("http://api.corp.example/"), withNoProxy("*.corp.example"), null), null);
+  assert.equal(resolveOutboundProxy(new URL("http://corp.example/"), withNoProxy(".corp.example"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://other.example/"), withNoProxy("corp.example"), null));
+  assert.equal(resolveOutboundProxy(new URL("http://10.1.2.3:8080/"), withNoProxy("10.0.0.0/8:8080"), null), null);
+  assert.ok(resolveOutboundProxy(new URL("http://10.1.2.3:9090/"), withNoProxy("10.0.0.0/8:8080"), null));
+  assert.equal(resolveOutboundProxy(new URL("http://anything.example/"), withNoProxy("*"), null), null);
+
+  // Expanded / zoned IPv6 loopback normalization.
+  assert.equal(isLoopbackHost("0:0:0:0:0:ffff:7f00:1"), true);
+  assert.equal(isLoopbackHost("::ffff:7f00:1"), true);
+  assert.equal(isLoopbackHost("::ffff:127.0.0.1"), true);
+  assert.equal(isLoopbackHost("[::ffff:127.0.0.1]"), true);
+  assert.equal(isLoopbackHost("0:0:0:0:0:0:0:1"), true);
+  assert.equal(isLoopbackHost("::1%eth0"), true);
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("::ffff:8.8.8.8"), false);
+  assert.equal(isLoopbackHost("10.0.0.1"), false);
+  assert.equal(isLoopbackHost("fe80::1%25eth0"), false);
+  assert.equal(resolveOutboundProxy(new URL("http://[0:0:0:0:0:ffff:7f00:1]/"), proxyEnv, null), null);
+
+  // Hard constraint: enterprise intranet (10.x) and local Ollama addresses are NOT blacklisted.
+  assert.ok(resolveOutboundProxy(new URL("http://10.0.0.5/v1"), proxyEnv, null));
+  const proxy = new LocalUpstreamProxy();
+  proxy.registerSessionRoutes(
+    "tok-intranet",
+    "sess-intranet",
+    new Map([
+      ["ollama", "http://127.0.0.1:11434/v1"],
+      ["intranet", "http://10.0.0.5/v1"],
+    ]),
+  );
+});
+
+test("SSE inspection decodes UTF-8 across TCP chunk splits, joins multi-line data frames, and catches top-level code errors", async () => {
+  let scenario: "split-chinese" | "multiline" | "toplevel" | "clean" = "split-chinese";
+  const frame1 = 'data: {"choices":[{"delta":{"content":"中文思考内容"}}]}\n\n';
+  const frame2 = 'event: error\ndata: {"error":{"code":"insufficient_quota","message":"额度已用尽"}}\n\n';
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (scenario === "split-chinese") {
+      // Write raw HTTP framing so the body is guaranteed to split inside a multi-byte character.
+      const body = Buffer.from(frame1 + frame2, "utf8");
+      const splitAt = Buffer.from('data: {"choices":[{"delta":{"content":"', "utf8").length + 1;
+      const socket = res.socket!;
+      socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+      socket.write(body.subarray(0, splitAt));
+      setTimeout(() => {
+        socket.write(body.subarray(splitAt));
+        socket.end();
+      }, 30);
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (scenario === "multiline") {
+      res.write('event: error\ndata: {"error":{"code":"insufficient_quota",\ndata: "message":"多行帧配额"}}\n\n');
+      res.end();
+      return;
+    }
+    if (scenario === "toplevel") {
+      res.write('data: {"code":429,"message":"顶层限流"}\n\n');
+      res.end();
+      return;
+    }
+    res.write('data: {"choices":[{"delta":{"content":"正常"}}]}\n\n');
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-sse", "sess-sse", new Map([["sup", upstream.baseUrl]]));
+
+    // 1. Chinese characters split across TCP chunks arrive intact (no U+FFFD) and the error frame
+    //    message is decoded correctly for telemetry.
+    const r1 = await fetch(`${baseUrl}/s/tok-sse/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(r1.status, 200);
+    const text1 = await r1.text();
+    assert.equal(text1, frame1 + frame2);
+    assert.equal(text1.includes("\uFFFD"), false);
+    const f1 = proxy.consumeLatestFailure("sess-sse", "sup");
+    assert.equal(f1?.fromStream, true);
+    assert.equal(f1?.rawCode, "insufficient_quota");
+    assert.equal(f1?.rawMessage, "额度已用尽");
+    assert.equal(f1?.failureKind, "quota_exhausted");
+
+    // 2. Multi-line data: frames are joined with "\n" before JSON.parse.
+    scenario = "multiline";
+    const r2 = await fetch(`${baseUrl}/s/tok-sse/sup/chat/completions`, { method: "POST", body: "{}" });
+    await r2.text();
+    const f2 = proxy.consumeLatestFailure("sess-sse", "sup");
+    assert.equal(f2?.rawCode, "insufficient_quota");
+    assert.equal(f2?.rawMessage, "多行帧配额");
+    assert.equal(f2?.failureKind, "quota_exhausted");
+
+    // 3. Top-level {"code":429,...} without nested error or event: error is still captured.
+    scenario = "toplevel";
+    const r3 = await fetch(`${baseUrl}/s/tok-sse/sup/chat/completions`, { method: "POST", body: "{}" });
+    await r3.text();
+    const f3 = proxy.consumeLatestFailure("sess-sse", "sup");
+    assert.equal(f3?.rawCode, "429");
+    assert.equal(f3?.failureKind, "rate_limit_burst");
+
+    // 4. Clean SSE clears stale failures.
+    scenario = "clean";
+    const r4 = await fetch(`${baseUrl}/s/tok-sse/sup/chat/completions`, { method: "POST", body: "{}" });
+    await r4.text();
+    assert.equal(proxy.consumeLatestFailure("sess-sse", "sup"), null);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("non-SSE 2xx application/json bodies get a bounded error bypass check without altering forwarding", async () => {
+  let scenario: "nested" | "toplevel" | "status-error" | "clean" | "code-zero" = "nested";
+  const bodies: Record<"nested" | "toplevel" | "status-error" | "clean" | "code-zero", string> = {
+    nested: '{"error":{"code":"Arrearage","message":"欠费停机"}}',
+    toplevel: '{"code":429,"message":"请求过于频繁"}',
+    "status-error": '{"status":"error","message":"供应商内部错误"}',
+    clean: '{"id":"cmpl-ok","choices":[{"message":{"content":"hello"}}]}',
+    "code-zero": '{"code":0,"data":{"ok":true}}',
+  };
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    res.end(bodies[scenario]);
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-json", "sess-json", new Map([["sup", upstream.baseUrl]]));
+
+    const run = async () => {
+      const res = await fetch(`${baseUrl}/s/tok-json/sup/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(res.status, 200);
+      return res.text();
+    };
+
+    // Nested error inside a 200 JSON response is recorded while the body is forwarded verbatim.
+    const t1 = await run();
+    assert.equal(t1, bodies.nested);
+    const f1 = proxy.consumeLatestFailure("sess-json", "sup");
+    assert.equal(f1?.httpStatus, 200);
+    assert.equal(f1?.fromStream, false);
+    assert.equal(f1?.rawCode, "Arrearage");
+    assert.equal(f1?.failureKind, "quota_exhausted");
+
+    scenario = "toplevel";
+    const t2 = await run();
+    assert.equal(t2, bodies.toplevel);
+    const f2 = proxy.consumeLatestFailure("sess-json", "sup");
+    assert.equal(f2?.rawCode, "429");
+    assert.equal(f2?.failureKind, "rate_limit_burst");
+
+    scenario = "status-error";
+    await run();
+    const f3 = proxy.consumeLatestFailure("sess-json", "sup");
+    assert.ok(f3);
+    assert.equal(f3?.rawMessage, "供应商内部错误");
+
+    // Success envelopes ({"code":0} / plain completion) are not flagged and clear stale failures.
+    scenario = "code-zero";
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-json", "sup"), null);
+    scenario = "clean";
+    await run();
+    assert.equal(proxy.consumeLatestFailure("sess-json", "sup"), null);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("long-thinking SSE idle phases survive requestTimeoutMs while connection-phase timeout still fires", async () => {
+  let scenario: "slow-sse" | "never-respond" = "slow-sse";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (scenario === "slow-sse") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"开始思考"}}]}\n\n');
+      // Idle gap far beyond requestTimeoutMs simulates a long-thinking model before the next token.
+      setTimeout(() => {
+        res.write('data: {"choices":[{"delta":{"content":"思考结束"}}]}\n\n');
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }, 350);
+      return;
+    }
+    // Accept the request but never send response headers.
+  });
+  const proxy = new LocalUpstreamProxy({ requestTimeoutMs: 120 });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-slow", "sess-slow", new Map([["sup", upstream.baseUrl]]));
+
+    const startedAt = Date.now();
+    const res = await fetch(`${baseUrl}/s/tok-slow/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(Date.now() - startedAt >= 300, "stream should have waited through the idle phase");
+    assert.ok(text.includes("开始思考"));
+    assert.ok(text.includes("思考结束"));
+    assert.equal(proxy.consumeLatestFailure("sess-slow", "sup"), null);
+
+    // Without response headers the timeout must still protect the connection/first-byte wait.
+    scenario = "never-respond";
+    const t0 = Date.now();
+    const res2 = await fetch(`${baseUrl}/s/tok-slow/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(res2.status, 502);
+    const errBody = (await res2.json()) as { error: { message: string } };
+    assert.match(errBody.error.message, /timed out/i);
+    assert.ok(Date.now() - t0 < 1_500);
+    const transportFail = proxy.consumeLatestFailure("sess-slow", "sup");
+    assert.equal(transportFail?.failureKind, "none");
+    assert.equal(transportFail?.httpStatus, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("createResponseDecompressor decodes multi-encoding chains in reverse order and raw/zlib deflate", async () => {
+  const errorJson = '{"error":{"code":"Throttling.RateQuota","message":"压缩限流"}}';
+  let scenario: "gzip-br" | "deflate-zlib" | "deflate-raw" = "gzip-br";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (scenario === "gzip-br") {
+      // Applied gzip first, then br -> header "gzip, br"; decoding must run br first, gzip last.
+      const body = brotliCompressSync(gzipSync(errorJson));
+      res.writeHead(429, { "content-type": "application/json", "content-encoding": "gzip, br", "retry-after": "12" });
+      res.end(body);
+      return;
+    }
+    const body = scenario === "deflate-zlib" ? deflateSync(errorJson) : deflateRawSync(errorJson);
+    res.writeHead(429, { "content-type": "application/json", "content-encoding": "deflate" });
+    res.end(body);
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-enc", "sess-enc", new Map([["sup", upstream.baseUrl]]));
+
+    for (const mode of ["gzip-br", "deflate-zlib", "deflate-raw"] as const) {
+      scenario = mode;
+      const res = await fetch(`${baseUrl}/s/tok-enc/sup/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(res.status, 429);
+      await res.arrayBuffer();
+      const failure = proxy.consumeLatestFailure("sess-enc", "sup");
+      assert.equal(failure?.rawCode, "Throttling.RateQuota", `encoding scenario ${mode}`);
+      assert.equal(failure?.rawMessage, "压缩限流", `encoding scenario ${mode}`);
+      assert.equal(failure?.failureKind, "rate_limit_burst", `encoding scenario ${mode}`);
+      if (mode === "gzip-br") assert.equal(failure?.retryAfterMs, 12_000);
+    }
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("transport failures before response headers record a structured failureKind none entry", async () => {
+  // Reserve a port then release it so connect() is refused deterministically.
+  const tmp = createServer();
+  await new Promise<void>((resolve) => tmp.listen(0, "127.0.0.1", () => resolve()));
+  const deadPort = (tmp.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => tmp.close(() => resolve()));
+
+  let now = 1_700_000_900_000;
+  const proxy = new LocalUpstreamProxy({ now: () => now });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-dead", "sess-dead", new Map([["sup", `http://127.0.0.1:${deadPort}/v1`]]));
+    const res = await fetch(`${baseUrl}/s/tok-dead/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 502);
+    await res.text();
+    const failure = proxy.consumeLatestFailure("sess-dead", "sup");
+    assert.ok(failure);
+    assert.equal(failure?.failureKind, "none");
+    assert.equal(failure?.httpStatus, 0);
+    assert.equal(failure?.fromStream, false);
+    assert.equal(failure?.observedAt, now);
+    assert.match(failure?.rawMessage ?? "", /ECONNREFUSED/i);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("close() does not hang on a never-settling startup promise (bounded 2s wait)", async () => {
+  const stubServer = Object.assign(new EventEmitter(), {
+    listen: () => undefined,
+    close: (cb?: () => void) => {
+      cb?.();
+    },
+    address: () => null,
+    listening: false,
+  }) as unknown as Server;
+  const proxy = new LocalUpstreamProxy({ createServer: () => stubServer });
+  const pendingStart = proxy.ensureStarted();
+  pendingStart.catch(() => undefined);
+  const startedAt = Date.now();
+  await proxy.close();
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 1_900, `close should wait for the bounded race, took ${elapsed}ms`);
+  assert.ok(elapsed < 2_600, `close must not hang on pending startup, took ${elapsed}ms`);
+  await assert.rejects(() => proxy.ensureStarted(), /LocalUpstreamProxy has been closed/);
 });

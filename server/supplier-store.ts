@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
 import {
   clampMaxTokensForContextWindow,
@@ -75,20 +76,8 @@ function normalizeSecretsMap(raw: unknown): Record<string, string> {
 }
 
 async function atomicWriteSecureJson(filePath: string, data: unknown): Promise<void> {
-  const dir = dirname(filePath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   const text = `${JSON.stringify(data, null, 2)}\n`;
-  await writeFile(tmpPath, text, { encoding: "utf8", mode: 0o600 });
-  try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
-  }
-  if (process.platform !== "win32") {
-    await chmod(filePath, 0o600).catch(() => undefined);
-  }
+  await atomicWriteFileWithRetry(filePath, text, { mode: 0o600, dirMode: 0o700 });
 }
 
 export class SupplierStore {
@@ -322,10 +311,18 @@ export class SupplierStore {
   async #persist(nextDoc: SupplierRegistryDocument, nextSecrets: Record<string, string>): Promise<void> {
     const validatedDoc = SupplierRegistryDocumentSchema.parse(nextDoc);
     const cleanedSecrets = normalizeSecretsMap(nextSecrets);
-    await Promise.all([
-      atomicWriteSecureJson(this.providersFilePath, validatedDoc),
-      atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets }),
-    ]);
+    const previousSecretsDoc = { version: 1, secrets: this.#secrets };
+    await atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets });
+    try {
+      await atomicWriteSecureJson(this.providersFilePath, validatedDoc);
+    } catch (error) {
+      try {
+        await atomicWriteSecureJson(this.secretsFilePath, previousSecretsDoc);
+      } catch {
+        // best-effort rollback; do not mask the original error
+      }
+      throw error;
+    }
     this.#document = validatedDoc;
     this.#secrets = cleanedSecrets;
   }
@@ -377,6 +374,24 @@ export class SupplierStore {
       if (nextDoc.suppliers.length === before) return false;
       const nextSecrets = this.getSecretsSnapshot();
       delete nextSecrets[supplierId];
+
+      // 清理指向已不存在 model.id 的 routingRoles，保持配置干净一致
+      const remainingModelIds = new Set<string>();
+      for (const supplier of nextDoc.suppliers) {
+        for (const model of supplier.models) {
+          remainingModelIds.add(model.id);
+        }
+      }
+      if (nextDoc.routingRoles.defaultModel && !remainingModelIds.has(nextDoc.routingRoles.defaultModel)) {
+        nextDoc.routingRoles.defaultModel = "";
+      }
+      if (nextDoc.routingRoles.fastModel && !remainingModelIds.has(nextDoc.routingRoles.fastModel)) {
+        nextDoc.routingRoles.fastModel = "";
+      }
+      if (nextDoc.routingRoles.complexModel && !remainingModelIds.has(nextDoc.routingRoles.complexModel)) {
+        nextDoc.routingRoles.complexModel = "";
+      }
+
       await this.#persist(nextDoc, nextSecrets);
       return true;
     });

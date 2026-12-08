@@ -86,17 +86,20 @@ export type ReasoningEffortsValue = z.infer<typeof ReasoningEffortsValueSchema>;
 
 /**
  * 全链路守卫：保证 maxTokens 严格小于 contextWindow。
- * - contextWindow 非法（非有限正数）时回退到合理默认 128_000；合法时取不小于 1024 的整数下界。
- * - maxTokens < safeWindow：保持原合法整数（下界 256）。
- * - maxTokens >= safeWindow：钳制为 floor(safeWindow / 2)（下界 256）。
+ * - contextWindow 非法（非有限正数）时回退到合理默认 128_000。
+ * - maxTokens < safeWindow：保持原合法整数（下界 256，当窗口足够大时）。
+ * - maxTokens >= safeWindow：钳制为 floor(safeWindow / 2)（下界 256，当窗口足够大时）。
  *   对任何 >= 1024 的 contextWindow 都严格满足 maxTokens < contextWindow。
+ * - 当 1 < contextWindow < 1024 时返回严格小于 safeWindow 的值（下界 1）。
+ * - 当 contextWindow <= 1 时返回 0。
  */
 export function clampMaxTokensForContextWindow(contextWindow: number, maxTokens: number): number {
-  const safeWindow =
-    Number.isFinite(contextWindow) && contextWindow > 0
-      ? Math.max(1024, Math.trunc(contextWindow))
-      : 128_000;
+  const safeWindow = Number.isFinite(contextWindow) && contextWindow > 0 ? Math.trunc(contextWindow) : 128_000;
   const truncatedMax = Number.isFinite(maxTokens) ? Math.trunc(maxTokens) : 0;
+  if (safeWindow <= 1) return 0;
+  if (safeWindow < 1024) {
+    return Math.min(Math.max(1, truncatedMax), Math.max(1, safeWindow - 1));
+  }
   if (truncatedMax >= safeWindow) {
     return Math.max(256, Math.floor(safeWindow / 2));
   }
@@ -237,7 +240,7 @@ export function inferOfficialThinkingProfile(modelId: string): OfficialThinkingP
       defaultSelectedLevels: ["off", "low", "medium", "high"],
     };
   }
-  if (/^(?:o[134]|gpt-[56])/i.test(id)) {
+  if (/^(?:o\d+|gpt-[56])/i.test(id)) {
     return {
       matched: true,
       sourceLabel: "OpenAI 推理系列",
@@ -398,7 +401,56 @@ export function dshCredentialRefForSupplier(supplierId: string): string {
   return `DSH_ORCH_${normalized || "PROVIDER"}`;
 }
 
+function shortDeterministicHashHex(input: string): string {
+  // Pure-JS FNV-1a 32-bit hash so shared/suppliers.ts stays runtime-agnostic (safe for React Native bundles).
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0").slice(0, 6).toUpperCase();
+}
+
+/**
+ * 为每个供应商解析最终使用的 DSH 凭证引用名。
+ * - 优先使用 supplier.apiKeyEnv；否则按 supplier.id 自动生成 DSH_ORCH_<NORMALIZED>。
+ * - 当多个供应商共享同一个基础 ref 名称且 apiKeyEnv 未手动统一时，为每个碰撞项追加
+ *   `_` + 确定性 6 位大写十六进制短哈希，生成唯一 ref。
+ * - 无碰撞时保持原 DSH_ORCH_<NORMALIZED> 不变，保证 100% 向后兼容。
+ */
+export function resolveSupplierCredentialRefs(
+  suppliers: readonly Pick<ManagedSupplierConfig, "id" | "apiKeyEnv">[],
+): Map<string, string> {
+  const baseRefsToIds = new Map<string, string[]>();
+  for (const supplier of suppliers) {
+    const baseRef = supplier.apiKeyEnv?.trim() || dshCredentialRefForSupplier(supplier.id);
+    const list = baseRefsToIds.get(baseRef) ?? [];
+    list.push(supplier.id);
+    baseRefsToIds.set(baseRef, list);
+  }
+
+  const result = new Map<string, string>();
+  for (const supplier of suppliers) {
+    const baseRef = supplier.apiKeyEnv?.trim() || dshCredentialRefForSupplier(supplier.id);
+    const group = baseRefsToIds.get(baseRef)!;
+    const manuallyUnified =
+      group.length > 1 &&
+      group.every((supplierId) => suppliers.find((s) => s.id === supplierId)?.apiKeyEnv?.trim() === baseRef);
+    if (group.length > 1 && !manuallyUnified) {
+      const hash = shortDeterministicHashHex(supplier.id);
+      result.set(supplier.id, `${baseRef}_${hash}`);
+    } else {
+      result.set(supplier.id, baseRef);
+    }
+  }
+  return result;
+}
+
 function positiveInt(value: unknown): number | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  }
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
@@ -409,7 +461,7 @@ export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, 
   let maxTokens = 16_384;
   let input: ("text" | "image")[] = ["text"];
 
-  if (/deepseek-v4(?:\.\d+)?-flash/i.test(cleanId)) {
+  if (/^deepseek-v4(?:\.\d+)?-flash/i.test(cleanId)) {
     contextWindow = 1_000_000;
     maxTokens = 384_000;
     input = ["text", "image"];

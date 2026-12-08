@@ -257,6 +257,22 @@ test("earliestSupplierResetAt picks the soonest open-breaker recovery", () => {
   assert.equal(earliestSupplierResetAt(makeSnapshot({ nextResetAt: 7_000_000 })), 7_000_000);
 });
 
+test("acceptsSnapshotModel accepts any snapshot when no view model is selected", () => {
+  const snapshot = makeSnapshot({ targetModel: "glm-5.3" });
+  assert.equal(acceptsSnapshotModel(snapshot, ""), true);
+  assert.equal(acceptsSnapshotModel(snapshot, "glm-5.3"), true);
+  assert.equal(acceptsSnapshotModel(snapshot, "other-model"), false);
+});
+
+test("mergeSnapshot keeps the newer snapshot for the same model but switches for different models", () => {
+  const first = makeSnapshot({ targetModel: "glm-5.3", updatedAt: 1_000 });
+  const newer = makeSnapshot({ targetModel: "glm-5.3", updatedAt: 2_000 });
+  const other = makeSnapshot({ targetModel: "qwen4-max", updatedAt: 500 });
+  assert.equal(mergeSnapshot(first, newer), newer);
+  assert.equal(mergeSnapshot(newer, first), newer);
+  assert.equal(mergeSnapshot(first, other), other);
+});
+
 test("buildSupplierSummary condenses supplier health into one line", () => {
   const closed = (name: string): SupplierStatus => ({ ...supplierStatus(name, "m"), modelId: name });
   const healthy = makeSnapshot({

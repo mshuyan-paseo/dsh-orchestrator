@@ -191,3 +191,96 @@ test("fetchUpstreamModels sends default User-Agent, retries transient 503 HTML o
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("redactSecretFromError covers Bearer tokens with +/= and custom authorization values", () => {
+  const secret = "sk-abc+/=token";
+  assert.equal(
+    redactSecretFromError(`fail ${secret} Bearer ${secret}`, secret),
+    "fail [REDACTED] Bearer [REDACTED]",
+  );
+  assert.equal(
+    redactSecretFromError("auth Bearer abc+/==def", undefined, ["abc+/==def"]),
+    "auth Bearer [REDACTED]",
+  );
+  assert.equal(
+    redactSecretFromError("custom Basic abc123", undefined, ["Basic abc123"]),
+    "custom [REDACTED]",
+  );
+});
+
+test("fetchUpstreamModels keeps custom Authorization when apiKey is empty and redacts it from errors", async () => {
+  const customAuth = "Basic dXNlcjpwYXNz";
+  let hit = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    hit += 1;
+    if (hit === 1) {
+      const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      if (auth === customAuth) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "custom-model" }] }));
+        return;
+      }
+    }
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `bad ${customAuth}` } }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const result = await fetchUpstreamModels({
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      headers: { Authorization: customAuth },
+      env: {},
+    });
+    assert.equal(result.models.length, 1);
+    assert.equal(result.models[0]?.id, "custom-model");
+
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { Authorization: customAuth },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.equal(err.message.includes(customAuth), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels retries once on transient network errors when budget allows", async () => {
+  let hits = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    hits += 1;
+    if (hits === 1) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "qwen4-max" }] }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const result = await fetchUpstreamModels({
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      retryDelayMs: 10,
+      env: {},
+    });
+    assert.equal(hits, 2);
+    assert.equal(result.models[0]?.id, "qwen4-max");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

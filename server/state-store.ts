@@ -1,7 +1,8 @@
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
+import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import {
   QUOTA_RESET_POLICY,
   QUOTA_RESET_POLICY_ID,
@@ -131,6 +132,8 @@ export class StateStore {
   readonly filePath: string;
   readonly #readFile: (path: string, encoding: "utf8") => Promise<string>;
   readonly #writeFile: (path: string, data: string, encoding: "utf8") => Promise<void>;
+  /** Only a caller-supplied test double is forwarded as the atomic write's writeFileImpl. */
+  readonly #writeFileImpl?: (path: string, data: string, encoding: BufferEncoding) => Promise<void>;
   readonly #retryDelaysMs: readonly number[];
   #state: PersistedState = emptyState();
   #writeQueue: Promise<void> = Promise.resolve();
@@ -144,7 +147,10 @@ export class StateStore {
   constructor(filePath = defaultStateFilePath(), options?: StateStoreOptions) {
     this.filePath = filePath;
     this.#readFile = options?.readFile ?? ((path, encoding) => readFile(path, encoding));
-    this.#writeFile = options?.writeFile ?? ((path, data, encoding) => writeFile(path, data, encoding));
+    const customWrite = options?.writeFile;
+    this.#writeFile = customWrite ?? ((path, data, encoding) => writeFile(path, data, encoding));
+    // atomic-fs always writes utf8; adapt the narrower test-double signature to its BufferEncoding seam.
+    this.#writeFileImpl = customWrite ? (path, data, encoding) => customWrite(path, data, encoding as "utf8") : undefined;
     this.#retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_FS_RETRY_DELAYS_MS;
   }
 
@@ -205,18 +211,25 @@ export class StateStore {
       if (!breakerRaw || !jobsRaw) throw new Error("State file breakers/jobs must be JSON objects");
 
       const next = emptyState();
-      let corrupted = false;
+      // A structurally valid root with a few bad entries is recoverable: drop only the bad entries
+      // and keep the rest instead of quarantining the whole file into write-protected degradation.
+      const droppedBreakers: string[] = [];
+      const droppedJobs: string[] = [];
       for (const [key, value] of Object.entries(breakerRaw)) {
         const entry = sanitizeBreakerEntry(value);
         if (entry) next.breakers[key] = entry;
-        else corrupted = true;
+        else droppedBreakers.push(key);
       }
       for (const [key, value] of Object.entries(jobsRaw)) {
         const job = sanitizeJob(value);
         if (job) next.jobs[key] = job;
-        else corrupted = true;
+        else droppedJobs.push(key);
       }
-      if (corrupted) throw new Error("State file contained structurally invalid or dropped entries");
+      if (droppedBreakers.length > 0 || droppedJobs.length > 0) {
+        console.warn(
+          `[dsh-orchestrator] State file contained invalid entries; dropped ${droppedBreakers.length} breaker(s) [${droppedBreakers.join(", ")}] and ${droppedJobs.length} job(s) [${droppedJobs.join(", ")}], keeping the remaining valid data.`,
+        );
+      }
 
       const loadedPolicy = typeof record.quotaResetPolicy === "string" ? record.quotaResetPolicy : null;
       let migratedQuotaBreakers = 0;
@@ -258,6 +271,33 @@ export class StateStore {
     return this.#state;
   }
 
+  /**
+   * Explicit recovery reset (the `resetState` RPC path): archive the current on-disk file, if any,
+   * to a `.corrupt-reset-*.bak` backup, clear every degradation flag, and write back a clean empty
+   * state. Unlike `load()`, this never leaves the store write-protected — it is the way out of it.
+   */
+  async resetAfterCorruption(): Promise<PersistedState> {
+    if (this.#disposed) throw new Error("StateStore has been disposed.");
+    let raw: string | null = null;
+    try {
+      raw = await this.#readFile(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
+    }
+    if (raw !== null) {
+      const backup = `${this.filePath}.corrupt-reset-${Date.now()}-${++this.#tmpSeq}.bak`;
+      await mkdir(dirname(this.filePath), { recursive: true });
+      await this.#writeFile(backup, raw, "utf8");
+    }
+    this.#generation += 1;
+    this.#loadBlockedError = null;
+    this.#runtimeWriteDegradedError = null;
+    this.#consecutiveWriteFailures = 0;
+    this.#state = emptyState();
+    await this.save();
+    return this.#state;
+  }
+
   #assertWritable(generation: number, allowRetry = false): void {
     if (this.#disposed) throw new Error("StateStore write aborted: store has been disposed.");
     if (this.#generation !== generation) throw new Error("StateStore write aborted: state generation changed.");
@@ -277,24 +317,15 @@ export class StateStore {
   async #writeSnapshot(snapshot: PersistedState, generation: number, allowRetry = false): Promise<void> {
     pruneStateJobs(snapshot);
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${++this.#tmpSeq}.tmp`;
-    await mkdir(dirname(this.filePath), { recursive: true });
-    try {
-      await this.#writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8");
-      this.#assertWritable(generation, allowRetry);
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          await rename(tmp, this.filePath);
-          break;
-        } catch (error) {
-          if (!isRetryableFsError(error) || attempt >= this.#retryDelaysMs.length) throw error;
-          await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
-        }
-      }
-      this.#assertWritable(generation, allowRetry);
-    } catch (error) {
-      await unlink(tmp).catch(() => undefined);
-      throw error;
-    }
+    await atomicWriteFileWithRetry(this.filePath, JSON.stringify(snapshot, null, 2), {
+      fsync: true,
+      retryDelaysMs: this.#retryDelaysMs,
+      tmpPath: tmp,
+      beforeRename: () => this.#assertWritable(generation, allowRetry),
+      // A custom test double writes the tmp path itself; the atomic helper still owns the rename.
+      ...(this.#writeFileImpl ? { writeFileImpl: this.#writeFileImpl } : {}),
+    });
+    this.#assertWritable(generation, allowRetry);
   }
 
   #enqueue<T>(run: () => Promise<T>): Promise<T> {
@@ -437,14 +468,12 @@ export class StateStore {
   reclaimExpiredProbes(nowMs = Date.now()): number {
     let reclaimed = 0;
     for (const entry of Object.values(this.#state.breakers)) {
-      if (!isProbeLeaseActive(entry, nowMs)) {
-        // Nothing active: also clears a historical null lease whose deterministic baseline expired.
-        if (entry.probeInFlightJobId !== null) {
-          entry.probeInFlightJobId = null;
-          entry.probeLeaseExpiresAt = null;
-          reclaimed += 1;
-        }
-        continue;
+      if (isProbeLeaseActive(entry, nowMs)) continue;
+      // Nothing active: also clears a historical null lease whose deterministic baseline expired.
+      if (entry.probeInFlightJobId !== null) {
+        entry.probeInFlightJobId = null;
+        entry.probeLeaseExpiresAt = null;
+        reclaimed += 1;
       }
     }
     return reclaimed;

@@ -15,7 +15,9 @@ import {
   deleteSupplier,
   exportToLocalDsh,
   fetchSupplierModels,
+  getSnapshot,
   getSupplierRegistry,
+  importSuppliersJson,
   updateRoutingRoles,
   upsertSupplier,
   type JobSummary,
@@ -730,8 +732,11 @@ test("advanced section only exposes manual session enforcement, supplier priorit
 
   const enforceManual = findByTestId(handle.tree, "dsh-enforce-manual");
   assert.ok(enforceManual);
-  assert.equal(enforceManual!.props.label, "手动新建 DSH 会话自动使用最高推理档");
-  assert.equal(enforceManual!.props.hint, "手动在界面新建 DSH 会话时，自动锁定该模型支持的最高推理档");
+  assert.equal(enforceManual!.props.label, "手动新建 DSH 会话未指定推理档时自动使用最高档");
+  assert.equal(
+    enforceManual!.props.hint,
+    "手动在界面新建 DSH 会话时，保留显式选择的推理档；未指定时自动锁定该模型支持的最高推理档",
+  );
   assert.ok(findByTestId(handle.tree, "dsh-supplier-priority-input"));
   assert.ok(findByTestId(handle.tree, "dsh-reset-defaults"));
 
@@ -960,5 +965,179 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
   await flush();
   handle.tree = handle.rerender();
   assert.ok(findByTestId(handle.tree, "dsh-supplier-empty"));
+  handle.instance.unmount();
+});
+
+test("numeric inputs for contextWindow/maxTokens allow free editing and save valid values", async () => {
+  setupScreen();
+  const savedModels: any[] = [];
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(upsertSupplier.name, async (input: any) => {
+    savedModels.push(...input.supplier.models);
+    return { registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [input.supplier] }, suppliers: [input.supplier], hasActiveManagedSuppliers: input.supplier.enabled && input.supplier.models.length > 0, legacyFallbackActive: false }, catalogRefreshed: true, warning: null };
+  });
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Num Supplier");
+  (findByTestId(handle.tree, "dsh-editor-id")!.props.onChangeText as (t: string) => void)("tp-num");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://num.example.com/v1");
+  handle.tree = handle.rerender();
+
+  // Add a model so the editor has something to configure.
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 10,
+    models: [{ id: "num-model", name: "num-model", contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }],
+  }));
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-model-check-num-model");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-config-toggle-num-model");
+  handle.tree = handle.rerender();
+
+  const contextInput = findByTestId(handle.tree, "dsh-model-context-window-num-model")!;
+  (contextInput.props.onChangeText as (t: string) => void)("1");
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-model-context-window-num-model")!.props.value, "1", "typing 1 should not snap back");
+
+  // Clear and type a valid value, then blur.
+  (contextInput.props.onChangeText as (t: string) => void)("");
+  handle.tree = handle.rerender();
+  (findByTestId(handle.tree, "dsh-model-context-window-num-model")!.props.onChangeText as (t: string) => void)("65536");
+  handle.tree = handle.rerender();
+  (findByTestId(handle.tree, "dsh-model-context-window-num-model")!.props.onBlur as () => void)?.();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-editor-save");
+  await flush();
+  handle.tree = handle.rerender();
+
+  const saved = savedModels.find((m) => m.id === "num-model");
+  assert.ok(saved, "model should have been saved");
+  assert.equal(saved.contextWindow, 65536, "contextWindow should persist valid edit");
+  handle.instance.unmount();
+});
+
+test("JSON replace import requires explicit confirmation before calling import-json RPC", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(importSuppliersJson.name, async () => ({ registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true }, importedCount: 0, catalogRefreshed: true }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-supplier-tools-toggle");
+  press(handle, "dsh-tools-json-toggle");
+  handle.tree = handle.rerender();
+
+  (findByTestId(handle.tree, "dsh-json-textarea")!.props.onChangeText as (t: string) => void)("{}")
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-json-import-replace-btn");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-json-replace-confirm"), "replace confirmation should appear");
+  assert.equal(clientMocks.rpcCalls.some((c) => c.name === importSuppliersJson.name && c.input.mode === "replace"), false, "replace import should not be called yet");
+
+  press(handle, "dsh-confirm-json-replace-btn");
+  await flush();
+  assert.ok(clientMocks.rpcCalls.some((c) => c.name === importSuppliersJson.name && c.input.mode === "replace"), "replace import should be called after confirm");
+  handle.instance.unmount();
+});
+
+test("saving an enabled supplier with no models is rejected", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(upsertSupplier.name, async () => { throw new Error("should not be called"); });
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Empty Supplier");
+  (findByTestId(handle.tree, "dsh-editor-id")!.props.onChangeText as (t: string) => void)("tp-empty");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://empty.example.com/v1");
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-editor-save");
+  await flush();
+  assert.ok(clientMocks.toasts.some((t) => t.variant === "error" && t.message.includes("至少选择")));
+  assert.equal(clientMocks.rpcCalls.some((c) => c.name === upsertSupplier.name), false);
+  handle.instance.unmount();
+});
+
+test("switching viewed model shows error and retry when snapshot RPC fails", async () => {
+  setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  clientMocks.rpcImpls.set(getSnapshot.name, async () => { throw new Error("snapshot gone"); });
+
+  // Change the filter to a different model, which should trigger a failing snapshot read.
+  selectFilter(handle, "glm-5.3");
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.ok(findByTestId(handle.tree, "dsh-suppliers-error"), "error row should be visible");
+  assert.ok(findByTestId(handle.tree, "dsh-retry-snapshot"), "retry button should be visible");
+  assert.equal(findByTestId(handle.tree, "dsh-suppliers-loading"), null, "should not stay loading forever");
+  handle.instance.unmount();
+});
+
+test("supplier priority draft is not overwritten by external settings refresh", async () => {
+  setupScreen({ supplierPriority: "tp1" });
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  press(handle, "dsh-advanced-toggle");
+
+  const input = findByTestId(handle.tree, "dsh-supplier-priority-input")!;
+  (input.props.onChangeText as (t: string) => void)("tp2,tp1");
+  handle.tree = handle.rerender();
+
+  // Simulate an external settings update by mutating the settings state and rerendering.
+  clientMocks.settings.values = { ...clientMocks.settings.values, supplierPriority: "tp3" };
+  handle.tree = handle.rerender();
+
+  // The save button should remain visible because the draft was preserved.
+  assert.ok(findByTestId(handle.tree, "dsh-save-priority"), "draft should remain dirty and save button visible");
+  handle.instance.unmount();
+});
+
+test("persistence error offers reset-state with confirmation and refreshes snapshot", async () => {
+  setupScreen();
+  const snapshot = makeSnapshot({ persistenceError: "bad file" });
+  mockSnapshotRpc(snapshot);
+  clientMocks.rpcImpls.set("dsh-orchestrator.reset-state", async (input: any) => makeSnapshot({ persistenceError: null, targetModel: input.viewModel ?? DEFAULT_TARGET_MODEL }));
+  const handle = await renderReady();
+
+  assert.ok(findByTestId(handle.tree, "dsh-reset-state-btn"));
+  press(handle, "dsh-reset-state-btn");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-reset-state-confirm"));
+
+  press(handle, "dsh-reset-state-confirm-yes");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(clientMocks.rpcCalls.some((c) => c.name === "dsh-orchestrator.reset-state"), "reset-state RPC should be called");
+  assert.equal(findByTestId(handle.tree, "dsh-persistence-degraded"), null, "persistence error should be cleared after reset");
   handle.instance.unmount();
 });

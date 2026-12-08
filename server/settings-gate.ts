@@ -28,6 +28,8 @@ export class SettingsGate {
   #error: string | null = null;
   #values: OrchestratorSettingsValues = DEFAULT_SETTINGS;
   #seq = 0;
+  /** Monotonic refresh request id: a stale concurrent read resolving late must not overwrite a newer one. */
+  #refreshSeq = 0;
 
   constructor(params: {
     handle: SettingsHandle;
@@ -65,19 +67,22 @@ export class SettingsGate {
   }
 
   /**
-   * Reads the latest host configuration. A disposed gate or a superseded read returns the current
-   * state without applying stale values; a thrown read is an explicit `read_error`.
+   * Reads the latest host configuration. A disposed gate, a superseded subscription update, or a
+   * newer concurrent refresh returns the current state without applying stale values; a thrown
+   * read is an explicit `read_error`.
    */
   async refresh(): Promise<SettingsGateState> {
     const seqBefore = this.#seq;
+    const refreshId = ++this.#refreshSeq;
+    const superseded = (): boolean => this.#isDisposed() || this.#seq !== seqBefore || this.#refreshSeq !== refreshId;
     try {
       const state = await this.#handle.read();
-      if (this.#isDisposed() || this.#seq !== seqBefore) return this.#state();
+      if (superseded()) return this.#state();
 
       if (state.status === "ready") this.#applyReady(state.values);
       else if (state.status === "invalid") this.#applyInvalid(state.error);
     } catch (error) {
-      if (this.#isDisposed() || this.#seq !== seqBefore) return this.#state();
+      if (superseded()) return this.#state();
       this.#status = "read_error";
       this.#error = `读取设置失败：${error instanceof Error ? error.message : String(error)}`;
     }

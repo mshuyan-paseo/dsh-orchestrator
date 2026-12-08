@@ -25,6 +25,7 @@ import {
   importFromLocalDsh,
   importSuppliersJson,
   reorderSupplier,
+  resetState,
   statusUpdates,
   testSupplierConnection,
   toggleSupplier,
@@ -379,6 +380,18 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel);
     });
 
+    server.handle(resetState, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await store.resetAfterCorruption();
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      const settings = (await settingsGate.refresh()).values;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      notifySubscribers();
+      syncRecovery({ enableStartupFull: true, resetAttempts: true });
+      return engine.buildSnapshot(context.paseo, settings, { refreshModels: false, model: input.viewModel });
+    });
+
     server.handle(getSupplierRegistry, async () => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
@@ -589,7 +602,12 @@ export function createServerContribution(options?: ServerContributionOptions) {
       stopTurnAfterHook();
       stopArchiveHook();
       stopCloseHook();
-      await engine.dispose();
+      try {
+        await engine.dispose();
+      } finally {
+        // engine.dispose() already seals the store; guarantee it even if the engine teardown throws.
+        store.dispose();
+      }
       await proxy.close().catch(() => undefined);
       await Promise.allSettled([cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles }), daemon.dispose()]);
     };

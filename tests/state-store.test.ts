@@ -595,3 +595,146 @@ test("sanitizeJob leaves requestedThinkingOptionId absent for legacy flat record
   assert.equal(legacy.targetModel, "glm-5.3");
   assert.equal(legacy.requestedThinkingOptionId, undefined);
 });
+
+test("load drops individual invalid entries but keeps the valid rest without quarantine", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const now = Date.now();
+  const modelId = '["tp1","deepseek-v4.1-flash-1017"]';
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      breakers: {
+        good: {
+          modelId: "good", supplier: "s1", modelName: "deepseek-v4.1-flash-1017",
+          state: "open", tripKind: "rate_limit", trippedAt: now - 1_000, resetAt: now + 60_000, lastError: "429",
+          tripCount: 1, consecutiveBurstTrips: 1, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+        },
+        // Structurally invalid: no modelId, so sanitizeBreakerEntry must drop it.
+        bad: { supplier: "s2", state: "open" },
+      },
+      jobs: {
+        good: {
+          jobId: "good",
+          parentAgentId: "parent-1",
+          cwd: "C:/work",
+          prompt: "p",
+          originalPrompt: "p",
+          followupHistory: [],
+          followupCount: 0,
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: "c", providerId: "dsh-managed", modelId, supplier: "tp1" },
+            activeAttempt: { providerId: "dsh-managed", modelId, supplier: "tp1", promptMessageId: "pm", attempt: 1, breakerTripCount: 0, isProbe: false, startedAt: now },
+            resumeMessageId: null,
+            afterSeq: null,
+            priorTurnIds: [],
+            pendingTimelineCheck: false,
+            recheckAt: null,
+          },
+        },
+        // Structurally invalid: a running phase without runtime/activeAttempt cannot be normalized.
+        bad: { jobId: "bad", parentAgentId: "parent-1", phase: { kind: "running", runtime: null, activeAttempt: null } },
+      },
+    }),
+    "utf8",
+  );
+
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (message?: unknown) => { warnings.push(String(message)); };
+  const store = new StateStore(filePath);
+  try {
+    const state = await store.load();
+    assert.equal(store.loadBlockedError, null);
+    assert.equal(store.isDegraded, false);
+    assert.ok(state.breakers.good);
+    assert.equal(state.breakers.bad, undefined);
+    assert.ok(state.jobs.good);
+    assert.equal(state.jobs.bad, undefined);
+    assert.ok(warnings.some((warning) => /dropped 1 breaker\(s\)/.test(warning) && /and 1 job\(s\)/.test(warning)));
+
+    // No quarantine happened: writes stay allowed and no corrupt backup is created.
+    await store.save();
+    const files = await readdir(dir);
+    assert.equal(files.some((name) => name.includes(".corrupt-")), false);
+  } finally {
+    console.warn = originalWarn;
+    store.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resetAfterCorruption archives the corrupt file, clears degradation and writes a clean empty state", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  await writeFile(filePath, "{ not json", "utf8");
+  const store = new StateStore(filePath, { retryDelaysMs: [0] });
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    await store.load();
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(store.isDegraded, true);
+  await assert.rejects(() => store.save(), /Refusing to overwrite/);
+
+  const reset = await store.resetAfterCorruption();
+  assert.deepEqual(reset.breakers, {});
+  assert.deepEqual(reset.jobs, {});
+  assert.equal(store.isDegraded, false);
+  assert.equal(store.loadBlockedError, null);
+  assert.equal(store.runtimeWriteDegradedError, null);
+
+  const files = await readdir(dir);
+  const resetBackups = files.filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+  assert.equal(resetBackups.length, 1);
+  assert.match(await readFile(join(dir, resetBackups[0]!), "utf8"), /not json/);
+  const persisted = JSON.parse(await readFile(filePath, "utf8")) as { version: number; breakers: Record<string, unknown>; jobs: Record<string, unknown> };
+  assert.equal(persisted.version, 1);
+  assert.deepEqual(persisted.breakers, {});
+  assert.deepEqual(persisted.jobs, {});
+
+  // The store accepts new mutations and persists them after the reset.
+  store.recordFailure({ modelId: "m", supplier: "s", modelName: "deepseek-v4.1-flash-1017" }, "rate_limit_burst", "429", Date.now());
+  await store.save();
+  const reloaded = new StateStore(filePath);
+  const state = await reloaded.load();
+  assert.ok(state.breakers.m);
+  reloaded.dispose();
+  store.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("resetAfterCorruption works without an existing file and archives a healthy store's data before resetting", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  const store = new StateStore(filePath);
+  await store.load();
+
+  // No file on disk: reset writes a clean empty state without creating a backup.
+  const first = await store.resetAfterCorruption();
+  assert.deepEqual(first.jobs, {});
+  assert.equal((await readdir(dir)).some((name) => name.includes(".corrupt-reset-")), false);
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).version, 1);
+
+  // Healthy store with data: the previous content is archived before the reset.
+  store.recordFailure({ modelId: "m", supplier: "s", modelName: "deepseek-v4.1-flash-1017" }, "quota_exhausted", "quota", Date.now());
+  await store.save();
+  const second = await store.resetAfterCorruption();
+  assert.deepEqual(second.breakers, {});
+  assert.equal(store.isDegraded, false);
+  const backups = (await readdir(dir)).filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+  assert.equal(backups.length, 1);
+  assert.match(await readFile(join(dir, backups[0]!), "utf8"), /"m"/);
+  store.dispose();
+  await rm(dir, { recursive: true, force: true });
+});

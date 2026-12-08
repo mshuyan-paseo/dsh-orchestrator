@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
-import { quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
+import { ensureLauncherFile, quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
 import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
@@ -654,7 +654,8 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
     assert.match(rewrittenUrl, /\/s\/.*\/sessup$/);
     assert.equal(patchJson1[0]?.config?.providers?.baseup, undefined);
 
-    // 2. Duplicate session.open for active sess-env forwards transparently & request.failed leaves live route/patch intact
+    // 2. Duplicate session.open for active sess-env is rejected locally (never forwarded bare),
+    //    and the live route/patch stay intact (Track 2 single-flight contract).
     await conn.send({
       type: "session.open",
       requestId: "open-dup",
@@ -668,19 +669,11 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
         persist: true,
       },
     });
-    assert.equal(sentToInner.length, 2);
-    const dupForward = sentToInner[1];
-    assert.ok(dupForward && dupForward.type === "session.open");
-    assert.equal(dupForward.requestId, "open-dup");
-    assert.equal(dupForward.config.env.DSH_ORCH_PATCH_FILE, undefined);
+    assert.equal(sentToInner.length, 1);
+    const dupFailure = received.find((e) => e.type === "request.failed" && e.requestId === "open-dup");
+    assert.ok(dupFailure && dupFailure.type === "request.failed");
+    assert.match(dupFailure.error.message, /拒绝重复打开会话 sess-env/);
     assert.equal((await readdir(patchDir)).filter((f) => f.endsWith(".yml")).length, 1);
-
-    emitInner({
-      type: "request.failed",
-      requestId: "open-dup",
-      error: { message: "Session already exists" },
-    });
-    await new Promise((r) => setTimeout(r, 20));
     assert.ok(await readFile(patch1, "utf8"));
     const liveReqAfterDupFail = await fetch(`${rewrittenUrl}/chat/completions`, { method: "POST", body: "{}" });
     assert.equal(liveReqAfterDupFail.status, 429);
@@ -893,6 +886,19 @@ const waitFor = async (cond: () => boolean, timeoutMs = 4000, stepMs = 10): Prom
     if (Date.now() - start > timeoutMs) throw new Error("waitFor: condition not met in time");
     await new Promise((r) => setTimeout(r, stepMs));
   }
+};
+
+const waitForFileRemoved = async (filePath: string, timeoutMs = 4000): Promise<void> => {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      await readFile(filePath, "utf8");
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`waitForFileRemoved: file still exists: ${filePath}`);
 };
 
 interface FakeInner {
@@ -1683,6 +1689,515 @@ test("legacy host capability intersection excludes newer deferred caps and reque
     await conn.close();
   } finally {
     await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Track 2: pure managed fail-fast, single-flight open/close races, capability
+// empty-array boundary, and launcher hardening.
+// ---------------------------------------------------------------------------
+
+const makeManagedStore = async (dir: string, supplierId = "tp-ff"): Promise<SupplierStore> => {
+  const store = new SupplierStore({
+    providersFilePath: join(dir, `${supplierId}-providers.json`),
+    secretsFilePath: join(dir, `${supplierId}-secrets.json`),
+  });
+  await store.load();
+  const model = inferModelDefaults("deepseek-v4.1-flash-1017");
+  await store.upsertSupplier({
+    supplier: {
+      id: supplierId,
+      displayName: "Managed FailFast",
+      enabled: true,
+      api: "openai-completions",
+      baseURL: "https://ff.invalid/v1",
+      compatPreset: "deepseek_official",
+      compat: compatForPreset("deepseek_official"),
+      headers: {},
+      models: [
+        {
+          id: model.id,
+          name: model.name,
+          contextWindow: model.contextWindow,
+          maxTokens: model.maxTokens,
+          input: model.input,
+          reasoningEfforts: model.reasoningEfforts,
+        },
+      ],
+    },
+    apiKey: "sk-ff-test",
+  });
+  return store;
+};
+
+const managedOpenInput = (requestId: string, sessionId: string, cwd: string): ProviderInput => ({
+  type: "session.open",
+  requestId,
+  sessionId,
+  history: "skip",
+  config: {
+    cwd,
+    env: {},
+    mcpServers: {},
+    model: '["tp-ff","deepseek-v4.1-flash-1017"]',
+    settings: {},
+    persist: true,
+  },
+});
+
+test("pure managed fail-fast: proxy startup failure refuses unpatched direct open to global ~/.dsh", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-ff-proxy-"));
+  const closedProxy = new LocalUpstreamProxy();
+  await closedProxy.close();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy: closedProxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-ff", "sess-ff", dir));
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-ff"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "open-ff");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /托管模式初始化失败/);
+    assert.match(failed.error.message, /本地上游代理启动失败/);
+    // No unpatched session.open may reach the inner SDK, and no patch state may leak.
+    assert.equal(fake.sent.length, 0);
+    assert.equal(activePatchFiles.size, 0);
+    const leftover = await readdir(join(dir, "patches")).catch(() => [] as string[]);
+    assert.equal(leftover.filter((f) => f.endsWith(".yml")).length, 0);
+    await conn.close();
+  } finally {
+    await closedProxy.close().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pure managed fail-fast: overlay build throw refuses direct open and cleans reserved patch state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-ff-overlay-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const blockedPatchDir = join(dir, "patches-blocked");
+    await writeFile(blockedPatchDir, "blocking-file", "utf8");
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: blockedPatchDir,
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-ff2", "sess-ff2", dir));
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-ff2"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "open-ff2");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /托管模式初始化失败/);
+    assert.match(failed.error.message, /托管会话补丁构建失败/);
+    assert.equal(fake.sent.length, 0);
+    assert.equal(activePatchFiles.size, 0);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pure managed fail-fast: empty managed overlay (no routes) refuses direct open", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-ff-empty-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    // Store reports managed mode but holds no enabled suppliers, forcing an empty overlay result.
+    class AlwaysManagedStore extends SupplierStore {
+      override hasActiveManagedSuppliers(): boolean {
+        return true;
+      }
+    }
+    const store = new AlwaysManagedStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-ff3", "sess-ff3", dir));
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-ff3"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "open-ff3");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /托管模式初始化失败/);
+    assert.match(failed.error.message, /未生成有效路由/);
+    assert.match(failed.error.message, /no_active_managed_suppliers/);
+    assert.equal(fake.sent.length, 0);
+    assert.equal(activePatchFiles.size, 0);
+    const leftover = await readdir(join(dir, "patches")).catch(() => [] as string[]);
+    assert.equal(leftover.filter((f) => f.endsWith(".yml")).length, 0);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight: duplicate open mid-opening is rejected; parked close auto-closes the session once opened", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-race-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-race", "sess-race", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    const openSent = fake.sent.find((i) => i.type === "session.open");
+    assert.ok(openSent && openSent.type === "session.open");
+    const patchPath = openSent.config.env.DSH_ORCH_PATCH_FILE!;
+    assert.ok(patchPath);
+    const patchJson = JSON.parse(await readFile(patchPath, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const routeUrl = patchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    assert.ok(routeUrl);
+
+    // Duplicate open while the first is still opening: rejected locally, nothing extra forwarded.
+    await conn.send(managedOpenInput("open-race-dup", "sess-race", dir));
+    assert.equal(fake.sent.filter((i) => i.type === "session.open").length, 1);
+    const dupFail = received.find((e) => e.type === "request.failed" && e.requestId === "open-race-dup");
+    assert.ok(dupFail && dupFail.type === "request.failed");
+    assert.match(dupFail.error.message, /拒绝重复打开会话 sess-race/);
+
+    // Close arrives mid-opening: parked, not sent to the not-yet-ready SDK.
+    await conn.send({ type: "session.close", requestId: "close-early", sessionId: "sess-race" });
+    assert.equal(fake.sent.length, 1);
+    assert.equal(received.some((e) => e.type === "request.completed" && e.requestId === "close-early"), false);
+
+    // Open completes -> wrapper must auto-close the freshly spawned child and clean everything up.
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-race",
+      sessionId: "sess-race",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close"));
+    const autoClose = fake.sent.find((i) => i.type === "session.close");
+    assert.ok(autoClose && autoClose.type === "session.close");
+    assert.equal(autoClose.sessionId, "sess-race");
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-early"));
+    assert.ok(received.some((e) => e.type === "session.opened" && e.sessionId === "sess-race"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await waitForFileRemoved(patchPath);
+    const routeRes = await fetch(`${routeUrl}/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(routeRes.status, 404);
+    await routeRes.text();
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight: interrupt during opening is parked and auto-closes the session once opened", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-int-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-int", "sess-int", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    await conn.send({ type: "session.interrupt", requestId: "int-early", sessionId: "sess-int" });
+    assert.equal(fake.sent.length, 1);
+
+    fake.emit({
+      type: "session.opened",
+      requestId: "open-int",
+      sessionId: "sess-int",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close"));
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "int-early"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight: open failure completes the parked close request and releases patch/routes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-openfail-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-fail", "sess-fail", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open"));
+    const openSent = fake.sent.find((i) => i.type === "session.open");
+    assert.ok(openSent && openSent.type === "session.open");
+    const patchPath = openSent.config.env.DSH_ORCH_PATCH_FILE!;
+    await conn.send({ type: "session.close", requestId: "close-parked", sessionId: "sess-fail" });
+    assert.equal(fake.sent.length, 1);
+
+    fake.emit({
+      type: "request.failed",
+      requestId: "open-fail",
+      error: { message: "session.open failed inside SDK" },
+    });
+    await waitFor(() => received.some((e) => e.type === "request.completed" && e.requestId === "close-parked"));
+    assert.ok(received.some((e) => e.type === "request.failed" && e.requestId === "open-fail"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await waitForFileRemoved(patchPath);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("capability negotiation respects an explicit empty array and keeps session.launch_wrap / request.cancel defaults", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-cap-empty-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    assert.ok((DEFAULT_DEFERRED_CAPABILITIES as readonly string[]).includes("session.launch_wrap"));
+    assert.ok((DEFAULT_DEFERRED_CAPABILITIES as readonly string[]).includes("request.cancel"));
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async (req: ProviderConnectRequest): Promise<ProviderConnection> => ({
+          ...fake.inner,
+          capabilities: [...req.capabilities],
+        }),
+      }),
+    });
+
+    // Explicit [] is respected as an empty capability set (no silent full-default fallback).
+    const connEmpty = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: [],
+    });
+    assert.deepEqual(connEmpty.capabilities, []);
+    await connEmpty.close();
+
+    // Omitted capabilities (legacy host) still fall back to the full default set.
+    const connDefault = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+    } as unknown as ProviderConnectRequest);
+    assert.deepEqual(connDefault.capabilities, [...DEFAULT_DEFERRED_CAPABILITIES]);
+    await connDefault.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ensureLauncherFile writes atomically: concurrent upgrades never expose a half-written launcher", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-atomic-"));
+  try {
+    const launcherPath = join(dir, "nested", "dsh-launcher.mjs");
+    let stopReader = false;
+    let successfulReads = 0;
+    const reader = (async () => {
+      while (!stopReader) {
+        try {
+          const content = await readFile(launcherPath, "utf8");
+          assert.equal(content, DSH_LAUNCHER_SOURCE, "reader observed a partial launcher write");
+          successfulReads += 1;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    })();
+    try {
+      const writeWithSharingRetry = async () => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await ensureLauncherFile(launcherPath);
+            return;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            // Windows may refuse rename while a concurrent reader holds the target open;
+            // production recovers on the next connect attempt, so emulate bounded retries here.
+            if ((code === "EPERM" || code === "EACCES" || code === "EBUSY") && attempt < 12) {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: 8 }, () => writeWithSharingRetry()));
+    } finally {
+      stopReader = true;
+      await reader;
+    }
+    assert.ok(successfulReads > 0, "reader should have observed the completed launcher");
+    assert.equal(await readFile(launcherPath, "utf8"), DSH_LAUNCHER_SOURCE);
+    const leftovers = (await readdir(join(dir, "nested"))).filter((f) => f.includes(".tmp-"));
+    assert.equal(leftovers.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("launcher propagates child exit codes and diagnoses signal termination", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-exit-"));
+  try {
+    const launcherPath = join(dir, "dsh-launcher.mjs");
+    await ensureLauncherFile(launcherPath);
+    const exitScript = join(dir, "exit-7.mjs");
+    await writeFile(exitScript, "process.exit(7);\n", "utf8");
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [launcherPath, process.execPath, exitScript]),
+      (err: unknown) => (err as { code?: number }).code === 7,
+    );
+
+    if (process.platform !== "win32") {
+      // POSIX: SIGTERM to the launcher forwards to the child; the child dies by signal and the
+      // launcher must report the signal and exit with 128+signo instead of silently exiting 0/1.
+      const sleepScript = join(dir, "sleep.mjs");
+      await writeFile(sleepScript, "setTimeout(() => {}, 30000);\n", "utf8");
+      const launcher = spawn(process.execPath, [launcherPath, process.execPath, sleepScript], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let stderr = "";
+      launcher.stderr!.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      launcher.kill("SIGTERM");
+      const exitInfo = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+        launcher.on("close", (code, signal) => resolve({ code, signal }));
+      });
+      assert.equal(exitInfo.code, 143);
+      assert.match(stderr, /terminated by signal SIGTERM/);
+    }
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

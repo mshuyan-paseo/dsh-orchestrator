@@ -8,9 +8,16 @@ import {
 } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP, type AddressInfo, type Socket } from "node:net";
+import { StringDecoder } from "node:string_decoder";
+import { PassThrough, Transform } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import type { Transform } from "node:stream";
-import { createBrotliDecompress, createGunzip, createInflate, constants as zlibConstants } from "node:zlib";
+import {
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  createInflateRaw,
+  constants as zlibConstants,
+} from "node:zlib";
 import {
   classifyStructuredUpstreamFailure,
   parseRetryAfterMs,
@@ -58,8 +65,88 @@ interface ParsedProxyRoute {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
 const MAX_ERROR_BODY_BYTES = 16_384;
 const MAX_SSE_LINE_CHARS = 65_536;
-const OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-const LOOPBACK_IPV4 = new RegExp(`^127\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+
+function ipv4ToBytes(text: string): Uint8Array | null {
+  const parts = text.split(".");
+  if (parts.length !== 4) return null;
+  const bytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i += 1) {
+    const part = parts[i]!;
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    bytes[i] = value;
+  }
+  return bytes;
+}
+
+/**
+ * Expands any textual IPv6 form (compressed `::`, fully expanded groups, embedded IPv4 tails,
+ * `%zone` identifiers) into 16 network-order bytes, or null when the text is not an IPv6 address.
+ */
+function ipv6ToBytes(rawHost: string): Uint8Array | null {
+  const zoneIdx = rawHost.indexOf("%");
+  let host = (zoneIdx === -1 ? rawHost : rawHost.slice(0, zoneIdx)).toLowerCase();
+  if (!host.includes(":")) return null;
+  const lastColon = host.lastIndexOf(":");
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = ipv4ToBytes(tail);
+    if (!v4) return null;
+    const high = ((v4[0]! << 8) | v4[1]!).toString(16);
+    const low = ((v4[2]! << 8) | v4[3]!).toString(16);
+    host = `${host.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+  const sides = host.split("::");
+  if (sides.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (side === "") return [];
+    const groups: number[] = [];
+    for (const piece of side.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(piece)) return null;
+      groups.push(Number.parseInt(piece, 16));
+    }
+    return groups;
+  };
+  const left = parseSide(sides[0]!);
+  if (!left) return null;
+  let groups: number[];
+  if (sides.length === 2) {
+    const right = parseSide(sides[1]!);
+    if (!right) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    groups = left;
+  }
+  if (groups.length !== 8) return null;
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    bytes[i * 2] = groups[i]! >>> 8;
+    bytes[i * 2 + 1] = groups[i]! & 0xff;
+  }
+  return bytes;
+}
+
+function isIpv4MappedIpv6(bytes: Uint8Array): boolean {
+  for (let i = 0; i < 10; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return bytes[10] === 0xff && bytes[11] === 0xff;
+}
+
+function ipMatchesCidr(target: Uint8Array, network: Uint8Array, prefixBits: number): boolean {
+  if (target.length !== network.length) return false;
+  let remaining = prefixBits;
+  for (let i = 0; i < target.length && remaining > 0; i += 1) {
+    const bits = Math.min(8, remaining);
+    const mask = bits === 8 ? 0xff : (0xff << (8 - bits)) & 0xff;
+    if ((target[i]! & mask) !== (network[i]! & mask)) return false;
+    remaining -= bits;
+  }
+  return true;
+}
 
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   "host",
@@ -173,7 +260,18 @@ function joinUpstreamUrl(base: URL, restPath: string, search: string): URL {
   const normalizedBasePath = base.pathname.replace(/\/+$/, "");
   const suffix = restPath === "/" ? "" : restPath;
   joined.pathname = `${normalizedBasePath}${suffix}` || "/";
-  joined.search = search;
+  // Keep base query params (Azure ?api-version=..., gateway ?key=...); request params override
+  // same-name base params, and an empty merge result must not append a bare "?".
+  const merged = new URLSearchParams(base.searchParams);
+  const requestParams = new URLSearchParams(search);
+  for (const key of new Set(requestParams.keys())) {
+    merged.delete(key);
+  }
+  for (const [key, value] of requestParams) {
+    merged.append(key, value);
+  }
+  const mergedSearch = merged.toString();
+  joined.search = mergedSearch ? `?${mergedSearch}` : "";
   return joined;
 }
 
@@ -182,15 +280,25 @@ export function effectivePort(url: URL): string {
   return url.protocol === "https:" ? "443" : "80";
 }
 
-function isLoopbackHost(hostname: string): boolean {
+export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (host === "::1" || host === "::" || host === "0.0.0.0") return true;
-  const mappedHigh = /^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(host)?.[1];
-  if (mappedHigh !== undefined) {
-    return Number.parseInt(mappedHigh, 16) >>> 8 === 127;
+  const v4 = ipv4ToBytes(host);
+  if (v4) return v4[0] === 127;
+  const v6 = ipv6ToBytes(host);
+  if (v6) {
+    let isV6Loopback = true;
+    for (let i = 0; i < 15; i += 1) {
+      if (v6[i] !== 0) {
+        isV6Loopback = false;
+        break;
+      }
+    }
+    if (isV6Loopback && v6[15] === 1) return true;
+    if (isIpv4MappedIpv6(v6)) return v6[12] === 127;
   }
-  return LOOPBACK_IPV4.test(host.startsWith("::ffff:") ? host.slice(7) : host);
+  return false;
 }
 
 function readProxyEnvSlot(
@@ -240,15 +348,42 @@ function bypassesProxy(noProxy: string | undefined, targetUrl: URL): boolean {
   if (!noProxy) return false;
   const host = targetUrl.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   const port = effectivePort(targetUrl);
+  const targetV4 = ipv4ToBytes(host);
+  const targetV6 = ipv6ToBytes(host);
   for (const raw of noProxy.split(/[,\s]+/)) {
     const entry = raw.trim().toLowerCase();
     if (!entry) continue;
     if (entry === "*") return true;
     const split = splitHostPort(entry);
     if (split.port !== undefined && split.port !== port) continue;
-    const candidate = split.host.replace(/^\*?\./, "").replace(/\.$/, "");
+    const candidate = split.host.replace(/\.$/, "");
     if (!candidate) continue;
-    if (host === candidate || host.endsWith(`.${candidate}`)) return true;
+    const slashIdx = candidate.indexOf("/");
+    if (slashIdx !== -1) {
+      // CIDR entry (e.g. 10.0.0.0/8, 192.168.0.0/16, fc00::/7, fd00::/8).
+      const networkText = candidate.slice(0, slashIdx);
+      const prefixText = candidate.slice(slashIdx + 1);
+      if (!/^\d{1,3}$/.test(prefixText)) continue;
+      const prefixBits = Number(prefixText);
+      const networkV4 = ipv4ToBytes(networkText);
+      if (networkV4) {
+        if (prefixBits > 32) continue;
+        if (targetV4 && ipMatchesCidr(targetV4, networkV4, prefixBits)) return true;
+        if (targetV6 && isIpv4MappedIpv6(targetV6) && ipMatchesCidr(targetV6.subarray(12), networkV4, prefixBits)) {
+          return true;
+        }
+        continue;
+      }
+      const networkV6 = ipv6ToBytes(networkText);
+      if (networkV6) {
+        if (prefixBits > 128) continue;
+        if (targetV6 && ipMatchesCidr(targetV6, networkV6, prefixBits)) return true;
+      }
+      continue;
+    }
+    const domainCandidate = candidate.replace(/^\*?\./, "");
+    if (!domainCandidate) continue;
+    if (host === domainCandidate || host.endsWith(`.${domainCandidate}`)) return true;
   }
   return false;
 }
@@ -323,16 +458,40 @@ export function openProxiedHttpRequest(params: {
   timeoutMs: number;
   env: Readonly<Record<string, string | undefined>>;
   selfPort?: number | null;
+  /**
+   * When true, the request timeout only guards connection setup and the wait for response headers:
+   * as soon as headers arrive the socket timeout is cleared so long-thinking SSE streams are not
+   * killed during idle streaming phases. Defaults to false (timeout applies to the whole request).
+   */
+  clearTimeoutOnResponse?: boolean;
   onResponse: (res: IncomingMessage) => void;
   onError: (err: Error) => void;
   onClientRequest: (req: ClientRequest) => void;
 }): () => void {
-  const { targetUrl, method, headers, timeoutMs, env, selfPort = null, onResponse, onError, onClientRequest } = params;
+  const {
+    targetUrl,
+    method,
+    headers,
+    timeoutMs,
+    env,
+    selfPort = null,
+    clearTimeoutOnResponse = false,
+    onResponse,
+    onError,
+    onClientRequest,
+  } = params;
   let closed = false;
   let connectReq: ClientRequest | null = null;
   let tunnelSocket: Socket | null = null;
   let tlsTunnelSocket: TLSSocket | null = null;
   let upstreamReq: ClientRequest | null = null;
+
+  const handleResponse = (res: IncomingMessage) => {
+    if (clearTimeoutOnResponse && upstreamReq && !upstreamReq.destroyed) {
+      upstreamReq.setTimeout(0);
+    }
+    onResponse(res);
+  };
 
   const cleanup = () => {
     closed = true;
@@ -366,7 +525,7 @@ export function openProxiedHttpRequest(params: {
           headers: { ...headers },
           timeout: timeoutMs,
         },
-        onResponse,
+        handleResponse,
       ),
     );
     return cleanup;
@@ -392,7 +551,7 @@ export function openProxiedHttpRequest(params: {
           },
           timeout: timeoutMs,
         },
-        onResponse,
+        handleResponse,
       ),
     );
     return cleanup;
@@ -451,7 +610,7 @@ export function openProxiedHttpRequest(params: {
           timeout: timeoutMs,
           createConnection: () => tlsSock,
         },
-        onResponse,
+        handleResponse,
       ),
     );
   });
@@ -479,22 +638,167 @@ function headerFirstValue(
   return null;
 }
 
+/**
+ * Wraps `createInflate()` with a raw-deflate fallback: some servers send bare RFC1951 streams
+ * without the zlib header. If the first packets fail with Z_DATA_ERROR before any output was
+ * produced, the buffered input is replayed through `createInflateRaw()` instead.
+ */
+function createDeflateDecoderWithRawFallback(): Transform {
+  const pending: Buffer[] = [];
+  let decided = false;
+  let inputEnded = false;
+  let inner: Transform = createInflate({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+
+  const wrapper = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (!decided) pending.push(Buffer.from(chunk));
+      const target = inner;
+      const canContinue = target.write(chunk);
+      if (canContinue) callback();
+      else target.once("drain", () => callback());
+    },
+    flush(callback) {
+      inputEnded = true;
+      const wire = (target: Transform) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (target !== inner) {
+            // A raw-deflate fallback replaced the inner stream during flush; wait on the new one.
+            wire(inner);
+            return;
+          }
+          callback(wrapper.destroyed ? undefined : err);
+        };
+        target.once("end", () => done());
+        target.once("error", (err: Error) => done(err));
+        if (!target.writableEnded) target.end();
+      };
+      wire(inner);
+    },
+  });
+
+  const attach = (stream: Transform, allowFallback: boolean) => {
+    inner = stream;
+    stream.on("data", (chunk: Buffer) => {
+      decided = true;
+      pending.length = 0;
+      wrapper.push(chunk);
+    });
+    stream.on("error", (err: Error) => {
+      if (allowFallback && !decided && (err as NodeJS.ErrnoException).code === "Z_DATA_ERROR") {
+        decided = true;
+        const replay = pending.splice(0);
+        stream.destroy();
+        const rawDecoder = createInflateRaw({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+        attach(rawDecoder, false);
+        for (const chunk of replay) rawDecoder.write(chunk);
+        if (inputEnded && !rawDecoder.writableEnded) rawDecoder.end();
+        return;
+      }
+      if (!wrapper.destroyed) wrapper.destroy(err);
+    });
+  };
+  attach(inner, true);
+  return wrapper;
+}
+
+/**
+ * Pipes decompression stages in order and exposes them as a single Transform: writes feed the
+ * first stage, "data"/"end" surface from the last stage, and any stage error destroys the bridge.
+ */
+function chainDecompressors(stages: Transform[]): Transform {
+  const head = new PassThrough();
+  let tail: NodeJS.ReadableStream = head;
+  for (const stage of stages) {
+    tail = tail.pipe(stage);
+  }
+  const last = stages[stages.length - 1]!;
+  const bridge = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      const canContinue = head.write(chunk);
+      if (canContinue) callback();
+      else head.once("drain", () => callback());
+    },
+    flush(callback) {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        callback(bridge.destroyed ? undefined : err);
+      };
+      last.once("end", () => done());
+      for (const stage of stages) {
+        stage.once("error", (err: Error) => done(err));
+      }
+      head.end();
+    },
+  });
+  last.on("data", (chunk: Buffer) => {
+    bridge.push(chunk);
+  });
+  const fail = (err: Error) => {
+    if (!bridge.destroyed) bridge.destroy(err);
+  };
+  head.on("error", fail);
+  for (const stage of stages) {
+    stage.on("error", fail);
+  }
+  bridge.on("close", () => {
+    if (!head.destroyed) head.destroy();
+    for (const stage of stages) {
+      if (!stage.destroyed) stage.destroy();
+    }
+  });
+  return bridge;
+}
+
 export function createResponseDecompressor(
   headers: Readonly<Record<string, string | string[] | undefined>>,
 ): Transform | null {
   const raw = headerFirstValue(headers, "content-encoding");
   if (!raw) return null;
-  const encoding = raw.split(",")[0]?.trim().toLowerCase() ?? "";
-  if (encoding === "gzip" || encoding === "x-gzip") {
-    return createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  const encodings = raw
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  // Content-Encoding lists codings in application order; decoding must run in reverse order
+  // (e.g. "gzip, br" was gzipped first then brotli-compressed, so decode br first, gzip last).
+  const stages: Transform[] = [];
+  for (let i = encodings.length - 1; i >= 0; i -= 1) {
+    const encoding = encodings[i]!;
+    if (encoding === "gzip" || encoding === "x-gzip") {
+      stages.push(createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH }));
+    } else if (encoding === "deflate") {
+      stages.push(createDeflateDecoderWithRawFallback());
+    } else if (encoding === "br") {
+      stages.push(createBrotliDecompress());
+    } else if (encoding === "identity") {
+      continue;
+    } else {
+      return null;
+    }
   }
-  if (encoding === "deflate") {
-    return createInflate({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  if (stages.length === 0) return null;
+  if (stages.length === 1) return stages[0]!;
+  return chainDecompressors(stages);
+}
+
+/**
+ * Detects top-level error envelopes without a nested `error` object, e.g. `{"code":429,"message":...}`
+ * or `{"status":"error","message":...}`. Numeric codes are only treated as error-like when they look
+ * like HTTP statuses (>=400, or 100-599 other than 200) so success envelopes such as `{"code":0}`
+ * are not misclassified.
+ */
+function hasTopLevelErrorShape(root: Record<string, unknown>): boolean {
+  const code = root.code;
+  if (typeof code === "number" && Number.isFinite(code)) {
+    if (code >= 400) return true;
+    if (code !== 200 && code >= 100 && code <= 599) return true;
   }
-  if (encoding === "br") {
-    return createBrotliDecompress();
-  }
-  return null;
+  if (root.status === "error" && typeof root.message === "string" && root.message.trim()) return true;
+  return false;
 }
 
 function extractStructuredFieldsFromJson(
@@ -894,6 +1198,28 @@ export class LocalUpstreamProxy {
 
     const failProxyRequest = (err: Error) => {
       cleanupTransport();
+      // Record pure transport failures (no upstream response headers received yet) so downstream
+      // gets connection-level diagnostics. httpStatus 0 is the "no HTTP response" sentinel because
+      // StructuredUpstreamFailure.httpStatus is a non-nullable number in errors.ts. Never overwrite
+      // a failure recorded by a newer request, and never clobber an in-flight HTTP error baseline.
+      if (!res.headersSent && table.sessionId.trim()) {
+        const existing = this.#sessionFailures.get(failureKey(table.sessionId, parsed.supplier));
+        if (!existing || existing.seq <= requestStartSeq) {
+          this.#setSessionFailure({
+            sessionId: table.sessionId,
+            supplier: parsed.supplier,
+            httpStatus: 0,
+            rawCode: null,
+            rawType: null,
+            rawMessage: err.message || "Upstream connection failed.",
+            retryAfterMs: null,
+            requestId: null,
+            fromStream: false,
+            failureKind: "none",
+            observedAt: this.#now(),
+          });
+        }
+      }
       if (!res.headersSent) {
         writeJsonError(res, 502, "upstream_proxy_error", err.message || "Upstream connection failed.");
       } else if (!res.writableEnded && !res.destroyed) {
@@ -920,8 +1246,17 @@ export class LocalUpstreamProxy {
       const isErrorHttpStatus = statusCode >= 400;
       const contentType = (headerFirstValue(upstreamRes.headers, "content-type") ?? "").toLowerCase();
       const isSseStream = !isErrorHttpStatus && statusCode >= 200 && contentType.includes("text/event-stream");
+      // Bounded side-channel check for small non-SSE 2xx JSON bodies that disguise errors as success.
+      const isJsonBypassCheck =
+        !isErrorHttpStatus &&
+        statusCode >= 200 &&
+        statusCode < 300 &&
+        !isSseStream &&
+        contentType.includes("application/json");
       const decompressor =
-        isErrorHttpStatus || isSseStream ? createResponseDecompressor(upstreamRes.headers) : null;
+        isErrorHttpStatus || isSseStream || isJsonBypassCheck
+          ? createResponseDecompressor(upstreamRes.headers)
+          : null;
 
       let baselineFailure: SessionUpstreamFailure | null = null;
       if (isErrorHttpStatus) {
@@ -943,28 +1278,20 @@ export class LocalUpstreamProxy {
       let sseCurrentEvent = "";
       let sseLineOversized = false;
       let sseFailureObserved = false;
+      let jsonFailureObserved = false;
       let finalized = false;
+      // Incremental UTF-8 decoding keeps multi-byte characters (e.g. Chinese) intact across TCP chunks.
+      const sseDecoder = new StringDecoder("utf8");
+      const sseDataLines: string[] = [];
 
-      const processSseLine = (rawLine: string) => {
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-        if (!line) {
-          sseCurrentEvent = "";
-          return;
-        }
-        if (line.startsWith("event:")) {
-          sseCurrentEvent = line.slice("event:".length).trim().toLowerCase();
-          return;
-        }
-        if (!line.startsWith("data:")) {
-          return;
-        }
-        const dataText = line.slice("data:".length).trim();
-        if (!dataText || dataText === "[DONE]") {
+      const inspectSseFrame = (dataText: string, eventType: string) => {
+        const trimmed = dataText.trim();
+        if (!trimmed || trimmed === "[DONE]") {
           return;
         }
         let parsedFrame: unknown;
         try {
-          parsedFrame = JSON.parse(dataText);
+          parsedFrame = JSON.parse(trimmed);
         } catch {
           return;
         }
@@ -974,7 +1301,8 @@ export class LocalUpstreamProxy {
         const frameObj = parsedFrame as Record<string, unknown>;
         const hasErrorField =
           (frameObj.error && typeof frameObj.error === "object" && !Array.isArray(frameObj.error)) ||
-          sseCurrentEvent === "error";
+          eventType === "error" ||
+          hasTopLevelErrorShape(frameObj);
         if (!hasErrorField) {
           return;
         }
@@ -983,7 +1311,7 @@ export class LocalUpstreamProxy {
           frameObj,
           statusCode,
           upstreamRes.headers,
-          dataText.slice(0, 500),
+          trimmed.slice(0, 500),
           nowMs,
         );
         if (extracted) {
@@ -998,14 +1326,50 @@ export class LocalUpstreamProxy {
         }
       };
 
+      // Per the SSE spec, one event may carry several `data:` lines; join them with "\n" and parse
+      // the complete payload only at the event boundary (blank line, EOF, or [DONE]).
+      const flushSseEvent = () => {
+        const eventType = sseCurrentEvent;
+        sseCurrentEvent = "";
+        if (sseDataLines.length === 0) return;
+        const dataText = sseDataLines.join("\n");
+        sseDataLines.length = 0;
+        inspectSseFrame(dataText, eventType);
+      };
+
+      const processSseLine = (rawLine: string) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!line) {
+          flushSseEvent();
+          return;
+        }
+        if (line.startsWith(":")) {
+          return;
+        }
+        if (line.startsWith("event:")) {
+          sseCurrentEvent = line.slice("event:".length).trim().toLowerCase();
+          return;
+        }
+        if (!line.startsWith("data:")) {
+          return;
+        }
+        let value = line.slice("data:".length);
+        if (value.startsWith(" ")) value = value.slice(1);
+        if (value.trim() === "[DONE]") {
+          flushSseEvent();
+          return;
+        }
+        sseDataLines.push(value);
+      };
+
       const onInspectChunk = (chunk: Buffer) => {
-        if (isErrorHttpStatus && errorBytes < MAX_ERROR_BODY_BYTES) {
+        if ((isErrorHttpStatus || isJsonBypassCheck) && errorBytes < MAX_ERROR_BODY_BYTES) {
           const remaining = MAX_ERROR_BODY_BYTES - errorBytes;
           const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
           errorChunks.push(slice);
           errorBytes += slice.length;
         } else if (isSseStream) {
-          const text = chunk.toString("utf8");
+          const text = sseDecoder.write(chunk);
           if (sseLineOversized) {
             const nlIdx = text.indexOf("\n");
             if (nlIdx === -1) return;
@@ -1049,11 +1413,51 @@ export class LocalUpstreamProxy {
           return;
         }
         if (!fromAbortOrError && statusCode >= 200 && statusCode < 300) {
-          if (isSseStream && sseBuffer.length > 0 && !sseLineOversized) {
-            processSseLine(sseBuffer);
-            sseBuffer = "";
+          if (isSseStream) {
+            const tail = sseDecoder.end();
+            if (tail) sseBuffer += tail;
+            if (sseBuffer.length > 0 && !sseLineOversized) {
+              processSseLine(sseBuffer);
+              sseBuffer = "";
+            }
+            flushSseEvent();
           }
-          if (!sseFailureObserved) {
+          if (isJsonBypassCheck && errorChunks.length > 0) {
+            const bodyText = Buffer.concat(errorChunks).toString("utf8").trim();
+            let parsedBody: unknown = null;
+            try {
+              parsedBody = bodyText ? JSON.parse(bodyText) : null;
+            } catch {
+              // Truncated (bounded) or non-JSON bodies cannot be inspected; forwarding is unaffected.
+              parsedBody = null;
+            }
+            if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+              const root = parsedBody as Record<string, unknown>;
+              const hasNestedError =
+                root.error && typeof root.error === "object" && !Array.isArray(root.error);
+              if (hasNestedError || hasTopLevelErrorShape(root)) {
+                const nowMs = this.#now();
+                const extracted = extractStructuredFieldsFromJson(
+                  parsedBody,
+                  statusCode,
+                  upstreamRes.headers,
+                  bodyText.slice(0, 500),
+                  nowMs,
+                );
+                if (extracted) {
+                  jsonFailureObserved = true;
+                  this.#setSessionFailure({
+                    sessionId: table.sessionId,
+                    supplier: parsed.supplier,
+                    ...extracted,
+                    fromStream: false,
+                    observedAt: nowMs,
+                  });
+                }
+              }
+            }
+          }
+          if (!sseFailureObserved && !jsonFailureObserved) {
             this.#clearSupplierFailureIfNotNewer(
               table.sessionId,
               parsed.supplier,
@@ -1198,6 +1602,7 @@ export class LocalUpstreamProxy {
       timeoutMs: this.#requestTimeoutMs,
       env: this.#env ?? process.env,
       selfPort: this.#port,
+      clearTimeoutOnResponse: true,
       onResponse: onUpstreamResponse,
       onError: failProxyRequest,
       onClientRequest: (clientReq) => {
@@ -1217,7 +1622,14 @@ export class LocalUpstreamProxy {
 
     const startPending = this.#startPromise;
     if (startPending) {
-      await startPending.catch(() => undefined);
+      // Bound the wait so a hung startup cannot block plugin unload indefinitely.
+      let startTimer: ReturnType<typeof setTimeout> | undefined;
+      const startTimeout = new Promise<void>((resolve) => {
+        startTimer = setTimeout(resolve, 2_000);
+        startTimer.unref?.();
+      });
+      await Promise.race([startPending.catch(() => undefined), startTimeout]);
+      if (startTimer) clearTimeout(startTimer);
     }
 
     const server = this.#server;

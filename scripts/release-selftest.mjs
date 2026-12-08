@@ -30,7 +30,11 @@ function fixture(t, options = {}) {
   git('config', 'user.email', 'release-test@example.invalid');
   git('config', 'core.autocrlf', 'false');
   git('config', 'core.hooksPath', join(cwd, '.git', 'hooks'));
-  write('package.json', { name: 'test-plugin', ...(options.noVersion ? {} : { version: '0.2.3' }) });
+  write('package.json', {
+    name: 'test-plugin',
+    ...(options.noVersion ? {} : { version: '0.2.3' }),
+    ...(options.scripts ? { scripts: options.scripts } : {}),
+  });
   if (!options.noLock) {
     write('package-lock.json', {
       name: 'test-plugin', version: '0.2.3', lockfileVersion: 3,
@@ -48,7 +52,7 @@ function fixture(t, options = {}) {
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
-  const run = (argument) => spawnSync(process.execPath, [script, argument], { cwd, env, encoding: 'utf8' });
+  const run = (argument, extraArgs = []) => spawnSync(process.execPath, [script, ...extraArgs, argument], { cwd, env, encoding: 'utf8' });
   const unchanged = (tags = '') => {
     assert.equal(git('rev-parse', 'HEAD'), before);
     assert.equal(git('tag', '--list'), tags);
@@ -142,4 +146,27 @@ test('rolls back metadata and leaves both refs unchanged if Git rejects publishi
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
   assert.equal(read('package-lock.json').packages[''].version, '0.2.3');
+});
+
+test('blocks release when test script fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: { test: 'node -e "process.exit(1)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when typecheck and test scripts pass', (t) => {
+  const { read, run, git } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
 });

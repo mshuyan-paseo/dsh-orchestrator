@@ -318,6 +318,105 @@ test("kimi-k2 defaults and full-chain maxTokens < contextWindow guard", async ()
   assert.ok(exported.maxTokens < exported.contextWindow);
 });
 
+test("clampMaxTokensForContextWindow respects strict upper bound for small windows and preserves backward-compatible behavior", () => {
+  // 小窗口必须返回严格小于 contextWindow 的值
+  assert.equal(clampMaxTokensForContextWindow(600, 900), 599);
+  assert.equal(clampMaxTokensForContextWindow(600, 300), 300);
+  assert.equal(clampMaxTokensForContextWindow(600, 1), 1);
+  assert.equal(clampMaxTokensForContextWindow(2, 100), 1);
+  assert.equal(clampMaxTokensForContextWindow(1, 100), 0);
+
+  // 非有限正数回退到默认 128_000，大窗口保持原有行为
+  assert.equal(clampMaxTokensForContextWindow(0, 100), 256);
+  assert.equal(clampMaxTokensForContextWindow(1024, 1024), 512);
+  assert.equal(clampMaxTokensForContextWindow(262144, 262144), 131072);
+  assert.equal(clampMaxTokensForContextWindow(262144, 65536), 65536);
+});
+
+test("SupplierStore deleteSupplier cleans stale routingRoles and preserves live ones", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-delete-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("alpha", ["qwen4-max", "glm-5.3"]),
+      apiKey: "secret-alpha",
+    });
+    await store.upsertSupplier({
+      supplier: makeSupplier("beta", ["deepseek-v4.1-flash-1017"]),
+      apiKey: "secret-beta",
+    });
+    await store.updateRoutingRoles({
+      defaultModel: "qwen4-max",
+      fastModel: "deepseek-v4.1-flash-1017",
+      complexModel: "glm-5.3",
+    });
+
+    assert.equal(await store.deleteSupplier("beta"), true);
+    const roles = store.getDocument().routingRoles;
+    assert.equal(roles.defaultModel, "qwen4-max");
+    assert.equal(roles.fastModel, "");
+    assert.equal(roles.complexModel, "glm-5.3");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore #persist rolls back secrets when providers write fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-rollback-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  const brokenProvidersFilePath = join(dir, "broken-providers", "providers.json");
+  try {
+    // seed a valid store
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("alpha", ["qwen4-max"]),
+      apiKey: "initial-secret",
+    });
+
+    // create a file where providers.json directory should be, forcing mkdir to fail
+    const blockingFile = join(dir, "broken-providers");
+    await writeFile(blockingFile, "", "utf8");
+    const storeBroken = new SupplierStore({
+      providersFilePath: brokenProvidersFilePath,
+      secretsFilePath,
+    });
+    await storeBroken.load();
+    await assert.rejects(
+      () =>
+        storeBroken.upsertSupplier({
+          supplier: makeSupplier("beta", ["glm-5.3"]),
+          apiKey: "new-secret",
+        }),
+      /EISDIR|ENOTDIR|ENOENT|EEXIST/,
+    );
+
+    // secrets.json should still contain the last committed secret
+    const secretsContent = await readFile(secretsFilePath, "utf8");
+    assert.ok(secretsContent.includes("initial-secret"));
+    assert.equal(secretsContent.includes("new-secret"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("inferModelDefaults supports string positive integers and anchors deepseek-v4-flash", () => {
+  const flash = inferModelDefaults("deepseek-v4-flash");
+  assert.equal(flash.contextWindow, 1_000_000);
+  assert.equal(flash.maxTokens, 384_000);
+
+  const anchored = inferModelDefaults("prefix-deepseek-v4-flash");
+  assert.notEqual(anchored.contextWindow, 1_000_000);
+
+  const stringMeta = inferModelDefaults("custom-m", { contextWindow: "128000", maxTokens: "4096" });
+  assert.equal(stringMeta.contextWindow, 128_000);
+  assert.equal(stringMeta.maxTokens, 4096);
+});
+
 test("SupplierStore.load self-heals legacy maxTokens === contextWindow from disk", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sup-legacy-"));
   const providersFilePath = join(dir, "providers.json");

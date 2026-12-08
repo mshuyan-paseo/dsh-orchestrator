@@ -91,6 +91,18 @@ interface PendingConfigUpdate {
   pendingSupplier?: string;
 }
 
+/**
+ * Single-flight bookkeeping for a `session.open` that has been dispatched to the inner SDK but
+ * has not produced `session.opened` / `request.completed` yet. Close/interrupt requests arriving
+ * during this window are parked here instead of hitting a not-yet-ready session ("Unknown session").
+ */
+interface OpeningSessionState {
+  requestId: string;
+  cancelRequested: boolean;
+  closeRequestIds: string[];
+  interruptRequestIds: string[];
+}
+
 const AUTO_ACCEPT_KEY = "auto_accept";
 
 // Windows `dsh.cmd --profile acp` cold-start handshake (initialize + catalog /
@@ -411,6 +423,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const connectStartedAt = Date.now();
 
       const sessions = new Map<string, ManagedSessionState>();
+      const openingSessions = new Map<string, OpeningSessionState>();
       const pendingOpenRequests = new Map<string, string>();
       const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
       const pendingTransientRequests = new Set<string>();
@@ -420,10 +433,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       let unsubscribeInner: (() => void) | null = null;
       let innerPromise: Promise<ProviderConnection> | null = null;
       let innerClosePromise: Promise<void> | null = null;
-      const deferredCapabilities =
-        Array.isArray(request.capabilities) && request.capabilities.length > 0
-          ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
-          : [...DEFAULT_DEFERRED_CAPABILITIES];
+      // Only fall back to the full default set when capabilities were not provided at all;
+      // an explicit empty array is respected as an empty capability set.
+      const deferredCapabilities = Array.isArray(request.capabilities)
+        ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
+        : [...DEFAULT_DEFERRED_CAPABILITIES];
       let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
       let queueChain: Promise<void> = Promise.resolve();
@@ -443,6 +457,30 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
       };
 
+      const completeOpeningCancelRequests = (opening: OpeningSessionState) => {
+        for (const requestId of [...opening.closeRequestIds, ...opening.interruptRequestIds]) {
+          emitToAll({ type: "request.completed", requestId });
+        }
+      };
+
+      /**
+       * The open finished in the inner SDK but a close/interrupt was parked while it was opening:
+       * forward a `session.close` to terminate the freshly spawned child, release routes/patch,
+       * and complete the parked requests.
+       */
+      const autoCloseCanceledOpening = (sessionId: string, innerConn: ProviderConnection) => {
+        const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
+        void Promise.resolve()
+          .then(() => innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId }))
+          .catch((err) => {
+            console.warn(
+              `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
+              err,
+            );
+          });
+        void cleanupSession(sessionId);
+      };
+
       const clearPendingForSession = (sessionId: string) => {
         for (const [reqId, sid] of pendingOpenRequests) {
           if (sid === sessionId) {
@@ -458,6 +496,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
       const cleanupSession = async (sessionId: string) => {
         clearPendingForSession(sessionId);
+        const opening = openingSessions.get(sessionId);
+        if (opening) {
+          openingSessions.delete(sessionId);
+          completeOpeningCancelRequests(opening);
+        }
         const session = sessions.get(sessionId);
         if (!session) return;
         sessions.delete(sessionId);
@@ -511,6 +554,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             if (sid === event.sessionId) {
               pendingOpenRequests.delete(reqId);
             }
+          }
+          const opening = openingSessions.get(event.sessionId);
+          if (opening) {
+            if (opening.cancelRequested) {
+              // Open completed but a close/interrupt was parked mid-open: forward the event, then
+              // immediately terminate the freshly spawned child and release routes/patch files.
+              if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
+                emitToAll({
+                  ...event,
+                  capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
+                });
+              } else {
+                emitToAll(event);
+              }
+              autoCloseCanceledOpening(event.sessionId, inner);
+              return;
+            }
+            openingSessions.delete(event.sessionId);
           }
           if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
             emitToAll({
@@ -661,6 +722,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
         if (event.type === "request.completed") {
           pendingOpenRequests.delete(event.requestId);
+          for (const [sid, opening] of openingSessions) {
+            if (opening.requestId === event.requestId) {
+              if (opening.cancelRequested) {
+                autoCloseCanceledOpening(sid, inner);
+              } else {
+                openingSessions.delete(sid);
+              }
+              break;
+            }
+          }
           const pendingCfg = pendingConfigRequests.get(event.requestId);
           if (pendingCfg) {
             pendingConfigRequests.delete(event.requestId);
@@ -841,10 +912,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
       const dispatchWithInner = async (innerConn: ProviderConnection, input: ProviderInput): Promise<void> => {
           if (input.type === "session.open") {
-            if (sessions.has(input.sessionId)) {
-              await innerConn.send(input);
+            // Atomic single-flight guard (before any await): reject duplicate opens instead of
+            // forwarding them bare, which would leak routes or spawn unpatched child processes.
+            if (sessions.has(input.sessionId) || openingSessions.has(input.sessionId)) {
+              emitToAll({
+                type: "request.failed",
+                requestId: input.requestId,
+                error: {
+                  message: `拒绝重复打开会话 ${input.sessionId}：该会话已存在或正在打开`,
+                },
+              });
               return;
             }
+            openingSessions.set(input.sessionId, {
+              requestId: input.requestId,
+              cancelRequested: false,
+              closeRequestIds: [],
+              interruptRequestIds: [],
+            });
             const autoAccept =
               extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false;
             const strippedSettings = (stripKey(input.config.settings, AUTO_ACCEPT_KEY) ?? {}) as typeof input.config.settings;
@@ -857,9 +942,27 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             const routeToken = randomUUID();
             let patchFilePath: string | null = null;
             let proxyBaseUrl: string | null = null;
+            let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+            const failManagedOpen = (reason: string, cause?: unknown) => {
+              openingSessions.delete(input.sessionId);
+              const causeText =
+                cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : "";
+              emitToAll({
+                type: "request.failed",
+                requestId: input.requestId,
+                error: {
+                  message: `托管模式初始化失败，已拒绝无补丁直连全局 ~/.dsh：${reason}${causeText ? `（${causeText}）` : ""}`,
+                },
+              });
+            };
             try {
               proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
             } catch (err) {
+              if (useManagedStore) {
+                // Pure managed mode must never silently fall back to an unpatched direct connection.
+                failManagedOpen("本地上游代理启动失败", err);
+                return;
+              }
               console.warn(
                 `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${input.sessionId}:`,
                 err,
@@ -891,7 +994,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 if (options.supplierStore) {
                   await options.supplierStore.ensureLoaded();
                 }
-                const useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+                useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
                 if (useManagedStore && options.supplierStore) {
                   const overlay = await buildManagedSessionPatchOverlay({
                     routeToken,
@@ -908,6 +1011,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                     Object.assign(nextEnv, overlay.extraEnv);
                   } else {
                     activePatchFiles.delete(reservedPatchKey);
+                    await cleanupPatchFile(reservedPatchPath);
+                    failManagedOpen(
+                      `托管供应商配置未生成有效路由${overlay.skippedReason ? `（${overlay.skippedReason}）` : ""}`,
+                    );
+                    return;
                   }
                 } else {
                   const overlay = await buildSessionPatchOverlay({
@@ -926,11 +1034,22 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 }
               } catch (err) {
                 activePatchFiles.delete(reservedPatchKey);
+                await cleanupPatchFile(reservedPatchPath);
+                if (useManagedStore) {
+                  failManagedOpen("托管会话补丁构建失败", err);
+                  return;
+                }
                 console.warn(
                   `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${input.sessionId}:`,
                   err,
                 );
               }
+            }
+
+            if (useManagedStore && proxyBaseUrl === null) {
+              // Managed mode flipped on after a legacy proxy-start failure: still refuse direct open.
+              failManagedOpen("本地上游代理不可用");
+              return;
             }
 
             sessions.set(input.sessionId, {
@@ -966,6 +1085,22 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               throw err;
             }
             return;
+          }
+
+          if (input.type === "session.close" || input.type === "session.interrupt") {
+            const opening = openingSessions.get(input.sessionId);
+            if (opening) {
+              // The session is still opening in the inner SDK: park the cancel intent instead of
+              // sending it to a not-yet-ready session (which would fail with "Unknown session" and
+              // lose the close intent). It is replayed as soon as the open settles.
+              opening.cancelRequested = true;
+              if (input.type === "session.close") {
+                opening.closeRequestIds.push(input.requestId);
+              } else {
+                opening.interruptRequestIds.push(input.requestId);
+              }
+              return;
+            }
           }
 
           if (input.type === "session.configure") {
@@ -1091,6 +1226,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const close = async (): Promise<void> => {
         if (closed) return;
         closed = true;
+        for (const opening of openingSessions.values()) {
+          completeOpeningCancelRequests(opening);
+        }
+        openingSessions.clear();
         unsubscribeInner?.();
         unsubscribeInner = null;
         listeners.clear();

@@ -946,6 +946,13 @@ test("half-open probe lease stays held across in-place send rejection into repla
       return handle;
     };
 
+    const waitForCreatedCount = async (target: number) => {
+      for (let i = 0; i < 100 && harness.paseo.created.length < target; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(harness.paseo.created.length >= target, `expected at least ${target} created spawn(s)`);
+    };
+
     let releaseSpawn!: () => void;
     harness.paseo.spawnGate = new Promise<void>((resolve) => { releaseSpawn = resolve; });
     const followupPromise = harness.engine.followupJob(
@@ -953,7 +960,7 @@ test("half-open probe lease stays held across in-place send rejection into repla
       toolContext(harness.paseo),
       harness.settings,
     );
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitForCreatedCount(1);
 
     // While replacement is spawning, the probe lease must still belong to this job.
     assert.equal(harness.store.current.breakers[modelId]?.probeInFlightJobId, seed.jobId);
@@ -981,12 +988,13 @@ test("half-open probe lease stays held across in-place send rejection into repla
         { once: true },
       );
     });
+    harness.paseo.spawnGate.catch(() => undefined);
     const canceledPromise = harness.engine.followupJob(
       { jobId: cancelSeed.jobId, prompt: "cancel me" },
       toolContext(harness.paseo, {}, abortController.signal),
       harness.settings,
     );
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForCreatedCount(2);
     abortController.abort();
     const canceledResult = await canceledPromise;
     assert.equal(canceledResult.status, "canceled");
@@ -2108,5 +2116,327 @@ test("buildSnapshot queries a specific model's availability while returning the 
     assert.deepEqual(glmSnap.availableModels.map((model) => model.modelName), ["qwen4-max", "glm-5.3", FLASH_MODEL]);
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("spawnChild sends auto_accept via the authoritative providerOptions field", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const accepted = await harness.engine.dispatchJob({ title: "accept", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(accepted.status, "dispatched");
+    const created = harness.paseo.created[0] as { config?: { providerOptions?: { auto_accept?: boolean }; options?: unknown } };
+    assert.equal(created.config?.providerOptions?.auto_accept, true);
+    // The legacy non-authoritative `options` field must no longer be emitted.
+    assert.equal(created.config?.options, undefined);
+
+    const manual = await harness.engine.dispatchJob(
+      { title: "manual", prompt: "p" },
+      toolContext(harness.paseo),
+      { ...harness.settings, autoAccept: false },
+    );
+    assert.equal(manual.status, "dispatched");
+    const second = harness.paseo.created[1] as { config?: { providerOptions?: { auto_accept?: boolean } } };
+    assert.equal(second.config?.providerOptions?.auto_accept, undefined);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("handleBeforeAgentCreate preserves an explicit manual thinking level under enforceManualDeepSeekHigh", async () => {
+  const harness = await createEngineHarness({
+    models: [thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"])],
+  });
+  try {
+    const glmId = JSON.stringify(["tp1", "glm-5.3"]);
+    const request = (thinkingOptionId?: string) =>
+      ({ config: { provider: "dsh-managed", cwd: process.cwd(), model: glmId, ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}) }, metadata: {} }) as never;
+
+    // Explicit supported level: the hook keeps the request untouched (undefined = no rewrite).
+    const explicitLow = await harness.engine.handleBeforeAgentCreate(request("low"), harness.api, harness.settings);
+    assert.equal(explicitLow, undefined);
+
+    // "auto" and omitted both lock to the model's highest level while enforce is on.
+    const auto = await harness.engine.handleBeforeAgentCreate(request("auto"), harness.api, harness.settings);
+    assert.equal(auto?.config.thinkingOptionId, "max");
+    const omitted = await harness.engine.handleBeforeAgentCreate(request(), harness.api, harness.settings);
+    assert.equal(omitted?.config.thinkingOptionId, "max");
+
+    // An explicit unsupported level is still validated against the model's advertised range.
+    const originalWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      const unsupported = await harness.engine.handleBeforeAgentCreate(request("xhigh"), harness.api, harness.settings);
+      assert.equal(unsupported?.config.thinkingOptionId, "max");
+    } finally {
+      console.warn = originalWarn;
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("followup first hop resets triedModelIds so a recovered source is failover-eligible again", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const tp1 = targetModelId("tp1");
+    const tp2 = targetModelId("tp2");
+    const dispatched = await harness.engine.dispatchJob({ title: "reset-tried", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    child.status = "idle";
+    child.activeTurn = null;
+    assert.deepEqual(harness.store.getJob(jobId)!.triedModelIds, [tp1]);
+
+    // Round 1: tp1 is open, so the first hop switches to tp2 in place and resets the tried history.
+    tripBreaker(harness.store, "tp1");
+    const round1 = await harness.engine.followupJob({ jobId, prompt: "polish" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(round1.status, "dispatched");
+    if (round1.status === "dispatched") {
+      assert.equal(round1.modelId, tp2);
+      assert.equal(round1.reusedChild, true);
+    }
+    const afterRound1 = harness.store.getJob(jobId)!;
+    assert.deepEqual(afterRound1.triedModelIds, [tp2]);
+    assert.deepEqual(afterRound1.triedSuppliers, ["tp2"]);
+
+    // Complete round 1 on tp2.
+    const running1 = harness.store.getJob(jobId)!;
+    child.timeline = assistantTimeline(running1.phase.kind === "running" ? running1.phase.activeAttempt.promptMessageId : "", "done-2");
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-2", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    child.status = "idle";
+    child.activeTurn = null;
+
+    // tp1 recovers to closed; round 2 stays on tp2 and must not keep tp1 permanently excluded.
+    delete harness.store.current.breakers[tp1];
+    const round2 = await harness.engine.followupJob({ jobId, prompt: "again" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(round2.status, "dispatched");
+    assert.deepEqual(harness.store.getJob(jobId)!.triedModelIds, [tp2]);
+
+    // A 429 on tp2 now fails over to the recovered tp1 instead of reporting all_exhausted.
+    const running2 = harness.store.getJob(jobId)!;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-3", outcome: { kind: "failed", error: { message: "429 rate limit exceeded" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const final = harness.store.getJob(jobId)!;
+    assert.equal(final.phase.kind, "running");
+    if (final.phase.kind === "running") {
+      assert.equal(final.phase.runtime.supplier, "tp1");
+      assert.equal(final.phase.runtime.modelId, tp1);
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("in-place switch then definite send rejection keeps the actually-applied runtime on the terminal record", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+    ],
+  });
+  try {
+    const terminal = makeTerminalJob("applied-runtime-send", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
+      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.supplier = "tp1";
+    }
+    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedSuppliers = ["tp1"];
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle" });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-terminal") {
+        handle.send = async () => { throw new Error("agent rejected message"); };
+      }
+      return handle;
+    };
+    // The replacement must also fail definitely so the rolled-back terminal record stays observable.
+    harness.paseo.spawnError = new Error("definite spawn rejection");
+
+    await assert.rejects(
+      () => harness.engine.followupJob(
+        { jobId: terminal.jobId, prompt: "switch and fail", model: TARGET_MODEL },
+        toolContext(harness.paseo),
+        harness.settings,
+      ),
+      /definite spawn rejection/,
+    );
+    // The daemon really applied the new model to the reused child before the send rejection.
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.agentId, "child-terminal");
+    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
+    const after = harness.store.getJob(terminal.jobId)!;
+    assert.equal(after.phase.kind, "terminal");
+    if (after.phase.kind === "terminal") {
+      assert.equal(after.phase.runtime?.childAgentId, "child-terminal");
+      assert.equal(after.phase.runtime?.modelId, targetModelId("tp2"));
+      assert.equal(after.phase.runtime?.supplier, "tp2");
+      assert.equal(after.phase.runtime?.thinkingOptionId, "high");
+    }
+    assert.equal(after.followupCount, 0);
+    assert.equal(after.prompt, "original prompt");
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("in-place switch then write-ahead save failure keeps the actually-applied runtime on the terminal record", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
+      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+    ],
+  });
+  try {
+    const terminal = makeTerminalJob("applied-runtime-save", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
+      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.supplier = "tp1";
+    }
+    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedSuppliers = ["tp1"];
+    harness.store.upsertJob(terminal);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle" });
+
+    const originalSave = harness.store.save.bind(harness.store);
+    let failWriteAheadOnce = true;
+    (harness.store as unknown as { save: typeof harness.store.save }).save = async (...args) => {
+      if (failWriteAheadOnce) {
+        failWriteAheadOnce = false;
+        throw new Error("disk full");
+      }
+      return originalSave(...args);
+    };
+
+    await assert.rejects(
+      () => harness.engine.followupJob(
+        { jobId: terminal.jobId, prompt: "switch and fail", model: TARGET_MODEL },
+        toolContext(harness.paseo),
+        harness.settings,
+      ),
+      /disk full/,
+    );
+    assert.equal(harness.daemon.switched.length, 1);
+    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
+    const after = harness.store.getJob(terminal.jobId)!;
+    assert.equal(after.phase.kind, "terminal");
+    if (after.phase.kind === "terminal") {
+      assert.equal(after.phase.runtime?.childAgentId, "child-terminal");
+      assert.equal(after.phase.runtime?.modelId, targetModelId("tp2"));
+      assert.equal(after.phase.runtime?.supplier, "tp2");
+      assert.equal(after.phase.runtime?.thinkingOptionId, "high");
+    }
+    assert.equal(after.followupCount, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("handleAgentCloseAfter reconciles on a fresh withPaseoApi handle instead of the stale captured one", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "close-fresh", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "closed";
+    child.activeTurn = null;
+    child.archivedAt = new Date().toISOString();
+
+    // The captured handle is stale: any ref access through it throws, so a reconcile using it
+    // could never converge the job.
+    const baseApi = harness.api as unknown as { agents: Record<string, unknown> };
+    const staleApi = {
+      ...(harness.api as unknown as Record<string, unknown>),
+      agents: {
+        ...baseApi.agents,
+        ref: () => { throw new Error("stale handle closed by host"); },
+      },
+    } as unknown as PaseoApi;
+    let freshCalls = 0;
+    harness.daemon.withPaseoApi = async (run) => {
+      freshCalls += 1;
+      return run(harness.api, new AbortController().signal);
+    };
+
+    harness.engine.handleAgentCloseAfter(hookAgent(child), staleApi, () => harness.settings, 10);
+    await waitFor(() => harness.store.getJob(jobId)?.phase.kind === "terminal");
+    assert.equal(freshCalls, 1);
+    const settled = harness.store.getJob(jobId)!;
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("handleAgentCloseAfter falls back to the captured handle without withPaseoApi or when acquisition fails", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "close-fallback", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "closed";
+    child.activeTurn = null;
+    child.archivedAt = new Date().toISOString();
+
+    // Pure stub daemon without withPaseoApi: the captured handle is the only path.
+    harness.engine.handleAgentCloseAfter(hookAgent(child), harness.api, () => harness.settings, 10);
+    await waitFor(() => harness.store.getJob(jobId)?.phase.kind === "terminal");
+    const settled = harness.store.getJob(jobId)!;
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+  } finally {
+    await harness.cleanup();
+  }
+
+  const failingHarness = await createEngineHarness();
+  try {
+    const dispatched = await failingHarness.engine.dispatchJob({ title: "close-acquire-fail", prompt: "task" }, toolContext(failingHarness.paseo), failingHarness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = failingHarness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = failingHarness.paseo.agents.get(childId)!;
+    child.status = "closed";
+    child.activeTurn = null;
+    child.archivedAt = new Date().toISOString();
+
+    let acquireAttempts = 0;
+    failingHarness.daemon.withPaseoApi = async () => {
+      acquireAttempts += 1;
+      throw new Error("daemon connect failed");
+    };
+    failingHarness.engine.handleAgentCloseAfter(hookAgent(child), failingHarness.api, () => failingHarness.settings, 10);
+    await waitFor(() => failingHarness.store.getJob(jobId)?.phase.kind === "terminal");
+    assert.equal(acquireAttempts, 1);
+    const settled = failingHarness.store.getJob(jobId)!;
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+  } finally {
+    await failingHarness.cleanup();
   }
 });

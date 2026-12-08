@@ -65,7 +65,8 @@ export function resolveThinkingOptionForCandidate(
     );
     return fallback;
   }
-  return requested === "auto" ? (candidate?.defaultThinkingOptionId?.trim() || "max") : requested;
+  // "auto"/empty already returned above; an explicit level on a model without advertised ids is kept.
+  return requested;
 }
 
 /** Groups every catalog model by model name, merging suppliers and thinking levels in stable order. */
@@ -287,13 +288,18 @@ export interface ModelCatalogCacheOptions {
   providerId?: string;
   fallbackProviderId?: string | null;
   localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
+  /** Upper bound on a shared in-flight fetch; a hung listModels can never poison the bucket forever. */
+  inFlightTimeoutMs?: number;
 }
+
+const DEFAULT_IN_FLIGHT_TIMEOUT_MS = 60_000;
 
 export class ModelCatalogCache {
   readonly #ttlMs: number;
   readonly #providerId: string;
   readonly #fallbackProviderId: string | null;
   readonly #localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
+  readonly #inFlightTimeoutMs: number;
   readonly #buckets = new Map<string, CatalogBucket>();
   #accessSeq = 0;
 
@@ -304,6 +310,7 @@ export class ModelCatalogCache {
       ? options.fallbackProviderId
       : this.#providerId === MANAGED_DSH_PROVIDER_ID ? DSH_PROVIDER_ID : null;
     this.#localCatalogProvider = options?.localCatalogProvider;
+    this.#inFlightTimeoutMs = options?.inFlightTimeoutMs ?? DEFAULT_IN_FLIGHT_TIMEOUT_MS;
   }
 
   invalidate(): void {
@@ -384,7 +391,10 @@ export class ModelCatalogCache {
       const force = Boolean(options?.forceRefresh);
       const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
       bucket.inFlightForce = force;
-      bucket.inFlight = (async (): Promise<CatalogFetchResult> => {
+      // Once the watchdog expires, the detached worker must no longer mutate bucket state.
+      let expired = false;
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const worker = (async (): Promise<CatalogFetchResult> => {
         const query = async (providerId: string): Promise<{ list: RawProviderModel[]; error: string | null }> => {
           try {
             if (force) await paseo.providers.refresh?.({ providers: [providerId as never], ...(cwd ? { cwd } : {}) }).catch(() => undefined);
@@ -397,41 +407,63 @@ export class ModelCatalogCache {
             return { list: [], error: error instanceof Error ? error.message : String(error) };
           }
         };
-        try {
-          let chosen = await query(this.#providerId);
-          let chosenProviderId = this.#providerId;
-          if (chosen.list.length === 0 && this.#fallbackProviderId && this.#fallbackProviderId !== this.#providerId
-            && (!chosen.error || /unknown provider|not found|not registered|unavailable/i.test(chosen.error))) {
-            const fallback = await query(this.#fallbackProviderId);
-            if (fallback.list.length > 0) {
-              chosen = fallback;
-              chosenProviderId = this.#fallbackProviderId;
-            }
+        let chosen = await query(this.#providerId);
+        let chosenProviderId = this.#providerId;
+        if (chosen.list.length === 0 && this.#fallbackProviderId && this.#fallbackProviderId !== this.#providerId
+          && (!chosen.error || /unknown provider|not found|not registered|unavailable/i.test(chosen.error))) {
+          const fallback = await query(this.#fallbackProviderId);
+          if (fallback.list.length > 0) {
+            chosen = fallback;
+            chosenProviderId = this.#fallbackProviderId;
           }
-          if (chosen.list.length === 0) {
-            if (chosen.error) {
-              bucket.lastError = chosen.error;
-              if (bucket.cached.length === 0) bucket.providerId = chosenProviderId;
-            } else if (bucket.cached.length > 0) {
-              // A successful empty page must never erase a non-empty last-known-good catalog.
-              bucket.lastError = `模型目录返回空列表，已保留上次成功缓存的 ${bucket.cached.length} 个模型`;
-            } else {
-              bucket.lastError = null;
-              bucket.providerId = chosenProviderId;
-            }
-            return { models: [...bucket.cached], providerId: bucket.providerId, error: bucket.lastError };
+        }
+        if (expired) return { models: [...bucket.cached], providerId: bucket.providerId, error: bucket.lastError };
+        if (chosen.list.length === 0) {
+          if (chosen.error) {
+            bucket.lastError = chosen.error;
+            if (bucket.cached.length === 0) bucket.providerId = chosenProviderId;
+          } else if (bucket.cached.length > 0) {
+            // A successful empty page must never erase a non-empty last-known-good catalog.
+            bucket.lastError = `模型目录返回空列表，已保留上次成功缓存的 ${bucket.cached.length} 个模型`;
+          } else {
+            bucket.lastError = null;
+            bucket.providerId = chosenProviderId;
           }
-          bucket.cached = chosen.list;
-          bucket.providerId = chosenProviderId;
-          bucket.fetchedAt = Date.now();
-          bucket.lastError = null;
-          return { models: [...bucket.cached], providerId: bucket.providerId, error: null };
-        } finally {
+          return { models: [...bucket.cached], providerId: bucket.providerId, error: bucket.lastError };
+        }
+        bucket.cached = chosen.list;
+        bucket.providerId = chosenProviderId;
+        bucket.fetchedAt = Date.now();
+        bucket.lastError = null;
+        return { models: [...bucket.cached], providerId: bucket.providerId, error: null };
+      })();
+      // A hung listModels must never poison the bucket forever: race the shared fetch against a
+      // watchdog that records the error, clears inFlight, and keeps the last-known-good cache.
+      const inFlightTimeoutMs = this.#inFlightTimeoutMs;
+      const flight: Promise<CatalogFetchResult> = inFlightTimeoutMs > 0
+        ? Promise.race([
+            worker,
+            new Promise<CatalogFetchResult>((_resolve, reject) => {
+              watchdog = setTimeout(() => {
+                expired = true;
+                bucket.lastError = `模型目录查询挂起超过 ${inFlightTimeoutMs}ms，已清理在途请求并保留上次成功缓存`;
+                reject(timeoutError(inFlightTimeoutMs));
+              }, inFlightTimeoutMs);
+              watchdog.unref?.();
+            }),
+          ])
+        : worker;
+      bucket.inFlight = flight;
+      const settle = (): void => {
+        if (watchdog) clearTimeout(watchdog);
+        // Identity guard: a late-settling expired worker must not clear a newer in-flight fetch.
+        if (bucket.inFlight === flight) {
           bucket.inFlight = null;
           bucket.inFlightForce = false;
-          this.#trimIdleBuckets(key);
         }
-      })();
+        this.#trimIdleBuckets(key);
+      };
+      void flight.then(settle, settle);
     }
     return waitForCaller(bucket.inFlight, signal, timeoutMs);
   }

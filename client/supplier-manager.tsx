@@ -231,7 +231,9 @@ export function SupplierManagerSection({
   const [registry, setRegistry] = useState<SupplierRegistryState | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyOp, setBusyOp] = useState<
+    "fetch" | "test" | "save" | "delete" | "export" | "import" | null
+  >(null);
 
   const [draft, setDraft] = useState<SupplierDraft | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -243,11 +245,23 @@ export function SupplierManagerSection({
   const [showAllThinkingModelId, setShowAllThinkingModelId] = useState<string | null>(null);
   const [testOutcome, setTestOutcome] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Per-model independent string drafts so numeric inputs (contextWindow/maxTokens) can be
+  // freely edited (cleared, backspaced, partial numbers) without snapping back.
+  const [numericDrafts, setNumericDrafts] = useState<
+    Record<string, { contextWindow: string; maxTokens: string }>
+  >({});
+
   const [toolsOpen, setToolsOpen] = useState(false);
   const [confirmExportDsh, setConfirmExportDsh] = useState(false);
+  const [confirmJsonReplace, setConfirmJsonReplace] = useState(false);
   const [jsonPanelOpen, setJsonPanelOpen] = useState(false);
   const [includeSecretsExport, setIncludeSecretsExport] = useState(false);
   const [jsonText, setJsonText] = useState("");
+
+  // Any change to the JSON text cancels the dangerous replace confirmation.
+  useEffect(() => {
+    if (confirmJsonReplace) setConfirmJsonReplace(false);
+  }, [jsonText]);
 
   const onRegistryChangedRef = useRef(onRegistryChanged);
   onRegistryChangedRef.current = onRegistryChanged;
@@ -291,6 +305,23 @@ export function SupplierManagerSection({
     color,
     backgroundColor: theme.colors.surface1,
   };
+
+  // Live validation feedback for custom headers.
+  const headersError = useMemo(() => {
+    if (!draft) return null;
+    try {
+      parseHeadersText(draft.headersText);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "自定义请求头格式错误";
+    }
+  }, [draft?.headersText]);
+
+  const isLocked =
+    busyOp === "save" ||
+    busyOp === "delete" ||
+    busyOp === "import" ||
+    busyOp === "export";
 
   const suppliers = registry?.suppliers ?? [];
   const enabledModelOptions = useMemo(() => {
@@ -386,12 +417,12 @@ export function SupplierManagerSection({
   };
 
   const handleFetchModels = async () => {
-    if (!draft || busy) return;
+    if (!draft || busyOp === "fetch" || isLocked) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
     }
-    setBusy(true);
+    setBusyOp("fetch");
     setTestOutcome(null);
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -408,17 +439,17 @@ export function SupplierManagerSection({
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "获取模型列表失败");
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setBusyOp(null);
     }
   };
 
   const handleTestDraft = async () => {
-    if (!draft || busy) return;
+    if (!draft || busyOp === "test" || isLocked) return;
     if (!draft.baseURL.trim()) {
       toast.error("请先填写 Base URL");
       return;
     }
-    setBusy(true);
+    setBusyOp("test");
     setTestOutcome(null);
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -438,13 +469,13 @@ export function SupplierManagerSection({
       if (!mountedRef.current) return;
       setTestOutcome({ ok: false, text: err instanceof Error ? err.message : "测试连接失败" });
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setBusyOp(null);
     }
   };
 
   const handleTestSavedSupplier = async (supplier: SupplierPublicView) => {
-    if (busy) return;
-    setBusy(true);
+    if (busyOp === "test" || isLocked) return;
+    setBusyOp("test");
     try {
       const res = await rpcTestConn({
         baseURL: supplier.baseURL,
@@ -461,7 +492,7 @@ export function SupplierManagerSection({
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "测试连接失败");
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setBusyOp(null);
     }
   };
 
@@ -492,17 +523,42 @@ export function SupplierManagerSection({
   };
 
   const handleSaveDraft = async () => {
-    if (!draft || busy) return;
+    if (!draft || isLocked) return;
     const displayName = draft.displayName.trim();
     const baseURL = draft.baseURL.trim();
     if (!displayName || !baseURL) {
       toast.error("请填写供应商名称和 Base URL");
       return;
     }
+    if (draft.enabled && draft.models.length === 0) {
+      toast.error("已启用的供应商请至少选择或添加一个模型，或先关闭启用开关");
+      return;
+    }
     const existingIds = suppliers.map((s) => s.id).filter((id) => id !== draft.previousId);
     const id = draft.id.trim() || slugifySupplierId(displayName, existingIds);
 
-    setBusy(true);
+    // Commit any in-progress numeric drafts and enforce maxTokens < contextWindow.
+    const normalizedModels: ManagedModelConfig[] = draft.models.map((model) => {
+      const draftValues = numericDrafts[model.id];
+      if (!draftValues) return model;
+      const contextWindowRaw = Number.parseInt(draftValues.contextWindow.trim(), 10);
+      const maxTokensRaw = Number.parseInt(draftValues.maxTokens.trim(), 10);
+      const contextWindow =
+        Number.isFinite(contextWindowRaw) && contextWindowRaw >= 1024 && contextWindowRaw <= 10_000_000
+          ? contextWindowRaw
+          : model.contextWindow;
+      const maxTokens =
+        Number.isFinite(maxTokensRaw) && maxTokensRaw >= 256 && maxTokensRaw <= 2_000_000
+          ? maxTokensRaw
+          : model.maxTokens;
+      return {
+        ...model,
+        contextWindow,
+        maxTokens: clampMaxTokensForContextWindow(contextWindow, maxTokens),
+      };
+    });
+
+    setBusyOp("save");
     try {
       const headers = parseHeadersText(draft.headersText);
       const supplier: ManagedSupplierConfig = {
@@ -514,7 +570,7 @@ export function SupplierManagerSection({
         compatPreset: draft.compatPreset,
         compat: draft.compat,
         headers,
-        models: draft.models,
+        models: normalizedModels,
         ...(draft.apiKeyEnv.trim() ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
       };
       const res = await rpcUpsertSupplier({
@@ -529,13 +585,13 @@ export function SupplierManagerSection({
       if (res.warning) {
         toast.show(`供应商已保存，但目录同步提示：${res.warning}`, { variant: "warning" });
       } else {
-        toast.show(`已保存供应商「${displayName}」（已启用 ${draft.models.length} 个模型）`, { variant: "success" });
+        toast.show(`已保存供应商「${displayName}」（已启用 ${normalizedModels.length} 个模型）`, { variant: "success" });
       }
     } catch (err) {
       if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : "保存供应商失败");
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setBusyOp(null);
     }
   };
 
@@ -565,7 +621,7 @@ export function SupplierManagerSection({
           label="添加供应商"
           icon="Plus"
           tone="accent"
-          disabled={busy}
+          disabled={isLocked}
           theme={theme}
           onPress={openAddDraft}
         />
@@ -583,7 +639,7 @@ export function SupplierManagerSection({
             onPress={() => {
               void reloadRegistry();
             }}
-            disabled={busy}
+            disabled={isLocked}
           />
         ) : suppliers.length === 0 && !draft ? (
           <View style={{ gap: 10 }}>
@@ -598,7 +654,7 @@ export function SupplierManagerSection({
                 label="添加供应商"
                 icon="Plus"
                 tone="accent"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={openAddDraft}
               />
@@ -606,11 +662,11 @@ export function SupplierManagerSection({
                 testID="dsh-empty-import-dsh-btn"
                 label="从本机 DSH 导入"
                 icon="Download"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={() => {
-                  if (busy) return;
-                  setBusy(true);
+                  if (isLocked) return;
+                  setBusyOp("import");
                   void rpcImportDsh({ mode: "merge" })
                     .then((res) => {
                       if (!mountedRef.current) return;
@@ -630,7 +686,7 @@ export function SupplierManagerSection({
                       if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导入失败");
                     })
                     .finally(() => {
-                      if (mountedRef.current) setBusy(false);
+                      if (mountedRef.current) setBusyOp(null);
                     });
                 }}
               />
@@ -675,9 +731,9 @@ export function SupplierManagerSection({
                       testID={`dsh-toggle-supplier-${supplier.id}`}
                       label=""
                       value={supplier.enabled}
-                      disabled={busy}
+                      disabled={isLocked}
                       onValueChange={(enabled) => {
-                        setBusy(true);
+                        setBusyOp("save");
                         void rpcToggleSupplier({ supplierId: supplier.id, enabled })
                           .then((res) => {
                             if (mountedRef.current) applyRegistry(res.registry);
@@ -686,7 +742,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "切换状态失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusy(false);
+                            if (mountedRef.current) setBusyOp(null);
                           });
                       }}
                     />
@@ -697,7 +753,7 @@ export function SupplierManagerSection({
                       testID={`dsh-edit-supplier-${supplier.id}`}
                       label="编辑 / 选模型"
                       icon="Pencil"
-                      disabled={busy}
+                      disabled={isLocked}
                       theme={theme}
                       onPress={() => openEditDraft(supplier)}
                     />
@@ -705,7 +761,7 @@ export function SupplierManagerSection({
                       testID={`dsh-test-supplier-${supplier.id}`}
                       label="测试"
                       icon="Activity"
-                      disabled={busy}
+                      disabled={isLocked}
                       theme={theme}
                       onPress={() => void handleTestSavedSupplier(supplier)}
                     />
@@ -714,16 +770,16 @@ export function SupplierManagerSection({
                         testID={`dsh-move-up-${supplier.id}`}
                         label="上移"
                         icon="ArrowUp"
-                        disabled={busy}
+                        disabled={isLocked}
                         theme={theme}
                         onPress={() => {
-                          setBusy(true);
+                          setBusyOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "up" })
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
                             })
                             .finally(() => {
-                              if (mountedRef.current) setBusy(false);
+                              if (mountedRef.current) setBusyOp(null);
                             });
                         }}
                       />
@@ -733,16 +789,16 @@ export function SupplierManagerSection({
                         testID={`dsh-move-down-${supplier.id}`}
                         label="下移"
                         icon="ArrowDown"
-                        disabled={busy}
+                        disabled={isLocked}
                         theme={theme}
                         onPress={() => {
-                          setBusy(true);
+                          setBusyOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "down" })
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
                             })
                             .finally(() => {
-                              if (mountedRef.current) setBusy(false);
+                              if (mountedRef.current) setBusyOp(null);
                             });
                         }}
                       />
@@ -753,10 +809,10 @@ export function SupplierManagerSection({
                           testID={`dsh-confirm-delete-${supplier.id}`}
                           label="确认删除"
                           tone="danger"
-                          disabled={busy}
+                          disabled={isLocked}
                           theme={theme}
                           onPress={() => {
-                            setBusy(true);
+                            setBusyOp("delete");
                             void rpcDeleteSupplier({ supplierId: supplier.id })
                               .then((res) => {
                                 if (!mountedRef.current) return;
@@ -769,13 +825,13 @@ export function SupplierManagerSection({
                                 if (mountedRef.current) toast.error(err instanceof Error ? err.message : "删除失败");
                               })
                               .finally(() => {
-                                if (mountedRef.current) setBusy(false);
+                                if (mountedRef.current) setBusyOp(null);
                               });
                           }}
                         />
                         <CompactButton
                           label="取消"
-                          disabled={busy}
+                          disabled={isLocked}
                           theme={theme}
                           onPress={() => setConfirmDeleteId(null)}
                         />
@@ -785,7 +841,7 @@ export function SupplierManagerSection({
                         testID={`dsh-delete-supplier-${supplier.id}`}
                         label="删除"
                         icon="Trash2"
-                        disabled={busy}
+                        disabled={isLocked}
                         theme={theme}
                         onPress={() => setConfirmDeleteId(supplier.id)}
                       />
@@ -821,7 +877,7 @@ export function SupplierManagerSection({
                 value={draft.displayName}
                 placeholder="例如 tokenplan1 或 阿里云百炼"
                 placeholderTextColor={muted}
-                editable={!busy}
+                editable={!isLocked}
                 onChangeText={(text) => {
                   setDraft((prev) =>
                     prev
@@ -840,13 +896,13 @@ export function SupplierManagerSection({
             </View>
 
             <View style={{ gap: 6 }}>
-              <Text style={{ color: muted, fontSize: 12 }}>供应商标识 ID（仅英文/数字/短横线）</Text>
+              <Text style={{ color: muted, fontSize: 12 }}>供应商标识 ID（英文、数字、点、下划线、短横线）</Text>
               <TextInput
                 testID="dsh-editor-id"
                 value={draft.id}
                 placeholder="留空自动生成"
                 placeholderTextColor={muted}
-                editable={!busy}
+                editable={!isLocked}
                 onChangeText={(text) => setDraft((prev) => (prev ? { ...prev, id: text, idTouched: true } : prev))}
                 style={inputStyle}
               />
@@ -859,7 +915,7 @@ export function SupplierManagerSection({
                 value={draft.baseURL}
                 placeholder="https://example.com/v1"
                 placeholderTextColor={muted}
-                editable={!busy}
+                editable={!isLocked}
                 onChangeText={(text) => setDraft((prev) => (prev ? { ...prev, baseURL: text } : prev))}
                 style={inputStyle}
               />
@@ -875,12 +931,43 @@ export function SupplierManagerSection({
                 placeholder={draft.hasStoredKey && !draft.clearApiKey ? "留空保持原密钥不变" : "输入 sk-..."}
                 placeholderTextColor={muted}
                 secureTextEntry
-                editable={!busy}
+                editable={!isLocked}
                 onChangeText={(text) =>
                   setDraft((prev) => (prev ? { ...prev, apiKey: text, clearApiKey: false } : prev))
                 }
                 style={inputStyle}
               />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: muted, fontSize: 12 }}>
+                自定义请求头（每行一个，格式 Header-Name: value）
+              </Text>
+              <TextInput
+                testID="dsh-editor-headers"
+                value={draft.headersText}
+                onChangeText={(text) =>
+                  setDraft((prev) => (prev ? { ...prev, headersText: text } : prev))
+                }
+                placeholder="例如 X-Custom-Header: value"
+                placeholderTextColor={muted}
+                editable={!isLocked}
+                multiline
+                numberOfLines={3}
+                style={{
+                  ...inputStyle,
+                  minHeight: 60,
+                  textAlignVertical: "top",
+                }}
+              />
+              {headersError && (
+                <Text
+                  testID="dsh-editor-headers-error"
+                  style={{ color: theme.colors.statusDanger, fontSize: 12 }}
+                >
+                  {headersError}
+                </Text>
+              )}
             </View>
 
             <SettingsSelect
@@ -889,7 +976,7 @@ export function SupplierManagerSection({
               hint="Qwen/百炼/代理默认自动填入 thinkingFormat: qwen 等参数"
               value={draft.compatPreset}
               options={COMPAT_PRESET_OPTIONS}
-              disabled={busy}
+              disabled={isLocked}
               onValueChange={(preset) => {
                 setDraft((prev) =>
                   prev
@@ -908,7 +995,7 @@ export function SupplierManagerSection({
                 <SettingsSwitch
                   label="supportsReasoningEffort"
                   value={Boolean(draft.compat.supportsReasoningEffort)}
-                  disabled={busy}
+                  disabled={isLocked}
                   onValueChange={(v) =>
                     setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsReasoningEffort: v } } : prev))
                   }
@@ -916,7 +1003,7 @@ export function SupplierManagerSection({
                 <SettingsSwitch
                   label="supportsDeveloperRole"
                   value={Boolean(draft.compat.supportsDeveloperRole)}
-                  disabled={busy}
+                  disabled={isLocked}
                   onValueChange={(v) =>
                     setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsDeveloperRole: v } } : prev))
                   }
@@ -924,7 +1011,7 @@ export function SupplierManagerSection({
                 <SettingsSwitch
                   label="supportsStrictMode"
                   value={Boolean(draft.compat.supportsStrictMode)}
-                  disabled={busy}
+                  disabled={isLocked}
                   onValueChange={(v) =>
                     setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsStrictMode: v } } : prev))
                   }
@@ -933,7 +1020,7 @@ export function SupplierManagerSection({
                   value={draft.compat.thinkingFormat ?? ""}
                   placeholder="thinkingFormat（如 qwen / openai，可留空）"
                   placeholderTextColor={muted}
-                  editable={!busy}
+                  editable={!isLocked}
                   onChangeText={(text) =>
                     setDraft((prev) =>
                       prev
@@ -958,7 +1045,7 @@ export function SupplierManagerSection({
                 label="获取可用模型"
                 icon="RefreshCw"
                 tone="accent"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={() => void handleFetchModels()}
               />
@@ -966,7 +1053,7 @@ export function SupplierManagerSection({
                 testID="dsh-editor-test-conn"
                 label="测试连通性"
                 icon="Activity"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={() => void handleTestDraft()}
               />
@@ -998,14 +1085,14 @@ export function SupplierManagerSection({
                 </View>
                 <CompactButton
                   label={onlySelectedModels ? "查看全部" : "仅看已选"}
-                  disabled={busy}
+                  disabled={isLocked}
                   theme={theme}
                   onPress={() => setOnlySelectedModels((prev) => !prev)}
                 />
                 <CompactButton
                   testID="dsh-editor-select-all-models"
                   label="全选匹配"
-                  disabled={busy || combinedCatalogForDraft.length === 0}
+                  disabled={isLocked || combinedCatalogForDraft.length === 0}
                   theme={theme}
                   onPress={handleSelectAllFiltered}
                 />
@@ -1053,9 +1140,22 @@ export function SupplierManagerSection({
                             testID={`dsh-model-config-toggle-${entry.config.id}`}
                             accessibilityRole="button"
                             accessibilityLabel={`调整模型 ${entry.config.id} 参数`}
-                            onPress={() =>
-                              setEditingModelId((prev) => (prev === entry.config.id ? null : entry.config.id))
-                            }
+                            onPress={() => {
+                              const next = editingModelId === entry.config.id ? null : entry.config.id;
+                              setEditingModelId(next);
+                              if (next) {
+                                setNumericDrafts((prev) => {
+                                  if (prev[next]) return prev;
+                                  return {
+                                    ...prev,
+                                    [next]: {
+                                      contextWindow: String(entry.config.contextWindow),
+                                      maxTokens: String(entry.config.maxTokens),
+                                    },
+                                  };
+                                });
+                              }
+                            }}
                             style={{ padding: 4 }}
                           >
                             <Icon name="SlidersHorizontal" size={14} color={muted} />
@@ -1068,13 +1168,37 @@ export function SupplierManagerSection({
                             <View style={{ flex: 1, gap: 2 }}>
                               <Text style={{ color: muted, fontSize: 11 }}>上下文窗口</Text>
                               <TextInput
-                                value={String(entry.config.contextWindow)}
+                                testID={`dsh-model-context-window-${entry.config.id}`}
+                                value={numericDrafts[entry.config.id]?.contextWindow ?? String(entry.config.contextWindow)}
                                 onChangeText={(val) => {
+                                  setNumericDrafts((prev) => ({
+                                    ...prev,
+                                    [entry.config.id]: {
+                                      ...(prev[entry.config.id] ?? { maxTokens: String(entry.config.maxTokens) }),
+                                      contextWindow: val,
+                                    },
+                                  }));
                                   const parsed = Number.parseInt(val.trim(), 10);
-                                  if (Number.isFinite(parsed) && parsed >= 1024) {
+                                  if (Number.isFinite(parsed) && parsed >= 1024 && parsed <= 10_000_000) {
                                     updateSelectedModelConfig(entry.config.id, (prev) => ({
                                       ...prev,
                                       contextWindow: parsed,
+                                    }));
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const model = draft?.models.find((m) => m.id === entry.config.id);
+                                  if (!model) return;
+                                  const current = numericDrafts[entry.config.id]?.contextWindow ?? String(model.contextWindow);
+                                  const parsed = Number.parseInt(current.trim(), 10);
+                                  if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 10_000_000) {
+                                    toast.show("上下文窗口必须为 1024 ~ 10000000 的整数", { variant: "warning" });
+                                    setNumericDrafts((prev) => ({
+                                      ...prev,
+                                      [entry.config.id]: {
+                                        ...(prev[entry.config.id] ?? { maxTokens: String(model.maxTokens) }),
+                                        contextWindow: String(model.contextWindow),
+                                      },
                                     }));
                                   }
                                 }}
@@ -1084,13 +1208,37 @@ export function SupplierManagerSection({
                             <View style={{ flex: 1, gap: 2 }}>
                               <Text style={{ color: muted, fontSize: 11 }}>最大输出 Token</Text>
                               <TextInput
-                                value={String(entry.config.maxTokens)}
+                                testID={`dsh-model-max-tokens-${entry.config.id}`}
+                                value={numericDrafts[entry.config.id]?.maxTokens ?? String(entry.config.maxTokens)}
                                 onChangeText={(val) => {
+                                  setNumericDrafts((prev) => ({
+                                    ...prev,
+                                    [entry.config.id]: {
+                                      ...(prev[entry.config.id] ?? { contextWindow: String(entry.config.contextWindow) }),
+                                      maxTokens: val,
+                                    },
+                                  }));
                                   const parsed = Number.parseInt(val.trim(), 10);
-                                  if (Number.isFinite(parsed) && parsed >= 256) {
+                                  if (Number.isFinite(parsed) && parsed >= 256 && parsed <= 2_000_000) {
                                     updateSelectedModelConfig(entry.config.id, (prev) => ({
                                       ...prev,
                                       maxTokens: parsed,
+                                    }));
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const model = draft?.models.find((m) => m.id === entry.config.id);
+                                  if (!model) return;
+                                  const current = numericDrafts[entry.config.id]?.maxTokens ?? String(model.maxTokens);
+                                  const parsed = Number.parseInt(current.trim(), 10);
+                                  if (!Number.isFinite(parsed) || parsed < 256 || parsed > 2_000_000) {
+                                    toast.show("最大输出 Token 必须为 256 ~ 2000000 的整数", { variant: "warning" });
+                                    setNumericDrafts((prev) => ({
+                                      ...prev,
+                                      [entry.config.id]: {
+                                        ...(prev[entry.config.id] ?? { contextWindow: String(model.contextWindow) }),
+                                        maxTokens: String(model.maxTokens),
+                                      },
                                     }));
                                   }
                                 }}
@@ -1218,7 +1366,9 @@ export function SupplierManagerSection({
                                       const restored =
                                         profile.defaultSelectedLevels.length > 0
                                           ? profile.defaultSelectedLevels
-                                          : (["off", "low", "medium", "high"] as const);
+                                          : profile.supportedLevels.length > 0
+                                            ? profile.supportedLevels
+                                            : (["off", "low", "medium", "high"] as const);
                                       updateSelectedModelConfig(entry.config.id, (prev) => ({
                                         ...prev,
                                         reasoningEfforts: isNoThinking ? reasoningEffortsFromLevels(restored) : false,
@@ -1275,7 +1425,7 @@ export function SupplierManagerSection({
                   testID="dsh-editor-add-manual-model"
                   label="添加"
                   icon="Plus"
-                  disabled={busy || !manualModelId.trim()}
+                  disabled={isLocked || !manualModelId.trim()}
                   theme={theme}
                   onPress={handleAddManualModel}
                 />
@@ -1286,15 +1436,15 @@ export function SupplierManagerSection({
               <CompactButton
                 testID="dsh-editor-cancel"
                 label="取消"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={() => setDraft(null)}
               />
               <CompactButton
                 testID="dsh-editor-save"
-                label={busy ? "保存中..." : "保存并立即生效"}
+                label={busyOp === "save" ? "保存中..." : "保存并立即生效"}
                 tone="accent"
-                disabled={busy}
+                disabled={isLocked}
                 theme={theme}
                 onPress={() => void handleSaveDraft()}
               />
@@ -1319,13 +1469,13 @@ export function SupplierManagerSection({
                 hint={hint}
                 value={registry.document.routingRoles[field]}
                 options={enabledModelOptions}
-                disabled={busy}
+                disabled={isLocked}
                 onValueChange={(value) => {
                   const nextRoles: RoutingRoles = {
                     ...registry.document.routingRoles,
                     [field]: value,
                   };
-                  setBusy(true);
+                  setBusyOp("save");
                   void rpcUpdateRoles({ routingRoles: nextRoles })
                     .then((res) => {
                       if (!mountedRef.current) return;
@@ -1336,7 +1486,7 @@ export function SupplierManagerSection({
                       if (mountedRef.current) toast.error(err instanceof Error ? err.message : "更新角色失败");
                     })
                     .finally(() => {
-                      if (mountedRef.current) setBusy(false);
+                      if (mountedRef.current) setBusyOp(null);
                     });
                 }}
               />
@@ -1362,10 +1512,10 @@ export function SupplierManagerSection({
                   testID="dsh-tools-import-dsh"
                   label="从本机 ~/.dsh 导入"
                   icon="Download"
-                  disabled={busy}
+                  disabled={isLocked}
                   theme={theme}
                   onPress={() => {
-                    setBusy(true);
+                    setBusyOp("import");
                     void rpcImportDsh({ mode: "merge" })
                       .then((res) => {
                         if (!mountedRef.current) return;
@@ -1385,7 +1535,7 @@ export function SupplierManagerSection({
                         if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导入失败");
                       })
                       .finally(() => {
-                        if (mountedRef.current) setBusy(false);
+                        if (mountedRef.current) setBusyOp(null);
                       });
                   }}
                 />
@@ -1393,7 +1543,7 @@ export function SupplierManagerSection({
                   testID="dsh-tools-json-toggle"
                   label="跨主机 JSON 导入 / 导出"
                   icon="FileCode"
-                  disabled={busy}
+                  disabled={isLocked}
                   theme={theme}
                   onPress={() => setJsonPanelOpen((prev) => !prev)}
                 />
@@ -1401,7 +1551,7 @@ export function SupplierManagerSection({
                   testID="dsh-tools-export-dsh"
                   label="手动导出到 ~/.dsh"
                   icon="Upload"
-                  disabled={busy || !registry?.hasActiveManagedSuppliers}
+                  disabled={isLocked || !registry?.hasActiveManagedSuppliers}
                   theme={theme}
                   onPress={() => setConfirmExportDsh(true)}
                 />
@@ -1429,10 +1579,10 @@ export function SupplierManagerSection({
                       testID="dsh-confirm-export-dsh-btn"
                       label="备份并导出"
                       tone="accent"
-                      disabled={busy}
+                      disabled={isLocked}
                       theme={theme}
                       onPress={() => {
-                        setBusy(true);
+                        setBusyOp("export");
                         void rpcExportDsh({})
                           .then((res) => {
                             if (!mountedRef.current) return;
@@ -1446,13 +1596,13 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导出到 ~/.dsh 失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusy(false);
+                            if (mountedRef.current) setBusyOp(null);
                           });
                       }}
                     />
                     <CompactButton
                       label="取消"
-                      disabled={busy}
+                      disabled={isLocked}
                       theme={theme}
                       onPress={() => setConfirmExportDsh(false)}
                     />
@@ -1473,10 +1623,10 @@ export function SupplierManagerSection({
                       testID="dsh-json-export-btn"
                       label="生成并复制 JSON"
                       icon="Copy"
-                      disabled={busy}
+                      disabled={isLocked}
                       theme={theme}
                       onPress={() => {
-                        setBusy(true);
+                        setBusyOp("export");
                         void rpcExportJson({ includeSecrets: includeSecretsExport })
                           .then(async (res) => {
                             if (!mountedRef.current) return;
@@ -1488,17 +1638,17 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "导出 JSON 失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusy(false);
+                            if (mountedRef.current) setBusyOp(null);
                           });
                       }}
                     />
                     <CompactButton
                       testID="dsh-json-import-merge-btn"
                       label="合并导入"
-                      disabled={busy || !jsonText.trim()}
+                      disabled={isLocked || !jsonText.trim()}
                       theme={theme}
                       onPress={() => {
-                        setBusy(true);
+                        setBusyOp("import");
                         void rpcImportJson({ json: jsonText, mode: "merge" })
                           .then((res) => {
                             if (!mountedRef.current) return;
@@ -1509,7 +1659,7 @@ export function SupplierManagerSection({
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
                           })
                           .finally(() => {
-                            if (mountedRef.current) setBusy(false);
+                            if (mountedRef.current) setBusyOp(null);
                           });
                       }}
                     />
@@ -1517,29 +1667,67 @@ export function SupplierManagerSection({
                       testID="dsh-json-import-replace-btn"
                       label="覆盖导入"
                       tone="danger"
-                      disabled={busy || !jsonText.trim()}
+                      disabled={isLocked || !jsonText.trim()}
                       theme={theme}
-                      onPress={() => {
-                        setBusy(true);
-                        void rpcImportJson({ json: jsonText, mode: "replace" })
-                          .then((res) => {
-                            if (!mountedRef.current) return;
-                            applyRegistry(res.registry);
-                            toast.show(`已覆盖导入 ${res.importedCount} 个供应商`, { variant: "success" });
-                          })
-                          .catch((err) => {
-                            if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
-                          })
-                          .finally(() => {
-                            if (mountedRef.current) setBusy(false);
-                          });
-                      }}
+                      onPress={() => setConfirmJsonReplace(true)}
                     />
                   </View>
+
+                  {confirmJsonReplace && (
+                    <View
+                      testID="dsh-json-replace-confirm"
+                      style={{
+                        borderWidth: 1,
+                        borderColor: theme.colors.statusDanger,
+                        borderRadius: 6,
+                        padding: 10,
+                        gap: 8,
+                      }}
+                    >
+                      <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
+                        确认覆盖导入？这将清空当前所有供应商配置并替换为 JSON 内容。
+                      </Text>
+                      <View style={{ flexDirection: "row", gap: 8 }}>
+                        <CompactButton
+                          testID="dsh-confirm-json-replace-btn"
+                          label="确认覆盖"
+                          tone="danger"
+                          disabled={isLocked}
+                          theme={theme}
+                          onPress={() => {
+                            setBusyOp("import");
+                            void rpcImportJson({ json: jsonText, mode: "replace" })
+                              .then((res) => {
+                                if (!mountedRef.current) return;
+                                applyRegistry(res.registry);
+                                setConfirmJsonReplace(false);
+                                toast.show(`已覆盖导入 ${res.importedCount} 个供应商`, { variant: "success" });
+                              })
+                              .catch((err) => {
+                                if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
+                              })
+                              .finally(() => {
+                                if (mountedRef.current) setBusyOp(null);
+                              });
+                          }}
+                        />
+                        <CompactButton
+                          label="取消"
+                          disabled={isLocked}
+                          theme={theme}
+                          onPress={() => setConfirmJsonReplace(false)}
+                        />
+                      </View>
+                    </View>
+                  )}
+
                   <TextInput
                     testID="dsh-json-textarea"
                     value={jsonText}
-                    onChangeText={setJsonText}
+                    onChangeText={(val) => {
+                      setJsonText(val);
+                      setConfirmJsonReplace(false);
+                    }}
                     multiline
                     numberOfLines={5}
                     placeholder="点击「生成并复制 JSON」导出，或在此粘贴其他主机的配置 JSON 后点击合并/覆盖导入"

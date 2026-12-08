@@ -1,0 +1,80 @@
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+export const DEFAULT_FS_RETRY_DELAYS_MS: readonly number[] = [40, 100, 200];
+
+export function isRetryableFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+export interface AtomicWriteOptions {
+  /** Posix file mode passed on create and chmod (non-Windows). Defaults to 0o600. */
+  mode?: number;
+  /** Parent directory creation mode. Defaults to 0o700 when mode is restricted, otherwise 0o755. */
+  dirMode?: number;
+  /** Flush file contents to disk before renaming into place. */
+  fsync?: boolean;
+  /** Custom backoff schedule for transient Windows EPERM/EBUSY/EACCES rename locks. */
+  retryDelaysMs?: readonly number[];
+  /** Optional hook invoked before rename (e.g. StateStore generation/writable check). */
+  beforeRename?: () => void;
+  /** Optional custom tmp path instead of the generated one. */
+  tmpPath?: string;
+  /** Optional test double replacing default file write. Skips descriptor fsync when provided. */
+  writeFileImpl?: (path: string, data: string, encoding: BufferEncoding) => Promise<void>;
+}
+
+/**
+ * Atomically replaces `filePath` via a sibling temporary file and bounded Windows rename retries.
+ * Cleans up the temporary file if any step fails before rename succeeds.
+ */
+export async function atomicWriteFileWithRetry(
+  filePath: string,
+  content: string,
+  options?: AtomicWriteOptions,
+): Promise<void> {
+  const mode = options?.mode ?? 0o600;
+  const dirMode = options?.dirMode ?? 0o700;
+  const retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_FS_RETRY_DELAYS_MS;
+  const tmpPath = options?.tmpPath ?? `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+  await mkdir(dirname(filePath), { recursive: true, mode: dirMode });
+  try {
+    if (options?.writeFileImpl) {
+      await options.writeFileImpl(tmpPath, content, "utf8");
+    } else if (options?.fsync) {
+      const handle = await open(tmpPath, "w", mode);
+      try {
+        await handle.writeFile(content, { encoding: "utf8" });
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    } else {
+      await writeFile(tmpPath, content, { encoding: "utf8", mode });
+    }
+
+    options?.beforeRename?.();
+
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(tmpPath, filePath);
+        break;
+      } catch (error) {
+        if (!isRetryableFsError(error) || attempt >= retryDelaysMs.length) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+      }
+    }
+
+    if (process.platform !== "win32") {
+      await chmod(filePath, mode).catch(() => undefined);
+    }
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}

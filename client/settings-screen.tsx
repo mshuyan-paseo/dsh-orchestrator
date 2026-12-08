@@ -13,7 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { clearBreaker, getSnapshot, statusUpdates, type Snapshot, type SupplierRegistryState } from "../shared/contracts";
+import { clearBreaker, getSnapshot, resetState, statusUpdates, type Snapshot, type SupplierRegistryState } from "../shared/contracts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, orchestratorSettings, type DelegationMode } from "../shared/settings";
 import { SupplierManagerSection } from "./supplier-manager";
 import {
@@ -59,12 +59,15 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(orchestratorSettings);
   const readSnapshot = useRpc(getSnapshot);
   const invokeClearBreaker = useRpc(clearBreaker);
+  const rpcResetState = useRpc(resetState);
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [snapshotStatus, setSnapshotStatus] = useState<"loading" | "ready" | "error">("loading");
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [modelSwitchError, setModelSwitchError] = useState<{ model: string; message: string } | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [hasManagedSuppliers, setHasManagedSuppliers] = useState(false);
+  const [confirmResetState, setConfirmResetState] = useState(false);
   // Advanced options stay collapsed until the user asks for them.
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -134,20 +137,20 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   useEffect(() => {
     if (settings.status !== "ready") return;
     let active = true;
-    if (!hasSnapshotRef.current) {
-      setSnapshotStatus("loading");
-      setSnapshotError(null);
-    }
+    setSnapshotStatus("loading");
+    setSnapshotError(null);
+    setModelSwitchError(null);
+    const requestedModel = inspectModel;
     void readSnapshot({ model: inspectModel || undefined })
       .then((res) => {
         if (active) applySnapshot(res);
       })
       .catch((err) => {
         if (!active || !mountedRef.current) return;
-        if (!hasSnapshotRef.current) {
-          setSnapshotStatus("error");
-          setSnapshotError(err instanceof Error ? err.message : "读取供应商实时状态失败");
-        }
+        const message = err instanceof Error ? err.message : "读取供应商实时状态失败";
+        setSnapshotStatus("error");
+        setSnapshotError(message);
+        setModelSwitchError({ model: requestedModel, message });
       });
     return () => {
       active = false;
@@ -155,11 +158,18 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   }, [settings.status, readSnapshot, applySnapshot, inspectModel]);
 
   const syncedPriorityValue = settings.status === "ready" ? settings.values.supplierPriority : "";
+  const lastSyncedPriorityRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (settings.status === "ready") {
-      setDraftPriority(syncedPriorityValue);
-      priorityInputRef.current?.replaceText(syncedPriorityValue);
+      // Preserve the user's unsaved draft while they are typing; only sync when the draft is still
+      // aligned with the previous synced value (or on first load).
+      const prevSynced = lastSyncedPriorityRef.current;
+      lastSyncedPriorityRef.current = syncedPriorityValue;
+      if (draftPriority === null || prevSynced === null || draftPriority === prevSynced) {
+        setDraftPriority(syncedPriorityValue);
+        priorityInputRef.current?.replaceText(syncedPriorityValue);
+      }
     }
   }, [settings.status, syncedPriorityValue]);
 
@@ -246,10 +256,9 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       triggerSubscriptionReconnect();
     }
     setBusyAction(true);
-    if (!hasSnapshotRef.current) {
-      setSnapshotStatus("loading");
-      setSnapshotError(null);
-    }
+    setSnapshotStatus("loading");
+    setSnapshotError(null);
+    setModelSwitchError(null);
     try {
       const next = await readSnapshot({ refreshModels: true, model: inspectModel || undefined });
       if (!mountedRef.current) return;
@@ -271,10 +280,9 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     } catch (err) {
       if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : "刷新供应商列表失败";
-      if (!hasSnapshotRef.current) {
-        setSnapshotStatus("error");
-        setSnapshotError(message);
-      }
+      setSnapshotStatus("error");
+      setSnapshotError(message);
+      setModelSwitchError({ model: inspectModel, message });
       toast.error(message);
     } finally {
       if (mountedRef.current) {
@@ -309,6 +317,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     const ok = await settings.save({ ...values, supplierPriority: nextPriority }, settings.revision);
     if (!mountedRef.current) return;
     if (ok) {
+      lastSyncedPriorityRef.current = nextPriority;
       setDraftPriority(nextPriority);
       priorityInputRef.current?.replaceText(nextPriority);
       toast.show("已更新供应商优先级", { variant: "success" });
@@ -320,6 +329,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     const ok = await settings.reset();
     if (!mountedRef.current) return;
     if (ok) {
+      lastSyncedPriorityRef.current = DEFAULT_SETTINGS.supplierPriority;
       setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
       priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
       toast.show("已恢复默认设置", { variant: "success" });
@@ -335,6 +345,23 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           if (!mountedRef.current) return;
           toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
         });
+    }
+  };
+
+  const handleResetState = async () => {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      const next = await rpcResetState({ viewModel: inspectModel || undefined });
+      if (!mountedRef.current) return;
+      applySnapshot(next);
+      setConfirmResetState(false);
+      toast.show("已隔离损坏文件并重建空状态", { variant: "success" });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.error(err instanceof Error ? err.message : "重建状态失败");
+    } finally {
+      if (mountedRef.current) setBusyAction(false);
     }
   };
 
@@ -491,6 +518,65 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   <Text style={{ color: theme.colors.statusDanger, fontWeight: "600" }}>写保护降级</Text>
                 </SettingsRow>
               )}
+              {snapshot?.persistenceError && !confirmResetState && (
+                <SettingsAction
+                  testID="dsh-reset-state-btn"
+                  label="隔离损坏文件并重建空状态"
+                  hint="隔离损坏的持久化文件并重建空状态，会丢失未同步的调度记录"
+                  actionLabel="隔离并重建"
+                  onPress={() => setConfirmResetState(true)}
+                  disabled={busyAction}
+                />
+              )}
+              {confirmResetState && (
+                <View
+                  testID="dsh-reset-state-confirm"
+                  style={{
+                    borderWidth: 1,
+                    borderColor: theme.colors.statusDanger,
+                    borderRadius: 6,
+                    padding: 10,
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                    确认隔离损坏文件并重建空状态？此操作不可撤销，会丢失未同步的调度记录。
+                  </Text>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <Pressable
+                      testID="dsh-reset-state-confirm-yes"
+                      accessibilityRole="button"
+                      onPress={() => void handleResetState()}
+                      style={{
+                        backgroundColor: theme.colors.statusDanger,
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 6,
+                        opacity: busyAction ? 0.5 : 1,
+                      }}
+                      disabled={busyAction}
+                    >
+                      <Text style={{ color: theme.colors.accentForeground }}>确认</Text>
+                    </Pressable>
+                    <Pressable
+                      testID="dsh-reset-state-confirm-no"
+                      accessibilityRole="button"
+                      onPress={() => setConfirmResetState(false)}
+                      style={{
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 6,
+                        opacity: busyAction ? 0.5 : 1,
+                      }}
+                      disabled={busyAction}
+                    >
+                      <Text style={{ color }}>取消</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
               {typeof snapshot?.failedNotificationCount === "number" && snapshot.failedNotificationCount > 0 && (
                 <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>
                   已有 {snapshot.failedNotificationCount} 条父代理终态通知进入死信，请检查父会话是否仍可接收消息。
@@ -508,7 +594,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   }}
                 />
               )}
-              {(snapshotStatus === "loading" && !snapshot) || (snapshot !== null && !snapshotMatchesView) ? (
+              {(snapshotStatus === "loading" && !snapshot) ||
+              (snapshot !== null && !snapshotMatchesView && !modelSwitchError) ? (
                 <SettingsRow
                   testID="dsh-suppliers-loading"
                   label="正在加载供应商熔断状态…"
@@ -520,6 +607,23 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                     testID="dsh-suppliers-error"
                     label="供应商熔断状态读取失败"
                     error={snapshotError ?? "无法获取实时供应商状态"}
+                  />
+                  <SettingsAction
+                    testID="dsh-retry-snapshot"
+                    label="重新读取实时状态"
+                    actionLabel="重试"
+                    onPress={() => {
+                      void handleRefreshCatalog();
+                    }}
+                    disabled={busyAction}
+                  />
+                </View>
+              ) : modelSwitchError && !snapshotMatchesView ? (
+                <View>
+                  <SettingsRow
+                    testID="dsh-suppliers-error"
+                    label="目标模型熔断状态读取失败"
+                    error={modelSwitchError.message}
                   />
                   <SettingsAction
                     testID="dsh-retry-snapshot"
@@ -663,8 +767,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
             <>
               <SettingsSwitch
                 testID="dsh-enforce-manual"
-                label="手动新建 DSH 会话自动使用最高推理档"
-                hint="手动在界面新建 DSH 会话时，自动锁定该模型支持的最高推理档"
+                label="手动新建 DSH 会话未指定推理档时自动使用最高档"
+                hint="手动在界面新建 DSH 会话时，保留显式选择的推理档；未指定时自动锁定该模型支持的最高推理档"
                 value={values.enforceManualDeepSeekHigh}
                 onValueChange={(enforceManualDeepSeekHigh) => {
                   void settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);

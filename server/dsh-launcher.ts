@@ -1,5 +1,6 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, extname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
+import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 
 function hasPathSeparator(value: string): boolean {
   return value.includes("/") || value.includes("\\");
@@ -103,7 +104,9 @@ const LAUNCHER_LINES: readonly string[] = [
   "    return;",
   "  }",
   "  if (child.pid !== undefined) {",
-  '    execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => undefined);',
+  '    execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {',
+  '      if (err) process.stderr.write("dsh-launcher: taskkill failed for PID " + child.pid + ": " + err.message + "\\n");',
+  "    });",
   "  }",
   "};",
   "",
@@ -115,11 +118,17 @@ const LAUNCHER_LINES: readonly string[] = [
   "  process.exit(1);",
   "});",
   "",
+  "const SIGNAL_EXIT_CODES = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };",
+  "",
   'child.on("close", (code, signal) => {',
   '  if (typeof code === "number") {',
   "    process.exit(code);",
   "  }",
-  "  process.exit(signal ? 1 : 0);",
+  "  if (signal) {",
+  '    process.stderr.write("dsh-launcher: child terminated by signal " + signal + " (exit code null)\\n");',
+  "    process.exit(128 + (SIGNAL_EXIT_CODES[signal] || 1));",
+  "  }",
+  "  process.exit(0);",
   "});",
 ];
 
@@ -130,12 +139,12 @@ const LAUNCHER_LINES: readonly string[] = [
 export const DSH_LAUNCHER_SOURCE = `${LAUNCHER_LINES.join("\n")}\n`;
 
 export async function ensureLauncherFile(launcherPath: string): Promise<void> {
-  await mkdir(dirname(launcherPath), { recursive: true, mode: 0o700 });
   try {
     const existing = await readFile(launcherPath, "utf8");
     if (existing === DSH_LAUNCHER_SOURCE) return;
   } catch {
     // Missing or unreadable file will be written below.
   }
-  await writeFile(launcherPath, DSH_LAUNCHER_SOURCE, { encoding: "utf8", mode: 0o600 });
+  // Atomic temp-file + rename so concurrent workspace upgrades never observe a half-written launcher.
+  await atomicWriteFileWithRetry(launcherPath, DSH_LAUNCHER_SOURCE, { mode: 0o600, dirMode: 0o700 });
 }

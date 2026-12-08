@@ -18,7 +18,8 @@ import {
   buildOrchestratorPrompt,
   shouldInjectOrchestrator,
 } from "../server/prompt.ts";
-import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION } from "../shared/settings.ts";
+import { SettingsGate } from "../server/settings-gate.ts";
+import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
 test("structured failure classification covers auth, 5xx, ambiguous and hard quota", () => {
   assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 401, rawMessage: "invalid_api_key" }), "supplier_unavailable");
@@ -280,7 +281,9 @@ test("prompt and tool descriptions guide complexity-based model/thinking selecti
   assert.match(prompt, /自主决策 `model` 与 `thinkingOptionId`/);
   assert.match(prompt, /deepseek-v4\.1-flash-1017/);
   assert.match(prompt, /qwen4-max/);
-  assert.match(prompt, /glm-5\.3/);
+  // The static fallback tiers no longer hardcode an outdated model name.
+  assert.doesNotMatch(prompt, /glm-5\.3/);
+  assert.match(prompt, /其他已启用的编程\/通用模型可作备选/);
   assert.match(prompt, /xhigh/);
   assert.match(prompt, /省略参数则自动回退默认模型并采用该模型支持的最高推理档/);
   assert.match(prompt, /all_exhausted/);
@@ -409,4 +412,134 @@ test("summarizeAvailableModels groups by model name with deduped suppliers and o
   assert.deepEqual(models[1]?.thinkingOptionIds, ["low", "high", "max"]);
   assert.equal(models[1]?.highestThinkingOptionId, "max");
   assert.equal(models[2]?.highestThinkingOptionId, "max");
+});
+
+test("a hung in-flight catalog fetch is cleared by the watchdog and never poisons the bucket", async () => {
+  let listCalls = 0;
+  let release!: (value: { models: Array<{ id: string; label: string }>; error: null }) => void;
+  const hung = new Promise<{ models: Array<{ id: string; label: string }>; error: null }>((resolve) => { release = resolve; });
+  const paseo = {
+    providers: {
+      listModels: () => {
+        listCalls += 1;
+        return listCalls === 1 ? hung : Promise.resolve({ models: [{ id: "m2", label: "m2" }], error: null });
+      },
+      refresh: async () => undefined,
+    },
+  } as never;
+  const cache = new ModelCatalogCache(0, { inFlightTimeoutMs: 30 });
+
+  await assert.rejects(
+    cache.getModels(paseo, { timeoutMs: 500 }),
+    (error: unknown) => (error as Error).name === "TimeoutError",
+  );
+  assert.match(cache.peek().error ?? "", /挂起超过 30ms/);
+
+  // The bucket self-heals: a new fetch starts instead of reusing the hung promise forever.
+  const recovered = await cache.getModels(paseo, { timeoutMs: 500 });
+  assert.deepEqual(recovered.models.map((model) => model.id), ["m2"]);
+  assert.equal(cache.peek().error, null);
+  assert.equal(listCalls, 2);
+
+  // The late-settling hung worker must not clobber the newer cache.
+  release({ models: [{ id: "late", label: "late" }], error: null });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(cache.peek().models.map((model) => model.id), ["m2"]);
+});
+
+test("the in-flight watchdog keeps the last-known-good catalog when a force refresh hangs", async () => {
+  let listCalls = 0;
+  let release!: (value: { models: Array<{ id: string; label: string }>; error: null }) => void;
+  const hung = new Promise<{ models: Array<{ id: string; label: string }>; error: null }>((resolve) => { release = resolve; });
+  const paseo = {
+    providers: {
+      listModels: () => {
+        listCalls += 1;
+        return listCalls === 1
+          ? Promise.resolve({ models: [{ id: "m1", label: "m1" }], error: null })
+          : hung;
+      },
+      refresh: async () => undefined,
+    },
+  } as never;
+  const cache = new ModelCatalogCache(0, { inFlightTimeoutMs: 30 });
+
+  assert.deepEqual((await cache.getModels(paseo)).models.map((model) => model.id), ["m1"]);
+  await assert.rejects(
+    cache.getModels(paseo, { forceRefresh: true, timeoutMs: 500 }),
+    (error: unknown) => (error as Error).name === "TimeoutError",
+  );
+  // Last-known-good data survives the hung force refresh; the error is recorded, not fatal.
+  assert.deepEqual(cache.peek().models.map((model) => model.id), ["m1"]);
+  assert.match(cache.peek().error ?? "", /挂起/);
+  release({ models: [], error: null });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(cache.peek().models.map((model) => model.id), ["m1"]);
+});
+
+test("role-model fallbacks match token boundaries: max never hits minimax, mini never hits gemini", () => {
+  const ctx = {
+    availableModels: [
+      { modelName: "gemini-2.5-pro", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+      { modelName: "minimax-m2", suppliers: ["tp2"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+      { modelName: "qwen4-mini", suppliers: ["tp3"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
+    ],
+    routingRoles: {},
+  };
+  const desc = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
+  // The complex tier's "max" fallback must not substring-match minimax-m2; it falls back to the first model.
+  assert.ok(desc.includes('严苛算法边界：`model: "gemini-2.5-pro"'));
+  assert.ok(!desc.includes('严苛算法边界：`model: "minimax-m2"'));
+  // The fast tier's "mini" fallback must not substring-match gemini, but boundary-matches qwen4-mini.
+  assert.ok(desc.includes('简单机械修改：`model: "qwen4-mini"'));
+  assert.ok(!desc.includes('简单机械修改：`model: "gemini-2.5-pro"'));
+
+  // Positive controls: a delimited "max" token still matches.
+  const positive = buildDispatchToolDescription(DEFAULT_SETTINGS, {
+    availableModels: [
+      { modelName: "custom-max-preview", suppliers: ["tp1"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" },
+      { modelName: "deepseek-reasoner", suppliers: ["tp2"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" },
+    ],
+    routingRoles: {},
+  });
+  assert.ok(positive.includes('严苛算法边界：`model: "custom-max-preview"'));
+});
+
+test("SettingsGate.refresh ignores a stale concurrent read that resolves after a newer one", async () => {
+  type ReadState = { status: "ready"; values: OrchestratorSettingsValues };
+  const makeHandle = () => {
+    const resolvers: Array<(state: ReadState) => void> = [];
+    const rejecters: Array<(error: Error) => void> = [];
+    const handle = {
+      read: () => new Promise<ReadState>((resolve, reject) => { resolvers.push(resolve); rejecters.push(reject); }),
+      subscribe: () => () => undefined,
+    };
+    return { handle, resolvers, rejecters };
+  };
+
+  // Out-of-order success: the older read must not overwrite the newer applied values.
+  const first = makeHandle();
+  const gate = new SettingsGate({ handle: first.handle as never, isDisposed: () => false });
+  const older = gate.refresh();
+  const newer = gate.refresh();
+  first.resolvers[1]!({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: false } });
+  await newer;
+  assert.equal(gate.values.enabled, false);
+  first.resolvers[0]!({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true } });
+  await older;
+  assert.equal(gate.values.enabled, false);
+  assert.equal(gate.status, "ready");
+
+  // Out-of-order failure: a superseded read error must not degrade a newer ready state either.
+  const second = makeHandle();
+  const gate2 = new SettingsGate({ handle: second.handle as never, isDisposed: () => false });
+  const olderFailing = gate2.refresh();
+  const newerReady = gate2.refresh();
+  second.resolvers[1]!({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true } });
+  await newerReady;
+  second.rejecters[0]!(new Error("stale read exploded"));
+  await olderFailing;
+  assert.equal(gate2.status, "ready");
+  assert.equal(gate2.error, null);
+  assert.equal(gate2.values.enabled, true);
 });

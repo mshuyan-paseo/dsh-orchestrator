@@ -185,7 +185,7 @@ test("followupJob honors per-followup changes and keeps original job pin when om
   }
 });
 
-test("handleBeforeAgentCreate fails over manual sessions per opened model and enforces highest thinking", async () => {
+test("handleBeforeAgentCreate fails over manual sessions per opened model and respects explicit thinking", async () => {
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"]),
@@ -211,7 +211,9 @@ test("handleBeforeAgentCreate fails over manual sessions per opened model and en
       probeLeaseExpiresAt: null,
       lastSuccessAt: null,
     };
-    const result = await harness.engine.handleBeforeAgentCreate(
+    // An explicit concrete level is the user's deliberate choice: even with
+    // enforceManualDeepSeekHigh=true (the default) it must survive the open-source failover.
+    const explicitLow = await harness.engine.handleBeforeAgentCreate(
       {
         config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1, thinkingOptionId: "low" },
         metadata: {},
@@ -219,8 +221,31 @@ test("handleBeforeAgentCreate fails over manual sessions per opened model and en
       harness.api,
       harness.settings,
     );
-    assert.equal(result?.config.model, glm2);
-    assert.equal(result?.config.thinkingOptionId, "max");
+    assert.equal(explicitLow?.config.model, glm2);
+    assert.equal(explicitLow?.config.thinkingOptionId, "low");
+
+    // Omitted or "auto" thinking still locks to the selected model's highest level.
+    const omitted = await harness.engine.handleBeforeAgentCreate(
+      {
+        config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1 },
+        metadata: {},
+      } as never,
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(omitted?.config.model, glm2);
+    assert.equal(omitted?.config.thinkingOptionId, "max");
+
+    const auto = await harness.engine.handleBeforeAgentCreate(
+      {
+        config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1, thinkingOptionId: "auto" },
+        metadata: {},
+      } as never,
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(auto?.config.model, glm2);
+    assert.equal(auto?.config.thinkingOptionId, "max");
   } finally {
     await harness.cleanup();
   }

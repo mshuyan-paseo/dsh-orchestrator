@@ -1,20 +1,20 @@
-import { chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   clampMaxTokensForContextWindow,
   compatForPreset,
   detectCompatPreset,
-  dshCredentialRefForSupplier,
   inferModelDefaults,
   ManagedSupplierConfigSchema,
   normalizeReasoningEffortsForDsh,
+  resolveSupplierCredentialRefs,
   slugifySupplierId,
   type ManagedModelConfig,
   type ManagedSupplierConfig,
   type SupplierRegistryDocument,
 } from "../shared/suppliers.ts";
+import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import { defaultDshHome } from "./dsh-patch.ts";
 import { buildManagedProvidersPatchObject } from "./supplier-store.ts";
 
@@ -99,18 +99,7 @@ async function readOptionalFile(filePath: string): Promise<string | null> {
 }
 
 async function atomicWriteFile(filePath: string, content: string, mode = 0o600): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  await writeFile(tmpPath, content, { encoding: "utf8", mode });
-  try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
-  }
-  if (process.platform !== "win32") {
-    await chmod(filePath, mode).catch(() => undefined);
-  }
+  await atomicWriteFileWithRetry(filePath, content, { mode, dirMode: 0o700 });
 }
 
 async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
@@ -329,11 +318,12 @@ export async function exportSuppliersToLocalDsh(options: {
   }
 
   const exportedModels = activeSuppliers.reduce((sum, s) => sum + s.models.length, 0);
+  const credentialRefs = resolveSupplierCredentialRefs(activeSuppliers);
   const providers = buildManagedProvidersPatchObject(
     options.document,
     options.secrets,
     (supplier) => supplier.baseURL,
-    (supplier) => supplier.apiKeyEnv || dshCredentialRefForSupplier(supplier.id),
+    (supplier) => credentialRefs.get(supplier.id)!,
   );
   const llmSliceText = buildLlmPiAiSliceText(providers);
   const defaultAcp = resolveDefaultAcpSelection(options.document)!;
@@ -426,15 +416,25 @@ export async function exportSuppliersToLocalDsh(options: {
     }
   }
   const existingRefs = isPlainRecord(credsDoc.refs) ? { ...credsDoc.refs } : {};
+  const activeRefNames = new Set<string>();
   for (const supplier of activeSuppliers) {
     const secret = options.secrets[supplier.id]?.trim();
     if (!secret) continue;
-    const refName = supplier.apiKeyEnv || dshCredentialRefForSupplier(supplier.id);
+    const refName = credentialRefs.get(supplier.id)!;
+    activeRefNames.add(refName);
     existingRefs[refName] = secret;
+  }
+  // 清理不再对应当前活动供应商的陈旧 DSH_ORCH_* refs，严格保留用户自定义 refs
+  for (const key of Object.keys(existingRefs)) {
+    if (key.startsWith("DSH_ORCH_") && !activeRefNames.has(key)) {
+      delete existingRefs[key];
+    }
   }
   credsDoc.version = credsDoc.version ?? 1;
   credsDoc.refs = existingRefs;
   await atomicWriteFile(credsPath, stringifyYaml(credsDoc, { lineWidth: 0 }), 0o600);
+
+  await rotateExportBackups(join(dshHome, "backups"));
 
   return {
     backupDir,
@@ -442,4 +442,25 @@ export async function exportSuppliersToLocalDsh(options: {
     exportedSuppliers: activeSuppliers.length,
     exportedModels,
   };
+}
+
+async function rotateExportBackups(backupsDir: string): Promise<void> {
+  try {
+    const entries = await readdir(backupsDir, { withFileTypes: true });
+    const prefix = "dsh-orchestrator-export-";
+    const dirs = entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))
+      .map((entry) => entry.name)
+      .sort();
+    if (dirs.length <= 10) return;
+    for (const name of dirs.slice(0, dirs.length - 10)) {
+      try {
+        await rm(join(backupsDir, name), { recursive: true, force: true });
+      } catch (err) {
+        console.warn(`清理陈旧备份目录失败: ${name}`, err);
+      }
+    }
+  } catch (err) {
+    console.warn("备份清理轮转失败", err);
+  }
 }

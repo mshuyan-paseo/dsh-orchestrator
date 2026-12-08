@@ -41,7 +41,18 @@ const MODEL_SELECTION_TIERS =
   "确定性高的只读摸底 / 跨目录检索 / 简单机械修改：`model: \"deepseek-v4.1-flash-1017\", thinkingOptionId: \"high\"`（质量有把握前提下提速）；" +
   "中等功能实现 / 重构 / 写单测 / 常规排障：`model: \"qwen4-max\", thinkingOptionId: \"xhigh\"`（质量优先，避免降档返工）；" +
   "复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：`model: \"qwen4-max\", thinkingOptionId: \"max\"`（最高质量）；" +
-  "`glm-5.3`（`high`/`max`）可作备选，或某模型全源受限时切换。";
+  "其他已启用的编程/通用模型可作备选，或某模型全源受限时切换。";
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Separator-boundary token match: "max" must not hit "minimax-*" and "mini" must not hit
+ * "gemini-*"; only a whole token delimited by start/end or -_./ whitespace counts.
+ */
+function matchesModelToken(modelName: string, token: string): boolean {
+  const pattern = new RegExp(`(?:^|[-_./\\s])${escapeRegExp(token.toLowerCase())}(?:$|[-_./\\s])`);
+  return pattern.test(modelName.toLowerCase());
+}
 
 function pickRoleModel(
   configured: string | undefined,
@@ -54,7 +65,7 @@ function pickRoleModel(
     if (exact) return exact;
   }
   for (const fallback of preferredFallbacks) {
-    const hit = models.find((m) => m.modelName === fallback) ?? models.find((m) => m.modelName.toLowerCase().includes(fallback.toLowerCase()));
+    const hit = models.find((m) => m.modelName === fallback) ?? models.find((m) => matchesModelToken(m.modelName, fallback));
     if (hit) return hit;
   }
   return models[0];

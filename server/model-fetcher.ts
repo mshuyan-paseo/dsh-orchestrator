@@ -4,7 +4,7 @@ import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-p
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
 const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504]);
-const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const BLOCKED_FETCH_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding"]);
 
 export interface FetchUpstreamModelsOptions {
@@ -31,12 +31,23 @@ export function buildModelsEndpointUrl(baseURL: string): URL {
   return parsed;
 }
 
-export function redactSecretFromError(message: string, secret?: string): string {
+export function redactSecretFromError(
+  message: string,
+  secret?: string,
+  extraSecrets?: readonly string[],
+): string {
   let clean = message;
   if (secret && secret.trim()) {
     clean = clean.replaceAll(secret.trim(), "[REDACTED]");
   }
-  clean = clean.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
+  if (extraSecrets) {
+    for (const extra of extraSecrets) {
+      if (extra && extra.trim()) {
+        clean = clean.replaceAll(extra.trim(), "[REDACTED]");
+      }
+    }
+  }
+  clean = clean.replace(/Bearer\s+[A-Za-z0-9._+/=-]+/gi, "Bearer [REDACTED]");
   return clean;
 }
 
@@ -86,7 +97,12 @@ export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
   return discovered;
 }
 
-export function summarizeHttpErrorBody(statusCode: number, bodyText: string, apiKey?: string): string {
+export function summarizeHttpErrorBody(
+  statusCode: number,
+  bodyText: string,
+  apiKey?: string,
+  extraSecrets?: readonly string[],
+): string {
   const raw = bodyText.trim();
   let detail = raw.slice(0, 240);
   let extractedJson = false;
@@ -118,7 +134,7 @@ export function summarizeHttpErrorBody(statusCode: number, bodyText: string, api
     }
   }
 
-  const cleanDetail = redactSecretFromError(detail, apiKey);
+  const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets);
   const base = cleanDetail ? `上游返回 HTTP ${statusCode}：${cleanDetail}` : `上游返回 HTTP ${statusCode}`;
   if (TRANSIENT_GATEWAY_STATUSES.has(statusCode)) {
     return `${base}（上游网关临时不可用，可稍后重试；若该网关未开放 /models，也可直接手动添加模型 ID 或从 ~/.dsh 导入）`;
@@ -135,8 +151,9 @@ async function executeSingleModelsFetch(params: {
   timeoutMs: number;
   apiKey: string;
   env: Readonly<Record<string, string | undefined>>;
+  extraSecrets?: readonly string[];
 }): Promise<{ statusCode: number; bodyText: string }> {
-  const { targetUrl, requestHeaders, timeoutMs, apiKey, env } = params;
+  const { targetUrl, requestHeaders, timeoutMs, apiKey, env, extraSecrets } = params;
   return new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
     let settled = false;
     let cancelOutbound: () => void = () => {};
@@ -155,7 +172,7 @@ async function executeSingleModelsFetch(params: {
       clearTimeout(overallTimer);
       cancelOutbound();
       const rawMsg = err instanceof Error ? err.message : String(err);
-      reject(new Error(redactSecretFromError(rawMsg, apiKey)));
+      reject(new Error(redactSecretFromError(rawMsg, apiKey, extraSecrets)));
     };
 
     const finishOk = (statusCode: number, bodyText: string) => {
@@ -208,6 +225,15 @@ async function executeSingleModelsFetch(params: {
  * Fetches `/models` from an OpenAI-compatible upstream using the shared proxy/tunnel helper.
  * Retries transient 502/503/504 gateway errors once, cleans HTML errors, and never leaks keys.
  */
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message;
+  return (
+    ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND", "EPIPE"].some((code) => msg.includes(code)) ||
+    /socket hang up|timed out/i.test(msg)
+  );
+}
+
 export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): Promise<FetchUpstreamModelsResult> {
   const startedAt = Date.now();
   const targetUrl = buildModelsEndpointUrl(options.baseURL);
@@ -219,12 +245,17 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   const requestHeaders: Record<string, string> = {
     accept: "application/json",
     "accept-encoding": "gzip, deflate, br",
-    "user-agent": "dsh-orchestrator/0.2.1",
+    "user-agent": "dsh-orchestrator/0.3.0",
   };
+  let customAuthorization: string | undefined;
   if (options.headers) {
     for (const [key, value] of Object.entries(options.headers)) {
       const lower = key.toLowerCase();
-      if (BLOCKED_FETCH_HEADERS.has(lower) || lower === "authorization") continue;
+      if (BLOCKED_FETCH_HEADERS.has(lower)) continue;
+      if (lower === "authorization") {
+        customAuthorization = value;
+        continue;
+      }
       for (const existingKey of Object.keys(requestHeaders)) {
         if (existingKey.toLowerCase() === lower) {
           delete requestHeaders[existingKey];
@@ -235,15 +266,43 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   }
   if (apiKey) {
     requestHeaders.authorization = `Bearer ${apiKey}`;
+  } else if (customAuthorization) {
+    requestHeaders.authorization = customAuthorization;
   }
 
-  let rawBody = await executeSingleModelsFetch({
-    targetUrl,
-    requestHeaders,
-    timeoutMs,
-    apiKey,
-    env,
-  });
+  const extraSecrets = customAuthorization ? [customAuthorization] : undefined;
+
+  let rawBody: { statusCode: number; bodyText: string };
+  try {
+    rawBody = await executeSingleModelsFetch({
+      targetUrl,
+      requestHeaders,
+      timeoutMs,
+      apiKey,
+      env,
+      extraSecrets,
+    });
+  } catch (err) {
+    if (isTransientNetworkError(err) && retryDelayMs > 0) {
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (remainingMs > retryDelayMs + 500) {
+        await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+        const retryTimeoutMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
+        rawBody = await executeSingleModelsFetch({
+          targetUrl,
+          requestHeaders,
+          timeoutMs: retryTimeoutMs,
+          apiKey,
+          env,
+          extraSecrets,
+        });
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
 
   if (TRANSIENT_GATEWAY_STATUSES.has(rawBody.statusCode) && retryDelayMs > 0) {
     const remainingMs = timeoutMs - (Date.now() - startedAt);
@@ -256,12 +315,13 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
         timeoutMs: retryTimeoutMs,
         apiKey,
         env,
+        extraSecrets,
       });
     }
   }
 
   if (rawBody.statusCode < 200 || rawBody.statusCode >= 300) {
-    throw new Error(summarizeHttpErrorBody(rawBody.statusCode, rawBody.bodyText, apiKey));
+    throw new Error(summarizeHttpErrorBody(rawBody.statusCode, rawBody.bodyText, apiKey, extraSecrets));
   }
 
   return {

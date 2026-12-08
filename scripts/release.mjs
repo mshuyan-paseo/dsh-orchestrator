@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -19,6 +19,34 @@ function git(args, { input, env = process.env } = {}) {
     throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal).trim());
   }
   return result.stdout.trimEnd();
+}
+
+function runNpmScript(scriptName) {
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const result = spawnSync(npmCmd, ['run', scriptName], {
+    cwd,
+    shell: true,
+    stdio: 'pipe',
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (result.stdout) console.log(result.stdout);
+  if (result.stderr) console.error(result.stderr);
+  if (result.status !== 0) {
+    throw new Error(scriptName + ' failed with status ' + result.status);
+  }
+}
+
+function runWorkspaceChecks() {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
+  } catch (error) {
+    throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
+  }
+  const scripts = pkg.scripts ?? {};
+  if (scripts.typecheck) runNpmScript('typecheck');
+  if (scripts.test) runNpmScript('test');
 }
 
 function requireObject(value, label) {
@@ -147,19 +175,21 @@ function publishLocalRefs(base, commit, tagRef, tagObject) {
     if (git(['branch', '--show-current']) !== 'dev' || git(['rev-parse', 'HEAD']) !== base) {
       throw new Error(error.message + '\nRepository changed concurrently; inspect its state before retrying.');
     }
+    const recovery = '\nTo recover manually, run: git reset --hard ' + base;
     try {
       git(['read-tree', '-m', '-u', commit, base]);
     } catch (rollbackError) {
-      throw new Error(error.message + '\nRollback failed: ' + rollbackError.message);
+      throw new Error(error.message + recovery + '\nRollback failed: ' + rollbackError.message);
     }
-    throw error;
+    throw new Error(error.message + recovery);
   }
 }
 
-function release(input) {
+function release(input, { skipChecks } = {}) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
+  if (!skipChecks) runWorkspaceChecks();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
@@ -188,13 +218,16 @@ function release(input) {
   console.log(tag + ' created at ' + commit);
 }
 
-const [, , argument, ...rest] = process.argv;
-if (!argument || rest.length || argument === '--help' || argument === '-h') {
-  console.log('Usage: node scripts/release.mjs <X.Y.Z|patch|minor|major>');
-  process.exitCode = (argument === '--help' || argument === '-h') && rest.length === 0 ? 0 : 1;
+const args = process.argv.slice(2);
+const skipChecks = args.includes('--skip-checks');
+const positional = args.filter((a) => a !== '--skip-checks');
+const argument = positional[0];
+if (!argument || positional.length !== 1 || argument === '--help' || argument === '-h') {
+  console.log('Usage: node scripts/release.mjs [--skip-checks] <X.Y.Z|patch|minor|major>');
+  process.exitCode = (argument === '--help' || argument === '-h') && positional.length <= 1 ? 0 : 1;
 } else {
   try {
-    release(argument);
+    release(argument, { skipChecks });
   } catch (error) {
     console.error('Release failed: ' + error.message);
     process.exitCode = 1;

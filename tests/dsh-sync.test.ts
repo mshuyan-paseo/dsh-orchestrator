@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import {
   importSuppliersFromLocalDsh,
   splitTopLevelPatchEntries,
 } from "../server/dsh-sync.ts";
-import { emptySupplierRegistryDocument, inferModelDefaults } from "../shared/suppliers.ts";
+import { emptySupplierRegistryDocument, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
 
 test("importSuppliersFromLocalDsh reads web/acp profile without mutating disk and resolves .credentials.yaml refs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sync-import-"));
@@ -207,6 +207,104 @@ test("dsh-sync preserves reasoningEfforts: false across import and export for no
     }>;
     const llm = acpParsed.find((e) => e.id === "llm-pi-ai");
     assert.equal(llm?.config?.providers?.localplain?.models?.[0]?.reasoningEfforts, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function makeMinimalSupplier(id: string, overrides: { apiKeyEnv?: string } = {}): ManagedSupplierConfig {
+  const model = inferModelDefaults("qwen4-max");
+  return {
+    id,
+    displayName: id,
+    enabled: true,
+    api: "openai-completions",
+    baseURL: "https://api.example.com/v1",
+    compatPreset: "qwen_compat",
+    compat: { supportsDeveloperRole: false, supportsStore: false, supportsStrictMode: true },
+    headers: {},
+    models: [
+      {
+        id: model.id,
+        name: model.name,
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        input: model.input,
+        reasoningEfforts: model.reasoningEfforts,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("exportSuppliersToLocalDsh resolves my-provider vs my.provider collision and cleans stale DSH_ORCH refs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-collision-"));
+  try {
+    await mkdir(join(dir, "profiles", "web"), { recursive: true });
+    await writeFile(join(dir, "profiles", "web", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    await writeFile(
+      join(dir, ".credentials.yaml"),
+      "version: 1\nrefs:\n  DSH_ORCH_MY_PROVIDER: old-secret\n  CUSTOM_USER_REF: keep-me\n",
+      "utf8",
+    );
+
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("my-provider"), makeMinimalSupplier("my.provider")];
+
+    await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { "my-provider": "secret-a", "my.provider": "secret-b" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 17, 0, 0),
+    });
+
+    const updatedCreds = parseYaml(await readFile(join(dir, ".credentials.yaml"), "utf8")) as {
+      refs?: Record<string, string>;
+    };
+    const refKeys = Object.keys(updatedCreds.refs ?? {});
+    const myProviderRefs = refKeys.filter((k) => k.startsWith("DSH_ORCH_MY_PROVIDER"));
+    assert.equal(myProviderRefs.length, 2, "collision should produce two unique refs");
+    assert.ok(refKeys.includes("CUSTOM_USER_REF"));
+    assert.equal(updatedCreds.refs?.CUSTOM_USER_REF, "keep-me");
+    assert.equal(updatedCreds.refs?.DSH_ORCH_MY_PROVIDER, undefined, "old unhashed ref should be removed");
+
+    // providers patch should use the same unique ref names
+    const webYaml = await readFile(join(dir, "profiles", "web", "cordis.patch.yml"), "utf8");
+    const match = /apiKeyEnv: (\S+)/.exec(webYaml);
+    assert.ok(match);
+    const usedRef = match[1];
+    assert.ok(usedRef.startsWith("DSH_ORCH_MY_PROVIDER_"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exportSuppliersToLocalDsh keeps only the 10 most recent backups", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-backups-"));
+  try {
+    await mkdir(join(dir, "profiles", "web"), { recursive: true });
+    await writeFile(join(dir, "profiles", "web", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    const backupsDir = join(dir, "backups");
+    await mkdir(backupsDir, { recursive: true });
+    for (let i = 0; i < 12; i += 1) {
+      const name = `dsh-orchestrator-export-20251201-12000${i}`;
+      await mkdir(join(backupsDir, name), { recursive: true });
+    }
+
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("single")];
+    await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { single: "secret" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 18, 0, 0),
+    });
+
+    const entries = await readdir(backupsDir);
+    assert.equal(entries.length, 10);
+    assert.equal(entries.includes("dsh-orchestrator-export-20251201-120000"), false);
+    assert.equal(entries.includes("dsh-orchestrator-export-20251201-120001"), false);
+    assert.equal(entries.includes("dsh-orchestrator-export-20251201-120009"), true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

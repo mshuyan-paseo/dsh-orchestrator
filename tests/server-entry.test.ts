@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -656,5 +656,65 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });
     await rm(dshHome, { recursive: true, force: true });
+  }
+});
+
+test("resetState RPC archives corrupt state, clears degradation and returns a healthy snapshot", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-reset-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [{ id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  // Seed a corrupt root so startup load quarantines it into write-protected degradation.
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "state.json"), "{ corrupt reset seed", "utf8");
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  const resetRpc = fake.rpcs.get("dsh-orchestrator.reset-state");
+  try {
+    assert.ok(resetRpc, "resetState RPC must be registered");
+    const snapshot = (await resetRpc!({}, { paseo: api })) as {
+      canDispatch: boolean;
+      availabilityReason: string;
+      persistenceError?: string | null;
+      recentJobs: unknown[];
+    };
+    assert.equal(snapshot.persistenceError ?? null, null);
+    assert.equal(snapshot.canDispatch, true);
+    assert.equal(snapshot.availabilityReason, "available");
+    assert.deepEqual(snapshot.recentJobs, []);
+
+    // The original corrupt file is archived under the reset-specific backup name.
+    const files = await readdir(stateDir);
+    const resetBackups = files.filter((name) => name.includes(".corrupt-reset-") && name.endsWith(".bak"));
+    assert.equal(resetBackups.length, 1);
+    assert.match(await readFile(join(stateDir, resetBackups[0]!), "utf8"), /corrupt reset seed/);
+    const written = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as { version: number; jobs: Record<string, unknown>; breakers: Record<string, unknown> };
+    assert.equal(written.version, 1);
+    assert.deepEqual(written.jobs, {});
+    assert.deepEqual(written.breakers, {});
+
+    // After the reset the store is writable again and normal RPCs see a healthy pool.
+    const after = (await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api })) as { canDispatch: boolean; persistenceError?: string | null };
+    assert.equal(after.canDispatch, true);
+    assert.equal(after.persistenceError ?? null, null);
+  } finally {
+    await cleanup();
+    await assert.rejects(() => resetRpc!({}, { paseo: api }), /disposed/);
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
   }
 });
