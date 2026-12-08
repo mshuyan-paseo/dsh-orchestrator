@@ -277,11 +277,26 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return true;
     };
 
-    const resolveApiKeyForRequest = (input: { apiKey?: string; supplierId?: string }): string => {
+    const resolveApiKeyForRequest = (input: { apiKey?: string; supplierId?: string; baseURL: string }): string => {
       const explicit = input.apiKey?.trim();
       if (explicit) return explicit;
       if (input.supplierId) {
-        return supplierStore.getSecret(input.supplierId) ?? "";
+        const existing = supplierStore.getDocument().suppliers.find((s) => s.id === input.supplierId);
+        const saved = supplierStore.getSecret(input.supplierId);
+        if (saved) {
+          // 沿用本机已存密钥仅限同 origin：修改服务器地址后旧密钥绝不发往新地址。
+          let sameOrigin = false;
+          try {
+            sameOrigin = Boolean(existing) && new URL(existing!.baseURL).origin === new URL(input.baseURL).origin;
+          } catch {
+            sameOrigin = false;
+          }
+          if (!sameOrigin) {
+            throw new Error("修改服务器地址后请重新填写 API Key 再测试");
+          }
+          return saved;
+        }
+        return "";
       }
       return "";
     };
@@ -497,18 +512,23 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(fetchSupplierModels, async (input) => {
+    server.handle(fetchSupplierModels, async (input, context) => {
       await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       return fetchUpstreamModels({
         baseURL: input.baseURL,
         apiKey: resolveApiKeyForRequest(input),
         headers: input.headers,
+        isDisposed: () => disposed,
       });
     });
 
-    server.handle(testSupplierConnection, async (input) => {
+    server.handle(testSupplierConnection, async (input, context) => {
       await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      await refreshSupplierStoreIfUnloaded(context.paseo);
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const started = Date.now();
       try {
@@ -517,6 +537,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
           apiKey: resolveApiKeyForRequest(input),
           headers: input.headers,
           timeoutMs: 10_000,
+          isDisposed: () => disposed,
         });
         return { ok: true, latencyMs: res.latencyMs, modelCount: res.models.length, error: null };
       } catch (err) {
@@ -563,6 +584,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         document: supplierStore.getDocument(),
         secrets: supplierStore.getSecretsSnapshot(),
         dshHome: options?.dshHome,
+        isDisposed: () => disposed,
       });
     });
 
@@ -662,6 +684,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       } finally {
         // engine.dispose() already seals the store; guarantee it even if the engine teardown throws.
         store.dispose();
+        await supplierStore.dispose().catch(() => undefined);
       }
       await proxy.close().catch(() => undefined);
       await Promise.allSettled([cleanupStalePatchFiles(patchDir, { excludePaths: activePatchFiles }), daemon.dispose()]);

@@ -1057,3 +1057,45 @@ test("resetAfterCorruption aborts an in-flight old-generation write and serializ
   store2.dispose();
   await rm(dir2, { recursive: true, force: true });
 });
+
+test("corruption backups preserve content and restrict permissions with the default writer", async () => {
+  const dir = await tempDir();
+  try {
+    const filePath = join(dir, "state.json");
+    const corruptRaw = "{ definitely not json";
+    await writeFile(filePath, corruptRaw, "utf8");
+    const store = new StateStore(filePath);
+    const originalWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      await store.load();
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.ok(store.loadBlockedError);
+
+    // 隔离备份内容完整，默认写入路径下权限收紧到 0o600。
+    const files = await readdir(dir);
+    const quarantine = files.find((name) => name.startsWith("state.json.corrupt-") && name.endsWith(".bak"));
+    assert.ok(quarantine, "quarantine backup must exist");
+    assert.equal(await readFile(join(dir, quarantine!), "utf8"), corruptRaw);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(join(dir, quarantine!))).mode & 0o777, 0o600);
+    }
+
+    // 显式恢复重置同样归档原文且不退化。
+    await store.resetAfterCorruption();
+    const files2 = await readdir(dir);
+    const resetBackup = files2.find((name) => name.startsWith("state.json.corrupt-reset-") && name.endsWith(".bak"));
+    assert.ok(resetBackup, "reset backup must exist");
+    assert.equal(await readFile(join(dir, resetBackup!), "utf8"), corruptRaw);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(join(dir, resetBackup!))).mode & 0o777, 0o600);
+    }
+    assert.equal(store.loadBlockedError, null);
+    assert.equal(store.isDegraded, false);
+    store.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

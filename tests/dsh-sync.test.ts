@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -420,6 +420,112 @@ test("exportSuppliersToLocalDsh uses millisecond and random suffix to avoid same
     }
 
     assert.equal(results.size, 5, "each export within the same second gets a distinct backup directory");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent exportSuppliersToLocalDsh calls serialize without losing updates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-serial-"));
+  try {
+    await writeFile(
+      join(dir, ".credentials.yaml"),
+      "version: 1\nrecords: {}\nrefs:\n  MY_CUSTOM: keep-me\n",
+      "utf8",
+    );
+    const docA = emptySupplierRegistryDocument();
+    docA.suppliers = [makeMinimalSupplier("sync-a")];
+    const docB = emptySupplierRegistryDocument();
+    docB.suppliers = [makeMinimalSupplier("sync-b")];
+
+    const [resA, resB] = await Promise.all([
+      exportSuppliersToLocalDsh({ document: docA, secrets: { "sync-a": "sk-serial-aaa" }, dshHome: dir }),
+      exportSuppliersToLocalDsh({ document: docB, secrets: { "sync-b": "sk-serial-bbb" }, dshHome: dir }),
+    ]);
+    assert.notEqual(resA.backupDir, resB.backupDir);
+
+    // 串行化后第二次导出完整胜出：第一次导出的陈旧 DSH_ORCH ref 被清理，自定义 ref 保留。
+    const creds = parseYaml(await readFile(join(dir, ".credentials.yaml"), "utf8")) as { refs?: Record<string, string> };
+    assert.equal(creds.refs?.MY_CUSTOM, "keep-me");
+    assert.equal(creds.refs?.DSH_ORCH_SYNC_B, "sk-serial-bbb");
+    assert.equal(creds.refs?.DSH_ORCH_SYNC_A, undefined);
+    assert.equal(Object.keys(creds.refs ?? {}).filter((k) => k.startsWith("DSH_ORCH_")).length, 1);
+
+    const acpYaml = await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8");
+    assert.equal(acpYaml.includes("sync-b"), true);
+    assert.equal(acpYaml.includes("sync-a"), false);
+
+    // 失败的导出不得毒化串行队列：后续导出仍可正常执行。
+    await assert.rejects(
+      exportSuppliersToLocalDsh({ document: emptySupplierRegistryDocument(), secrets: {}, dshHome: dir }),
+      /至少启用一个/,
+    );
+    const after = await exportSuppliersToLocalDsh({ document: docB, secrets: { "sync-b": "sk-serial-bbb" }, dshHome: dir });
+    assert.ok(after.backupDir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exportSuppliersToLocalDsh isDisposed guards entry and the pre-write phase", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-disposed-"));
+  try {
+    const originalPatch = "- id: llm-pi-ai\n  config:\n    providers: {}\n";
+    const originalCreds = "version: 1\nrecords: {}\nrefs:\n  MY_CUSTOM: keep-me\n";
+    await mkdir(join(dir, "profiles", "acp"), { recursive: true });
+    await writeFile(join(dir, "profiles", "acp", "cordis.patch.yml"), originalPatch, "utf8");
+    await writeFile(join(dir, ".credentials.yaml"), originalCreds, "utf8");
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("disposed-sup")];
+
+    // 入口即停机：拒绝执行，不产生任何备份。
+    await assert.rejects(
+      exportSuppliersToLocalDsh({ document: doc, secrets: { "disposed-sup": "sk-x" }, dshHome: dir, isDisposed: () => true }),
+      /disposed/,
+    );
+    const backupsAfterEntry = await readdir(join(dir, "backups")).catch(() => [] as string[]);
+    assert.equal(backupsAfterEntry.length, 0);
+
+    // 读文件后、写文件前停机：备份可已生成，但 profile 与凭据文件必须原样未动。
+    let checks = 0;
+    await assert.rejects(
+      exportSuppliersToLocalDsh({
+        document: doc,
+        secrets: { "disposed-sup": "sk-x" },
+        dshHome: dir,
+        isDisposed: () => {
+          checks += 1;
+          return checks > 1;
+        },
+      }),
+      /disposed/,
+    );
+    assert.equal(await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8"), originalPatch);
+    assert.equal(await readFile(join(dir, ".credentials.yaml"), "utf8"), originalCreds);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exportSuppliersToLocalDsh backups keep byte integrity and restrict permissions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-perm-"));
+  try {
+    const originalPatch = "- id: llm-pi-ai\n  config:\n    providers: {}\n";
+    const originalCreds = "version: 1\nrecords: {}\nrefs:\n  MY_CUSTOM: keep-me\n";
+    await mkdir(join(dir, "profiles", "acp"), { recursive: true });
+    await writeFile(join(dir, "profiles", "acp", "cordis.patch.yml"), originalPatch, "utf8");
+    await writeFile(join(dir, ".credentials.yaml"), originalCreds, "utf8");
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("perm-sup")];
+
+    const res = await exportSuppliersToLocalDsh({ document: doc, secrets: { "perm-sup": "sk-perm" }, dshHome: dir });
+    assert.equal(await readFile(join(res.backupDir, ".credentials.yaml"), "utf8"), originalCreds);
+    assert.equal(await readFile(join(res.backupDir, "profiles", "acp", "cordis.patch.yml"), "utf8"), originalPatch);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(res.backupDir)).mode & 0o777, 0o700);
+      assert.equal((await stat(join(res.backupDir, ".credentials.yaml"))).mode & 0o777, 0o600);
+      assert.equal((await stat(join(res.backupDir, "profiles", "acp", "cordis.patch.yml"))).mode & 0o777, 0o600);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -15,6 +15,8 @@ export interface FetchUpstreamModelsOptions {
   timeoutMs?: number;
   retryDelayMs?: number;
   env?: Readonly<Record<string, string | undefined>>;
+  signal?: AbortSignal;
+  isDisposed?: () => boolean;
 }
 
 export interface FetchUpstreamModelsResult {
@@ -105,7 +107,10 @@ export function summarizeHttpErrorBody(
   apiKey?: string,
   extraSecrets?: readonly string[],
 ): string {
-  const raw = bodyText.trim();
+  // Redact BEFORE any truncation: a secret straddling the slice boundary would otherwise leak
+  // a partial token that no later full-secret replacement can catch.
+  const redactedRaw = redactSecretFromError(bodyText, apiKey, extraSecrets);
+  const raw = redactedRaw.trim();
   let detail = raw.slice(0, 240);
   let extractedJson = false;
 
@@ -245,12 +250,46 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   const apiKey = options.apiKey?.trim() || "";
   const env = options.env ?? process.env;
 
+  const cancellationError = (): Error | null => {
+    if (options.signal?.aborted) return new Error("模型列表请求已取消");
+    if (options.isDisposed?.()) return new Error("dsh-orchestrator has been disposed.");
+    return null;
+  };
+  const initialCancellation = cancellationError();
+  if (initialCancellation) throw initialCancellation;
+
+  // Retry waits must be cancellable: an aborted/disposed plugin must not keep a timer alive or
+  // fire another upstream request after shutdown.
+  const waitBeforeRetry = (): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const pre = cancellationError();
+      if (pre) {
+        reject(pre);
+        return;
+      }
+      let onAbort: (() => void) | undefined;
+      const timer = setTimeout(() => {
+        if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+        const late = cancellationError();
+        if (late) reject(late);
+        else resolve();
+      }, retryDelayMs);
+      timer.unref?.();
+      if (options.signal) {
+        onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error("模型列表请求已取消"));
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
   const requestHeaders: Record<string, string> = {
     accept: "application/json",
     "accept-encoding": "gzip, deflate, br",
     "user-agent": `dsh-orchestrator/${PLUGIN_VERSION}`,
   };
-  const MIN_REDACTABLE_CUSTOM_SECRET_LENGTH = 8;
+  const MIN_REDACTABLE_CUSTOM_SECRET_LENGTH = 6;
   let customAuthorization: string | undefined;
   const extraSecrets: string[] = [];
   if (options.headers) {
@@ -307,7 +346,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
     if (isTransientNetworkError(err) && retryDelayMs > 0) {
       const remainingMs = timeoutMs - (Date.now() - startedAt);
       if (remainingMs > retryDelayMs + 500) {
-        await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+        await waitBeforeRetry();
+        const cancelled = cancellationError();
+        if (cancelled) throw cancelled;
         const retryTimeoutMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
         rawBody = await executeSingleModelsFetch({
           targetUrl,
@@ -328,7 +369,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   if (TRANSIENT_GATEWAY_STATUSES.has(rawBody.statusCode) && retryDelayMs > 0) {
     const remainingMs = timeoutMs - (Date.now() - startedAt);
     if (remainingMs > retryDelayMs + 500) {
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+      await waitBeforeRetry();
+      const cancelled = cancellationError();
+      if (cancelled) throw cancelled;
       const retryTimeoutMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
       rawBody = await executeSingleModelsFetch({
         targetUrl,

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -305,17 +305,36 @@ function resolveDefaultAcpSelection(document: SupplierRegistryDocument): { provi
   return { provider: firstSupplier.id, model: firstSupplier.models[0]!.id };
 }
 
+export interface ExportToLocalDshOptions {
+  document: SupplierRegistryDocument;
+  secrets: Readonly<Record<string, string>>;
+  dshHome?: string;
+  now?: Date;
+  isDisposed?: () => boolean;
+}
+
+// Manual exports are serialized: concurrent read-modify-write passes over the same profiles and
+// `.credentials.yaml` would otherwise overwrite each other and lose updates.
+let exportQueue: Promise<unknown> = Promise.resolve();
+
 /**
  * Explicit manual export: backs up existing `~/.dsh` profile patches & `.credentials.yaml`, writes
  * `llm-pi-ai` blocks across synced DSH profiles (preserving non-provider blocks and `!!js` tags),
  * repairs stale `- id: acp` provider refs, and merges `DSH_ORCH_*` secrets into `.credentials.yaml`.
  */
-export async function exportSuppliersToLocalDsh(options: {
-  document: SupplierRegistryDocument;
-  secrets: Readonly<Record<string, string>>;
-  dshHome?: string;
-  now?: Date;
-}): Promise<LocalDshExportResult> {
+export function exportSuppliersToLocalDsh(options: ExportToLocalDshOptions): Promise<LocalDshExportResult> {
+  const run = exportQueue.then(
+    () => exportSuppliersToLocalDshSerialized(options),
+    () => exportSuppliersToLocalDshSerialized(options),
+  );
+  exportQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOptions): Promise<LocalDshExportResult> {
+  if (options.isDisposed?.()) {
+    throw new Error("dsh-orchestrator has been disposed.");
+  }
   const dshHome = options.dshHome?.trim() || defaultDshHome();
   const activeSuppliers = options.document.suppliers.filter((s) => s.enabled && s.models.length > 0);
   if (activeSuppliers.length === 0) {
@@ -340,7 +359,7 @@ export async function exportSuppliersToLocalDsh(options: {
     "backups",
     `dsh-orchestrator-export-${formatTimestampForDir(now)}-${String(now.getMilliseconds()).padStart(3, "0")}-${randomUUID().slice(0, 4)}`,
   );
-  await mkdir(backupDir, { recursive: true });
+  await mkdir(backupDir, { recursive: true, mode: 0o700 });
 
   const profilesToTouch = ["web", "desktop", "acp"];
   const headlessPath = join(dshHome, "profiles", "headless", "cordis.patch.yml");
@@ -353,8 +372,9 @@ export async function exportSuppliersToLocalDsh(options: {
     const exists = await readOptionalFile(src);
     if (exists !== null) {
       const dst = join(backupDir, "profiles", profile, "cordis.patch.yml");
-      await mkdir(dirname(dst), { recursive: true });
+      await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
       await copyFile(src, dst);
+      await chmod(dst, 0o600).catch(() => undefined);
       const [srcStat, dstStat] = await Promise.all([stat(src), stat(dst)]);
       if (srcStat.size !== dstStat.size) {
         throw new Error(`备份 ${profile}/cordis.patch.yml 字节校验失败`);
@@ -367,10 +387,16 @@ export async function exportSuppliersToLocalDsh(options: {
   if (existingCredsRaw !== null) {
     const credsBackup = join(backupDir, ".credentials.yaml");
     await copyFile(credsPath, credsBackup);
+    await chmod(credsBackup, 0o600).catch(() => undefined);
     const [srcStat, dstStat] = await Promise.all([stat(credsPath), stat(credsBackup)]);
     if (srcStat.size !== dstStat.size) {
       throw new Error("备份 .credentials.yaml 字节校验失败");
     }
+  }
+
+  // All reads are done; refuse to start the write phase once the plugin has been disposed.
+  if (options.isDisposed?.()) {
+    throw new Error("dsh-orchestrator has been disposed.");
   }
 
   for (const profile of profilesToTouch) {
@@ -442,6 +468,9 @@ export async function exportSuppliersToLocalDsh(options: {
   }
   credsDoc.version = credsDoc.version ?? 1;
   credsDoc.refs = existingRefs;
+  if (options.isDisposed?.()) {
+    throw new Error("dsh-orchestrator has been disposed.");
+  }
   await atomicWriteFile(credsPath, stringifyYaml(credsDoc, { lineWidth: 0 }), 0o600);
 
   await rotateExportBackups(join(dshHome, "backups"));

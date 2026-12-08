@@ -317,6 +317,9 @@ export function SupplierManagerSection({
   const applyRegistry = useCallback(
     (next: SupplierRegistryState, mutated = true) => {
       if (!mountedRef.current) return;
+      if (mutated) {
+        registrySeqRef.current += 1;
+      }
       setRegistry(next);
       setLoadError(null);
       setLoading(false);
@@ -328,14 +331,17 @@ export function SupplierManagerSection({
   const registryRef = useRef(registry);
   registryRef.current = registry;
   const reloadingRef = useRef(false);
+  const registrySeqRef = useRef(0);
 
   const reloadRegistry = useCallback(async (options?: { notifyOnResult?: boolean }) => {
     if (reloadingRef.current) return;
     reloadingRef.current = true;
     setLoading(true);
     const wasLoadError = Boolean(registryRef.current?.loadError);
+    const seq = registrySeqRef.current;
     try {
       const next = await rpcGetRegistry({});
+      if (registrySeqRef.current !== seq) return;
       applyRegistry(next, false);
       if (!mountedRef.current) return;
       if (options?.notifyOnResult) {
@@ -601,7 +607,10 @@ export function SupplierManagerSection({
     setManualModelId("");
   };
 
+  const hasRegistryLoadError = Boolean(registry?.loadError);
+
   const handleSaveDraft = async () => {
+    if (hasRegistryLoadError) return;
     if (!draft || isLockedNow() || isPendingNow("save")) return;
     const sessionToken = draftSessionRef.current;
     const displayName = draft.displayName.trim();
@@ -688,8 +697,6 @@ export function SupplierManagerSection({
     }
     setDraft({ ...draft, models: [...map.values()] });
   };
-
-  const hasRegistryLoadError = Boolean(registry?.loadError);
 
   const modeSummary = hasRegistryLoadError
     ? "配置读取异常 · 只读保护中"
@@ -845,8 +852,9 @@ export function SupplierManagerSection({
                       testID={`dsh-toggle-supplier-${supplier.id}`}
                       label=""
                       value={supplier.enabled}
-                      disabled={isLocked}
+                      disabled={isLocked || hasRegistryLoadError}
                       onValueChange={(enabled) => {
+                        if (hasRegistryLoadError) return;
                         if (isLockedNow() || isPendingNow("save")) return;
                         beginOp("save");
                         void rpcToggleSupplier({ supplierId: supplier.id, enabled })
@@ -868,9 +876,12 @@ export function SupplierManagerSection({
                       testID={`dsh-edit-supplier-${supplier.id}`}
                       label="编辑 / 选模型"
                       icon="Pencil"
-                      disabled={isLocked}
+                      disabled={isLocked || hasRegistryLoadError}
                       theme={theme}
-                      onPress={() => openEditDraft(supplier)}
+                      onPress={() => {
+                        if (hasRegistryLoadError) return;
+                        openEditDraft(supplier);
+                      }}
                     />
                     <CompactButton
                       testID={`dsh-test-supplier-${supplier.id}`}
@@ -885,9 +896,10 @@ export function SupplierManagerSection({
                         testID={`dsh-move-up-${supplier.id}`}
                         label="上移"
                         icon="ArrowUp"
-                        disabled={isLocked}
+                        disabled={isLocked || hasRegistryLoadError}
                         theme={theme}
                         onPress={() => {
+                          if (hasRegistryLoadError) return;
                           if (isLockedNow() || isPendingNow("save")) return;
                           beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "up" })
@@ -908,9 +920,10 @@ export function SupplierManagerSection({
                         testID={`dsh-move-down-${supplier.id}`}
                         label="下移"
                         icon="ArrowDown"
-                        disabled={isLocked}
+                        disabled={isLocked || hasRegistryLoadError}
                         theme={theme}
                         onPress={() => {
+                          if (hasRegistryLoadError) return;
                           if (isLockedNow() || isPendingNow("save")) return;
                           beginOp("save");
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "down" })
@@ -932,9 +945,10 @@ export function SupplierManagerSection({
                           testID={`dsh-confirm-delete-${supplier.id}`}
                           label="确认删除"
                           tone="danger"
-                          disabled={isLocked}
+                          disabled={isLocked || hasRegistryLoadError}
                           theme={theme}
                           onPress={() => {
+                            if (hasRegistryLoadError) return;
                             if (isLockedNow() || isPendingNow("delete")) return;
                             beginOp("delete");
                             void rpcDeleteSupplier({ supplierId: supplier.id })
@@ -969,9 +983,12 @@ export function SupplierManagerSection({
                         testID={`dsh-delete-supplier-${supplier.id}`}
                         label="删除"
                         icon="Trash2"
-                        disabled={isLocked}
+                        disabled={isLocked || hasRegistryLoadError}
                         theme={theme}
-                        onPress={() => setConfirmDeleteId(supplier.id)}
+                        onPress={() => {
+                          if (hasRegistryLoadError) return;
+                          setConfirmDeleteId(supplier.id);
+                        }}
                       />
                     )}
                   </View>
@@ -1610,8 +1627,9 @@ export function SupplierManagerSection({
                 hint={hint}
                 value={registry.document.routingRoles[field]}
                 options={enabledModelOptions}
-                disabled={isLocked}
+                disabled={isLocked || hasRegistryLoadError}
                 onValueChange={(value) => {
+                  if (hasRegistryLoadError) return;
                   if (isLockedNow() || isPendingNow("save")) return;
                   const nextRoles: RoutingRoles = {
                     ...registry.document.routingRoles,
@@ -1777,6 +1795,7 @@ export function SupplierManagerSection({
                             if (!mountedRef.current) return;
                             setJsonText(res.json);
                             await copyText(res.json).catch(() => undefined);
+                            if (!mountedRef.current) return;
                             toast.show(`已生成并复制 ${res.supplierCount} 个供应商配置`, { variant: "success" });
                           })
                           .catch((err) => {

@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
-import { exportSuppliersJson, exportToLocalDsh, getSnapshot, importSuppliersJson, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
-import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+import { SupplierStore } from "../server/supplier-store.ts";
+import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
+import { compatForPreset, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
 
@@ -1329,6 +1332,119 @@ test("importSuppliersJson RPC returns strippedApiKeyEnvCount for external bundle
     assert.equal(res.registry.suppliers[0]!.apiKeyEnv, undefined);
   } finally {
     await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("testSupplierConnection/fetchSupplierModels enforce same-origin saved-key reuse; dispose drains supplierStore", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-origin-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { api, fake } = createEntryTestDeps(home);
+
+  const seenAuthA: Array<string | undefined> = [];
+  const seenAuthB: Array<string | undefined> = [];
+  const makeModelsServer = (seen: Array<string | undefined>) =>
+    createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      seen.push(typeof req.headers.authorization === "string" ? req.headers.authorization : undefined);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "model-a" }] }));
+    });
+  const serverA = makeModelsServer(seenAuthA);
+  const serverB = makeModelsServer(seenAuthB);
+  await new Promise<void>((resolve) => serverA.listen(0, "127.0.0.1", () => resolve()));
+  await new Promise<void>((resolve) => serverB.listen(0, "127.0.0.1", () => resolve()));
+  const portA = (serverA.address() as AddressInfo).port;
+  const portB = (serverB.address() as AddressInfo).port;
+
+  const supplierStore = new SupplierStore({
+    providersFilePath: join(home, "providers.json"),
+    secretsFilePath: join(home, "secrets.json"),
+  });
+  await supplierStore.load();
+  const makeOriginSupplier = (id: string, baseURL: string): ManagedSupplierConfig => ({
+    id,
+    displayName: id,
+    enabled: true,
+    api: "openai-completions" as const,
+    baseURL,
+    compatPreset: "qwen_compat" as const,
+    compat: {},
+    headers: {},
+    models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+  });
+  await supplierStore.upsertSupplier({
+    supplier: makeOriginSupplier("tp-origin", `http://127.0.0.1:${portA}/v1`),
+    apiKey: "sk-saved-origin-secret",
+  });
+
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    supplierStore,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  let cleanedUp = false;
+  const runCleanup = async () => {
+    if (!cleanedUp) {
+      cleanedUp = true;
+      await cleanup();
+    }
+  };
+
+  try {
+    const testRpc = fake.rpcs.get(testSupplierConnection.name)!;
+    const fetchRpc = fake.rpcs.get(fetchSupplierModels.name)!;
+
+    // 同 origin 改路径：沿用本机已存密钥。
+    const same = (await testRpc({ baseURL: `http://127.0.0.1:${portA}/alt/v1`, supplierId: "tp-origin" }, { paseo: api })) as { ok: boolean; error: string | null };
+    assert.equal(same.ok, true);
+    assert.equal(seenAuthA.at(-1), "Bearer sk-saved-origin-secret");
+
+    // 跨 origin 且未提供新密钥：拒绝测试，旧密钥绝不发往新地址。
+    const cross = (await testRpc({ baseURL: `http://127.0.0.1:${portB}/v1`, supplierId: "tp-origin" }, { paseo: api })) as { ok: boolean; error: string | null };
+    assert.equal(cross.ok, false);
+    assert.match(cross.error ?? "", /修改服务器地址后请重新填写 API Key 再测试/);
+    assert.equal(seenAuthB.length, 0);
+    await assert.rejects(
+      fetchRpc({ baseURL: `http://127.0.0.1:${portB}/v1`, supplierId: "tp-origin" }, { paseo: api }),
+      /修改服务器地址后请重新填写 API Key 再测试/,
+    );
+    assert.equal(seenAuthB.length, 0);
+
+    // 显式传入新密钥：允许跨 origin 测试。
+    const crossNew = (await testRpc({ baseURL: `http://127.0.0.1:${portB}/v1`, supplierId: "tp-origin", apiKey: "sk-explicit-new-key" }, { paseo: api })) as { ok: boolean };
+    assert.equal(crossNew.ok, true);
+    assert.equal(seenAuthB.at(-1), "Bearer sk-explicit-new-key");
+
+    // fetchSupplierModels 同 origin 同样沿用已存密钥。
+    const fetched = (await fetchRpc({ baseURL: `http://127.0.0.1:${portA}/v1`, supplierId: "tp-origin" }, { paseo: api })) as { models: unknown[] };
+    assert.equal(fetched.models.length, 1);
+    assert.equal(seenAuthA.at(-1), "Bearer sk-saved-origin-secret");
+
+    // 卸载清理必须排空并密封注入的 supplierStore。
+    // 立即挂捕获：在途写可能被停机守卫拒绝，拒绝必须同步有 handler，避免 unhandledRejection。
+    const pending = supplierStore.upsertSupplier({
+      supplier: makeOriginSupplier("tp-drain", `http://127.0.0.1:${portA}/v1`),
+    }).catch(() => undefined);
+    await runCleanup();
+    assert.equal(supplierStore.isDisposed, true);
+    await pending;
+    await assert.rejects(
+      supplierStore.upsertSupplier({ supplier: makeOriginSupplier("tp-after", `http://127.0.0.1:${portA}/v1`) }),
+      /disposed/,
+    );
+  } finally {
+    await runCleanup().catch(() => undefined);
+    serverA.closeAllConnections?.();
+    serverB.closeAllConnections?.();
+    await new Promise<void>((resolve) => serverA.close(() => resolve()));
+    await new Promise<void>((resolve) => serverB.close(() => resolve()));
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });

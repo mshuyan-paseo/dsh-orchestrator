@@ -67,6 +67,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const [modelSwitchError, setModelSwitchError] = useState<{ model: string; message: string } | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const busyActionRef = useRef(false);
+  const savingSettingsRef = useRef(false);
   const [hasManagedSuppliers, setHasManagedSuppliers] = useState(false);
   const [confirmResetState, setConfirmResetState] = useState(false);
   // Advanced options stay collapsed until the user asks for them.
@@ -267,10 +268,12 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     setSnapshotStatus("loading");
     setSnapshotError(null);
     setModelSwitchError(null);
+    const requestedModel = inspectModel;
     try {
       const next = await readSnapshot({ refreshModels: true, model: inspectModel || undefined });
       if (!mountedRef.current) return;
       applySnapshot(next);
+      if (expectedViewModelRef.current !== requestedModel) return;
       if (!options?.silent) {
         if (next.discoveryError) {
           if (next.suppliers.length > 0) {
@@ -287,10 +290,11 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      if (expectedViewModelRef.current !== requestedModel) return;
       const message = err instanceof Error ? err.message : "刷新供应商列表失败";
       setSnapshotStatus("error");
       setSnapshotError(message);
-      setModelSwitchError({ model: inspectModel, message });
+      setModelSwitchError({ model: requestedModel, message });
       toast.error(message);
     } finally {
       busyActionRef.current = false;
@@ -324,38 +328,51 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const handleSavePriority = async () => {
-    const nextPriority = (draftPriority ?? values.supplierPriority).trim();
-    const ok = await settings.save({ ...values, supplierPriority: nextPriority }, settings.revision);
-    if (!mountedRef.current) return;
-    if (ok) {
-      lastSyncedPriorityRef.current = nextPriority;
-      setDraftPriority(nextPriority);
-      priorityInputRef.current?.replaceText(nextPriority);
-      toast.show("已更新供应商优先级", { variant: "success" });
-      void readSnapshot({ model: inspectModel || undefined }).then(applySnapshot).catch(() => undefined);
+    if (savingSettingsRef.current) return;
+    savingSettingsRef.current = true;
+    try {
+      const nextPriority = (draftPriority ?? values.supplierPriority).trim();
+      const ok = await settings.save({ ...values, supplierPriority: nextPriority }, settings.revision);
+      if (!mountedRef.current) return;
+      if (ok) {
+        lastSyncedPriorityRef.current = nextPriority;
+        setDraftPriority(nextPriority);
+        priorityInputRef.current?.replaceText(nextPriority);
+        toast.show("已更新供应商优先级", { variant: "success" });
+        void readSnapshot({ model: inspectModel || undefined }).then(applySnapshot).catch(() => undefined);
+      }
+    } finally {
+      savingSettingsRef.current = false;
     }
   };
 
   const handleResetDefaults = async () => {
-    const ok = await settings.reset();
-    if (!mountedRef.current) return;
-    if (ok) {
-      lastSyncedPriorityRef.current = DEFAULT_SETTINGS.supplierPriority;
-      setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
-      priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
-      toast.show("已恢复默认设置", { variant: "success" });
-      void readSnapshot({ refreshModels: true, model: inspectModel || undefined })
-        .then((next) => {
-          if (!mountedRef.current) return;
-          applySnapshot(next);
-          if (next.discoveryError) {
-            toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
-          }
-        })
-        .catch((err) => {
-          if (!mountedRef.current) return;
-          toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
-        });
+    if (savingSettingsRef.current) return;
+    savingSettingsRef.current = true;
+    try {
+      const ok = await settings.reset();
+      if (!mountedRef.current) return;
+      if (ok) {
+        const requestedModel = inspectModel;
+        lastSyncedPriorityRef.current = DEFAULT_SETTINGS.supplierPriority;
+        setDraftPriority(DEFAULT_SETTINGS.supplierPriority);
+        priorityInputRef.current?.replaceText(DEFAULT_SETTINGS.supplierPriority);
+        toast.show("已恢复默认设置", { variant: "success" });
+        void readSnapshot({ refreshModels: true, model: requestedModel || undefined })
+          .then((next) => {
+            if (!mountedRef.current) return;
+            applySnapshot(next);
+            if (expectedViewModelRef.current === requestedModel && next.discoveryError) {
+              toast.show(`模型目录刷新失败（${next.discoveryError}）`, { variant: "warning" });
+            }
+          })
+          .catch((err) => {
+            if (!mountedRef.current || expectedViewModelRef.current !== requestedModel) return;
+            toast.error(err instanceof Error ? err.message : "刷新供应商列表失败");
+          });
+      }
+    } finally {
+      savingSettingsRef.current = false;
     }
   };
 
@@ -410,8 +427,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           label="启用 DSH 自动调度"
           hint="开启后主会话自动挂载 DSH 调度工具"
           value={values.enabled}
-          onValueChange={(enabled) => {
-            void settings.save({ ...values, enabled }, settings.revision);
+          onValueChange={async (enabled) => {
+            if (savingSettingsRef.current) return;
+            savingSettingsRef.current = true;
+            try {
+              await settings.save({ ...values, enabled }, settings.revision);
+            } catch {
+              // saveError is surfaced by useSettings
+            } finally {
+              savingSettingsRef.current = false;
+            }
           }}
           disabled={settings.saving}
         />
@@ -443,8 +468,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 hint={`${delegationModeHint(values.delegationMode)} 新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。`}
                 value={values.delegationMode}
                 options={DELEGATION_MODE_OPTIONS}
-                onValueChange={(delegationMode) => {
-                  void settings.save({ ...values, delegationMode }, settings.revision);
+                onValueChange={async (delegationMode) => {
+                  if (savingSettingsRef.current) return;
+                  savingSettingsRef.current = true;
+                  try {
+                    await settings.save({ ...values, delegationMode }, settings.revision);
+                  } catch {
+                    // saveError is surfaced by useSettings
+                  } finally {
+                    savingSettingsRef.current = false;
+                  }
                 }}
                 disabled={disabled}
               />
@@ -460,8 +493,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 label="自动批准子代理权限"
                 hint="派发给 DSH 的子代理自动批准读写与命令请求。新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。"
                 value={values.autoAccept}
-                onValueChange={(autoAccept) => {
-                  void settings.save({ ...values, autoAccept }, settings.revision);
+                onValueChange={async (autoAccept) => {
+                  if (savingSettingsRef.current) return;
+                  savingSettingsRef.current = true;
+                  try {
+                    await settings.save({ ...values, autoAccept }, settings.revision);
+                  } catch {
+                    // saveError is surfaced by useSettings
+                  } finally {
+                    savingSettingsRef.current = false;
+                  }
                 }}
                 disabled={disabled}
               />
@@ -783,8 +824,16 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 label="手动新建 DSH 会话未指定推理档时自动使用最高档"
                 hint="手动在界面新建 DSH 会话时，保留显式选择的推理档；未指定时自动锁定该模型支持的最高推理档"
                 value={values.enforceManualDeepSeekHigh}
-                onValueChange={(enforceManualDeepSeekHigh) => {
-                  void settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
+                onValueChange={async (enforceManualDeepSeekHigh) => {
+                  if (savingSettingsRef.current) return;
+                  savingSettingsRef.current = true;
+                  try {
+                    await settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
+                  } catch {
+                    // saveError is surfaced by useSettings
+                  } finally {
+                    savingSettingsRef.current = false;
+                  }
                 }}
                 disabled={disabled}
               />

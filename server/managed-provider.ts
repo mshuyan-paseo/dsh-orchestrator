@@ -1163,6 +1163,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             const initialSupplier = supplierFromModelId(input.config.model);
 
             let patchFilePath: string | null = null;
+            let reservedPatchPath: string | null = null;
+            let reservedPatchKey: string | null = null;
             let registeredSuppliers: ReadonlySet<string> | null = null;
             let proxyBaseUrl: string | null = null;
             let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
@@ -1184,6 +1186,27 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 },
               });
             };
+            // close() may land while this open is suspended on an await. On resume we must tear down
+            // any reserved/patch/route state and return silently: close() already completed parked
+            // close/interrupt requests and cleared listeners, so no further event may be emitted and
+            // nothing may reach the inner SDK.
+            const abortClosedOpen = async (extraPatchPath?: string | null): Promise<void> => {
+              const opening = openingSessions.get(input.sessionId);
+              if (opening && opening.routeToken === routeToken) {
+                openingSessions.delete(input.sessionId);
+              }
+              if (reservedPatchKey !== null) {
+                activePatchFiles.delete(reservedPatchKey);
+              }
+              options.proxy.unregisterSessionRoutes(routeToken);
+              const paths = new Set<string>();
+              if (patchFilePath) paths.add(patchFilePath);
+              if (reservedPatchPath) paths.add(reservedPatchPath);
+              if (extraPatchPath) paths.add(extraPatchPath);
+              for (const filePath of paths) {
+                await cleanupPatchFile(filePath);
+              }
+            };
             try {
               proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
             } catch (err) {
@@ -1196,6 +1219,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${input.sessionId}:`,
                 err,
               );
+            }
+            if (closed) {
+              await abortClosedOpen();
+              return;
             }
 
             const nextEnv: Record<string, string> = { ...input.config.env };
@@ -1210,8 +1237,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             }
 
             if (proxyBaseUrl !== null) {
-              const reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
-              const reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
+              reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
+              reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
               activePatchFiles.add(reservedPatchKey);
 
               const effectiveDshHome =
@@ -1223,6 +1250,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 if (options.supplierStore) {
                   await options.supplierStore.ensureLoaded();
                 }
+                if (closed) {
+                  await abortClosedOpen();
+                  return;
+                }
                 useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
                 if (useManagedStore && options.supplierStore) {
                   const overlay = await buildManagedSessionPatchOverlay({
@@ -1233,6 +1264,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                     selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
                     patchDir: resolvedPatchDir,
                   });
+                  if (closed) {
+                    await abortClosedOpen(overlay.patchFilePath);
+                    return;
+                  }
                   if (overlay.patchFilePath && overlay.routes.size > 0) {
                     patchFilePath = overlay.patchFilePath;
                     registeredSuppliers = new Set(overlay.routes.keys());
@@ -1254,6 +1289,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                     dshHome: effectiveDshHome,
                     patchDir: resolvedPatchDir,
                   });
+                  if (closed) {
+                    await abortClosedOpen(overlay.patchFilePath);
+                    return;
+                  }
                   if (overlay.patchFilePath && overlay.routes.size > 0) {
                     patchFilePath = overlay.patchFilePath;
                     options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
@@ -1279,6 +1318,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             if (useManagedStore && proxyBaseUrl === null) {
               // Managed mode flipped on after a legacy proxy-start failure: still refuse direct open.
               failManagedOpen("本地上游代理不可用");
+              return;
+            }
+
+            if (closed) {
+              await abortClosedOpen();
               return;
             }
 

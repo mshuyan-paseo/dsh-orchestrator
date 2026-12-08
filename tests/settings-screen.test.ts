@@ -13,6 +13,7 @@ import {
 } from "./client-harness/runtime.ts";
 import {
   deleteSupplier,
+  exportSuppliersJson,
   exportToLocalDsh,
   fetchSupplierModels,
   getSnapshot,
@@ -1620,5 +1621,110 @@ test("registry loadError disables add button, hides empty state, reload button c
     "success toast should be shown after reload",
   );
   handle.instance.unmount();
+});
+
+/* ------------------------------ v0.3.8 Track 2 regression tests ------------------------------ */
+
+test("handleRefreshCatalog race: old model refresh failure does not overwrite new model view", async () => {
+  setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  let rejectRefresh!: (reason?: any) => void;
+  clientMocks.rpcImpls.set(getSnapshot.name, async (input: any) => {
+    if (input.refreshModels) {
+      return new Promise<Snapshot>((_resolve, reject) => {
+        rejectRefresh = reject;
+      });
+    }
+    return makeSnapshot({ targetModel: input.model ?? DEFAULT_TARGET_MODEL });
+  });
+  const handle = await renderReady();
+
+  // Start a refresh for the default model.
+  press(handle, "dsh-refresh-models");
+  await flush();
+
+  // Switch to another model while the refresh is still pending.
+  selectFilter(handle, "glm-5.3");
+  await flush();
+  handle.tree = handle.rerender();
+
+  // The old refresh now fails.
+  rejectRefresh!(new Error("old model refresh failed"));
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-suppliers-error"), null, "old refresh failure should not overwrite new model view");
+  assert.ok(!clientMocks.toasts.some((t) => t.variant === "error" && String(t.message).includes("old model refresh failed")), "no misleading toast from old refresh failure");
+  handle.instance.unmount();
+});
+
+test("settings save priority debounces double click within the same event loop", async () => {
+  const { saves } = setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  press(handle, "dsh-advanced-toggle");
+
+  const input = findByTestId(handle.tree, "dsh-supplier-priority-input")!;
+  (input.props.onChangeText as (text: string) => void)("tp2,tp1");
+  handle.tree = handle.rerender();
+
+  const saveBtn = findByTestId(handle.tree, "dsh-save-priority")!;
+  (saveBtn.props.onPress as () => void)();
+  (saveBtn.props.onPress as () => void)();
+  await flush();
+
+  assert.equal(saves.length, 1, "priority save should only be sent once when double-clicked");
+  handle.instance.unmount();
+});
+
+test("write controls and role selectors are disabled when registry has loadError", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [
+      { id: "tp-a", displayName: "A", enabled: true, baseURL: "https://a.example.com/v1", apiKeyEnv: "", api: "openai-completions" as const, compatPreset: "qwen_compat" as const, compat: {}, headers: {}, models: [{ id: "model-a", name: "Model A", contextWindow: 128000, maxTokens: 16384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }] },
+      { id: "tp-b", displayName: "B", enabled: true, baseURL: "https://b.example.com/v1", apiKeyEnv: "", api: "openai-completions" as const, compatPreset: "qwen_compat" as const, compat: {}, headers: {}, models: [{ id: "model-b", name: "Model B", contextWindow: 128000, maxTokens: 16384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }] },
+    ],
+    hasActiveManagedSuppliers: true,
+    legacyFallbackActive: false,
+    loadError: "registry load failed",
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-toggle-supplier-tp-a")?.props.disabled, true, "toggle should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-edit-supplier-tp-a")?.props.disabled, true, "edit should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-move-up-tp-b")?.props.disabled, true, "move up should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-move-down-tp-a")?.props.disabled, true, "move down should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-delete-supplier-tp-a")?.props.disabled, true, "delete should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-role-defaultModel")?.props.disabled, true, "role selector should be disabled");
+  handle.instance.unmount();
+});
+
+test("export JSON does not toast after the component unmounts", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(exportSuppliersJson.name, async () => ({ json: "{}", supplierCount: 1 }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-supplier-tools-toggle");
+  press(handle, "dsh-tools-json-toggle");
+  handle.tree = handle.rerender();
+
+  const exportBtn = findByTestId(handle.tree, "dsh-json-export-btn")!;
+  (exportBtn.props.onPress as () => void)();
+
+  handle.instance.unmount();
+  await flush();
+
+  assert.ok(!clientMocks.toasts.some((t) => t.message.includes("已生成并复制")), "no toast should be shown after unmount");
 });
 

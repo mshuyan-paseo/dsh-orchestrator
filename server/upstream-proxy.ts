@@ -23,6 +23,8 @@ import {
   parseRetryAfterMs,
   type StructuredUpstreamFailure,
 } from "./errors.ts";
+import { redactSecretFromError } from "./model-fetcher.ts";
+import { isSecretBearingHeaderName } from "../shared/suppliers.ts";
 
 export interface SessionUpstreamFailure extends StructuredUpstreamFailure {
   seq: number;
@@ -936,6 +938,20 @@ function extractStructuredFieldsFromJson(
   };
 }
 
+/** Collects every non-empty secret-bearing header value of a route for error-text redaction. */
+function collectRouteExtraSecrets(routeEntry: ResolvedRouteEntry | undefined): string[] {
+  const extraSecrets: string[] = [];
+  if (routeEntry?.headers) {
+    for (const [key, value] of Object.entries(routeEntry.headers)) {
+      const trimmed = value.trim();
+      if (trimmed && isSecretBearingHeaderName(key)) {
+        extraSecrets.push(trimmed);
+      }
+    }
+  }
+  return extraSecrets;
+}
+
 function buildFailureFromHttpResponse(
   sessionId: string,
   supplier: string,
@@ -943,8 +959,12 @@ function buildFailureFromHttpResponse(
   headers: Readonly<Record<string, string | string[] | undefined>>,
   bodyText: string,
   nowMs: number,
+  apiKey?: string,
+  extraSecrets?: readonly string[],
 ): StructuredUpstreamFailure {
-  const trimmed = bodyText.trim();
+  // Redact BEFORE truncation/parsing so a key straddling the 500-char boundary cannot leak a
+  // partial token, and no raw echoed key can ever reach rawMessage.
+  const trimmed = redactSecretFromError(bodyText, apiKey, extraSecrets).trim();
   const fallbackMessage = trimmed.slice(0, 500) || `HTTP ${httpStatus}`;
   try {
     const parsed: unknown = trimmed ? JSON.parse(trimmed) : null;
@@ -1115,6 +1135,9 @@ export class LocalUpstreamProxy {
     sessionId: string,
     routes: ReadonlyMap<string, string | UpstreamRouteConfig>,
   ): void {
+    if (this.#closed) {
+      throw new Error("LocalUpstreamProxy has been closed.");
+    }
     const validated = new Map<string, ResolvedRouteEntry>();
     for (const [supplier, rawEntry] of routes) {
       const rawTarget = typeof rawEntry === "string" ? rawEntry : rawEntry.baseUrl;
@@ -1257,6 +1280,7 @@ export class LocalUpstreamProxy {
     }
 
     const requestStartSeq = this.#failureSeq;
+    const routeExtraSecrets = collectRouteExtraSecrets(routeEntry);
 
     const forwardHeaders: Record<string, string | string[]> = {};
     for (const [name, value] of Object.entries(req.headers)) {
@@ -1294,6 +1318,11 @@ export class LocalUpstreamProxy {
 
     const failProxyRequest = (err: Error) => {
       cleanupTransport();
+      const safeMessage = redactSecretFromError(
+        err.message || "Upstream connection failed.",
+        routeEntry.apiKey,
+        routeExtraSecrets,
+      );
       // Record pure transport failures (no upstream response headers received yet) so downstream
       // gets connection-level diagnostics. httpStatus 0 is the "no HTTP response" sentinel because
       // StructuredUpstreamFailure.httpStatus is a non-nullable number in errors.ts. Never overwrite
@@ -1307,7 +1336,7 @@ export class LocalUpstreamProxy {
             httpStatus: 0,
             rawCode: null,
             rawType: null,
-            rawMessage: err.message || "Upstream connection failed.",
+            rawMessage: safeMessage,
             retryAfterMs: null,
             requestId: null,
             fromStream: false,
@@ -1317,7 +1346,7 @@ export class LocalUpstreamProxy {
         }
       }
       if (!res.headersSent) {
-        writeJsonError(res, 502, "upstream_proxy_error", err.message || "Upstream connection failed.");
+        writeJsonError(res, 502, "upstream_proxy_error", safeMessage);
       } else if (!res.writableEnded && !res.destroyed) {
         res.destroy(err);
       }
@@ -1364,6 +1393,8 @@ export class LocalUpstreamProxy {
             upstreamRes.headers,
             "",
             this.#now(),
+            routeEntry.apiKey,
+            routeExtraSecrets,
           ),
         );
       }
@@ -1386,7 +1417,9 @@ export class LocalUpstreamProxy {
       let sseEventOverLimit = false;
 
       const inspectSseFrame = (dataText: string, eventType: string) => {
-        const trimmed = dataText.trim();
+        // Redact the whole event before truncation/parsing: partial keys at the 500-char boundary
+        // must never survive into rawMessage.
+        const trimmed = redactSecretFromError(dataText, routeEntry.apiKey, routeExtraSecrets).trim();
         if (!trimmed || trimmed === "[DONE]") {
           return;
         }
@@ -1520,6 +1553,8 @@ export class LocalUpstreamProxy {
               upstreamRes.headers,
               bodyText,
               baselineFailure.observedAt,
+              routeEntry.apiKey,
+              routeExtraSecrets,
             );
             this.#updateSessionFailureIfCurrent(baselineFailure.seq, refined);
           }
@@ -1536,7 +1571,11 @@ export class LocalUpstreamProxy {
             flushSseEvent();
           }
           if (isJsonBypassCheck && errorChunks.length > 0) {
-            const bodyText = Buffer.concat(errorChunks).toString("utf8").trim();
+            const bodyText = redactSecretFromError(
+              Buffer.concat(errorChunks).toString("utf8"),
+              routeEntry.apiKey,
+              routeExtraSecrets,
+            ).trim();
             let parsedBody: unknown = null;
             try {
               parsedBody = bodyText ? JSON.parse(bodyText) : null;

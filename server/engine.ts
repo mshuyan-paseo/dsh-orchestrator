@@ -2280,7 +2280,7 @@ ${reason}
         if (!entry) continue;
         Object.assign(entry, { state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null });
       }
-    }, { allowRuntimeDegradedRetry: true }).catch((error) => console.error("[dsh-orchestrator] Failed to clear breaker state:", error));
+    }, { allowRuntimeDegradedRetry: true });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     this.#onChanged?.();
     return this.buildSnapshot(paseo, settings, { model: viewModel });

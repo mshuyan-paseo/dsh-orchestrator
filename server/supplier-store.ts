@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { access, readFile, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { access, readFile, readdir, stat, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
 import {
@@ -96,9 +96,13 @@ function normalizeSecretsMap(raw: unknown): Record<string, string> {
   return normalized;
 }
 
-async function atomicWriteSecureJson(filePath: string, data: unknown): Promise<void> {
+async function atomicWriteSecureJson(filePath: string, data: unknown, beforeRename?: () => void): Promise<void> {
   const text = `${JSON.stringify(data, null, 2)}\n`;
-  await atomicWriteFileWithRetry(filePath, text, { mode: 0o600, dirMode: 0o700 });
+  await atomicWriteFileWithRetry(filePath, text, {
+    mode: 0o600,
+    dirMode: 0o700,
+    ...(beforeRename ? { beforeRename } : {}),
+  });
 }
 
 export class SupplierStore {
@@ -111,6 +115,7 @@ export class SupplierStore {
   #loaded = false;
   #loadPromise: Promise<void> | null = null;
   #loadError: string | null = null;
+  #disposed = false;
 
   constructor(options?: SupplierStoreOptions) {
     this.providersFilePath = options?.providersFilePath ?? defaultProvidersFilePath();
@@ -124,6 +129,19 @@ export class SupplierStore {
 
   get loadError(): string | null {
     return this.#loadError;
+  }
+
+  get isDisposed(): boolean {
+    return this.#disposed;
+  }
+
+  /**
+   * Shutdown guard: seals the store against new mutations and drains the in-flight write queue so
+   * plugin unload never leaves a half-applied providers/secrets pair on disk.
+   */
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    await this.#writeQueue;
   }
 
   async load(): Promise<void> {
@@ -160,6 +178,8 @@ export class SupplierStore {
         this.#secrets = nextSecrets;
         this.#loadError = null;
         this.#loaded = true;
+        // Best-effort crash-residue hygiene: never blocks or fails the load itself.
+        void this.#sweepStaleTmpFiles().catch(() => undefined);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
         const safeReason =
@@ -185,6 +205,41 @@ export class SupplierStore {
     if (this.#loaded) return;
     if (this.#loadPromise) return this.#loadPromise;
     return this.load();
+  }
+
+  /**
+   * Removes orphaned `providers.json.tmp-*` / `secrets.json.tmp-*` crash residues older than 24h.
+   * Fresh tmp files belonging to in-flight writes survive; every failure is swallowed.
+   */
+  async #sweepStaleTmpFiles(): Promise<void> {
+    const cutoff = this.#now() - 24 * 60 * 60 * 1000;
+    const prefixesByDir = new Map<string, string[]>();
+    for (const filePath of [this.providersFilePath, this.secretsFilePath]) {
+      const dir = dirname(filePath);
+      const prefixes = prefixesByDir.get(dir) ?? [];
+      prefixes.push(`${basename(filePath)}.tmp-`);
+      prefixesByDir.set(dir, prefixes);
+    }
+    for (const [dir, prefixes] of prefixesByDir) {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile() || !prefixes.some((prefix) => entry.name.startsWith(prefix))) continue;
+        const fullPath = join(dir, entry.name);
+        try {
+          const info = await stat(fullPath);
+          if (info.mtimeMs < cutoff) {
+            await unlink(fullPath);
+          }
+        } catch {
+          // Best-effort only: unreadable or already-removed residues are ignored.
+        }
+      }
+    }
   }
 
   getDocument(): SupplierRegistryDocument {
@@ -345,29 +400,41 @@ export class SupplierStore {
   }
 
   #enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#disposed) {
+      return Promise.reject(new Error("SupplierStore has been disposed."));
+    }
     const next = this.#writeQueue.then(fn, fn);
     this.#writeQueue = next.then(() => undefined, () => undefined);
     return next;
   }
 
   async #persist(nextDoc: SupplierRegistryDocument, nextSecrets: Record<string, string>): Promise<void> {
+    if (this.#disposed) {
+      throw new Error("SupplierStore has been disposed.");
+    }
     if (this.#loadError !== null) {
       throw new Error(this.#loadError);
     }
+    const guardRename = () => {
+      if (this.#disposed) {
+        throw new Error("SupplierStore has been disposed.");
+      }
+    };
     const validatedDoc = SupplierRegistryDocumentSchema.parse(nextDoc);
     const cleanedSecrets = normalizeSecretsMap(nextSecrets);
     const previousSecretsDoc = { version: 1, secrets: this.#secrets };
     const hadSecretsFile = await access(this.secretsFilePath)
       .then(() => true)
       .catch(() => false);
-    await atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets });
+    await atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets }, guardRename);
     try {
-      await atomicWriteSecureJson(this.providersFilePath, validatedDoc);
+      await atomicWriteSecureJson(this.providersFilePath, validatedDoc, guardRename);
     } catch (error) {
       try {
         if (!hadSecretsFile && Object.keys(this.#secrets).length === 0) {
           await unlink(this.secretsFilePath).catch(() => undefined);
         } else {
+          // 回滚必须能将已写入的新 secrets 还原为旧值，不能被停机守卫阻断（dispose() 会等待队列排空）。
           await atomicWriteSecureJson(this.secretsFilePath, previousSecretsDoc);
         }
       } catch {
@@ -526,30 +593,40 @@ export class SupplierStore {
 
       for (const supplier of validated) {
         const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
+        const existing = idx >= 0 ? nextDoc.suppliers[idx]! : null;
+        const sameBaseUrl = existing !== null && existing.baseURL === supplier.baseURL;
+        const incomingSecret = params.secrets?.[supplier.id]?.trim();
 
         if (params.stripExternalApiKeyEnv && supplier.apiKeyEnv) {
-          const existing = idx >= 0 ? nextDoc.suppliers[idx]! : null;
-          if (
-            existing
-            && existing.baseURL === supplier.baseURL
-            && existing.apiKeyEnv === supplier.apiKeyEnv
-          ) {
+          if (existing && sameBaseUrl && existing.apiKeyEnv === supplier.apiKeyEnv) {
             // 本机既有供应商在相同地址下已配置完全相同的环境变量名：保留。
           } else {
             strippedApiKeyEnvCount += 1;
-            if (existing && existing.baseURL === supplier.baseURL && existing.apiKeyEnv) {
+            if (existing && sameBaseUrl && existing.apiKeyEnv) {
               // 仅忽略外部传入的新环境变量名，同地址下保留本机既有绑定，避免无故断开认证。
               supplier.apiKeyEnv = existing.apiKeyEnv;
             } else {
               delete supplier.apiKeyEnv;
             }
           }
+        } else if (params.stripExternalApiKeyEnv && !supplier.apiKeyEnv) {
+          // 外部导入省略 apiKeyEnv：同地址纯环境变量绑定供应商保留本机绑定，避免被静默清空导致 401；
+          // 跨 baseURL 绝不保留，防止本机凭据通道被发往新地址。
+          if (existing && sameBaseUrl && existing.apiKeyEnv && !incomingSecret) {
+            supplier.apiKeyEnv = existing.apiKeyEnv;
+          }
         }
 
         if (idx >= 0) {
-          const existingHeaders = nextDoc.suppliers[idx]!.headers;
+          const existingHeaders = existing!.headers;
           for (const [key, value] of Object.entries(supplier.headers)) {
             if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
+              if (params.stripExternalApiKeyEnv && !sameBaseUrl) {
+                // 跨地址导入严禁用本机敏感头原值回填占位符。
+                delete supplier.headers[key];
+                strippedRedactedHeaderCount += 1;
+                continue;
+              }
               const existingKey = Object.keys(existingHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
               if (existingKey && existingHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
                 supplier.headers[key] = existingHeaders[existingKey]!;
@@ -569,9 +646,11 @@ export class SupplierStore {
           }
           nextDoc.suppliers.push(supplier);
         }
-        const incomingSecret = params.secrets?.[supplier.id]?.trim();
         if (incomingSecret) {
           nextSecrets[supplier.id] = incomingSecret;
+        } else if (params.stripExternalApiKeyEnv && existing && !sameBaseUrl) {
+          // 跨地址且未随导入提供新密钥：绝不把本机旧密钥绑定给新 baseURL。
+          delete nextSecrets[supplier.id];
         }
       }
 

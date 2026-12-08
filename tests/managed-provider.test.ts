@@ -10,7 +10,7 @@ import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, Provide
 import { ensureLauncherFile, quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
 import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
-import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { LocalUpstreamProxy, type UpstreamRouteConfig } from "../server/upstream-proxy.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 
 const execFileAsync = promisify(execFile);
@@ -3101,6 +3101,194 @@ test("auto-close request.failed rolls back the pending count: same-id reopen clo
     await conn.close();
   } finally {
     await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+class RecordingProxy extends LocalUpstreamProxy {
+  readonly registeredTokens: string[] = [];
+  override registerSessionRoutes(
+    routeToken: string,
+    sessionId: string,
+    routes: ReadonlyMap<string, string | UpstreamRouteConfig>,
+  ): void {
+    this.registeredTokens.push(routeToken);
+    super.registerSessionRoutes(routeToken, sessionId, routes);
+  }
+}
+
+const withGateTimeout = <T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> =>
+  Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`gate timeout: ${label}`)), ms);
+      timer.unref?.();
+    }),
+  ]);
+
+test("session.open: close() during ensureStarted suspension aborts without patch, routes, or inner send", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-close-start-"));
+  const activePatchFiles = new Set<string>();
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let signalEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
+  let signalFinished!: () => void;
+  const finished = new Promise<void>((resolve) => { signalFinished = resolve; });
+  class GatedStartProxy extends RecordingProxy {
+    override async ensureStarted(): Promise<{ port: number; baseUrl: string }> {
+      signalEntered();
+      await gate;
+      try {
+        return await super.ensureStarted();
+      } finally {
+        signalFinished();
+      }
+    }
+  }
+  const proxy = new GatedStartProxy();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    await conn.send(managedOpenInput("open-close-1", "sess-close-1", dir));
+    await withGateTimeout(entered, "ensureStarted entered");
+    await conn.close();
+    releaseGate();
+    await withGateTimeout(finished, "ensureStarted finished");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // 恢复后必须干净结束：不写补丁、不注册路由、不发 innerConn.send、无残留事件。
+    assert.equal(fake.sent.length, 0);
+    assert.equal(activePatchFiles.size, 0);
+    assert.equal(proxy.registeredTokens.length, 0);
+    assert.equal(received.some((e) => e.type === "session.opened" || e.type === "session.ready"), false);
+    const leftover = await readdir(join(dir, "patches")).catch(() => [] as string[]);
+    assert.equal(leftover.length, 0);
+  } finally {
+    releaseGate();
+    await proxy.close().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("session.open: close() during ensureLoaded suspension releases reserved patch state without routes or inner send", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-close-load-"));
+  const activePatchFiles = new Set<string>();
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let signalEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
+  let signalFinished!: () => void;
+  const finished = new Promise<void>((resolve) => { signalFinished = resolve; });
+  class GatedLoadStore extends SupplierStore {
+    gate: Promise<void> | null = null;
+    override async ensureLoaded(): Promise<void> {
+      if (this.gate) {
+        signalEntered();
+        await this.gate;
+        try {
+          await super.ensureLoaded();
+        } finally {
+          signalFinished();
+        }
+        return;
+      }
+      await super.ensureLoaded();
+    }
+  }
+  const proxy = new RecordingProxy();
+  try {
+    const store = new GatedLoadStore({
+      providersFilePath: join(dir, "tp-ff-providers.json"),
+      secretsFilePath: join(dir, "tp-ff-secrets.json"),
+    });
+    await store.load();
+    const model = inferModelDefaults("deepseek-v4.1-flash-1017");
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp-ff",
+        displayName: "Managed CloseLoad",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://ff.invalid/v1",
+        compatPreset: "deepseek_official",
+        compat: compatForPreset("deepseek_official"),
+        headers: {},
+        models: [
+          {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          },
+        ],
+      },
+      apiKey: "sk-ff-test",
+    });
+
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // connect() 自身会调用 ensureLoaded：门控必须在其后设置，只拦截 session.open 内的那次。
+    store.gate = gate;
+    await conn.send(managedOpenInput("open-close-2", "sess-close-2", dir));
+    await withGateTimeout(entered, "ensureLoaded entered");
+    // 挂起期间补丁占位已登记；close() 后恢复必须将其释放。
+    assert.equal(activePatchFiles.size, 1);
+    await conn.close();
+    releaseGate();
+    await withGateTimeout(finished, "ensureLoaded finished");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(fake.sent.length, 0);
+    assert.equal(activePatchFiles.size, 0);
+    assert.equal(proxy.registeredTokens.length, 0);
+    assert.equal(received.some((e) => e.type === "session.opened" || e.type === "session.ready"), false);
+    const leftover = await readdir(join(dir, "patches")).catch(() => [] as string[]);
+    assert.equal(leftover.length, 0);
+  } finally {
+    releaseGate();
+    await proxy.close().catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
 });

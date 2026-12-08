@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
@@ -165,6 +165,11 @@ export class StateStore {
     try {
       await mkdir(dirname(this.filePath), { recursive: true });
       await this.#writeFile(backup, raw, "utf8");
+      // Default writer only: restrict the quarantined copy (it may contain sensitive state).
+      // Caller-supplied test doubles keep their own semantics untouched.
+      if (!this.#writeFileImpl) {
+        await chmod(backup, 0o600).catch(() => undefined);
+      }
       this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${backup}; running in write-protected degraded mode`;
     } catch (backupError) {
       this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${describeError(backupError)}`;
@@ -303,6 +308,9 @@ export class StateStore {
         const backup = `${this.filePath}.corrupt-reset-${Date.now()}-${++this.#tmpSeq}.bak`;
         await mkdir(dirname(this.filePath), { recursive: true });
         await this.#writeFile(backup, raw, "utf8");
+        if (!this.#writeFileImpl) {
+          await chmod(backup, 0o600).catch(() => undefined);
+        }
       }
       this.#loadBlockedError = null;
       this.#runtimeWriteDegradedError = null;

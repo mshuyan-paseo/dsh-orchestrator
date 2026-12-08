@@ -505,3 +505,131 @@ test("fetchUpstreamModels sends a user-agent with the package version", async ()
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("summarizeHttpErrorBody redacts before truncation so boundary-straddling secrets never leak", () => {
+  const secret = "sk-boundary-secret-9876543210";
+  // 密钥横跨 240 字符截断边界：先截断后脱敏会残留半截密钥。
+  const body = `${"A".repeat(235)}${secret} trailing text`;
+  const summary = summarizeHttpErrorBody(500, body, secret);
+  assert.match(summary, /HTTP 500/);
+  assert.equal(summary.includes(secret), false);
+  assert.equal(summary.includes(secret.slice(0, 10)), false, "partial secret leaked across the 240-char boundary");
+  assert.equal(summary.includes(secret.slice(0, 5)), false);
+
+  // 完整位于截断窗口内的密钥仍被整体替换。
+  const near = summarizeHttpErrorBody(401, `bad key ${secret} echoed`, secret);
+  assert.equal(near.includes(secret), false);
+  assert.match(near, /\[REDACTED\]/);
+
+  // 先脱敏不破坏 JSON 错误消息提取。
+  const jsonBody = JSON.stringify({ error: { message: `Invalid API key ${secret} provided` } });
+  const jsonSummary = summarizeHttpErrorBody(401, jsonBody, secret);
+  assert.match(jsonSummary, /Invalid API key \[REDACTED\] provided/);
+  assert.equal(jsonSummary.includes(secret), false);
+});
+
+test("fetchUpstreamModels redacts 6-char secret-bearing header values from upstream errors", async () => {
+  const shortSecret = "abc123"; // 恰好 6 字符：与 redactSecretFromError 内部阈值一致
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    const seen = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : "";
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `invalid key ${seen}` } }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { "x-api-key": shortSecret },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.equal(err.message.includes(shortSecret), false, "6-char header secret leaked");
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels retry wait is cancelled by signal/isDisposed and never fires the retry request", async () => {
+  let hits = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    hits += 1;
+    res.writeHead(503, { "content-type": "text/plain" });
+    res.end("gateway temporarily down");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    // signal 在重试等待期间 abort：立刻取消，不再发第二次请求。
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 50);
+    const startedAt = Date.now();
+    await assert.rejects(
+      fetchUpstreamModels({
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        timeoutMs: 30_000,
+        retryDelayMs: 5_000,
+        env: {},
+        signal: controller.signal,
+      }),
+      /取消/,
+    );
+    clearTimeout(abortTimer);
+    assert.ok(Date.now() - startedAt < 2_000, "abort must not wait out the full retry delay");
+    assert.equal(hits, 1);
+
+    // isDisposed 在重试等待期间翻转：定时器到期即拒绝，不再发第二次请求。
+    let disposed = false;
+    const disposeTimer = setTimeout(() => {
+      disposed = true;
+    }, 50);
+    await assert.rejects(
+      fetchUpstreamModels({
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        timeoutMs: 30_000,
+        retryDelayMs: 300,
+        env: {},
+        isDisposed: () => disposed,
+      }),
+      /disposed/,
+    );
+    clearTimeout(disposeTimer);
+    // 第二阶段自身的首次请求计入 hits（1→2）；被取消的是重试，绝不允许出现第 3 次请求。
+    assert.equal(hits, 2);
+
+    // 已 abort / 已停机：入口直接拒绝，一次请求都不发。
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      fetchUpstreamModels({
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        env: {},
+        signal: preAborted.signal,
+      }),
+      /取消/,
+    );
+    await assert.rejects(
+      fetchUpstreamModels({
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        env: {},
+        isDisposed: () => true,
+      }),
+      /disposed/,
+    );
+    assert.equal(hits, 2);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

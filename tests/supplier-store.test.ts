@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -976,6 +976,212 @@ test("SupplierStore.importBundleJson keeps apiKeyEnv when merging an same existi
     );
     assert.equal(diffUrlRes.strippedApiKeyEnvCount, 1);
     assert.equal(store.getDocument().suppliers[0]!.apiKeyEnv, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("importSuppliers merge across baseURL cuts all three local credential channels", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-cross-url-"));
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("tp1", ["qwen4-max"], {
+        baseURL: "https://old.example.com/v1",
+        apiKeyEnv: "DSH_LOCAL_KEY",
+        headers: { "x-api-key": "sk-local-header-secret-123" },
+      }),
+      apiKey: "sk-local-main-secret-456",
+    });
+
+    // 跨 baseURL 的外部 merge：三条本机凭据通道必须全部切断。
+    const res = await store.importSuppliers({
+      suppliers: [
+        makeSupplier("tp1", ["qwen4-max"], {
+          baseURL: "https://new.example.com/v1",
+          apiKeyEnv: "DSH_LOCAL_KEY",
+          headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER },
+        }),
+      ],
+      mode: "merge",
+      stripExternalApiKeyEnv: true,
+    });
+    assert.equal(res.strippedApiKeyEnvCount, 1);
+    assert.equal(res.strippedRedactedHeaderCount, 1);
+    const merged = store.getDocument().suppliers[0]!;
+    assert.equal(merged.baseURL, "https://new.example.com/v1");
+    assert.equal(merged.apiKeyEnv, undefined, "通道1：跨地址不得保留本机环境变量绑定");
+    assert.equal(merged.headers["x-api-key"], undefined, "通道2：跨地址不得回填本机敏感头原值");
+    assert.equal(store.getSecret("tp1"), undefined, "通道3：跨地址不得沿用本机旧密钥");
+    const rawSecrets = await readFile(join(dir, "secrets.json"), "utf8");
+    assert.equal(rawSecrets.includes("sk-local-main-secret-456"), false);
+    assert.equal(rawSecrets.includes("sk-local-header-secret-123"), false);
+
+    // 随导入显式提供的新密钥允许绑定新地址。
+    await store.importSuppliers({
+      suppliers: [makeSupplier("tp1", ["qwen4-max"], { baseURL: "https://new.example.com/v1" })],
+      secrets: { tp1: "sk-brand-new-key-789" },
+      mode: "merge",
+      stripExternalApiKeyEnv: true,
+    });
+    assert.equal(store.getSecret("tp1"), "sk-brand-new-key-789");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("importSuppliers merge with same baseURL keeps omitted apiKeyEnv binding and backfills redacted headers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-same-url-"));
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    // 纯环境变量绑定供应商（无主密钥）。
+    await store.upsertSupplier({
+      supplier: makeSupplier("env-only", ["qwen4-max"], {
+        apiKeyEnv: "DSH_ENV_ONLY",
+        headers: { "x-api-key": "sk-header-env-only-123" },
+      }),
+    });
+
+    // 同地址外部导入省略 apiKeyEnv：保留本机绑定，避免静默清空导致 401；敏感头占位符照常回填。
+    const res = await store.importSuppliers({
+      suppliers: [
+        makeSupplier("env-only", ["qwen4-max"], {
+          headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER },
+        }),
+      ],
+      mode: "merge",
+      stripExternalApiKeyEnv: true,
+    });
+    assert.equal(res.strippedApiKeyEnvCount, 0);
+    assert.equal(res.strippedRedactedHeaderCount, 0);
+    const merged = store.getDocument().suppliers[0]!;
+    assert.equal(merged.apiKeyEnv, "DSH_ENV_ONLY");
+    assert.equal(merged.headers["x-api-key"], "sk-header-env-only-123");
+
+    // 同地址但随导入提供了新主密钥：不再保留纯环境变量绑定。
+    await store.upsertSupplier({
+      supplier: makeSupplier("env2", ["qwen4-max"], { apiKeyEnv: "DSH_ENV2_KEY" }),
+    });
+    await store.importSuppliers({
+      suppliers: [makeSupplier("env2", ["qwen4-max"])],
+      secrets: { env2: "sk-env2-new-main" },
+      mode: "merge",
+      stripExternalApiKeyEnv: true,
+    });
+    const env2 = store.getDocument().suppliers.find((s) => s.id === "env2")!;
+    assert.equal(env2.apiKeyEnv, undefined);
+    assert.equal(store.getSecret("env2"), "sk-env2-new-main");
+
+    // 跨地址省略 apiKeyEnv：绝不保留本机绑定。
+    const cross = await store.importSuppliers({
+      suppliers: [makeSupplier("env-only", ["qwen4-max"], { baseURL: "https://elsewhere.example.com/v1" })],
+      mode: "merge",
+      stripExternalApiKeyEnv: true,
+    });
+    assert.equal(cross.strippedApiKeyEnvCount, 0);
+    const crossMerged = store.getDocument().suppliers.find((s) => s.id === "env-only")!;
+    assert.equal(crossMerged.apiKeyEnv, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.dispose drains in-flight writes and rejects queued or later mutations", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-dispose-"));
+  try {
+    const providersFilePath = join(dir, "providers.json");
+    const secretsFilePath = join(dir, "secrets.json");
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+
+    // 写盘已落盘的在途变更必须被排空完成，而不是被停机守卫腰斩。
+    const inFlight = store.upsertSupplier({
+      supplier: makeSupplier("tp-drain", ["qwen4-max"]),
+      apiKey: "sk-drain-key",
+    });
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      const files = await readdir(dir);
+      if (files.includes("providers.json") && files.includes("secrets.json")) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for in-flight write");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(store.isDisposed, false);
+    await store.dispose();
+    assert.equal(store.isDisposed, true);
+    await inFlight;
+    const reloaded = new SupplierStore({ providersFilePath, secretsFilePath });
+    await reloaded.load();
+    assert.equal(reloaded.getSecret("tp-drain"), "sk-drain-key");
+
+    // 停机后的新写入一律拒绝。
+    await assert.rejects(
+      store.upsertSupplier({ supplier: makeSupplier("tp-after", ["qwen4-max"]) }),
+      /disposed/,
+    );
+    await assert.rejects(store.deleteSupplier("tp-drain"), /disposed/);
+
+    // 停机前已入队但尚未执行的变更同样被拒绝，且 dispose 排空整个队列。
+    const store2 = new SupplierStore({
+      providersFilePath: join(dir, "providers2.json"),
+      secretsFilePath: join(dir, "secrets2.json"),
+    });
+    await store2.load();
+    const queuedA = store2.upsertSupplier({ supplier: makeSupplier("tp-a", ["qwen4-max"]) });
+    const queuedB = store2.upsertSupplier({ supplier: makeSupplier("tp-b", ["qwen4-max"]) });
+    await store2.dispose();
+    await assert.rejects(queuedA, /disposed/);
+    await assert.rejects(queuedB, /disposed/);
+    const files2 = await readdir(dir);
+    assert.equal(files2.includes("providers2.json"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load sweeps crash tmp residues older than 24h and keeps fresh or unrelated files", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-tmp-sweep-"));
+  try {
+    const providersFilePath = join(dir, "providers.json");
+    const secretsFilePath = join(dir, "secrets.json");
+    const now = Date.now();
+    const old = new Date(now - 25 * 60 * 60 * 1000);
+    const staleProvidersTmp = join(dir, "providers.json.tmp-123-abcd");
+    const staleSecretsTmp = join(dir, "secrets.json.tmp-123-abcd");
+    const freshProvidersTmp = join(dir, "providers.json.tmp-999-fresh");
+    const unrelatedTmp = join(dir, "state.json.tmp-123-abcd");
+    await writeFile(staleProvidersTmp, "{}", "utf8");
+    await writeFile(staleSecretsTmp, "{}", "utf8");
+    await writeFile(freshProvidersTmp, "{}", "utf8");
+    await writeFile(unrelatedTmp, "{}", "utf8");
+    await utimes(staleProvidersTmp, old, old);
+    await utimes(staleSecretsTmp, old, old);
+    await utimes(unrelatedTmp, old, old);
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath, now: () => now });
+    await store.load();
+    assert.equal(store.isLoaded, true);
+
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      const files = await readdir(dir);
+      if (!files.includes("providers.json.tmp-123-abcd") && !files.includes("secrets.json.tmp-123-abcd")) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for stale tmp sweep");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const files = await readdir(dir);
+    assert.equal(files.includes("providers.json.tmp-123-abcd"), false);
+    assert.equal(files.includes("secrets.json.tmp-123-abcd"), false);
+    assert.equal(files.includes("providers.json.tmp-999-fresh"), true, "24h 内的在途 tmp 不得误删");
+    assert.equal(files.includes("state.json.tmp-123-abcd"), true, "无关文件不得误删");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

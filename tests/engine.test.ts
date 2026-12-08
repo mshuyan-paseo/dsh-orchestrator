@@ -434,6 +434,23 @@ test("clearBreaker and dispatch stay stable under Promise.all", async () => {
   }
 });
 
+test("clearBreaker rejects when breaker persistence fails instead of swallowing the error", async () => {
+  const harness = await createEngineHarness();
+  const originalSave = harness.store.saveBreakerMutation.bind(harness.store);
+  try {
+    harness.store.saveBreakerMutation = async () => {
+      throw new Error("breaker persist failed");
+    };
+    await assert.rejects(
+      harness.engine.clearBreaker(harness.api, harness.settings),
+      /breaker persist failed/,
+    );
+  } finally {
+    harness.store.saveBreakerMutation = originalSave;
+    await harness.cleanup();
+  }
+});
+
 test("completion delivers one idempotent notification and followup reuses the same child", async () => {
   const harness = await createEngineHarness();
   try {

@@ -1412,3 +1412,125 @@ test("a hostile deflate body over the 1 MiB inspection cap aborts only the side 
     await upstream.close();
   }
 });
+
+test("session failure rawMessage redacts route apiKey and secret header values across HTTP/SSE/2xx-JSON paths", async () => {
+  const apiKey = "sk-route-main-secret-abcdef";
+  const headerSecret = "hdr-secret-value-123456";
+  let mode = "http-json";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (mode === "http-json") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${apiKey} / ${headerSecret}` } }));
+      return;
+    }
+    if (mode === "http-text") {
+      res.writeHead(503, { "content-type": "text/plain" });
+      res.end(`upstream echo ${apiKey} ${headerSecret}`);
+      return;
+    }
+    if (mode === "sse") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `event: error\ndata: ${JSON.stringify({ error: { code: "insufficient_quota", message: `quota exhausted for ${apiKey} ${headerSecret}` } })}\n\n`,
+      );
+      res.end();
+      return;
+    }
+    // 非 SSE 2xx JSON 伪装错误
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "Arrearage", message: `account in debt for ${apiKey} ${headerSecret}` } }));
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    const routeConfig: UpstreamRouteConfig = {
+      baseUrl: upstream.baseUrl,
+      apiKey,
+      headers: { "x-api-key": headerSecret },
+    };
+    proxy.registerSessionRoutes("tok-redact", "sess-redact", new Map([["sup", routeConfig]]));
+    const send = async () => {
+      const res = await fetch(`${baseUrl}/s/tok-redact/sup/chat/completions`, { method: "POST", body: "{}" });
+      await res.text();
+    };
+    const assertRedacted = (rawMessage: string) => {
+      assert.equal(rawMessage.includes(apiKey), false, "rawMessage leaked route apiKey");
+      assert.equal(rawMessage.includes(headerSecret), false, "rawMessage leaked secret header value");
+      assert.match(rawMessage, /\[REDACTED\]/);
+    };
+
+    // HTTP 错误体（JSON）：脱敏且保留错误码/分类语义。
+    await send();
+    const fHttp = proxy.consumeLatestFailure("sess-redact", "sup");
+    assert.ok(fHttp);
+    assertRedacted(fHttp!.rawMessage);
+    assert.equal(fHttp!.httpStatus, 401);
+    assert.equal(fHttp!.failureKind, "supplier_unavailable");
+
+    // HTTP 错误体（纯文本回退路径）。
+    mode = "http-text";
+    await send();
+    const fText = proxy.consumeLatestFailure("sess-redact", "sup");
+    assert.ok(fText);
+    assertRedacted(fText!.rawMessage);
+    assert.equal(fText!.httpStatus, 503);
+
+    // SSE 报错帧：脱敏且保留 insufficient_quota 分类。
+    mode = "sse";
+    await send();
+    const fSse = proxy.consumeLatestFailure("sess-redact", "sup");
+    assert.ok(fSse);
+    assertRedacted(fSse!.rawMessage);
+    assert.equal(fSse!.fromStream, true);
+    assert.equal(fSse!.rawCode, "insufficient_quota");
+    assert.equal(fSse!.failureKind, "quota_exhausted");
+
+    // 非 SSE 2xx JSON 报错：脱敏且保留 Arrearage 欠费分类。
+    mode = "json-2xx";
+    await send();
+    const fJson = proxy.consumeLatestFailure("sess-redact", "sup");
+    assert.ok(fJson);
+    assertRedacted(fJson!.rawMessage);
+    assert.equal(fJson!.httpStatus, 200);
+    assert.equal(fJson!.rawCode, "Arrearage");
+    assert.equal(fJson!.failureKind, "quota_exhausted");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("HTTP error body redaction precedes the 500-char truncation (no partial key leak)", async () => {
+  const apiKey = "sk-boundary-route-secret-xyz";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(429, { "content-type": "text/plain" });
+    res.end("B".repeat(490) + apiKey);
+  });
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-boundary", "sess-boundary", new Map([["sup", { baseUrl: upstream.baseUrl, apiKey } satisfies UpstreamRouteConfig]]));
+    const res = await fetch(`${baseUrl}/s/tok-boundary/sup/chat/completions`, { method: "POST", body: "{}" });
+    await res.text();
+    const failure = proxy.consumeLatestFailure("sess-boundary", "sup");
+    assert.ok(failure);
+    assert.equal(failure!.rawMessage.length <= 500, true);
+    assert.equal(failure!.rawMessage.includes(apiKey), false);
+    assert.equal(failure!.rawMessage.includes(apiKey.slice(0, 12)), false, "partial key leaked across the 500-char boundary");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test("registerSessionRoutes throws after close()", async () => {
+  const proxy = new LocalUpstreamProxy();
+  await proxy.ensureStarted();
+  await proxy.close();
+  assert.throws(
+    () => proxy.registerSessionRoutes("tok-late", "sess-late", new Map([["sup", "https://example.com/v1"]])),
+    /closed/,
+  );
+});
