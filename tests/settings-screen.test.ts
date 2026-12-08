@@ -905,7 +905,7 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
   (findByTestId(handle.tree, "dsh-editor-api-key")!.props.onChangeText as (t: string) => void)("sk-ui-secret-1234");
   handle.tree = handle.rerender();
 
-  // Fetch /models then select both models and save
+  // Fetch /models then select both models
   press(handle, "dsh-editor-fetch-models");
   await flush();
   handle.tree = handle.rerender();
@@ -913,9 +913,25 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
   press(handle, "dsh-editor-select-all-models");
   assert.ok(textContent(handle.tree).includes("当前已勾选 2 个模型"));
 
+  // Expand qwen4-max parameters -> shows official supported levels -> custom toggle -> no-thinking -> reset default
+  press(handle, "dsh-model-config-toggle-qwen4-max");
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.ok(findByTestId(handle.tree, `dsh-model-thinking-qwen4-max-${level}`), `missing thinking chip ${level}`);
+  }
+  press(handle, "dsh-model-thinking-qwen4-max-medium");
+  assert.ok(textContent(handle.tree).includes("medium"));
+  press(handle, "dsh-model-no-thinking-qwen4-max");
+  assert.ok(textContent(handle.tree).includes("无思考"));
+  press(handle, "dsh-model-reset-thinking-qwen4-max");
+
   press(handle, "dsh-editor-save");
   await flush();
   handle.tree = handle.rerender();
+
+  const upsertCall = clientMocks.rpcCalls.find((c) => c.name === upsertSupplier.name);
+  const upsertedQwen = (upsertCall?.input as { supplier: { models: Array<{ id: string; reasoningEfforts: Record<string, string | null> | false }> } })
+    ?.supplier?.models?.find((m) => m.id === "qwen4-max");
+  assert.deepEqual(upsertedQwen?.reasoningEfforts, { off: null, low: "low", high: "high", xhigh: "xhigh" });
 
   assert.equal(findByTestId(handle.tree, "dsh-supplier-editor"), null);
   assert.ok(findByTestId(handle.tree, "dsh-managed-supplier-tp-ui"));

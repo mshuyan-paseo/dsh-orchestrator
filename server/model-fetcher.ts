@@ -2,6 +2,8 @@ import { inferModelDefaults, type DiscoveredModel } from "../shared/suppliers.ts
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
+const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504]);
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const BLOCKED_FETCH_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding"]);
 
@@ -10,6 +12,7 @@ export interface FetchUpstreamModelsOptions {
   apiKey?: string;
   headers?: Readonly<Record<string, string>>;
   timeoutMs?: number;
+  retryDelayMs?: number;
   env?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -83,32 +86,58 @@ export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
   return discovered;
 }
 
-/**
- * Fetches `/models` from an OpenAI-compatible upstream using the shared proxy/tunnel helper.
- * Never logs or exposes API keys in errors.
- */
-export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): Promise<FetchUpstreamModelsResult> {
-  const startedAt = Date.now();
-  const targetUrl = buildModelsEndpointUrl(options.baseURL);
-  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const apiKey = options.apiKey?.trim() || "";
+export function summarizeHttpErrorBody(statusCode: number, bodyText: string, apiKey?: string): string {
+  const raw = bodyText.trim();
+  let detail = raw.slice(0, 240);
+  let extractedJson = false;
 
-  const requestHeaders: Record<string, string> = {
-    accept: "application/json",
-    "accept-encoding": "gzip, deflate, br",
-  };
-  if (options.headers) {
-    for (const [key, value] of Object.entries(options.headers)) {
-      const lower = key.toLowerCase();
-      if (BLOCKED_FETCH_HEADERS.has(lower) || lower === "authorization") continue;
-      requestHeaders[key] = value;
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: unknown }; message?: unknown };
+    const msg = parsed?.error?.message ?? parsed?.message;
+    if (typeof msg === "string" && msg.trim()) {
+      detail = msg.trim();
+      extractedJson = true;
+    }
+  } catch {
+    // Not JSON; check HTML below.
+  }
+
+  if (!extractedJson && /<(?:!doctype|html|head|body|title|h1)\b/i.test(raw)) {
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
+    const h1Match = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(raw);
+    const serverMatch = /<(?:center|p|footer|address)[^>]*>\s*(nginx|cloudflare|openresty|envoy|caddy|apache)[^<]*<\/(?:center|p|footer|address)>/i.exec(raw);
+    const headline = (h1Match?.[1] ?? titleMatch?.[1] ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const serverTag = serverMatch?.[1]?.trim();
+    if (headline) {
+      detail =
+        serverTag && !headline.toLowerCase().includes(serverTag.toLowerCase())
+          ? `${headline} (${serverTag})`
+          : headline;
+    } else {
+      detail = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
     }
   }
-  if (apiKey) {
-    requestHeaders.authorization = `Bearer ${apiKey}`;
-  }
 
-  const rawBody = await new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
+  const cleanDetail = redactSecretFromError(detail, apiKey);
+  const base = cleanDetail ? `上游返回 HTTP ${statusCode}：${cleanDetail}` : `上游返回 HTTP ${statusCode}`;
+  if (TRANSIENT_GATEWAY_STATUSES.has(statusCode)) {
+    return `${base}（上游网关临时不可用，可稍后重试；若该网关未开放 /models，也可直接手动添加模型 ID 或从 ~/.dsh 导入）`;
+  }
+  if (statusCode === 404 || statusCode === 405 || statusCode === 501) {
+    return `${base}（该地址可能未开放 /models 接口，请检查 Base URL 是否包含 /v1，或直接手动添加模型 ID）`;
+  }
+  return base;
+}
+
+async function executeSingleModelsFetch(params: {
+  targetUrl: URL;
+  requestHeaders: Readonly<Record<string, string>>;
+  timeoutMs: number;
+  apiKey: string;
+  env: Readonly<Record<string, string | undefined>>;
+}): Promise<{ statusCode: number; bodyText: string }> {
+  const { targetUrl, requestHeaders, timeoutMs, apiKey, env } = params;
+  return new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
     let settled = false;
     let cancelOutbound: () => void = () => {};
 
@@ -141,7 +170,7 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       method: "GET",
       headers: requestHeaders,
       timeoutMs,
-      env: options.env ?? process.env,
+      env,
       selfPort: null,
       onResponse: (res) => {
         const statusCode = res.statusCode ?? 502;
@@ -173,22 +202,66 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       },
     });
   });
+}
+
+/**
+ * Fetches `/models` from an OpenAI-compatible upstream using the shared proxy/tunnel helper.
+ * Retries transient 502/503/504 gateway errors once, cleans HTML errors, and never leaks keys.
+ */
+export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): Promise<FetchUpstreamModelsResult> {
+  const startedAt = Date.now();
+  const targetUrl = buildModelsEndpointUrl(options.baseURL);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_TRANSIENT_RETRY_DELAY_MS;
+  const apiKey = options.apiKey?.trim() || "";
+  const env = options.env ?? process.env;
+
+  const requestHeaders: Record<string, string> = {
+    accept: "application/json",
+    "accept-encoding": "gzip, deflate, br",
+    "user-agent": "dsh-orchestrator/0.2.1",
+  };
+  if (options.headers) {
+    for (const [key, value] of Object.entries(options.headers)) {
+      const lower = key.toLowerCase();
+      if (BLOCKED_FETCH_HEADERS.has(lower) || lower === "authorization") continue;
+      for (const existingKey of Object.keys(requestHeaders)) {
+        if (existingKey.toLowerCase() === lower) {
+          delete requestHeaders[existingKey];
+        }
+      }
+      requestHeaders[key] = value;
+    }
+  }
+  if (apiKey) {
+    requestHeaders.authorization = `Bearer ${apiKey}`;
+  }
+
+  let rawBody = await executeSingleModelsFetch({
+    targetUrl,
+    requestHeaders,
+    timeoutMs,
+    apiKey,
+    env,
+  });
+
+  if (TRANSIENT_GATEWAY_STATUSES.has(rawBody.statusCode) && retryDelayMs > 0) {
+    const remainingMs = timeoutMs - (Date.now() - startedAt);
+    if (remainingMs > retryDelayMs + 500) {
+      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+      const retryTimeoutMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
+      rawBody = await executeSingleModelsFetch({
+        targetUrl,
+        requestHeaders,
+        timeoutMs: retryTimeoutMs,
+        apiKey,
+        env,
+      });
+    }
+  }
 
   if (rawBody.statusCode < 200 || rawBody.statusCode >= 300) {
-    let detail = rawBody.bodyText.trim().slice(0, 240);
-    try {
-      const parsed = JSON.parse(rawBody.bodyText) as { error?: { message?: unknown }; message?: unknown };
-      const msg = parsed?.error?.message ?? parsed?.message;
-      if (typeof msg === "string" && msg.trim()) detail = msg.trim();
-    } catch {
-      // Keep trimmed text snippet for non-JSON error responses.
-    }
-    const cleanDetail = redactSecretFromError(detail, apiKey);
-    throw new Error(
-      cleanDetail
-        ? `上游返回 HTTP ${rawBody.statusCode}：${cleanDetail}`
-        : `上游返回 HTTP ${rawBody.statusCode}`,
-    );
+    throw new Error(summarizeHttpErrorBody(rawBody.statusCode, rawBody.bodyText, apiKey));
   }
 
   return {

@@ -65,6 +65,9 @@ export function detectCompatPreset(compat: SupplierCompat | undefined): CompatPr
   return "custom";
 }
 
+export const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevelKey = (typeof ALL_THINKING_LEVELS)[number];
+
 export const THINKING_LABELS: Record<string, string> = {
   off: "关闭 (off)",
   minimal: "极低 (minimal)",
@@ -75,17 +78,199 @@ export const THINKING_LABELS: Record<string, string> = {
   max: "最高 (max)",
 };
 
+export const ReasoningEffortsValueSchema = z.union([
+  z.literal(false),
+  z.record(z.string(), z.string().nullable()),
+]);
+export type ReasoningEffortsValue = z.infer<typeof ReasoningEffortsValueSchema>;
+
 export const ManagedModelConfigSchema = z.object({
   id: z.string().trim().min(1),
   name: z.string().trim().min(1),
   contextWindow: z.number().int().min(1024).max(10_000_000).default(128_000),
   maxTokens: z.number().int().min(256).max(2_000_000).default(16_384),
   input: z.array(z.enum(["text", "image"])).min(1).default(["text"]),
-  reasoningEfforts: z
-    .record(z.string(), z.string().nullable())
-    .default(() => ({ off: null, low: "low", medium: "medium", high: "high" })),
+  reasoningEfforts: ReasoningEffortsValueSchema.default(() => ({ off: null, low: "low", medium: "medium", high: "high" })),
 });
 export type ManagedModelConfig = z.infer<typeof ManagedModelConfigSchema>;
+
+export interface OfficialThinkingProfile {
+  matched: boolean;
+  sourceLabel: string;
+  supportsReasoning: boolean;
+  supportedLevels: readonly ThinkingLevelKey[];
+  defaultSelectedLevels: readonly ThinkingLevelKey[];
+  note?: string;
+}
+
+const THINKING_SET = new Set<string>(ALL_THINKING_LEVELS);
+
+function sortLevels(levels: Iterable<ThinkingLevelKey>): ThinkingLevelKey[] {
+  const unique = new Set<ThinkingLevelKey>(levels);
+  return ALL_THINKING_LEVELS.filter((lvl) => unique.has(lvl));
+}
+
+export function inferOfficialThinkingProfile(modelId: string): OfficialThinkingProfile {
+  const id = modelId.trim();
+  if (/^deepseek-v4/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "DeepSeek V4 系列",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "high", "max"],
+      defaultSelectedLevels: ["off", "low", "high", "max"],
+    };
+  }
+  if (/^deepseek-(?:reasoner|r1)/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "DeepSeek Reasoner / R1",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high"],
+      defaultSelectedLevels: ["off", "low", "medium", "high"],
+    };
+  }
+  if (/^deepseek-chat/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "DeepSeek Chat（非思考模型）",
+      supportsReasoning: false,
+      supportedLevels: [],
+      defaultSelectedLevels: [],
+    };
+  }
+  if (/^qwen4-max/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "Qwen4-Max（百炼官方）",
+      supportsReasoning: true,
+      supportedLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      defaultSelectedLevels: ["off", "low", "high", "xhigh"],
+    };
+  }
+  if (/^(?:qwen-(?:audio|image)|wan\d)/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "音视频/图像专用模型（无思考档位）",
+      supportsReasoning: false,
+      supportedLevels: [],
+      defaultSelectedLevels: [],
+    };
+  }
+  if (/^qwen/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "Qwen 系列（百炼官方）",
+      supportsReasoning: true,
+      supportedLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      defaultSelectedLevels: ["off", "low", "medium", "high"],
+    };
+  }
+  if (/^glm-5\.4/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "GLM-5.4（Z.ai / 百炼）",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high", "max"],
+      defaultSelectedLevels: ["off", "low", "high", "max"],
+      note: "官方主推 low / high / max（部分原生端点不支持关闭思考）",
+    };
+  }
+  if (/^glm-5/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "GLM-5 系列",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high", "max"],
+      defaultSelectedLevels: ["off", "low", "medium", "high"],
+    };
+  }
+  if (/^kimi-k(?:2\.7|3)/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "Kimi K2.7 / K3 系列",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high", "max"],
+      defaultSelectedLevels: ["off", "low", "high", "max"],
+    };
+  }
+  if (/^kimi-k2/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "Kimi K2 系列",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high", "max"],
+      defaultSelectedLevels: ["off", "low", "medium", "high"],
+    };
+  }
+  if (/^minimax-m2/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "MiniMax M2 系列",
+      supportsReasoning: true,
+      supportedLevels: ["off", "low", "medium", "high"],
+      defaultSelectedLevels: ["off", "low", "medium", "high"],
+    };
+  }
+  if (/^(?:o[134]|gpt-[56])/i.test(id)) {
+    return {
+      matched: true,
+      sourceLabel: "OpenAI 推理系列",
+      supportsReasoning: true,
+      supportedLevels: ["minimal", "low", "medium", "high", "xhigh"],
+      defaultSelectedLevels: ["low", "medium", "high"],
+    };
+  }
+  return {
+    matched: false,
+    sourceLabel: "通用 OpenAI 兼容推测",
+    supportsReasoning: true,
+    supportedLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    defaultSelectedLevels: ["off", "low", "medium", "high"],
+  };
+}
+
+export function reasoningEffortsFromLevels(levels: readonly ThinkingLevelKey[]): ReasoningEffortsValue {
+  const ordered = sortLevels(levels.filter((lvl) => THINKING_SET.has(lvl)));
+  const hasThinking = ordered.some((lvl) => lvl !== "off");
+  if (!hasThinking) {
+    return false;
+  }
+  const out: Record<string, string | null> = {};
+  for (const level of ordered) {
+    out[level] = level === "off" ? null : level;
+  }
+  return out;
+}
+
+export function selectedThinkingLevels(efforts: ReasoningEffortsValue): ThinkingLevelKey[] {
+  if (efforts === false) return [];
+  return ALL_THINKING_LEVELS.filter((level) => Object.hasOwn(efforts, level));
+}
+
+export function normalizeReasoningEffortsForDsh(efforts: ReasoningEffortsValue): ReasoningEffortsValue {
+  if (efforts === false) return false;
+  const normalized: Record<string, string | null> = {};
+  let hasNonOff = false;
+  for (const level of ALL_THINKING_LEVELS) {
+    if (!Object.hasOwn(efforts, level)) continue;
+    const wire = efforts[level];
+    if (level === "off") {
+      normalized.off = typeof wire === "string" && wire.trim() ? wire.trim() : null;
+    } else {
+      const cleanWire = typeof wire === "string" && wire.trim() ? wire.trim() : "";
+      if (cleanWire) {
+        normalized[level] = cleanWire;
+        hasNonOff = true;
+      }
+    }
+  }
+  return hasNonOff ? normalized : false;
+}
+
+export function cloneReasoningEfforts(efforts: ReasoningEffortsValue): ReasoningEffortsValue {
+  return efforts === false ? false : { ...efforts };
+}
 
 export const ManagedSupplierConfigSchema = z.object({
   id: z.string().trim().min(1).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "供应商 ID 仅支持英文、数字、点、下划线和短横线"),
@@ -191,54 +376,51 @@ function positiveInt(value: unknown): number | null {
 
 export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, unknown>): DiscoveredModel {
   const cleanId = modelId.trim();
+  const profile = inferOfficialThinkingProfile(cleanId);
   let contextWindow = 128_000;
   let maxTokens = 16_384;
   let input: ("text" | "image")[] = ["text"];
-  let reasoningEfforts: Record<string, string | null> = {
-    off: null,
-    low: "low",
-    medium: "medium",
-    high: "high",
-  };
-  let presetMatched = true;
 
   if (/deepseek-v4(?:\.\d+)?-flash/i.test(cleanId)) {
     contextWindow = 1_000_000;
     maxTokens = 384_000;
     input = ["text", "image"];
-    reasoningEfforts = { off: null, low: "low", high: "high", max: "max" };
+  } else if (/^deepseek-v4(?:\.\d+)?-pro/i.test(cleanId)) {
+    contextWindow = 1_000_000;
+    maxTokens = 262_144;
+    input = ["text", "image"];
   } else if (/^deepseek-reasoner/i.test(cleanId)) {
     contextWindow = 128_000;
     maxTokens = 65_536;
     input = ["text"];
-    reasoningEfforts = { off: null, low: "low", medium: "medium", high: "high" };
   } else if (/^deepseek-chat/i.test(cleanId)) {
     contextWindow = 128_000;
     maxTokens = 8_192;
     input = ["text"];
-    reasoningEfforts = { off: null };
+  } else if (/^(?:qwen-(?:audio|image)|wan\d)/i.test(cleanId)) {
+    contextWindow = 128_000;
+    maxTokens = 8_192;
+    input = ["text", "image"];
   } else if (/^qwen4-max/i.test(cleanId)) {
     contextWindow = 1_000_000;
     maxTokens = 262_144;
     input = ["text", "image"];
-    reasoningEfforts = { off: null, low: "low", high: "high", xhigh: "xhigh" };
   } else if (/^qwen/i.test(cleanId)) {
     contextWindow = 1_000_000;
     maxTokens = 131_072;
     input = ["text", "image"];
-    reasoningEfforts = { off: null, low: "low", medium: "medium", high: "high" };
   } else if (/^glm-5/i.test(cleanId)) {
     contextWindow = 1_000_000;
     maxTokens = 131_072;
     input = /glm-5\.3/i.test(cleanId) ? ["text"] : ["text", "image"];
-    reasoningEfforts = { off: null, low: "low", medium: "medium", high: "high" };
   } else if (/^kimi-k2/i.test(cleanId)) {
     contextWindow = 262_144;
     maxTokens = 262_144;
     input = ["text", "image"];
-    reasoningEfforts = { off: null, low: "low", medium: "medium", high: "high" };
-  } else {
-    presetMatched = false;
+  } else if (/^minimax-m2/i.test(cleanId)) {
+    contextWindow = 1_000_000;
+    maxTokens = 131_072;
+    input = ["text"];
   }
 
   if (remoteMeta) {
@@ -264,12 +446,15 @@ export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, 
     contextWindow,
     maxTokens,
     input,
-    reasoningEfforts,
-    presetMatched,
+    reasoningEfforts: reasoningEffortsFromLevels(profile.defaultSelectedLevels),
+    presetMatched: profile.matched,
   };
 }
 
 export function modelThinkingOptions(model: Pick<ManagedModelConfig, "reasoningEfforts">): { id: string; label: string }[] {
+  if (model.reasoningEfforts === false) {
+    return [{ id: "off", label: THINKING_LABELS.off ?? "off" }];
+  }
   const keys = Object.keys(model.reasoningEfforts ?? {});
   const ordered = [...keys].sort((left, right) => {
     const rankLeft = (MODEL_THINKING_ORDER as readonly string[]).indexOf(left);

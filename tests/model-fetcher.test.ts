@@ -8,6 +8,7 @@ import {
   fetchUpstreamModels,
   parseUpstreamModelsPayload,
   redactSecretFromError,
+  summarizeHttpErrorBody,
 } from "../server/model-fetcher.ts";
 
 test("fetchUpstreamModels parses OpenAI /v1/models (including gzip + Bearer + custom headers) and enriches known presets", async () => {
@@ -107,6 +108,84 @@ test("fetchUpstreamModels redacts secrets from HTTP errors and rejects malformed
     assert.equal(buildModelsEndpointUrl("https://api.example.com/v1").toString(), "https://api.example.com/v1/models");
     assert.equal(redactSecretFromError(`fail ${secret} Bearer other-tok`, secret), "fail [REDACTED] Bearer [REDACTED]");
     assert.throws(() => parseUpstreamModelsPayload(JSON.stringify({ ok: true })), /缺少 data/);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels sends default User-Agent, retries transient 503 HTML once, and cleans persistent HTML errors", async () => {
+  const seenUAs: Array<string | undefined> = [];
+  let hits = 0;
+  let alwaysFail503 = false;
+  let force401 = false;
+
+  const nginxHtml =
+    "<html>\n<head><title>503 Service Temporarily Unavailable</title></head>\n<body>\n<center><h1>503 Service Temporarily Unavailable</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>";
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    seenUAs.push(typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined);
+    hits += 1;
+    if (force401) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "bad key" } }));
+      return;
+    }
+    if (alwaysFail503 || hits === 1) {
+      res.writeHead(503, { "content-type": "text/html" });
+      res.end(nginxHtml);
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "qwen4-max" }] }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    // 1. Transient 503 succeeds automatically on 2nd attempt + sends default User-Agent
+    const recovered = await fetchUpstreamModels({
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      retryDelayMs: 10,
+      env: {},
+    });
+    assert.equal(hits, 2);
+    assert.equal(recovered.models[0]?.id, "qwen4-max");
+    assert.match(seenUAs[0] ?? "", /^dsh-orchestrator\//);
+
+    // 2. Persistent 503 HTML error strips HTML tags and mentions nginx + actionable guidance
+    alwaysFail503 = true;
+    hits = 0;
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { "User-Agent": "custom-client/1.0" },
+          retryDelayMs: 10,
+          env: {},
+        }),
+      (err: Error) => {
+        assert.equal(err.message.includes("<html>"), false);
+        assert.match(err.message, /HTTP 503/);
+        assert.match(err.message, /503 Service Temporarily Unavailable \(nginx\)/);
+        assert.match(err.message, /手动添加模型 ID/);
+        return true;
+      },
+    );
+    assert.equal(hits, 2);
+    assert.equal(seenUAs.at(-1), "custom-client/1.0");
+
+    // 3. HTTP 401 does NOT trigger retry
+    alwaysFail503 = false;
+    force401 = true;
+    hits = 0;
+    await assert.rejects(
+      () => fetchUpstreamModels({ baseURL: `http://127.0.0.1:${port}/v1`, retryDelayMs: 10, env: {} }),
+      /HTTP 401：bad key/,
+    );
+    assert.equal(hits, 1);
+    assert.equal(summarizeHttpErrorBody(404, "<html><title>404 Not Found</title></html>").includes("<html>"), false);
   } finally {
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));

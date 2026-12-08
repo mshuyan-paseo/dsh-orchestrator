@@ -8,6 +8,7 @@ import {
   dshCredentialRefForSupplier,
   inferModelDefaults,
   ManagedSupplierConfigSchema,
+  normalizeReasoningEffortsForDsh,
   slugifySupplierId,
   type ManagedModelConfig,
   type ManagedSupplierConfig,
@@ -150,7 +151,9 @@ function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {
     const input = inputRaw.length > 0 ? inputRaw : defaults.input;
 
     let reasoningEfforts = defaults.reasoningEfforts;
-    if (isPlainRecord(entry.reasoningEfforts)) {
+    if (entry.reasoningEfforts === false) {
+      reasoningEfforts = false;
+    } else if (isPlainRecord(entry.reasoningEfforts)) {
       const nextEfforts: Record<string, string | null> = {};
       for (const [k, v] of Object.entries(entry.reasoningEfforts)) {
         if (v === null || typeof v === "string") {
@@ -158,7 +161,7 @@ function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {
         }
       }
       if (Object.keys(nextEfforts).length > 0) {
-        reasoningEfforts = nextEfforts;
+        reasoningEfforts = normalizeReasoningEffortsForDsh(nextEfforts);
       }
     }
     models.push({ id: rawId, name, contextWindow, maxTokens, input, reasoningEfforts });

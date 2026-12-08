@@ -7,6 +7,7 @@ import {
   ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
+  normalizeReasoningEffortsForDsh,
   SupplierExportBundleSchema,
   SupplierRegistryDocumentSchema,
   type ManagedModelConfig,
@@ -39,6 +40,17 @@ export function defaultProvidersFilePath(stateFilePath = defaultStateFilePath())
 
 export function defaultSecretsFilePath(stateFilePath = defaultStateFilePath()): string {
   return join(dirname(stateFilePath), "secrets.json");
+}
+
+function normalizeSupplierForStore(raw: ManagedSupplierConfig): ManagedSupplierConfig {
+  const parsed = ManagedSupplierConfigSchema.parse(raw);
+  return {
+    ...parsed,
+    models: parsed.models.map((m) => ({
+      ...m,
+      reasoningEfforts: normalizeReasoningEffortsForDsh(m.reasoningEfforts),
+    })),
+  };
 }
 
 function modelKey(supplierId: string, modelId: string): string {
@@ -206,7 +218,7 @@ export class SupplierStore {
           id: m.id,
           name: m.name,
           contextWindow: m.contextWindow,
-          reasoningEfforts: Object.keys(m.reasoningEfforts),
+          reasoningEfforts: m.reasoningEfforts === false ? false : Object.keys(m.reasoningEfforts),
         })),
       }));
     if (enabled.length === 0) return "legacy";
@@ -319,7 +331,7 @@ export class SupplierStore {
 
   async upsertSupplier(input: UpsertSupplierInput): Promise<SupplierRegistryDocument> {
     return this.#enqueueMutation(async () => {
-      const normalized = ManagedSupplierConfigSchema.parse(input.supplier);
+      const normalized = normalizeSupplierForStore(input.supplier);
       const nextDoc = this.getDocument();
       const nextSecrets = this.getSecretsSnapshot();
 
@@ -434,7 +446,7 @@ export class SupplierStore {
     mode: "merge" | "replace";
   }): Promise<{ importedCount: number }> {
     return this.#enqueueMutation(async () => {
-      const validated = params.suppliers.map((item) => ManagedSupplierConfigSchema.parse(item));
+      const validated = params.suppliers.map((item) => normalizeSupplierForStore(item));
       const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
       const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
 
@@ -499,14 +511,17 @@ export function buildManagedProvidersPatchObject(
       displayName: supplier.displayName,
       baseURL: rewriteBaseUrl ? rewriteBaseUrl(supplier) : supplier.baseURL,
       apiKeyEnv,
-      models: supplier.models.map((m: ManagedModelConfig) => ({
-        id: m.id,
-        name: m.name || m.id,
-        contextWindow: m.contextWindow,
-        maxTokens: m.maxTokens,
-        input: [...m.input],
-        reasoningEfforts: { ...m.reasoningEfforts },
-      })),
+      models: supplier.models.map((m: ManagedModelConfig) => {
+        const normalizedEfforts = normalizeReasoningEffortsForDsh(m.reasoningEfforts);
+        return {
+          id: m.id,
+          name: m.name || m.id,
+          contextWindow: m.contextWindow,
+          maxTokens: m.maxTokens,
+          input: [...m.input],
+          reasoningEfforts: normalizedEfforts === false ? false : { ...normalizedEfforts },
+        };
+      }),
       compat: { ...supplier.compat },
       headers: { ...supplier.headers },
     };

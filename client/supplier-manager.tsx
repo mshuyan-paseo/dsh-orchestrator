@@ -29,9 +29,14 @@ import {
   type SupplierRegistryState,
 } from "../shared/contracts";
 import {
+  ALL_THINKING_LEVELS,
+  THINKING_LABELS,
+  cloneReasoningEfforts,
   compatForPreset,
   inferModelDefaults,
-  modelThinkingOptions,
+  inferOfficialThinkingProfile,
+  reasoningEffortsFromLevels,
+  selectedThinkingLevels,
   slugifySupplierId,
   type CompatPreset,
   type DiscoveredModel,
@@ -40,6 +45,7 @@ import {
   type RoutingRoles,
   type SupplierCompat,
   type SupplierPublicView,
+  type ThinkingLevelKey,
 } from "../shared/suppliers";
 
 const COMPAT_PRESET_OPTIONS: readonly { label: string; value: CompatPreset }[] = [
@@ -104,7 +110,11 @@ function draftFromSupplier(supplier: SupplierPublicView): SupplierDraft {
     compatPreset: supplier.compatPreset,
     compat: { ...supplier.compat },
     headersText: headerLines,
-    models: supplier.models.map((m) => ({ ...m, input: [...m.input], reasoningEfforts: { ...m.reasoningEfforts } })),
+    models: supplier.models.map((m) => ({
+      ...m,
+      input: [...m.input],
+      reasoningEfforts: cloneReasoningEfforts(m.reasoningEfforts),
+    })),
     apiKeyEnv: supplier.apiKeyEnv ?? "",
   };
 }
@@ -132,9 +142,8 @@ function formatContextBadge(model: Pick<ManagedModelConfig, "contextWindow" | "i
       ? `${Math.round((model.contextWindow / 1_000_000) * 10) / 10}M`
       : `${Math.round(model.contextWindow / 1000)}K`;
   const modalities = model.input.includes("image") ? "图文" : "文本";
-  const opts = modelThinkingOptions(model);
-  const highest = opts.at(-1)?.id;
-  return highest && highest !== "off" ? `${ctx} · ${modalities} · ${highest}` : `${ctx} · ${modalities}`;
+  const levels = selectedThinkingLevels(model.reasoningEfforts);
+  return levels.length > 0 ? `${ctx} · ${modalities} · 思考: ${levels.join("/")}` : `${ctx} · ${modalities} · 无思考`;
 }
 
 function CompactButton({
@@ -230,6 +239,7 @@ export function SupplierManagerSection({
   const [onlySelectedModels, setOnlySelectedModels] = useState(false);
   const [manualModelId, setManualModelId] = useState("");
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [showAllThinkingModelId, setShowAllThinkingModelId] = useState<string | null>(null);
   const [testOutcome, setTestOutcome] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -303,6 +313,7 @@ export function SupplierManagerSection({
     setOnlySelectedModels(false);
     setManualModelId("");
     setEditingModelId(null);
+    setShowAllThinkingModelId(null);
     setTestOutcome(null);
   };
 
@@ -314,6 +325,7 @@ export function SupplierManagerSection({
     setOnlySelectedModels(false);
     setManualModelId("");
     setEditingModelId(null);
+    setShowAllThinkingModelId(null);
     setTestOutcome(null);
   };
 
@@ -332,7 +344,7 @@ export function SupplierManagerSection({
             contextWindow: d.contextWindow,
             maxTokens: d.maxTokens,
             input: [...d.input],
-            reasoningEfforts: { ...d.reasoningEfforts },
+            reasoningEfforts: cloneReasoningEfforts(d.reasoningEfforts),
           },
           selected: false,
           presetMatched: d.presetMatched,
@@ -471,7 +483,7 @@ export function SupplierManagerSection({
           contextWindow: model.contextWindow,
           maxTokens: model.maxTokens,
           input: [...model.input],
-          reasoningEfforts: { ...model.reasoningEfforts },
+          reasoningEfforts: cloneReasoningEfforts(model.reasoningEfforts),
         },
       ],
     });
@@ -1037,6 +1049,7 @@ export function SupplierManagerSection({
                         </Pressable>
                         {entry.selected && (
                           <Pressable
+                            testID={`dsh-model-config-toggle-${entry.config.id}`}
                             accessibilityRole="button"
                             accessibilityLabel={`调整模型 ${entry.config.id} 参数`}
                             onPress={() =>
@@ -1049,39 +1062,189 @@ export function SupplierManagerSection({
                         )}
                       </View>
                       {entry.selected && editingModelId === entry.config.id && (
-                        <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
-                          <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={{ color: muted, fontSize: 11 }}>上下文窗口</Text>
-                            <TextInput
-                              value={String(entry.config.contextWindow)}
-                              onChangeText={(val) => {
-                                const parsed = Number.parseInt(val.trim(), 10);
-                                if (Number.isFinite(parsed) && parsed >= 1024) {
-                                  updateSelectedModelConfig(entry.config.id, (prev) => ({
-                                    ...prev,
-                                    contextWindow: parsed,
-                                  }));
-                                }
-                              }}
-                              style={inputStyle}
-                            />
+                        <View style={{ gap: 8, paddingTop: 6 }}>
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={{ color: muted, fontSize: 11 }}>上下文窗口</Text>
+                              <TextInput
+                                value={String(entry.config.contextWindow)}
+                                onChangeText={(val) => {
+                                  const parsed = Number.parseInt(val.trim(), 10);
+                                  if (Number.isFinite(parsed) && parsed >= 1024) {
+                                    updateSelectedModelConfig(entry.config.id, (prev) => ({
+                                      ...prev,
+                                      contextWindow: parsed,
+                                    }));
+                                  }
+                                }}
+                                style={inputStyle}
+                              />
+                            </View>
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={{ color: muted, fontSize: 11 }}>最大输出 Token</Text>
+                              <TextInput
+                                value={String(entry.config.maxTokens)}
+                                onChangeText={(val) => {
+                                  const parsed = Number.parseInt(val.trim(), 10);
+                                  if (Number.isFinite(parsed) && parsed >= 256) {
+                                    updateSelectedModelConfig(entry.config.id, (prev) => ({
+                                      ...prev,
+                                      maxTokens: parsed,
+                                    }));
+                                  }
+                                }}
+                                style={inputStyle}
+                              />
+                            </View>
                           </View>
-                          <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={{ color: muted, fontSize: 11 }}>最大输出 Token</Text>
-                            <TextInput
-                              value={String(entry.config.maxTokens)}
-                              onChangeText={(val) => {
-                                const parsed = Number.parseInt(val.trim(), 10);
-                                if (Number.isFinite(parsed) && parsed >= 256) {
-                                  updateSelectedModelConfig(entry.config.id, (prev) => ({
-                                    ...prev,
-                                    maxTokens: parsed,
-                                  }));
-                                }
-                              }}
-                              style={inputStyle}
-                            />
-                          </View>
+
+                          {(() => {
+                            const profile = inferOfficialThinkingProfile(entry.config.id);
+                            const currentLevels = selectedThinkingLevels(entry.config.reasoningEfforts);
+                            const isNoThinking = entry.config.reasoningEfforts === false;
+                            const expandedAll = showAllThinkingModelId === entry.config.id;
+                            const supportedSet = new Set<ThinkingLevelKey>([...profile.supportedLevels, ...currentLevels]);
+                            const displayLevels: readonly ThinkingLevelKey[] = expandedAll
+                              ? ALL_THINKING_LEVELS
+                              : ALL_THINKING_LEVELS.filter((lvl) => supportedSet.has(lvl));
+
+                            return (
+                              <View style={{ gap: 6, paddingTop: 2 }}>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    flexWrap: "wrap",
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Text style={{ color: muted, fontSize: 11, fontWeight: "600" }}>
+                                    思考等级（官方支持列表 · 勾选启用）
+                                  </Text>
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                                    <Pressable
+                                      testID={`dsh-model-reset-thinking-${entry.config.id}`}
+                                      accessibilityRole="button"
+                                      onPress={() => {
+                                        updateSelectedModelConfig(entry.config.id, (prev) => ({
+                                          ...prev,
+                                          reasoningEfforts: reasoningEffortsFromLevels(profile.defaultSelectedLevels),
+                                        }));
+                                      }}
+                                    >
+                                      <Text style={{ color: theme.colors.accent, fontSize: 11 }}>恢复官方默认</Text>
+                                    </Pressable>
+                                    {profile.supportedLevels.length < ALL_THINKING_LEVELS.length && (
+                                      <Pressable
+                                        testID={`dsh-model-all-thinking-${entry.config.id}`}
+                                        accessibilityRole="button"
+                                        onPress={() =>
+                                          setShowAllThinkingModelId((prev) =>
+                                            prev === entry.config.id ? null : entry.config.id,
+                                          )
+                                        }
+                                      >
+                                        <Text style={{ color: theme.colors.accent, fontSize: 11 }}>
+                                          {expandedAll ? "仅看官方支持" : "显示全部 7 档"}
+                                        </Text>
+                                      </Pressable>
+                                    )}
+                                  </View>
+                                </View>
+
+                                <Text style={{ color: muted, fontSize: 11 }}>
+                                  来源参考：{profile.sourceLabel}
+                                  {profile.note ? ` · ${profile.note}` : ""}
+                                </Text>
+
+                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                  {displayLevels.map((level) => {
+                                    const checked = !isNoThinking && currentLevels.includes(level);
+                                    return (
+                                      <Pressable
+                                        key={level}
+                                        testID={`dsh-model-thinking-${entry.config.id}-${level}`}
+                                        accessibilityRole="checkbox"
+                                        onPress={() => {
+                                          const nextSet = new Set<ThinkingLevelKey>(currentLevels);
+                                          if (checked) {
+                                            nextSet.delete(level);
+                                          } else {
+                                            nextSet.add(level);
+                                          }
+                                          const nextEfforts = reasoningEffortsFromLevels([...nextSet]);
+                                          updateSelectedModelConfig(entry.config.id, (prev) => ({
+                                            ...prev,
+                                            reasoningEfforts: nextEfforts,
+                                          }));
+                                        }}
+                                        style={{
+                                          flexDirection: "row",
+                                          alignItems: "center",
+                                          gap: 5,
+                                          paddingHorizontal: 8,
+                                          paddingVertical: 4,
+                                          borderRadius: 6,
+                                          borderWidth: 1,
+                                          borderColor: checked ? theme.colors.accent : theme.colors.border,
+                                          backgroundColor: theme.colors.surface1,
+                                        }}
+                                      >
+                                        <Icon
+                                          name={checked ? "CheckSquare" : "Square"}
+                                          size={13}
+                                          color={checked ? theme.colors.accent : muted}
+                                        />
+                                        <Text style={{ color, fontSize: 12 }}>
+                                          {THINKING_LABELS[level] ?? level}
+                                        </Text>
+                                      </Pressable>
+                                    );
+                                  })}
+
+                                  <Pressable
+                                    testID={`dsh-model-no-thinking-${entry.config.id}`}
+                                    accessibilityRole="checkbox"
+                                    onPress={() => {
+                                      const restored =
+                                        profile.defaultSelectedLevels.length > 0
+                                          ? profile.defaultSelectedLevels
+                                          : (["off", "low", "medium", "high"] as const);
+                                      updateSelectedModelConfig(entry.config.id, (prev) => ({
+                                        ...prev,
+                                        reasoningEfforts: isNoThinking ? reasoningEffortsFromLevels(restored) : false,
+                                      }));
+                                    }}
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      gap: 5,
+                                      paddingHorizontal: 8,
+                                      paddingVertical: 4,
+                                      borderRadius: 6,
+                                      borderWidth: 1,
+                                      borderColor: isNoThinking ? theme.colors.accent : theme.colors.border,
+                                      backgroundColor: theme.colors.surface1,
+                                    }}
+                                  >
+                                    <Icon
+                                      name={isNoThinking ? "CheckSquare" : "Square"}
+                                      size={13}
+                                      color={isNoThinking ? theme.colors.accent : muted}
+                                    />
+                                    <Text style={{ color, fontSize: 12 }}>无思考模式</Text>
+                                  </Pressable>
+                                </View>
+
+                                {displayLevels.length === 0 && isNoThinking && !expandedAll && (
+                                  <Text style={{ color: muted, fontSize: 11 }}>
+                                    当前模型官方为无思考模式，如需强制开启可点击右侧「显示全部 7 档」。
+                                  </Text>
+                                )}
+                              </View>
+                            );
+                          })()}
                         </View>
                       )}
                     </View>

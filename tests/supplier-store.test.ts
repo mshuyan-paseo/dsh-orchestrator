@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { StateStore } from "../server/state-store.ts";
-import { SupplierStore } from "../server/supplier-store.ts";
+import { buildManagedProvidersPatchObject, SupplierStore } from "../server/supplier-store.ts";
 import {
   compatForPreset,
   inferModelDefaults,
+  inferOfficialThinkingProfile,
   maskApiKey,
+  modelThinkingOptions,
+  normalizeReasoningEffortsForDsh,
+  reasoningEffortsFromLevels,
   type ManagedSupplierConfig,
 } from "../shared/suppliers.ts";
 
@@ -216,4 +220,42 @@ test("SupplierStore JSON export/import and StateStore.pruneStaleBreakers respect
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("official thinking profiles, DSH reasoningEfforts normalization, and non-reasoning false emission", async () => {
+  const qwen = inferOfficialThinkingProfile("qwen4-max");
+  assert.equal(qwen.supportsReasoning, true);
+  assert.deepEqual(qwen.supportedLevels, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(qwen.defaultSelectedLevels, ["off", "low", "high", "xhigh"]);
+
+  const glm54 = inferOfficialThinkingProfile("glm-5.4");
+  assert.equal(glm54.supportsReasoning, true);
+  assert.ok(glm54.supportedLevels.includes("max"));
+  assert.ok(glm54.defaultSelectedLevels.includes("max"));
+
+  const kimi27 = inferOfficialThinkingProfile("kimi-k2.7-code");
+  assert.ok(kimi27.supportedLevels.includes("max"));
+  assert.ok(kimi27.defaultSelectedLevels.includes("max"));
+
+  const deepseekChat = inferModelDefaults("deepseek-chat");
+  assert.equal(deepseekChat.reasoningEfforts, false);
+  assert.deepEqual(modelThinkingOptions(deepseekChat), [{ id: "off", label: "关闭 (off)" }]);
+
+  const imgModel = inferModelDefaults("qwen-image-3.0-pro");
+  assert.equal(imgModel.reasoningEfforts, false);
+
+  // DSH forbids `{ off: null }` without any active thinking level -> must normalize to `false`
+  assert.equal(normalizeReasoningEffortsForDsh({ off: null }), false);
+  assert.equal(reasoningEffortsFromLevels(["off"]), false);
+  assert.deepEqual(reasoningEffortsFromLevels(["low", "max"]), { low: "low", max: "max" });
+
+  const patch = buildManagedProvidersPatchObject(
+    {
+      suppliers: [
+        makeSupplier("tp-nor", ["deepseek-chat"], {}),
+      ],
+    },
+    {},
+  ) as Record<string, { models: Array<{ id: string; reasoningEfforts: unknown }> }>;
+  assert.equal(patch["tp-nor"]?.models[0]?.reasoningEfforts, false);
 });

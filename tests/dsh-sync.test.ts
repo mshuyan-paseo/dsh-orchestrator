@@ -164,3 +164,50 @@ test("exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("dsh-sync preserves reasoningEfforts: false across import and export for non-reasoning models", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-noreason-"));
+  try {
+    await mkdir(join(dir, "profiles", "web"), { recursive: true });
+    await writeFile(
+      join(dir, "profiles", "web", "cordis.patch.yml"),
+      [
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+        "      localplain:",
+        "        displayName: Local Plain",
+        "        baseURL: https://plain.example/v1",
+        "        apiKeyEnv: PLAIN_KEY",
+        "        models:",
+        "          - id: deepseek-chat",
+        "            name: deepseek-chat",
+        "            contextWindow: 128000",
+        "            maxTokens: 8192",
+        "            reasoningEfforts: false",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const imported = await importSuppliersFromLocalDsh({ dshHome: dir });
+    assert.equal(imported.suppliers[0]?.models[0]?.reasoningEfforts, false);
+
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = imported.suppliers;
+    await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { localplain: "sk-plain" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 16, 0, 0),
+    });
+    const acpParsed = parseYaml(await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8")) as Array<{
+      id: string;
+      config?: { providers?: { localplain?: { models?: Array<{ reasoningEfforts: unknown }> } } };
+    }>;
+    const llm = acpParsed.find((e) => e.id === "llm-pi-ai");
+    assert.equal(llm?.config?.providers?.localplain?.models?.[0]?.reasoningEfforts, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
