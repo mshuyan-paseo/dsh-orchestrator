@@ -288,7 +288,10 @@ test("strategy section renders auto-decision policy row and hides all manual mod
 
   const autoAccept = findByTestId(handle.tree, "dsh-auto-accept")!;
   assert.equal(autoAccept.props.label, "自动批准子代理权限");
-  assert.equal(autoAccept.props.hint, "派发给 DSH 的子代理自动批准读写与命令请求");
+  assert.equal(
+    autoAccept.props.hint,
+    "派发给 DSH 的子代理自动批准读写与命令请求。新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。",
+  );
   handle.instance.unmount();
 });
 
@@ -297,17 +300,26 @@ test("delegation strategy hints describe the tier boundary in one line", async (
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
   const select = findByTestId(handle.tree, "dsh-delegation-mode")!;
-  assert.equal(select.props.hint, "仅问答或约15行内小改自理；读≥3文件/中等改造/跑测试交 DSH");
+  assert.equal(
+    select.props.hint,
+    "仅问答或约15行内小改自理；读≥3文件/中等改造/跑测试交 DSH 新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。",
+  );
 
   (select.props.onValueChange as (value: string) => void)("balanced");
   assert.equal(saves.at(-1)!.values.delegationMode, "balanced");
   settingsState.values = { ...settingsState.values, delegationMode: "balanced" };
   handle.tree = handle.rerender();
-  assert.equal(findByTestId(handle.tree, "dsh-delegation-mode")!.props.hint, "约30~50行内或读1~4文件自理；多文件开发与测试交 DSH");
+  assert.equal(
+    findByTestId(handle.tree, "dsh-delegation-mode")!.props.hint,
+    "约30~50行内或读1~4文件自理；多文件开发与测试交 DSH 新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。",
+  );
 
   settingsState.values = { ...settingsState.values, delegationMode: "heavy_only" };
   handle.tree = handle.rerender();
-  assert.equal(findByTestId(handle.tree, "dsh-delegation-mode")!.props.hint, "仅大范围审计、独立模块开发与多路并行交 DSH 拆单");
+  assert.equal(
+    findByTestId(handle.tree, "dsh-delegation-mode")!.props.hint,
+    "仅大范围审计、独立模块开发与多路并行交 DSH 拆单 新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。",
+  );
   handle.instance.unmount();
 });
 
@@ -1165,6 +1177,63 @@ test("applySnapshot clears model switch error when snapshot is accepted", async 
   await flush();
   handle.tree = handle.rerender();
   assert.equal(findByTestId(handle.tree, "dsh-suppliers-error"), null, "model switch error should be cleared after accepted snapshot");
+  handle.instance.unmount();
+});
+
+test("SupplierManagerSection renders red loadError banner when registry.loadError is set", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+    loadError: "读取供应商配置失败，已禁止覆盖写入",
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  const banner = findByTestId(handle.tree, "dsh-registry-load-error");
+  assert.ok(banner, "load error banner should be rendered");
+  assert.ok(banner!.props.style.borderColor === fakeTheme.colors.statusDanger, "banner border should be statusDanger");
+  const text = textContent(banner);
+  assert.ok(text.includes("只读保护"));
+  assert.ok(text.includes("读取供应商配置失败"));
+  handle.instance.unmount();
+});
+
+test("JSON merge import toast includes refill reminder when strippedRedactedHeaderCount is returned", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(importSuppliersJson.name, async () => ({
+    registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true },
+    importedCount: 2,
+    catalogRefreshed: true,
+    strippedRedactedHeaderCount: 2,
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-supplier-tools-toggle");
+  press(handle, "dsh-tools-json-toggle");
+  handle.tree = handle.rerender();
+
+  (findByTestId(handle.tree, "dsh-json-textarea")!.props.onChangeText as (t: string) => void)("{}")
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-json-import-merge-btn");
+  await flush();
+  const successToast = clientMocks.toasts.find((t) => t.variant === "success");
+  assert.ok(successToast, "success toast should be shown");
+  assert.ok(successToast!.message.includes("已合并导入 2 个供应商"));
+  assert.ok(successToast!.message.includes("已忽略 2 个脱敏占位敏感头"));
   handle.instance.unmount();
 });
 

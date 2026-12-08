@@ -84,6 +84,13 @@ interface ManagedSessionState {
   activeTurnId: string | null;
   lastTurnErrorText: string;
   activeTurnStartedAt: number | null;
+  /**
+   * Supplier ids registered into the proxy at session open (managed mode). `null` in non-managed
+   * mode. Used to reject an in-place `session.configure` switch to a supplier hot-added to the store
+   * after this session opened — such a supplier has no route/patch in this session and requires a
+   * new session to load. Legitimate switches between already-registered suppliers are unaffected.
+   */
+  registeredSuppliers: ReadonlySet<string> | null;
 }
 
 interface PendingConfigUpdate {
@@ -103,6 +110,12 @@ interface PendingConfigUpdate {
  * alive for further conversation.
  */
 interface OpeningSessionState {
+  /**
+   * Generation token minted at `session.open` entry, shared with the `ManagedSessionState` it
+   * becomes. Lets cleanup distinguish this opening from a same-id session reopened later, so a late
+   * `session.closed` for the old generation cannot tear down the new one.
+   */
+  routeToken: string;
   requestId: string;
   closeRequested: boolean;
   closeRequestIds: string[];
@@ -445,6 +458,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
       const pendingTransientRequests = new Set<string>();
       const internalAutoCloseRequestIds = new Set<string>();
+      // Per-session count of auto-closes whose `session.close` was dispatched and whose late
+      // `session.closed` we still expect. The old generation is already cleaned by routeToken, so a
+      // matching late `session.closed` must not run cleanup again nor kill a same-id reopened session.
+      const pendingAutoClosedSessionCounts = new Map<string, number>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
       let activeInner: ProviderConnection | null = null;
@@ -491,9 +508,17 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
        * and complete the parked requests. The close send retries with bounded backoff because
        * the SDK may still be registering the session ("Unknown session") for a short window.
        */
-      const autoCloseCanceledOpening = (sessionId: string, innerConn: ProviderConnection) => {
+      const autoCloseCanceledOpening = (
+        sessionId: string,
+        innerConn: ProviderConnection,
+        expectedRouteToken: string,
+      ) => {
         const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
         internalAutoCloseRequestIds.add(closeRequestId);
+        pendingAutoClosedSessionCounts.set(
+          sessionId,
+          (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) + 1,
+        );
         const attemptClose = async (attempt: number): Promise<void> => {
           try {
             await innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId });
@@ -508,6 +533,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               await attemptClose(attempt + 1);
               return;
             }
+            // Retries exhausted without delivering `session.close`: no late `session.closed` will
+            // arrive for this auto-close, so roll the expected count back.
+            const remaining = (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) - 1;
+            if (remaining > 0) pendingAutoClosedSessionCounts.set(sessionId, remaining);
+            else pendingAutoClosedSessionCounts.delete(sessionId);
             internalAutoCloseRequestIds.delete(closeRequestId);
             console.warn(
               `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
@@ -516,7 +546,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
         };
         void attemptClose(0);
-        void cleanupSession(sessionId);
+        void cleanupSession(sessionId, expectedRouteToken);
       };
 
       const clearPendingForSession = (sessionId: string) => {
@@ -532,9 +562,40 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
       };
 
-      const cleanupSession = async (sessionId: string) => {
-        clearPendingForSession(sessionId);
+      const cleanupSession = async (sessionId: string, expectedRouteToken?: string) => {
         const opening = openingSessions.get(sessionId);
+        const session = sessions.get(sessionId);
+
+        // Generation-guarded cleanup: only touch entries belonging to `expectedRouteToken`. If the
+        // id is already owned by a newer generation (same-id reopen), leave its pending records,
+        // routes, failures and patch entirely untouched.
+        if (expectedRouteToken !== undefined) {
+          const openingMatches = opening !== undefined && opening.routeToken === expectedRouteToken;
+          const sessionMatches = session !== undefined && session.routeToken === expectedRouteToken;
+          if (!openingMatches && !sessionMatches) return;
+          if (openingMatches && opening) {
+            if (opening.fallbackCloseTimer) {
+              clearTimeout(opening.fallbackCloseTimer);
+              opening.fallbackCloseTimer = undefined;
+            }
+            openingSessions.delete(sessionId);
+            completeOpeningCancelRequests(opening);
+          }
+          if (sessionMatches && session) {
+            sessions.delete(sessionId);
+            options.proxy.unregisterSessionRoutes(session.routeToken);
+            options.proxy.clearSessionFailures(sessionId);
+            if (session.patchFilePath) {
+              activePatchFiles.delete(normalizePatchPathKey(session.patchFilePath));
+            }
+            await cleanupPatchFile(session.patchFilePath);
+            options.onProcessFinished?.();
+          }
+          return;
+        }
+
+        // Full cleanup (no generation guard): runtime_failed / connection-level close.
+        clearPendingForSession(sessionId);
         if (opening) {
           if (opening.fallbackCloseTimer) {
             clearTimeout(opening.fallbackCloseTimer);
@@ -543,7 +604,6 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           openingSessions.delete(sessionId);
           completeOpeningCancelRequests(opening);
         }
-        const session = sessions.get(sessionId);
         if (!session) return;
         sessions.delete(sessionId);
         options.proxy.unregisterSessionRoutes(session.routeToken);
@@ -609,7 +669,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                   opening.fallbackCloseTimer = undefined;
                 }
                 emitToAll(event);
-                autoCloseCanceledOpening(event.sessionId, inner);
+                autoCloseCanceledOpening(event.sessionId, inner, opening.routeToken);
                 return;
               }
               // session.opened: the inner SDK may not have registered the session yet, so sending
@@ -629,7 +689,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                   opening.fallbackCloseTimer = undefined;
                   const current = openingSessions.get(event.sessionId);
                   if (current && current.closeRequested) {
-                    autoCloseCanceledOpening(event.sessionId, inner);
+                    autoCloseCanceledOpening(event.sessionId, inner, current.routeToken);
                   }
                 }, 50);
                 opening.fallbackCloseTimer.unref?.();
@@ -826,7 +886,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           for (const [sid, opening] of openingSessions) {
             if (opening.requestId === event.requestId) {
               if (opening.closeRequested) {
-                autoCloseCanceledOpening(sid, inner);
+                autoCloseCanceledOpening(sid, inner, opening.routeToken);
               } else {
                 // Open settled via request.completed (no session.ready will follow): acknowledge any
                 // parked interrupts and release the opening bookkeeping.
@@ -895,6 +955,20 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "session.closed") {
+          const pendingAutoClosed = pendingAutoClosedSessionCounts.get(event.sessionId) ?? 0;
+          if (pendingAutoClosed > 0) {
+            // This is the late `session.closed` for an auto-canceled opening. That old generation was
+            // already cleaned by routeToken in autoCloseCanceledOpening, so do NOT clean up again.
+            const remaining = pendingAutoClosed - 1;
+            if (remaining > 0) pendingAutoClosedSessionCounts.set(event.sessionId, remaining);
+            else pendingAutoClosedSessionCounts.delete(event.sessionId);
+            // A same-id session has already been reopened / is opening: swallow the stale event so the
+            // host never sees a `session.closed` that would kill the new generation.
+            if (sessions.has(event.sessionId) || openingSessions.has(event.sessionId)) return;
+            // No live session for this id: forward normally (single-session parked-close compat).
+            emitToAll(event);
+            return;
+          }
           void cleanupSession(event.sessionId);
           emitToAll(event);
           return;
@@ -1029,7 +1103,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               });
               return;
             }
+            // Mint the generation token at entry (before any await) so the opening bookkeeping and the
+            // session it becomes share one routeToken; a same-id reopen gets a distinct token.
+            const routeToken = randomUUID();
             openingSessions.set(input.sessionId, {
+              routeToken,
               requestId: input.requestId,
               closeRequested: false,
               closeRequestIds: [],
@@ -1044,8 +1122,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             );
             const initialSupplier = supplierFromModelId(input.config.model);
 
-            const routeToken = randomUUID();
             let patchFilePath: string | null = null;
+            let registeredSuppliers: ReadonlySet<string> | null = null;
             let proxyBaseUrl: string | null = null;
             let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
             const failManagedOpen = (reason: string, cause?: unknown) => {
@@ -1117,6 +1195,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                   });
                   if (overlay.patchFilePath && overlay.routes.size > 0) {
                     patchFilePath = overlay.patchFilePath;
+                    registeredSuppliers = new Set(overlay.routes.keys());
                     options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
                     nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
                     Object.assign(nextEnv, overlay.extraEnv);
@@ -1172,6 +1251,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               activeTurnId: null,
               lastTurnErrorText: "",
               activeTurnStartedAt: null,
+              registeredSuppliers,
             });
             pendingOpenRequests.set(input.requestId, input.sessionId);
 
@@ -1193,7 +1273,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               });
             } catch (err) {
               pendingOpenRequests.delete(input.requestId);
-              await cleanupSession(input.sessionId);
+              await cleanupSession(input.sessionId, routeToken);
               throw err;
             }
             return;
@@ -1228,6 +1308,28 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
             const pendingSupplier =
               typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
+
+            // Reject an in-place switch to a supplier hot-added to the store after this session opened:
+            // it has no route/patch in this session's generation. Only managed sessions (non-null,
+            // non-empty registeredSuppliers) are guarded; switches between already-registered suppliers
+            // and non-managed sessions pass through untouched.
+            const registeredSuppliers = session?.registeredSuppliers;
+            if (
+              pendingSupplier &&
+              registeredSuppliers &&
+              registeredSuppliers.size > 0 &&
+              !registeredSuppliers.has(pendingSupplier)
+            ) {
+              emitToAll({
+                type: "request.failed",
+                requestId: input.requestId,
+                error: {
+                  message: `当前会话启动时未注册供应商 "${pendingSupplier}"，请新建会话以加载最新供应商配置`,
+                },
+              });
+              return;
+            }
+
             if (session && (nextAutoAccept !== undefined || pendingSupplier)) {
               pendingConfigRequests.set(input.requestId, {
                 sessionId: input.sessionId,
@@ -1355,6 +1457,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         pendingConfigRequests.clear();
         pendingTransientRequests.clear();
         internalAutoCloseRequestIds.clear();
+        pendingAutoClosedSessionCounts.clear();
         const activeSessionIds = Array.from(sessions.keys());
         const finishCleanup = async () => {
           await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));

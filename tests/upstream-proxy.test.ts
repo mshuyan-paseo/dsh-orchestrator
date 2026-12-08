@@ -7,9 +7,12 @@ import test from "node:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   LocalUpstreamProxy,
+  buildProxyAuthorization,
   createResponseDecompressor,
   isLoopbackHost,
   resolveOutboundProxy,
+  resolveTlsServerName,
+  safeDecodeProxyCredential,
   type UpstreamRouteConfig,
 } from "../server/upstream-proxy.ts";
 
@@ -1133,5 +1136,139 @@ test("top-level numeric code window: 200 JSON with code 201/302 is not a session
   } finally {
     await proxy.close();
     await upstream.close();
+  }
+});
+
+test("buildProxyAuthorization tolerates malformed percent-encoding without URIError and still decodes valid escapes", () => {
+  // Malformed escapes (%ZZ / %ss) must not throw; they degrade to the raw literal credential so the
+  // outbound path keeps working instead of crashing with URIError.
+  const bad = new URL("http://user%ZZ:p%ss@proxy:3128");
+  let header: string | undefined;
+  assert.doesNotThrow(() => {
+    header = buildProxyAuthorization(bad);
+  });
+  assert.equal(header, `Basic ${Buffer.from("user%ZZ:p%ss", "utf8").toString("base64")}`);
+  assert.equal(safeDecodeProxyCredential("user%ZZ"), "user%ZZ");
+  assert.equal(safeDecodeProxyCredential("p%ss"), "p%ss");
+
+  // Valid percent-encoding still decodes normally (no regression to the happy path).
+  const good = new URL("http://us%65r:p%40ss@proxy:3128");
+  assert.equal(buildProxyAuthorization(good), `Basic ${Buffer.from("user:p@ss", "utf8").toString("base64")}`);
+  assert.equal(safeDecodeProxyCredential("us%65r"), "user");
+
+  // Credential-less proxy URL yields no Authorization header.
+  assert.equal(buildProxyAuthorization(new URL("http://proxy:3128")), undefined);
+});
+
+test("resolveTlsServerName strips IPv6 brackets and returns undefined SNI for IP literals, bare hostname otherwise", () => {
+  // WHATWG URL.hostname keeps brackets around IPv6; net.isIP returns 0 for the bracketed form, so
+  // the brackets must be stripped before the IP check to avoid an illegal bracketed SNI.
+  assert.equal(resolveTlsServerName("[2001:db8::1]"), undefined);
+  assert.equal(resolveTlsServerName("[::1]"), undefined);
+  assert.equal(resolveTlsServerName("2001:db8::1"), undefined);
+  assert.equal(resolveTlsServerName("::1"), undefined);
+  assert.equal(resolveTlsServerName("127.0.0.1"), undefined);
+  assert.equal(resolveTlsServerName("secure-upstream.invalid"), "secure-upstream.invalid");
+  assert.equal(resolveTlsServerName("api.example.com"), "api.example.com");
+});
+
+// Extracts the SNI host_name from a raw TLS ClientHello record, or null when no SNI extension exists.
+function extractClientHelloSni(buf: Buffer): string | null {
+  if (buf.length < 5 || buf[0] !== 0x16) return null; // TLS handshake record
+  const recordLen = buf.readUInt16BE(3);
+  const hs = buf.subarray(5, 5 + recordLen);
+  if (hs.length < 4 || hs[0] !== 0x01) return null; // ClientHello
+  let p = 4; // handshake header: type(1) + length(3)
+  p += 2 + 32; // client_version + random
+  if (p >= hs.length) return null;
+  const sessionIdLen = hs[p]!;
+  p += 1 + sessionIdLen;
+  if (p + 2 > hs.length) return null;
+  const cipherLen = hs.readUInt16BE(p);
+  p += 2 + cipherLen;
+  if (p + 1 > hs.length) return null;
+  const compLen = hs[p]!;
+  p += 1 + compLen;
+  if (p + 2 > hs.length) return null;
+  const extLen = hs.readUInt16BE(p);
+  p += 2;
+  const extEnd = Math.min(p + extLen, hs.length);
+  while (p + 4 <= extEnd) {
+    const extType = hs.readUInt16BE(p);
+    const extDataLen = hs.readUInt16BE(p + 2);
+    const extData = hs.subarray(p + 4, p + 4 + extDataLen);
+    if (extType === 0x0000) {
+      // server_name extension: list_len(2), name_type(1)=0 host_name, name_len(2), name bytes.
+      if (extData.length < 5) return null;
+      const nameType = extData[2];
+      const nameLen = extData.readUInt16BE(3);
+      if (nameType === 0) return extData.subarray(5, 5 + nameLen).toString("utf8");
+      return null;
+    }
+    p += 4 + extDataLen;
+  }
+  return null;
+}
+
+test("HTTPS CONNECT tunnel to an IPv6 literal keeps bracketed authority and sends no illegal bracketed SNI", { timeout: 10_000 }, async () => {
+  let connectAuthoritySeen = "";
+  let sniSeen: string | null = null;
+  let clientHelloCaptured = false;
+
+  // Mock CONNECT proxy: accept the tunnel, then read the raw ClientHello the client sends and parse
+  // its SNI. No certificate is needed because we inspect the wire bytes before any handshake completes.
+  const mockConnectProxy = createServer((req, res) => {
+    req.resume();
+    res.writeHead(502, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  mockConnectProxy.on("connect", (req, socket) => {
+    connectAuthoritySeen = req.url ?? "";
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    let acc = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      acc = Buffer.concat([acc, chunk]);
+      if (acc.length >= 5) {
+        const recordLen = acc.readUInt16BE(3);
+        if (acc.length >= 5 + recordLen) {
+          sniSeen = extractClientHelloSni(acc);
+          clientHelloCaptured = true;
+          socket.destroy();
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((r) => mockConnectProxy.listen(0, "127.0.0.1", () => r()));
+  const connectPort = (mockConnectProxy.address() as AddressInfo).port;
+
+  const proxy = new LocalUpstreamProxy({
+    env: {
+      http_proxy: `http://127.0.0.1:${connectPort}`,
+      https_proxy: `http://127.0.0.1:${connectPort}`,
+    },
+  });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    // Non-loopback IPv6 literal so resolveOutboundProxy actually selects the CONNECT proxy ([::1]
+    // would be bypassed as loopback and never tunnel).
+    proxy.registerSessionRoutes(
+      "tok-v6",
+      "sess-v6",
+      new Map([["sup-v6", "https://[2001:db8::1]:11434/v1"]]),
+    );
+    const res = await fetch(`${baseUrl}/s/tok-v6/sup-v6/chat/completions`, { method: "POST", body: "{}" });
+    // The mock terminates the tunnel right after the ClientHello, so the request surfaces as a 502.
+    assert.equal(res.status, 502);
+    await res.text();
+    assert.equal(clientHelloCaptured, true);
+    // CONNECT authority keeps the IPv6 brackets exactly once.
+    assert.equal(connectAuthoritySeen, "[2001:db8::1]:11434");
+    // IP literal target must not carry an SNI (undefined), never the illegal bracketed "[2001:db8::1]".
+    assert.equal(sniSeen, null);
+  } finally {
+    await proxy.close();
+    mockConnectProxy.closeAllConnections?.();
+    await new Promise<void>((r) => mockConnectProxy.close(() => r()));
   }
 });

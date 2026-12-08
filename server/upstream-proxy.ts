@@ -440,11 +440,35 @@ export function resolveOutboundProxy(
   return selected;
 }
 
+/**
+ * Tolerant percent-decoding for proxy URL credentials. A malformed escape such as `%ZZ` makes
+ * `decodeURIComponent` throw `URIError`; fall back to the raw value so a bad credential encoding
+ * degrades to a literal Basic auth instead of crashing the outbound request path.
+ */
+export function safeDecodeProxyCredential(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function buildProxyAuthorization(proxyUrl: URL): string | undefined {
   if (!proxyUrl.username && !proxyUrl.password) return undefined;
-  const user = decodeURIComponent(proxyUrl.username);
-  const pass = decodeURIComponent(proxyUrl.password);
+  const user = safeDecodeProxyCredential(proxyUrl.username);
+  const pass = safeDecodeProxyCredential(proxyUrl.password);
   return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+}
+
+/**
+ * Resolves the TLS SNI `servername` for a CONNECT tunnel target. WHATWG `URL.hostname` keeps the
+ * square brackets around an IPv6 literal (e.g. `"[2001:db8::1]"`), and `net.isIP` returns 0 for the
+ * bracketed form, so the brackets must be stripped before the IP check. IP literals (v4 or v6) must
+ * not be sent as SNI, so return `undefined` for them; hostnames are returned bare.
+ */
+export function resolveTlsServerName(hostname: string): string | undefined {
+  const bareTargetHost = hostname.replace(/^\[|\]$/g, "");
+  return isIP(bareTargetHost) ? undefined : bareTargetHost;
 }
 
 export interface ProxiedHttpRequestHandle {
@@ -566,6 +590,8 @@ export function openProxiedHttpRequest(params: {
     return cleanup;
   }
 
+  // `targetUrl.hostname` already carries the square brackets for an IPv6 literal (WHATWG URL), so
+  // the CONNECT authority is correctly `[...]:port` here — do NOT add another layer of brackets.
   const connectAuthority = `${targetUrl.hostname}:${effectivePort(targetUrl)}`;
   const cReq = proxyReqFn({
     protocol: outboundProxy.protocol,
@@ -602,7 +628,7 @@ export function openProxiedHttpRequest(params: {
     }
     const tlsSock = tlsConnect({
       socket,
-      servername: isIP(targetUrl.hostname) ? undefined : targetUrl.hostname,
+      servername: resolveTlsServerName(targetUrl.hostname),
     });
     tlsTunnelSocket = tlsSock;
     tlsSock.on("error", () => {
@@ -1660,24 +1686,30 @@ export class LocalUpstreamProxy {
       cleanupTransport();
     });
 
-    cancelOutbound = openProxiedHttpRequest({
-      targetUrl,
-      method: req.method ?? "POST",
-      headers: forwardHeaders,
-      timeoutMs: this.#requestTimeoutMs,
-      env: this.#env ?? process.env,
-      selfPort: this.#port,
-      clearTimeoutOnResponse: true,
-      onResponse: onUpstreamResponse,
-      onError: failProxyRequest,
-      onClientRequest: (clientReq) => {
-        if (clientClosed) {
-          clientReq.destroy();
-          return;
-        }
-        req.pipe(clientReq);
-      },
-    });
+    try {
+      cancelOutbound = openProxiedHttpRequest({
+        targetUrl,
+        method: req.method ?? "POST",
+        headers: forwardHeaders,
+        timeoutMs: this.#requestTimeoutMs,
+        env: this.#env ?? process.env,
+        selfPort: this.#port,
+        clearTimeoutOnResponse: true,
+        onResponse: onUpstreamResponse,
+        onError: failProxyRequest,
+        onClientRequest: (clientReq) => {
+          if (clientClosed) {
+            clientReq.destroy();
+            return;
+          }
+          req.pipe(clientReq);
+        },
+      });
+    } catch (err) {
+      // Any synchronous initialization failure (e.g. outbound setup) must still surface as a
+      // canonical 502 and tear down the transport handle instead of throwing into the server loop.
+      failProxyRequest(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   async close(): Promise<void> {

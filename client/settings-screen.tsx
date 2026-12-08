@@ -440,7 +440,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsSelect
                 testID="dsh-delegation-mode"
                 label="任务委派策略"
-                hint={delegationModeHint(values.delegationMode)}
+                hint={`${delegationModeHint(values.delegationMode)} 新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。`}
                 value={values.delegationMode}
                 options={DELEGATION_MODE_OPTIONS}
                 onValueChange={(delegationMode) => {
@@ -458,7 +458,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsSwitch
                 testID="dsh-auto-accept"
                 label="自动批准子代理权限"
-                hint="派发给 DSH 的子代理自动批准读写与命令请求"
+                hint="派发给 DSH 的子代理自动批准读写与命令请求。新会话即时采用；已有会话运行时按最新设置生效，开场注入提示词不追溯改写。"
                 value={values.autoAccept}
                 onValueChange={(autoAccept) => {
                   void settings.save({ ...values, autoAccept }, settings.revision);

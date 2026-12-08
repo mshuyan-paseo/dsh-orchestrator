@@ -110,6 +110,7 @@ export class SupplierStore {
   #writeQueue: Promise<void> = Promise.resolve();
   #loaded = false;
   #loadPromise: Promise<void> | null = null;
+  #loadError: string | null = null;
 
   constructor(options?: SupplierStoreOptions) {
     this.providersFilePath = options?.providersFilePath ?? defaultProvidersFilePath();
@@ -121,37 +122,56 @@ export class SupplierStore {
     return this.#loaded;
   }
 
+  get loadError(): string | null {
+    return this.#loadError;
+  }
+
   async load(): Promise<void> {
     if (this.#loadPromise) {
       return this.#loadPromise;
     }
     const promise = (async () => {
-      const [providersText, secretsText] = await Promise.all([
-        readFile(this.providersFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
-          if (err?.code === "ENOENT") return null;
-          throw err;
-        }),
-        readFile(this.secretsFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
-          if (err?.code === "ENOENT") return null;
-          throw err;
-        }),
-      ]);
+      try {
+        const [providersText, secretsText] = await Promise.all([
+          readFile(this.providersFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
+            if (err?.code === "ENOENT") return null;
+            throw err;
+          }),
+          readFile(this.secretsFilePath, "utf8").catch((err: NodeJS.ErrnoException) => {
+            if (err?.code === "ENOENT") return null;
+            throw err;
+          }),
+        ]);
 
-      if (providersText !== null && providersText.trim()) {
-        const parsed = JSON.parse(providersText) as unknown;
-        this.#document = SupplierRegistryDocumentSchema.parse(parsed);
-      } else {
-        this.#document = emptySupplierRegistryDocument();
+        let nextDocument = emptySupplierRegistryDocument();
+        let nextSecrets: Record<string, string> = {};
+
+        if (providersText !== null && providersText.trim()) {
+          const parsed = JSON.parse(providersText) as unknown;
+          nextDocument = SupplierRegistryDocumentSchema.parse(parsed);
+        }
+
+        if (secretsText !== null && secretsText.trim()) {
+          const parsedSecrets = JSON.parse(secretsText) as unknown;
+          nextSecrets = normalizeSecretsMap(parsedSecrets);
+        }
+
+        this.#document = nextDocument;
+        this.#secrets = nextSecrets;
+        this.#loadError = null;
+        this.#loaded = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const safeReason =
+          error instanceof SyntaxError
+            ? "配置文件 JSON 语法损坏"
+            : typeof code === "string" && code.trim()
+              ? `文件读取失败（${code.trim()}）`
+              : "配置文件结构校验失败或无法读取";
+        this.#loadError = `读取供应商配置失败（${safeReason}），已禁止覆盖写入；请先修复或备份清理损坏的 providers.json / secrets.json 后重试`;
+        this.#loaded = false;
+        throw error;
       }
-
-      if (secretsText !== null && secretsText.trim()) {
-        const parsedSecrets = JSON.parse(secretsText) as unknown;
-        this.#secrets = normalizeSecretsMap(parsedSecrets);
-      } else {
-        this.#secrets = {};
-      }
-
-      this.#loaded = true;
     })().finally(() => {
       if (this.#loadPromise === promise) {
         this.#loadPromise = null;
@@ -205,6 +225,7 @@ export class SupplierStore {
       suppliers: this.getPublicView(),
       hasActiveManagedSuppliers: this.hasActiveManagedSuppliers(),
       legacyFallbackActive: !this.hasConfiguredSuppliers(),
+      loadError: this.#loadError,
     };
   }
 
@@ -330,6 +351,9 @@ export class SupplierStore {
   }
 
   async #persist(nextDoc: SupplierRegistryDocument, nextSecrets: Record<string, string>): Promise<void> {
+    if (this.#loadError !== null) {
+      throw new Error(this.#loadError);
+    }
     const validatedDoc = SupplierRegistryDocumentSchema.parse(nextDoc);
     const cleanedSecrets = normalizeSecretsMap(nextSecrets);
     const previousSecretsDoc = { version: 1, secrets: this.#secrets };
@@ -371,10 +395,22 @@ export class SupplierStore {
         throw new Error(`供应商 ID "${normalized.id}" 已存在，请更换其他 ID`);
       }
 
+      const previousHeaders = targetIndex >= 0 ? { ...nextDoc.suppliers[targetIndex]!.headers } : {};
       if (targetIndex >= 0) {
         nextDoc.suppliers[targetIndex] = normalized;
       } else {
         nextDoc.suppliers.push(normalized);
+      }
+
+      for (const [key, value] of Object.entries(normalized.headers)) {
+        if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
+          const existingKey = Object.keys(previousHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
+          if (existingKey && previousHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
+            normalized.headers[key] = previousHeaders[existingKey]!;
+          } else {
+            delete normalized.headers[key];
+          }
+        }
       }
 
       pruneRoutingRoles(nextDoc);
@@ -479,11 +515,12 @@ export class SupplierStore {
     secrets?: Readonly<Record<string, string>>;
     routingRoles?: Partial<RoutingRoles>;
     mode: "merge" | "replace";
-  }): Promise<{ importedCount: number }> {
+  }): Promise<{ importedCount: number; strippedRedactedHeaderCount: number }> {
     return this.#enqueueMutation(async () => {
       const validated = params.suppliers.map((item) => normalizeSupplierForStore(item));
       const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
       const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
+      let strippedRedactedHeaderCount = 0;
 
       for (const supplier of validated) {
         const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
@@ -494,11 +531,20 @@ export class SupplierStore {
               const existingKey = Object.keys(existingHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
               if (existingKey && existingHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
                 supplier.headers[key] = existingHeaders[existingKey]!;
+              } else {
+                delete supplier.headers[key];
+                strippedRedactedHeaderCount += 1;
               }
             }
           }
           nextDoc.suppliers[idx] = supplier;
         } else {
+          for (const [key, value] of Object.entries(supplier.headers)) {
+            if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
+              delete supplier.headers[key];
+              strippedRedactedHeaderCount += 1;
+            }
+          }
           nextDoc.suppliers.push(supplier);
         }
         const incomingSecret = params.secrets?.[supplier.id]?.trim();
@@ -519,11 +565,11 @@ export class SupplierStore {
       pruneRoutingRoles(nextDoc);
 
       await this.#persist(nextDoc, nextSecrets);
-      return { importedCount: validated.length };
+      return { importedCount: validated.length, strippedRedactedHeaderCount };
     });
   }
 
-  async importBundleJson(rawJson: string, mode: "merge" | "replace"): Promise<{ importedCount: number }> {
+  async importBundleJson(rawJson: string, mode: "merge" | "replace"): Promise<{ importedCount: number; strippedRedactedHeaderCount: number }> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawJson);
@@ -544,21 +590,22 @@ export function buildManagedProvidersPatchObject(
   document: Pick<SupplierRegistryDocument, "suppliers">,
   secrets: Readonly<Record<string, string>>,
   rewriteBaseUrl?: (supplier: ManagedSupplierConfig) => string,
-  resolveApiKeyEnv?: (supplier: ManagedSupplierConfig, hasSecret: boolean) => string,
+  resolveApiKeyEnv?: (supplier: ManagedSupplierConfig, hasSecret: boolean) => string | undefined,
   options?: { stripHeaders?: boolean },
 ): Record<string, unknown> {
   const providers: Record<string, unknown> = {};
   for (const supplier of document.suppliers) {
     if (!supplier.enabled || supplier.models.length === 0) continue;
     const hasSecret = Boolean(secrets[supplier.id]?.trim());
-    const apiKeyEnv = resolveApiKeyEnv
+    const resolvedApiKeyEnv = resolveApiKeyEnv
       ? resolveApiKeyEnv(supplier, hasSecret)
       : supplier.apiKeyEnv || "DSH_ORCH_PROXY_KEY";
+    const apiKeyEnv = resolvedApiKeyEnv?.trim() || undefined;
     providers[supplier.id] = {
       api: supplier.api,
       displayName: supplier.displayName,
       baseURL: rewriteBaseUrl ? rewriteBaseUrl(supplier) : supplier.baseURL,
-      apiKeyEnv,
+      ...(apiKeyEnv ? { apiKeyEnv } : {}),
       models: supplier.models.map((m: ManagedModelConfig) => {
         const normalizedEfforts = normalizeReasoningEffortsForDsh(m.reasoningEfforts);
         return {

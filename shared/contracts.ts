@@ -132,6 +132,7 @@ export const SupplierRegistryStateSchema = z.object({
   suppliers: z.array(SupplierPublicViewSchema),
   hasActiveManagedSuppliers: z.boolean(),
   legacyFallbackActive: z.boolean(),
+  loadError: z.string().nullable().optional(),
 });
 export type SupplierRegistryState = z.infer<typeof SupplierRegistryStateSchema>;
 
@@ -278,5 +279,6 @@ export const importSuppliersJson = defineRpc({
     registry: SupplierRegistryStateSchema,
     importedCount: z.number().int().nonnegative(),
     catalogRefreshed: z.boolean(),
+    strippedRedactedHeaderCount: z.number().int().nonnegative().optional(),
   }),
 });

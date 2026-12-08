@@ -422,6 +422,66 @@ test("fetchUpstreamModels does not mangle short-value sensitive headers like X-A
   }
 });
 
+test("fetchUpstreamModels redacts Cookie header values from HTTP errors", async () => {
+  const cookieValue = "session=very-secret-cookie-value-123";
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `auth failed for ${cookieValue}` } }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { Cookie: cookieValue },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 401/);
+        assert.equal(err.message.includes(cookieValue), false, "Cookie value should be redacted from error");
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("fetchUpstreamModels does not treat X-Max-Tokens as a secret and reports HTTP 429 normally", async () => {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    res.writeHead(429, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "rate limit exceeded" } }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: { "X-Max-Tokens": "4096" },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 429/);
+        assert.equal(err.message.includes("[REDACTED]"), false, "X-Max-Tokens should not be treated as a secret");
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("fetchUpstreamModels sends a user-agent with the package version", async () => {
   let userAgent: string | undefined;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {

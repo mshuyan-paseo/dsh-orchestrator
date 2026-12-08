@@ -279,6 +279,51 @@ test("exportSuppliersToLocalDsh resolves my-provider vs my.provider collision an
   }
 });
 
+test("exportSuppliersToLocalDsh omits dangling apiKeyEnv for keyless suppliers and writes DSH_ORCH_* for keyed suppliers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-keyless-"));
+  try {
+    for (const profile of ["web", "desktop", "acp"]) {
+      await mkdir(join(dir, "profiles", profile), { recursive: true });
+      await writeFile(join(dir, "profiles", profile, "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    }
+
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [
+      makeMinimalSupplier("keyed"),
+      { ...makeMinimalSupplier("nokey"), apiKeyEnv: "" },
+      { ...makeMinimalSupplier("envonly"), apiKeyEnv: "CUSTOM_ENV_KEY" },
+    ];
+
+    await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { keyed: "sk-keyed" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 19, 0, 0),
+    });
+
+    const acpYaml = await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8");
+    const acpParsed = parseYaml(acpYaml) as Array<{
+      id: string;
+      config?: { providers?: Record<string, { apiKeyEnv?: string }> };
+    }>;
+    const llmEntry = acpParsed.find((e) => e.id === "llm-pi-ai");
+    assert.ok(llmEntry);
+    const providers = llmEntry?.config?.providers ?? {};
+
+    assert.equal(providers.keyed?.apiKeyEnv, "DSH_ORCH_KEYED");
+    assert.equal(providers.nokey?.apiKeyEnv, undefined, "keyless supplier should not have dangling apiKeyEnv");
+    assert.equal(providers.envonly?.apiKeyEnv, "CUSTOM_ENV_KEY", "supplier with explicit env var should keep it");
+
+    const creds = parseYaml(await readFile(join(dir, ".credentials.yaml"), "utf8")) as {
+      refs?: Record<string, string>;
+    };
+    assert.equal(creds.refs?.DSH_ORCH_KEYED, "sk-keyed");
+    assert.equal(creds.refs?.DSH_ORCH_NOKEY, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("exportSuppliersToLocalDsh keeps only the 10 most recent backups", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sync-backups-"));
   try {

@@ -3,8 +3,68 @@ import { MODEL_THINKING_ORDER } from "./settings.ts";
 
 export const REDACTED_SECRET_PLACEHOLDER = "[REDACTED]" as const;
 
+const SENSITIVE_SEGMENTS = new Set([
+  "secret",
+  "secrets",
+  "password",
+  "passwd",
+  "pwd",
+  "credential",
+  "credentials",
+  "cookie",
+  "cookies",
+  "signature",
+  "sig",
+  "apikey",
+  "authtoken",
+  "accesstoken",
+  "auth",
+  "authentication",
+  "authorization",
+  "bearer",
+  "jwt",
+  "oauth",
+  "session",
+  "sessionid",
+]);
+
+const EXACT_HEADER_WHITELIST = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+  "x-access-token",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "x-session-token",
+  "x-session-id",
+  "x-api-secret",
+  "x-api-password",
+  "x-credential",
+  "x-signature",
+  "x-goog-signature",
+]);
+
+const MEASURE_SEGMENTS = new Set(["max", "count", "limit", "usage", "budget", "window"]);
+
 export function isSecretBearingHeaderName(name: string): boolean {
-  return /key|token|secret|auth/i.test(name.trim());
+  const normalized = name.trim().replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+  if (EXACT_HEADER_WHITELIST.has(normalized)) return true;
+  const segments = normalized.split(/[-_.\s]+/).filter((s) => s.length > 0);
+  let hasSingleToken = false;
+  for (const segment of segments) {
+    if (SENSITIVE_SEGMENTS.has(segment)) return true;
+    if (segment === "key" || segment === "keys") return true;
+    if (segment === "token") hasSingleToken = true;
+  }
+  if (hasSingleToken) {
+    const hasMeasure = segments.some((s) => MEASURE_SEGMENTS.has(s));
+    if (!hasMeasure) return true;
+  }
+  return false;
 }
 
 export function redactSecretHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {

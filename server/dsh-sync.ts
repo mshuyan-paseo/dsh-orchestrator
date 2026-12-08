@@ -324,7 +324,7 @@ export async function exportSuppliersToLocalDsh(options: {
     options.document,
     options.secrets,
     (supplier) => supplier.baseURL,
-    (supplier) => credentialRefs.get(supplier.id)!,
+    (supplier, hasSecret) => (hasSecret ? credentialRefs.get(supplier.id) : supplier.apiKeyEnv?.trim() || undefined),
   );
   const llmSliceText = buildLlmPiAiSliceText(providers);
   const defaultAcp = resolveDefaultAcpSelection(options.document)!;

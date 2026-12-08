@@ -2659,3 +2659,178 @@ test("launcher propagates child exit codes and diagnoses signal termination", as
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("generation guard: late session.closed for an auto-closed opening does not tear down a same-id reopened session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-reopen-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // S1 opens and a close is parked mid-opening.
+    await conn.send(managedOpenInput("open-s1", "sess-reopen", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-s1"));
+    await conn.send({ type: "session.close", requestId: "close-s1", sessionId: "sess-reopen" });
+
+    // S1 reaches ready -> auto-close dispatches session.close and cleans the OLD generation by token.
+    fake.emit({ type: "session.ready", requestId: "open-s1", sessionId: "sess-reopen" });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.close" && i.sessionId === "sess-reopen"));
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-s1"));
+    await waitFor(() => activePatchFiles.size === 0);
+
+    // S2 reopens with the SAME sessionId and reaches ready (a new generation / routeToken).
+    await conn.send(managedOpenInput("open-s2", "sess-reopen", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-s2"));
+    const s2Open = fake.sent.find((i) => i.type === "session.open" && i.requestId === "open-s2");
+    assert.ok(s2Open && s2Open.type === "session.open");
+    const s2PatchPath = s2Open.config.env.DSH_ORCH_PATCH_FILE!;
+    assert.ok(s2PatchPath);
+    const s2PatchJson = JSON.parse(await readFile(s2PatchPath, "utf8")) as Array<{
+      config?: { providers?: Record<string, { baseURL?: string }> };
+    }>;
+    const s2RouteUrl = s2PatchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    assert.ok(s2RouteUrl);
+    fake.emit({ type: "session.ready", requestId: "open-s2", sessionId: "sess-reopen" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-s2"));
+    assert.equal(activePatchFiles.size, 1);
+
+    // The OLD generation's late session.closed arrives now: it must be swallowed (no cleanup of S2,
+    // no session.closed forwarded to the host that would kill the reopened session).
+    fake.emit({ type: "session.closed", sessionId: "sess-reopen" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(received.some((e) => e.type === "session.closed" && e.sessionId === "sess-reopen"), false);
+
+    // S2's patch and proxy route remain fully intact.
+    assert.equal(activePatchFiles.size, 1);
+    await readFile(s2PatchPath, "utf8"); // throws if the stale close removed it
+    const routeRes = await fetch(`${s2RouteUrl}/chat/completions`, { method: "POST", body: "{}" });
+    assert.notEqual(routeRes.status, 404); // route still registered, not unregistered by the stale close
+    await routeRes.text();
+
+    // S2 still accepts an in-place configure forwarded to the inner SDK (session fully usable).
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-s2",
+      sessionId: "sess-reopen",
+      changes: { thinkingOption: "high" },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-s2"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-s2"), false);
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("in-place configure to a supplier hot-added after open is rejected locally without forwarding to inner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-hot-supplier-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  try {
+    const store = await makeManagedStore(dir); // registers supplier A = "tp-ff"
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // Open with supplier A and reach ready: registeredSuppliers is frozen to { "tp-ff" }.
+    await conn.send(managedOpenInput("open-hot", "sess-hot", dir));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-hot"));
+    fake.emit({ type: "session.ready", requestId: "open-hot", sessionId: "sess-hot" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-hot"));
+
+    // Hot-add supplier B to the store AFTER the session opened.
+    const modelB = inferModelDefaults("deepseek-v4.1-flash-1017");
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp-hot-added",
+        displayName: "Hot Added",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://hot.invalid/v1",
+        compatPreset: "deepseek_official",
+        compat: compatForPreset("deepseek_official"),
+        headers: {},
+        models: [
+          {
+            id: modelB.id,
+            name: modelB.name,
+            contextWindow: modelB.contextWindow,
+            maxTokens: modelB.maxTokens,
+            input: modelB.input,
+            reasoningEfforts: modelB.reasoningEfforts,
+          },
+        ],
+      },
+      apiKey: "sk-hot-test",
+    });
+
+    // In-place configure to supplier B must be rejected locally and never forwarded to the inner SDK.
+    const sentBefore = fake.sent.length;
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-hot",
+      sessionId: "sess-hot",
+      changes: { model: '["tp-hot-added","deepseek-v4.1-flash-1017"]' },
+    });
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "cfg-hot"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "cfg-hot");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /未注册供应商 "tp-hot-added"/);
+    assert.equal(fake.sent.length, sentBefore);
+    assert.equal(fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-hot"), false);
+
+    // A legitimate switch to an already-registered supplier (A) still forwards: no over-blocking.
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-ok",
+      sessionId: "sess-hot",
+      changes: { model: '["tp-ff","deepseek-v4.1-flash-1017"]' },
+    });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-ok"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-ok"), false);
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

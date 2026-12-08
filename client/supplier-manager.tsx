@@ -679,6 +679,23 @@ export function SupplierManagerSection({
       }
     >
       <SettingsCard>
+        {registry?.loadError ? (
+          <View
+            testID="dsh-registry-load-error"
+            style={{
+              borderWidth: 1,
+              borderColor: theme.colors.statusDanger,
+              borderRadius: 6,
+              padding: 10,
+              gap: 4,
+            }}
+          >
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
+              配置读取异常，当前处于只读保护状态，请避免误覆盖
+            </Text>
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{registry.loadError}</Text>
+          </View>
+        ) : null}
         {loading && !registry ? (
           <SettingsRow testID="dsh-supplier-manager-loading" label="正在读取供应商配置…" />
         ) : loadError && !registry ? (
@@ -1736,7 +1753,11 @@ export function SupplierManagerSection({
                           .then((res) => {
                             if (!mountedRef.current) return;
                             applyRegistry(res.registry);
-                            toast.show(`已合并导入 ${res.importedCount} 个供应商`, { variant: "success" });
+                            const strippedSuffix =
+                              (res.strippedRedactedHeaderCount ?? 0) > 0
+                                ? `（已忽略 ${res.strippedRedactedHeaderCount} 个脱敏占位敏感头，请按需补填）`
+                                : "";
+                            toast.show(`已合并导入 ${res.importedCount} 个供应商${strippedSuffix}`, { variant: "success" });
                           })
                           .catch((err) => {
                             if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");
@@ -1768,7 +1789,7 @@ export function SupplierManagerSection({
                       }}
                     >
                       <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
-                        确认覆盖导入？这将清空当前所有供应商配置并替换为 JSON 内容。
+                        确认覆盖导入？这将清空当前所有供应商配置与密钥，并替换为 JSON 内容。脱敏导出的 JSON 不含密钥与敏感自定义请求头，覆盖后请按需补填。
                       </Text>
                       <View style={{ flexDirection: "row", gap: 8 }}>
                         <CompactButton
@@ -1785,7 +1806,11 @@ export function SupplierManagerSection({
                                 if (!mountedRef.current) return;
                                 applyRegistry(res.registry);
                                 setConfirmJsonReplace(false);
-                                toast.show(`已覆盖导入 ${res.importedCount} 个供应商`, { variant: "success" });
+                                const strippedSuffix =
+                                  (res.strippedRedactedHeaderCount ?? 0) > 0
+                                    ? `（已忽略 ${res.strippedRedactedHeaderCount} 个脱敏占位敏感头，请按需补填）`
+                                    : "";
+                                toast.show(`已覆盖导入 ${res.importedCount} 个供应商${strippedSuffix}`, { variant: "success" });
                               })
                               .catch((err) => {
                                 if (mountedRef.current) toast.error(err instanceof Error ? err.message : "JSON 导入失败");

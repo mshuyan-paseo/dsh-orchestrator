@@ -544,6 +544,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         registry: supplierStore.getRegistryState(),
         importedCount: res.importedCount,
         catalogRefreshed: sync.catalogRefreshed,
+        strippedRedactedHeaderCount: res.strippedRedactedHeaderCount,
       };
     });
 

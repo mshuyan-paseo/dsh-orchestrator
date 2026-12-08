@@ -10,11 +10,13 @@ import {
   compatForPreset,
   inferModelDefaults,
   inferOfficialThinkingProfile,
+  isSecretBearingHeaderName,
   ManagedModelConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
   reasoningEffortsFromLevels,
+  REDACTED_SECRET_PLACEHOLDER,
   type ManagedSupplierConfig,
 } from "../shared/suppliers.ts";
 
@@ -618,6 +620,214 @@ test("routingRoles are pruned after upsert/delete/import when model is removed",
     assert.equal(doc.routingRoles.defaultModel, "");
     assert.equal(doc.routingRoles.fastModel, "");
     assert.equal(doc.routingRoles.complexModel, "");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("isSecretBearingHeaderName recognizes secret-bearing header names and rejects unrelated names", () => {
+  const positive = [
+    "Authorization",
+    "Proxy-Authorization",
+    "api-key",
+    "X-Api-Key",
+    "apiKey",
+    "X-Auth-Token",
+    "Cookie",
+    "Set-Cookie",
+    "X-Api-Password",
+    "X-Credential",
+    "X-Session-Id",
+    "X-Goog-Signature",
+    "Ocp-Apim-Subscription-Key",
+    "X-Custom-Token",
+  ];
+  const negative = [
+    "X-Trace-Id",
+    "X-Request-Id",
+    "X-Max-Tokens",
+    "X-Author",
+    "X-Authored-By",
+    "X-Keyboard-Layout",
+    "X-Monkey-Id",
+    "Content-Type",
+    "User-Agent",
+    "HTTP-Referer",
+    "X-Title",
+    "X-Prompt-Tokens",
+    "X-Token-Limit",
+  ];
+  for (const name of positive) {
+    assert.equal(isSecretBearingHeaderName(name), true, `expected ${name} to be secret-bearing`);
+  }
+  for (const name of negative) {
+    assert.equal(isSecretBearingHeaderName(name), false, `expected ${name} not to be secret-bearing`);
+  }
+});
+
+test("exportBundle(false) redacts sensitive headers but preserves non-sensitive headers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-export-redact-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const store = new SupplierStore({ providersFilePath, secretsFilePath, now: () => 123_456 });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("alpha", ["qwen4-max"], {
+        headers: {
+          Cookie: "session=abc",
+          "Set-Cookie": "foo=bar",
+          Authorization: "Bearer token",
+          "X-Max-Tokens": "4096",
+          "X-Author": "alice",
+          "Content-Type": "application/json",
+        },
+      }),
+      apiKey: "sk-1",
+    });
+
+    const bundle = store.exportBundle(false);
+    const alpha = bundle.suppliers.find((s) => s.id === "alpha")!;
+    assert.equal(alpha.headers.Cookie, REDACTED_SECRET_PLACEHOLDER);
+    assert.equal(alpha.headers["Set-Cookie"], REDACTED_SECRET_PLACEHOLDER);
+    assert.equal(alpha.headers.Authorization, REDACTED_SECRET_PLACEHOLDER);
+    assert.equal(alpha.headers["X-Max-Tokens"], "4096");
+    assert.equal(alpha.headers["X-Author"], "alice");
+    assert.equal(alpha.headers["Content-Type"], "application/json");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("importSuppliers strips [REDACTED] placeholders in replace and merge-new-supplier modes and reports count", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-import-redacted-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const store = new SupplierStore({ providersFilePath, secretsFilePath, now: () => 123_456 });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("keep", ["qwen4-max"], {
+        headers: { "X-Auth-Token": "real-token", "X-Trace-Id": "keep-me" },
+      }),
+      apiKey: "sk-keep",
+    });
+
+    const mergeExistingRes = await store.importSuppliers({
+      suppliers: [
+        makeSupplier("keep", ["qwen4-max"], {
+          headers: { "X-Auth-Token": REDACTED_SECRET_PLACEHOLDER, "X-Trace-Id": "updated" },
+        }),
+      ],
+      mode: "merge",
+    });
+    assert.equal(mergeExistingRes.importedCount, 1);
+    assert.equal(mergeExistingRes.strippedRedactedHeaderCount, 0);
+    const keep = store.getDocument().suppliers.find((s) => s.id === "keep")!;
+    assert.equal(keep.headers["X-Auth-Token"], "real-token");
+    assert.equal(keep.headers["X-Trace-Id"], "updated");
+
+    const replaceRes = await store.importSuppliers({
+      suppliers: [
+        makeSupplier("new1", ["qwen4-max"], {
+          headers: { Authorization: REDACTED_SECRET_PLACEHOLDER, "X-Trace-Id": "new-trace" },
+        }),
+      ],
+      mode: "replace",
+    });
+    assert.equal(replaceRes.importedCount, 1);
+    assert.equal(replaceRes.strippedRedactedHeaderCount, 1);
+    let new1 = store.getDocument().suppliers.find((s) => s.id === "new1")!;
+    assert.equal(new1.headers.Authorization, undefined);
+    assert.equal(new1.headers["X-Trace-Id"], "new-trace");
+
+    const mergeNewRes = await store.importSuppliers({
+      suppliers: [
+        makeSupplier("new2", ["qwen4-max"], {
+          headers: { "X-Api-Key": REDACTED_SECRET_PLACEHOLDER, Cookie: REDACTED_SECRET_PLACEHOLDER },
+        }),
+      ],
+      mode: "merge",
+    });
+    assert.equal(mergeNewRes.importedCount, 1);
+    assert.equal(mergeNewRes.strippedRedactedHeaderCount, 2);
+    const new2 = store.getDocument().suppliers.find((s) => s.id === "new2")!;
+    assert.equal(new2.headers["X-Api-Key"], undefined);
+    assert.equal(new2.headers.Cookie, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load() records loadError and blocks writes when providers.json is corrupted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-load-corrupt-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const corruptBytes = "{ not valid json";
+    await writeFile(providersFilePath, corruptBytes, "utf8");
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await assert.rejects(() => store.load(), /JSON|Unexpected/);
+    assert.equal(store.isLoaded, false);
+    assert.ok(store.loadError);
+    assert.ok(store.loadError!.includes("读取供应商配置失败"));
+
+    await assert.rejects(
+      () =>
+        store.upsertSupplier({
+          supplier: makeSupplier("tp1", ["qwen4-max"]),
+          apiKey: "sk-1",
+        }),
+      /读取供应商配置失败/,
+    );
+
+    await assert.rejects(
+      () =>
+        store.importSuppliers({
+          suppliers: [makeSupplier("tp2", ["qwen4-max"])],
+          mode: "replace",
+        }),
+      /读取供应商配置失败/,
+    );
+
+    const raw = await readFile(providersFilePath, "utf8");
+    assert.equal(raw, corruptBytes, "corrupted file should remain unchanged");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load() keeps loadError secret-safe and atomic when secrets.json is corrupted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-secrets-corrupt-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const validDoc = {
+      version: 1,
+      suppliers: [makeSupplier("alpha", ["qwen4-max"])],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    const corruptSecrets = '{"version":1,"secrets":{"alpha":"sk-secret-leak-test"';
+    await writeFile(providersFilePath, JSON.stringify(validDoc), "utf8");
+    await writeFile(secretsFilePath, corruptSecrets, "utf8");
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await assert.rejects(() => store.load(), /JSON|Unexpected|Unterminated/i);
+    assert.equal(store.isLoaded, false);
+    assert.equal(store.hasConfiguredSuppliers(), false);
+    assert.ok(store.loadError);
+    assert.ok(store.loadError!.includes("JSON 语法损坏"));
+    assert.equal(store.loadError!.includes("sk-secret-leak-test"), false);
+
+    await assert.rejects(
+      () =>
+        store.upsertSupplier({
+          supplier: makeSupplier("beta", ["qwen4-max"]),
+          apiKey: "sk-new-key",
+        }),
+      /读取供应商配置失败/,
+    );
+    assert.equal(await readFile(secretsFilePath, "utf8"), corruptSecrets);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
