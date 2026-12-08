@@ -1,18 +1,6 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { inferModelDefaults, type DiscoveredModel } from "../shared/suppliers.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
-
-function resolvePluginVersion(): string {
-  try {
-    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
-    return pkg.version ?? "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
+import { PLUGIN_VERSION } from "../shared/version.ts";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
@@ -50,13 +38,14 @@ export function redactSecretFromError(
   extraSecrets?: readonly string[],
 ): string {
   let clean = message;
-  if (secret && secret.trim()) {
+  if (secret && secret.trim().length >= 4) {
     clean = clean.replaceAll(secret.trim(), "[REDACTED]");
   }
   if (extraSecrets) {
     for (const extra of extraSecrets) {
-      if (extra && extra.trim()) {
-        clean = clean.replaceAll(extra.trim(), "[REDACTED]");
+      const trimmed = extra?.trim();
+      if (trimmed && trimmed.length >= 6) {
+        clean = clean.replaceAll(trimmed, "[REDACTED]");
       }
     }
   }
@@ -259,8 +248,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   const requestHeaders: Record<string, string> = {
     accept: "application/json",
     "accept-encoding": "gzip, deflate, br",
-    "user-agent": `dsh-orchestrator/${resolvePluginVersion()}`,
+    "user-agent": `dsh-orchestrator/${PLUGIN_VERSION}`,
   };
+  const MIN_REDACTABLE_CUSTOM_SECRET_LENGTH = 8;
   let customAuthorization: string | undefined;
   const extraSecrets: string[] = [];
   if (options.headers) {
@@ -271,7 +261,10 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
         customAuthorization = value;
         continue;
       }
-      if (/key|token|secret|auth/i.test(key) && value.trim()) {
+      if (
+        /key|token|secret|auth/i.test(key) &&
+        value.trim().length >= MIN_REDACTABLE_CUSTOM_SECRET_LENGTH
+      ) {
         extraSecrets.push(value.trim());
       }
       for (const existingKey of Object.keys(requestHeaders)) {

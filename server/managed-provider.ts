@@ -107,7 +107,18 @@ interface OpeningSessionState {
   closeRequested: boolean;
   closeRequestIds: string[];
   interruptRequestIds: string[];
+  /**
+   * Fallback auto-close timer armed on `session.opened` while a close is parked. The real SDK
+   * registers the session (`sessions.set`) only between `opened` and `ready`, so closing right
+   * after `opened` races registration ("Unknown session" -> zombie child). `session.ready`
+   * clears this timer and closes immediately; SDK fakes that emit only `opened` rely on it.
+   */
+  fallbackCloseTimer?: ReturnType<typeof setTimeout>;
 }
+
+// Bounded backoff for the auto-close send: right after opened/ready the inner SDK may briefly
+// still reject session.close with "Unknown session" while it finishes registering the session.
+const AUTO_CLOSE_RETRY_DELAYS_MS: readonly number[] = [100, 150, 200, 300, 400];
 
 const AUTO_ACCEPT_KEY = "auto_accept";
 
@@ -476,18 +487,32 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       /**
        * The open finished in the inner SDK but a close/interrupt was parked while it was opening:
        * forward a `session.close` to terminate the freshly spawned child, release routes/patch,
-       * and complete the parked requests.
+       * and complete the parked requests. The close send retries with bounded backoff because
+       * the SDK may still be registering the session ("Unknown session") for a short window.
        */
       const autoCloseCanceledOpening = (sessionId: string, innerConn: ProviderConnection) => {
         const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
-        void Promise.resolve()
-          .then(() => innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId }))
-          .catch((err) => {
+        const attemptClose = async (attempt: number): Promise<void> => {
+          try {
+            await innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId });
+          } catch (err) {
+            if (closed) return;
+            if (attempt < AUTO_CLOSE_RETRY_DELAYS_MS.length) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, AUTO_CLOSE_RETRY_DELAYS_MS[attempt]);
+                timer.unref?.();
+              });
+              if (closed) return;
+              await attemptClose(attempt + 1);
+              return;
+            }
             console.warn(
               `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
               err,
             );
-          });
+          }
+        };
+        void attemptClose(0);
         void cleanupSession(sessionId);
       };
 
@@ -508,6 +533,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         clearPendingForSession(sessionId);
         const opening = openingSessions.get(sessionId);
         if (opening) {
+          if (opening.fallbackCloseTimer) {
+            clearTimeout(opening.fallbackCloseTimer);
+            opening.fallbackCloseTimer = undefined;
+          }
           openingSessions.delete(sessionId);
           completeOpeningCancelRequests(opening);
         }
@@ -569,10 +598,22 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           const opening = openingSessions.get(event.sessionId);
           if (opening) {
             if (opening.closeRequested) {
-              // A close was parked mid-open: forward the event, then immediately terminate the
-              // freshly spawned child and release routes/patch files. Act on session.opened already
-              // (some SDK fakes emit only opened, never ready) as well as on session.ready.
-              if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
+              if (event.type === "session.ready") {
+                // The real SDK has completed sessions.set by ready, so the close is guaranteed to
+                // be admitted now. Disarm the opened-stage fallback and terminate immediately.
+                if (opening.fallbackCloseTimer) {
+                  clearTimeout(opening.fallbackCloseTimer);
+                  opening.fallbackCloseTimer = undefined;
+                }
+                emitToAll(event);
+                autoCloseCanceledOpening(event.sessionId, inner);
+                return;
+              }
+              // session.opened: the inner SDK may not have registered the session yet, so sending
+              // session.close now would be rejected ("Unknown session") and leak the child. Only
+              // forward the event and keep the opening parked; a 50ms fallback timer still closes
+              // fakes that emit only opened and never ready.
+              if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
                 emitToAll({
                   ...event,
                   capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
@@ -580,7 +621,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               } else {
                 emitToAll(event);
               }
-              autoCloseCanceledOpening(event.sessionId, inner);
+              if (!opening.fallbackCloseTimer) {
+                opening.fallbackCloseTimer = setTimeout(() => {
+                  opening.fallbackCloseTimer = undefined;
+                  const current = openingSessions.get(event.sessionId);
+                  if (current && current.closeRequested) {
+                    autoCloseCanceledOpening(event.sessionId, inner);
+                  }
+                }, 50);
+                opening.fallbackCloseTimer.unref?.();
+              }
               return;
             }
             // No close parked. Parked interrupts must NOT kill the session: acknowledge them and
@@ -1286,6 +1336,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         if (closed) return;
         closed = true;
         for (const opening of openingSessions.values()) {
+          if (opening.fallbackCloseTimer) {
+            clearTimeout(opening.fallbackCloseTimer);
+            opening.fallbackCloseTimer = undefined;
+          }
           completeOpeningCancelRequests(opening);
         }
         openingSessions.clear();

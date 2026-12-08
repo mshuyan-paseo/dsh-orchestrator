@@ -1969,6 +1969,125 @@ test("single-flight: duplicate open mid-opening is rejected; parked close auto-c
   }
 });
 
+test("single-flight: strict-admission SDK — parked close waits for ready, then retries bounded until registration admits it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-strict-close-"));
+  const proxy = new LocalUpstreamProxy();
+  const activePatchFiles = new Set<string>();
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  try {
+    const store = await makeManagedStore(dir);
+    // Strict-admission fake mirroring the real SDK: session.close is rejected with "Unknown session"
+    // until the session is registered (sessions.set), which completes only around session.ready.
+    const sent: ProviderInput[] = [];
+    const closeAttempts = new Map<string, number>();
+    const registered = new Set<string>();
+    const listeners = new Set<(event: ProviderEvent) => void>();
+    const inner: ProviderConnection = {
+      version: 1,
+      capabilities: ["prompt.message", "session.configure", "permission"],
+      send: async (input: ProviderInput) => {
+        if (input.type === "session.close") {
+          closeAttempts.set(input.sessionId, (closeAttempts.get(input.sessionId) ?? 0) + 1);
+          if (!registered.has(input.sessionId)) throw new Error(`Unknown session ${input.sessionId}`);
+        }
+        sent.push(input);
+      },
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      close: async () => undefined,
+    };
+    const emit = (event: ProviderEvent) => {
+      for (const listener of listeners) listener(event);
+    };
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles,
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // Scenario A: registration completes exactly at ready -> the parked close is admitted on the
+    // first attempt, and nothing was sent during the opened -> ready window.
+    await conn.send(managedOpenInput("open-strict-a", "sess-strict-a", dir));
+    await waitFor(() => sent.some((i) => i.type === "session.open" && i.sessionId === "sess-strict-a"));
+    const openA = sent.find((i) => i.type === "session.open" && i.sessionId === "sess-strict-a");
+    assert.ok(openA && openA.type === "session.open");
+    const patchPathA = openA.config.env.DSH_ORCH_PATCH_FILE!;
+    await conn.send({ type: "session.close", requestId: "close-strict-a", sessionId: "sess-strict-a" });
+    assert.equal(sent.some((i) => i.type === "session.close"), false);
+    emit({
+      type: "session.opened",
+      requestId: "open-strict-a",
+      sessionId: "sess-strict-a",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    assert.ok(received.some((e) => e.type === "session.opened" && e.sessionId === "sess-strict-a"));
+    // opened alone must NOT trigger a close against the strict SDK (it would throw and leak).
+    assert.equal(sent.some((i) => i.type === "session.close"), false);
+    registered.add("sess-strict-a");
+    emit({ type: "session.ready", requestId: "open-strict-a", sessionId: "sess-strict-a" });
+    await waitFor(() => sent.some((i) => i.type === "session.close" && i.sessionId === "sess-strict-a"));
+    assert.equal(closeAttempts.get("sess-strict-a"), 1);
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-strict-a"));
+    await waitForFileRemoved(patchPathA);
+
+    // Scenario B: registration lags ~120ms past ready (slow SDK). The first close attempt at ready
+    // is rejected; bounded backoff retries (100ms, 150ms, ...) must eventually admit it.
+    await conn.send(managedOpenInput("open-strict-b", "sess-strict-b", dir));
+    await waitFor(() => sent.some((i) => i.type === "session.open" && i.sessionId === "sess-strict-b"));
+    const openB = sent.find((i) => i.type === "session.open" && i.sessionId === "sess-strict-b");
+    assert.ok(openB && openB.type === "session.open");
+    const patchPathB = openB.config.env.DSH_ORCH_PATCH_FILE!;
+    await conn.send({ type: "session.close", requestId: "close-strict-b", sessionId: "sess-strict-b" });
+    emit({
+      type: "session.opened",
+      requestId: "open-strict-b",
+      sessionId: "sess-strict-b",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    emit({ type: "session.ready", requestId: "open-strict-b", sessionId: "sess-strict-b" });
+    const registrationTimer = setTimeout(() => registered.add("sess-strict-b"), 120);
+    registrationTimer.unref?.();
+    await waitFor(() => sent.some((i) => i.type === "session.close" && i.sessionId === "sess-strict-b"));
+    // Initial attempt (t=0, rejected) + retry 1 (t~100ms, rejected) + retry 2 (t~250ms, admitted).
+    assert.equal(closeAttempts.get("sess-strict-b"), 3);
+    assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-strict-b"));
+    await waitFor(() => activePatchFiles.size === 0);
+    await waitForFileRemoved(patchPathB);
+    // No double-close from the opened-stage fallback timer and no extra retries after success.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(closeAttempts.get("sess-strict-b"), 3);
+    assert.equal(closeAttempts.get("sess-strict-a"), 1);
+    assert.equal(warnings.length, 0);
+    await conn.close();
+  } finally {
+    console.warn = originalWarn;
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("single-flight: interrupt during opening is parked, acknowledged on ready, and keeps the session alive", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-int-"));
   const proxy = new LocalUpstreamProxy();

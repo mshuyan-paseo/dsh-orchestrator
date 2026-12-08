@@ -866,3 +866,128 @@ test("resetState RPC serializes concurrent resets without losing backups", async
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("resetState RPC invalidates an in-flight recovery reconcile so the cleared job never returns", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-reset-inflight-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const modelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  paseo.models = [{ id: modelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] }];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  // Seed a running job whose startup recovery reconcile will suspend on the gated child probe.
+  const now = Date.now();
+  const jobId = "inflight-reset";
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 1,
+      breakers: {},
+      jobs: {
+        [jobId]: {
+          jobId,
+          title: "inflight reset",
+          prompt: "long task",
+          originalPrompt: "long task",
+          followupHistory: [],
+          followupCount: 0,
+          parentAgentId: "parent-1",
+          workspaceId: null,
+          cwd: process.cwd(),
+          targetModel: DEFAULT_TARGET_MODEL,
+          attempts: 1,
+          triedModelIds: [modelId],
+          triedSuppliers: ["tp1"],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: "inflight-child", providerId: "dsh-managed", modelId, supplier: "tp1" },
+            activeAttempt: {
+              providerId: "dsh-managed",
+              modelId,
+              supplier: "tp1",
+              promptMessageId: `dsh-orch:prompt:${jobId}:1`,
+              attempt: 1,
+              breakerTripCount: 0,
+              isProbe: false,
+              startedAt: now,
+            },
+            resumeMessageId: null,
+            afterSeq: null,
+            priorTurnIds: [],
+            pendingTimelineCheck: false,
+            recheckAt: null,
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  const child = paseo.addAgent({
+    id: "inflight-child",
+    status: "running",
+    activeTurn: { turnId: "inflight-turn" },
+    updatedAt: new Date(now).toISOString(),
+    labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId, "dsh-orchestrator.attempt": "1" },
+    metadata: { "dsh-orchestrator.jobId": jobId, "dsh-orchestrator.attempt": "1" },
+  });
+
+  let probeStarted = false;
+  let releaseProbe!: (snapshot: { agent: typeof child; project: null }) => void;
+  const probeGate = new Promise<{ agent: typeof child; project: null }>((resolve) => { releaseProbe = resolve; });
+  const baseRef = paseo.ref.bind(paseo);
+  paseo.ref = (id: string) => {
+    const handle = baseRef(id);
+    if (id === "inflight-child") {
+      handle.refresh = () => { probeStarted = true; return probeGate; };
+    }
+    return handle;
+  };
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({
+    createDaemonClient: () => new EntryDaemon() as never,
+    recoveryDelaysMs: [10, 20],
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  const resetRpc = fake.rpcs.get("dsh-orchestrator.reset-state")!;
+  try {
+    await waitFor(() => probeStarted);
+
+    // Reset while the recovery reconcile is suspended inside the probe RPC.
+    const snapshot = (await resetRpc({}, { paseo: api })) as { canDispatch: boolean; recentJobs: unknown[] };
+    assert.equal(snapshot.canDispatch, true);
+    assert.deepEqual(snapshot.recentJobs, []);
+
+    // Resume the old coroutine with a snapshot that would normally terminate the job (archived
+    // child). The epoch bump must make it drop the pre-reset job instead of writing it back.
+    child.archivedAt = new Date().toISOString();
+    releaseProbe({ agent: child, project: null });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const written = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as { jobs: Record<string, unknown> };
+    assert.deepEqual(written.jobs, {});
+    const after = (await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api })) as { recentJobs: unknown[] };
+    assert.deepEqual(after.recentJobs, []);
+  } finally {
+    releaseProbe({ agent: child, project: null });
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});

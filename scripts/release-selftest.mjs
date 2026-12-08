@@ -24,7 +24,13 @@ function fixture(t, options = {}) {
     return p.stdout.trim();
   };
   const write = (file, value) => writeFileSync(join(cwd, file), json(value));
+  const writeText = (file, value) => {
+    const target = join(cwd, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, value);
+  };
   const read = (file) => JSON.parse(readFileSync(join(cwd, file), 'utf8'));
+  const readText = (file) => readFileSync(join(cwd, file), 'utf8');
   git('init', '-q', '-b', 'dev');
   git('config', 'user.name', 'Release Test');
   git('config', 'user.email', 'release-test@example.invalid');
@@ -49,6 +55,9 @@ function fixture(t, options = {}) {
       fr: { name: 'Exemple' },
     },
   });
+  if (options.versionTs) {
+    writeText('shared/version.ts', options.versionTs);
+  }
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
@@ -58,7 +67,7 @@ function fixture(t, options = {}) {
     assert.equal(git('tag', '--list'), tags);
     assert.equal(git('status', '--porcelain'), '');
   };
-  return { cwd, git, read, run, unchanged };
+  return { cwd, git, read, readText, run, unchanged };
 }
 
 test('releases metadata and an annotated tag, and repeating an explicit version is a no-op', (t) => {
@@ -201,4 +210,26 @@ test('npm run scripts do not emit DEP0190 warnings', (t) => {
   const result = run('patch');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr.includes('DEP0190'), false, 'release should not produce DEP0190 warnings');
+});
+
+test('releases update shared/version.ts and repeating the same version skips with matching check', (t) => {
+  const { git, readText, run } = fixture(t, {
+    versionTs: 'export const PLUGIN_VERSION = "0.2.3";\n',
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const first = run('patch');
+  assert.equal(first.status, 0, first.stderr);
+  const commit = git('rev-parse', 'HEAD');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(readText('shared/version.ts'), 'export const PLUGIN_VERSION = "0.2.4";\n');
+
+  const again = run('0.2.4');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already released/);
+  assert.equal(git('rev-parse', 'HEAD'), commit);
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(readText('shared/version.ts'), 'export const PLUGIN_VERSION = "0.2.4";\n');
 });

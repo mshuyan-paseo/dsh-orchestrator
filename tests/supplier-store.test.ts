@@ -404,6 +404,47 @@ test("SupplierStore #persist rolls back secrets when providers write fails", asy
   }
 });
 
+test("SupplierStore first failed persist removes empty secrets.json instead of leaving it behind", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-first-fail-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  const brokenProvidersFilePath = join(dir, "broken-providers", "providers.json");
+  try {
+    // seed a store without secrets on disk
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    assert.equal(await fileExists(secretsFilePath), false);
+
+    // create a file where providers.json directory should be, forcing mkdir to fail
+    const blockingFile = join(dir, "broken-providers");
+    await writeFile(blockingFile, "", "utf8");
+    const storeBroken = new SupplierStore({
+      providersFilePath: brokenProvidersFilePath,
+      secretsFilePath,
+    });
+    await storeBroken.load();
+    await assert.rejects(
+      () =>
+        storeBroken.upsertSupplier({
+          supplier: makeSupplier("beta", ["glm-5.3"]),
+          apiKey: "new-secret",
+        }),
+      /EISDIR|ENOTDIR|ENOENT|EEXIST/,
+    );
+
+    // secrets.json should not have been left as an new empty file
+    assert.equal(await fileExists(secretsFilePath), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function fileExists(filePath: string): Promise<boolean> {
+  return readFile(filePath, "utf8")
+    .then(() => true)
+    .catch(() => false);
+}
+
 test("inferModelDefaults supports string positive integers and anchors deepseek-v4-flash", () => {
   const flash = inferModelDefaults("deepseek-v4-flash");
   assert.equal(flash.contextWindow, 1_000_000);

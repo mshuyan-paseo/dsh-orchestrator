@@ -649,6 +649,54 @@ test("clean pure-tool turns still complete and running tool calls still defer", 
   assert.equal(runningTool.isPureToolTurn, false);
 });
 
+test("pure-tool self-healing boundary: a later completed tool heals an earlier failure, but an earlier completion never heals a later failure", async () => {
+  // failed -> completed (no assistant text): the completed tool proves recovery from the earlier
+  // failure, so the pure-tool turn judges completed.
+  const healedByTool = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "failed", name: "bash", error: "transient glitch" } },
+      { turnId: "turn-1", seqEnd: 3, item: { type: "tool_call", status: "completed", name: "read" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(healedByTool);
+  assert.equal(healedByTool.judgment, "completed");
+  assert.equal(healedByTool.isPureToolTurn, true);
+  assert.deepEqual(healedByTool.unrecoveredErrors, []);
+
+  // canceled -> completed (no text) heals the same way.
+  const healedAfterCancel = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "canceled", name: "bash" } },
+      { turnId: "turn-1", seqEnd: 3, item: { type: "tool_call", status: "completed", name: "read" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(healedAfterCancel);
+  assert.equal(healedAfterCancel.judgment, "completed");
+  assert.deepEqual(healedAfterCancel.unrecoveredErrors, []);
+
+  // completed -> failed (no text): the turn ends on a broken tool with no subsequent completion,
+  // so the earlier success must NOT self-heal it — judgment stays failed.
+  const endedBroken = await inspectAttemptTimeline(
+    toolTimelinePaseo([
+      toolUserEntry,
+      { turnId: "turn-1", seqEnd: 2, item: { type: "tool_call", status: "completed", name: "read" } },
+      { turnId: "turn-1", seqEnd: 3, item: { type: "tool_call", status: "failed", name: "bash", error: "ENOENT" } },
+    ]),
+    "child",
+    toolAttemptJob,
+  );
+  assert.ok(endedBroken);
+  assert.equal(endedBroken.judgment, "failed");
+  assert.equal(endedBroken.isPureToolTurn, false);
+  assert.ok(endedBroken.unrecoveredErrors.some((text) => text.includes("ENOENT")));
+});
+
 test("SettingsGate.refresh ignores a stale concurrent read that resolves after a newer one", async () => {
   type ReadState = { status: "ready"; values: OrchestratorSettingsValues };
   const makeHandle = () => {

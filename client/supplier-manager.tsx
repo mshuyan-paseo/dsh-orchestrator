@@ -558,6 +558,7 @@ export function SupplierManagerSection({
 
   const handleSaveDraft = async () => {
     if (!draft || isLocked || isPending("save")) return;
+    const sessionToken = draftSessionRef.current;
     const displayName = draft.displayName.trim();
     const baseURL = draft.baseURL.trim();
     if (!displayName || !baseURL) {
@@ -615,6 +616,7 @@ export function SupplierManagerSection({
       });
       if (!mountedRef.current) return;
       applyRegistry(res.registry);
+      if (draftSessionRef.current !== sessionToken) return;
       draftSessionRef.current += 1;
       setDraft(null);
       setNumericDrafts({});
@@ -814,6 +816,9 @@ export function SupplierManagerSection({
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
                             })
+                            .catch((err) => {
+                              if (mountedRef.current) toast.error(err instanceof Error ? err.message : "调整排序失败");
+                            })
                             .finally(() => {
                               if (mountedRef.current) endOp("save");
                             });
@@ -832,6 +837,9 @@ export function SupplierManagerSection({
                           void rpcReorderSupplier({ supplierId: supplier.id, direction: "down" })
                             .then((res) => {
                               if (mountedRef.current) applyRegistry(res.registry);
+                            })
+                            .catch((err) => {
+                              if (mountedRef.current) toast.error(err instanceof Error ? err.message : "调整排序失败");
                             })
                             .finally(() => {
                               if (mountedRef.current) endOp("save");
@@ -1161,6 +1169,7 @@ export function SupplierManagerSection({
                           testID={`dsh-model-check-${entry.config.id}`}
                           accessibilityRole="checkbox"
                           accessibilityState={{ checked: entry.selected }}
+                          disabled={isLocked}
                           onPress={() => toggleDraftModel(entry)}
                           style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}
                         >
@@ -1181,6 +1190,7 @@ export function SupplierManagerSection({
                             testID={`dsh-model-config-toggle-${entry.config.id}`}
                             accessibilityRole="button"
                             accessibilityLabel={`调整模型 ${entry.config.id} 参数`}
+                            disabled={isLocked}
                             onPress={() => {
                               const next = editingModelId === entry.config.id ? null : entry.config.id;
                               setEditingModelId(next);
@@ -1210,6 +1220,7 @@ export function SupplierManagerSection({
                               <Text style={{ color: muted, fontSize: 11 }}>上下文窗口</Text>
                               <TextInput
                                 testID={`dsh-model-context-window-${entry.config.id}`}
+                                editable={!isLocked}
                                 value={numericDrafts[entry.config.id]?.contextWindow ?? String(entry.config.contextWindow)}
                                 onChangeText={(val) => {
                                   setNumericDrafts((prev) => ({
@@ -1250,6 +1261,7 @@ export function SupplierManagerSection({
                               <Text style={{ color: muted, fontSize: 11 }}>最大输出 Token</Text>
                               <TextInput
                                 testID={`dsh-model-max-tokens-${entry.config.id}`}
+                                editable={!isLocked}
                                 value={numericDrafts[entry.config.id]?.maxTokens ?? String(entry.config.maxTokens)}
                                 onChangeText={(val) => {
                                   setNumericDrafts((prev) => ({
@@ -1323,6 +1335,7 @@ export function SupplierManagerSection({
                                     <Pressable
                                       testID={`dsh-model-reset-thinking-${entry.config.id}`}
                                       accessibilityRole="button"
+                                      disabled={isLocked}
                                       onPress={() => {
                                         updateSelectedModelConfig(entry.config.id, (prev) => ({
                                           ...prev,
@@ -1336,6 +1349,7 @@ export function SupplierManagerSection({
                                       <Pressable
                                         testID={`dsh-model-all-thinking-${entry.config.id}`}
                                         accessibilityRole="button"
+                                        disabled={isLocked}
                                         onPress={() =>
                                           setShowAllThinkingModelId((prev) =>
                                             prev === entry.config.id ? null : entry.config.id,
@@ -1363,6 +1377,7 @@ export function SupplierManagerSection({
                                         key={level}
                                         testID={`dsh-model-thinking-${entry.config.id}-${level}`}
                                         accessibilityRole="checkbox"
+                                        disabled={isLocked}
                                         onPress={() => {
                                           const nextSet = new Set<ThinkingLevelKey>(currentLevels);
                                           if (checked) {
@@ -1403,6 +1418,7 @@ export function SupplierManagerSection({
                                   <Pressable
                                     testID={`dsh-model-no-thinking-${entry.config.id}`}
                                     accessibilityRole="checkbox"
+                                    disabled={isLocked}
                                     onPress={() => {
                                       const restored =
                                         profile.defaultSelectedLevels.length > 0

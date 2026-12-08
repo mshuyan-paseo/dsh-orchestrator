@@ -10,6 +10,7 @@ import {
   redactSecretFromError,
   summarizeHttpErrorBody,
 } from "../server/model-fetcher.ts";
+import { PLUGIN_VERSION } from "../shared/version.ts";
 
 test("fetchUpstreamModels parses OpenAI /v1/models (including gzip + Bearer + custom headers) and enriches known presets", async () => {
   let seenAuth: string | undefined;
@@ -355,6 +356,41 @@ test("fetchUpstreamModels reports dynamic size limit in error message", async ()
   }
 });
 
+test("fetchUpstreamModels does not mangle short-value sensitive headers like X-Auth-Version", async () => {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume();
+    const apiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : "";
+    res.writeHead(429, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "rate limit", message: `HTTP 429 retry after 2 seconds; x-api-key=${apiKey}` }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        fetchUpstreamModels({
+          baseURL: `http://127.0.0.1:${port}/v1`,
+          headers: {
+            "X-Auth-Version": "2",
+            "X-Api-Key": "sk-from-header-key",
+          },
+          env: {},
+        }),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 429/);
+        assert.equal(err.message.includes("seconds"), true, "short auth header value should not mangle error body");
+        assert.equal(err.message.includes("sk-from-header-key"), false, "long x-api-key should still be redacted");
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("fetchUpstreamModels sends a user-agent with the package version", async () => {
   let userAgent: string | undefined;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -372,7 +408,7 @@ test("fetchUpstreamModels sends a user-agent with the package version", async ()
       env: {},
     });
     assert.ok(userAgent);
-    assert.match(userAgent!, /dsh-orchestrator\/\d+\.\d+\.\d+/);
+    assert.equal(userAgent!, `dsh-orchestrator/${PLUGIN_VERSION}`);
   } finally {
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));

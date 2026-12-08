@@ -18,6 +18,7 @@ import {
   getSnapshot,
   getSupplierRegistry,
   importSuppliersJson,
+  reorderSupplier,
   updateRoutingRoles,
   upsertSupplier,
   type JobSummary,
@@ -1245,3 +1246,144 @@ test("SupplierManagerSection resets numeric drafts and stale sessions when openi
 
   handle.instance.unmount();
 });
+
+test("SupplierManagerSection shows toast when rpcReorderSupplier fails", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [
+      { id: "reorder-a", displayName: "A", enabled: true, baseURL: "https://a.example.com/v1", apiKeyEnv: "", api: "openai-completions" as const, compatPreset: "qwen_compat" as const, compat: {}, headers: {}, models: [] },
+      { id: "reorder-b", displayName: "B", enabled: true, baseURL: "https://b.example.com/v1", apiKeyEnv: "", api: "openai-completions" as const, compatPreset: "qwen_compat" as const, compat: {}, headers: {}, models: [] },
+    ],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(reorderSupplier.name, async () => {
+    throw new Error("reorder boom");
+  });
+
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-move-down-reorder-a");
+  await flush();
+  handle.tree = handle.rerender();
+  handle.instance.unmount();
+
+  assert.ok(clientMocks.toasts.some((t) => t.variant === "error" && t.message === "reorder boom"));
+});
+
+test("SupplierManagerSection disables model controls while locked", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 10,
+    models: [{ id: "lock-model", name: "lock-model", contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }],
+  }));
+
+  const saveResolveRef = { current: null as (() => void) | null };
+  clientMocks.rpcImpls.set(upsertSupplier.name, async () => {
+    await new Promise<void>((resolve) => { saveResolveRef.current = resolve; });
+    return {
+      registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true },
+      catalogRefreshed: true,
+      warning: null,
+    };
+  });
+
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Lock Supplier");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://lock.example.com/v1");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-check-lock-model");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-config-toggle-lock-model");
+  handle.tree = handle.rerender();
+
+  // Start save so controls become locked
+  (findByTestId(handle.tree, "dsh-editor-save")!.props.onPress as () => void)();
+  await flush();
+  handle.tree = handle.rerender();
+
+  assert.equal(findByTestId(handle.tree, "dsh-model-check-lock-model")?.props.disabled, true);
+  assert.equal(findByTestId(handle.tree, "dsh-model-config-toggle-lock-model")?.props.disabled, true);
+  assert.equal(findByTestId(handle.tree, "dsh-model-context-window-lock-model")?.props.editable, false);
+  assert.equal(findByTestId(handle.tree, "dsh-model-max-tokens-lock-model")?.props.editable, false);
+  assert.equal(findByTestId(handle.tree, "dsh-model-thinking-lock-model-high")?.props.disabled, true);
+  assert.equal(findByTestId(handle.tree, "dsh-model-no-thinking-lock-model")?.props.disabled, true);
+
+  saveResolveRef.current?.();
+  handle.instance.unmount();
+});
+
+test("SupplierManagerSection does not close a new draft started while a slow save is in flight", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(fetchSupplierModels.name, async () => ({
+    latencyMs: 10,
+    models: [{ id: "slow-model", name: "slow-model", contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoningEfforts: { off: null, high: "high" } }],
+  }));
+
+  const saveResolveRef = { current: null as (() => void) | null };
+  clientMocks.rpcImpls.set(upsertSupplier.name, async () => {
+    await new Promise<void>((resolve) => { saveResolveRef.current = resolve; });
+    return {
+      registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true },
+      catalogRefreshed: true,
+      warning: null,
+    };
+  });
+
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Slow Supplier");
+  (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://slow.example.com/v1");
+  handle.tree = handle.rerender();
+  press(handle, "dsh-editor-fetch-models");
+  await flush();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-model-check-slow-model");
+  handle.tree = handle.rerender();
+
+  // Start save but do not let it finish
+  (findByTestId(handle.tree, "dsh-editor-save")!.props.onPress as () => void)();
+  await flush();
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-supplier-editor") ? true : false, true);
+
+  // Cancel and open a new draft while save is still pending
+  (findByTestId(handle.tree, "dsh-editor-cancel")!.props.onPress as () => void)();
+  handle.tree = handle.rerender();
+  press(handle, "dsh-empty-add-btn");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"));
+
+  // Save resolves late; the new draft should remain open
+  saveResolveRef.current?.();
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"));
+
+  handle.instance.unmount();
+});
+

@@ -2664,6 +2664,89 @@ test("clearTransientStateForReset disarms notify timers and re-exposes pending n
   }
 });
 
+test("resetEpoch: a reconcile suspended on the child probe never resurrects the job after reset", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "reset-reconcile", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+
+    // Suspend the reconcile inside the child probe RPC.
+    let probeStarted = false;
+    let releaseProbe!: (snapshot: { agent: FakeAgentState; project: null }) => void;
+    const probeGate = new Promise<{ agent: FakeAgentState; project: null }>((resolve) => { releaseProbe = resolve; });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        handle.refresh = () => { probeStarted = true; return probeGate; };
+      }
+      return handle;
+    };
+
+    const reconcilePromise = harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    await waitFor(() => probeStarted);
+
+    // The reset lands while the reconcile is suspended: epoch bump + store wipe.
+    harness.engine.clearTransientStateForReset();
+    await harness.store.resetAfterCorruption();
+
+    // This snapshot would normally terminate the job (archived child). After the reset the
+    // resumed coroutine must drop it instead of writing the pre-reset job back into the store.
+    child.archivedAt = new Date().toISOString();
+    releaseProbe({ agent: child, project: null });
+    const changed = await reconcilePromise;
+    assert.equal(changed, 0);
+    assert.equal(harness.store.getJob(jobId), undefined);
+    assert.deepEqual(harness.store.listJobs(), []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("resetEpoch: a failover suspended on the in-place switch never resurrects the job after reset", async () => {
+  let switchStarted = false;
+  let releaseSwitch!: () => void;
+  const switchGate = new Promise<void>((resolve) => { releaseSwitch = resolve; });
+  const harness = await createEngineHarness();
+  try {
+    harness.daemon.onSwitch = async () => { switchStarted = true; await switchGate; };
+    const dispatched = await harness.engine.dispatchJob({ title: "reset-failover", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+
+    // A 429 turn failure drives the failover into the gated in-place switch.
+    const turnPromise = harness.engine.handleTurnAfter(
+      {
+        agent: hookAgent(child),
+        turnId: "turn-1",
+        outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } },
+      },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    await waitFor(() => switchStarted);
+
+    harness.engine.clearTransientStateForReset();
+    await harness.store.resetAfterCorruption();
+    releaseSwitch();
+    await turnPromise;
+
+    // Neither the write-ahead running phase nor a terminal settlement may reappear in the store.
+    assert.equal(harness.store.getJob(jobId), undefined);
+    assert.deepEqual(harness.store.listJobs(), []);
+  } finally {
+    releaseSwitch();
+    await harness.cleanup();
+  }
+});
+
 test("archiveAgent returns false when both archive and refresh time out, and true when refresh confirms archival", async () => {
   const harness = await createEngineHarness();
   try {
@@ -2736,6 +2819,55 @@ test("a turn ending on a failed tool call without a final reply settles as faile
       assert.equal(settled.phase.status, "failed");
       assert.match(settled.lastError ?? "", /ENOENT/);
     }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("resetEpoch: handleTurnAfter suspended on timeline inspection never resurrects the job after reset", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const dispatched = await harness.engine.dispatchJob({ title: "reset-turn-after", prompt: "task" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    const promptMessageId = job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "";
+    child.timeline = assistantTimeline(promptMessageId, "completed answer before reset");
+
+    // Suspend handleTurnAfter inside inspectAttemptTimeline's timeline fetch.
+    let timelineStarted = false;
+    let releaseTimeline!: (entries: FakeAgentState["timeline"]) => void;
+    const timelineGate = new Promise<FakeAgentState["timeline"]>((resolve) => { releaseTimeline = resolve; });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        handle.timeline.refetch = () => {
+          timelineStarted = true;
+          return timelineGate.then((entries) => ({ entries }));
+        };
+      }
+      return handle;
+    };
+
+    const turnPromise = harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    await waitFor(() => timelineStarted);
+
+    harness.engine.clearTransientStateForReset();
+    await harness.store.resetAfterCorruption();
+
+    releaseTimeline(child.timeline);
+    await turnPromise;
+
+    assert.equal(harness.store.getJob(jobId), undefined);
+    assert.deepEqual(harness.store.listJobs(), []);
+    assert.equal(harness.paseo.sends.some((send) => send.agentId === "parent-1"), false);
   } finally {
     await harness.cleanup();
   }

@@ -301,19 +301,26 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
   const hasRunningToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running");
   const hasNonUserItem = scoped.some((entry) => entry.item && entry.item.type !== "user_message");
   const hasFailedToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && (entry.item.status === "failed" || entry.item.status === "canceled"));
-  // A failed/canceled tool call self-heals only when a normal assistant reply follows it. Anything
-  // after the last normal reply (or everything, when no normal reply exists) stays unrecovered; a
-  // later normal final reply still wins and keeps the judgment "completed".
+  // A failed/canceled tool call self-heals when a normal assistant reply OR a later completed
+  // tool call follows it: either proves the turn recovered from the earlier failure. Only tool
+  // failures after the later of those two recovery markers stay unrecovered, so a turn ending on
+  // a failed/canceled tool with no subsequent completion is still judged "failed".
   const toolFailureErrors: string[] = [];
   if (hasFailedToolCall) {
-    let lastNormal = -1;
+    let lastNormalAssistantIndex = -1;
+    let lastCompletedToolIndex = -1;
     for (let index = scoped.length - 1; index >= 0; index -= 1) {
-      if (isNormalAssistantItem(scoped[index]?.item)) {
-        lastNormal = index;
-        break;
+      const item = scoped[index]?.item;
+      if (lastNormalAssistantIndex === -1 && isNormalAssistantItem(item)) {
+        lastNormalAssistantIndex = index;
       }
+      if (lastCompletedToolIndex === -1 && item?.type === "tool_call" && item.status === "completed") {
+        lastCompletedToolIndex = index;
+      }
+      if (lastNormalAssistantIndex !== -1 && lastCompletedToolIndex !== -1) break;
     }
-    for (let index = lastNormal + 1; index < scoped.length; index += 1) {
+    const lastRecoveryIndex = Math.max(lastNormalAssistantIndex, lastCompletedToolIndex);
+    for (let index = lastRecoveryIndex + 1; index < scoped.length; index += 1) {
       const text = extractToolCallFailureText(scoped[index]?.item);
       if (text) toolFailureErrors.push(text);
     }

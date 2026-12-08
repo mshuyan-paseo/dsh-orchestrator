@@ -385,11 +385,12 @@ export function createServerContribution(options?: ServerContributionOptions) {
     server.handle(resetState, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      // Invalidate in-flight recovery coroutines FIRST (epoch bump + stale timer disarm) so a
+      // reconcile/failover suspended on an await can never write a pre-reset job back into the
+      // store after the reset clears it; only then wipe the durable state.
+      engine.clearTransientStateForReset();
       await store.resetAfterCorruption();
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
-      // The store is clean now; drop stale close/notify timers and failure backoffs so they cannot
-      // fire against jobs that no longer exist, then broadcast the recovered state.
-      engine.clearTransientStateForReset();
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       notifySubscribers();

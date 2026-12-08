@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { access, readFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
@@ -330,12 +330,19 @@ export class SupplierStore {
     const validatedDoc = SupplierRegistryDocumentSchema.parse(nextDoc);
     const cleanedSecrets = normalizeSecretsMap(nextSecrets);
     const previousSecretsDoc = { version: 1, secrets: this.#secrets };
+    const hadSecretsFile = await access(this.secretsFilePath)
+      .then(() => true)
+      .catch(() => false);
     await atomicWriteSecureJson(this.secretsFilePath, { version: 1, secrets: cleanedSecrets });
     try {
       await atomicWriteSecureJson(this.providersFilePath, validatedDoc);
     } catch (error) {
       try {
-        await atomicWriteSecureJson(this.secretsFilePath, previousSecretsDoc);
+        if (!hadSecretsFile && Object.keys(this.#secrets).length === 0) {
+          await unlink(this.secretsFilePath).catch(() => undefined);
+        } else {
+          await atomicWriteSecureJson(this.secretsFilePath, previousSecretsDoc);
+        }
       } catch {
         // best-effort rollback; do not mask the original error
       }

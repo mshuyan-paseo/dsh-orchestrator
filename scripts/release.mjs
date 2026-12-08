@@ -7,18 +7,19 @@ const DEV = 'refs/heads/dev';
 const PACKAGE = 'package.json';
 const MANIFEST = 'paseo-plugin.json';
 const LOCK = 'package-lock.json';
+const VERSION_TS = 'shared/version.ts';
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const oldPrefix = /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*·\s*)+/i;
 const bumps = ['major', 'minor', 'patch'];
 let cwd = process.cwd();
 
-function git(args, { input, env = process.env } = {}) {
+function git(args, { input, env = process.env, trim = true } = {}) {
   const result = spawnSync('git', args, { cwd, env, input, encoding: 'utf8', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal).trim());
   }
-  return result.stdout.trimEnd();
+  return trim ? result.stdout.trimEnd() : result.stdout;
 }
 
 function runNpmScript(scriptName) {
@@ -85,6 +86,14 @@ function readJson(commit, name) {
   return requireObject(value, name);
 }
 
+function readOptionalText(rev, filePath) {
+  try {
+    return git(['cat-file', 'blob', rev + ':' + filePath], { trim: false });
+  } catch {
+    return null;
+  }
+}
+
 function formatJson(doc) {
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -144,6 +153,16 @@ function prepareMetadata(base, input) {
     }
     edits.push([LOCK, lock]);
   }
+  const versionTsText = readOptionalText(base, VERSION_TS);
+  if (versionTsText !== null) {
+    const updatedVersionTs = versionTsText.replace(
+      /(PLUGIN_VERSION\s*=\s*)["'][^"']+["']/,
+      `$1"${version}"`,
+    );
+    if (updatedVersionTs !== versionTsText) {
+      edits.push([VERSION_TS, updatedVersionTs]);
+    }
+  }
   return { version, current, edits };
 }
 
@@ -157,7 +176,8 @@ function createTree(base, edits) {
     for (const [file, value] of edits) {
       const mode = git(['ls-tree', base, '--', file]).split(' ')[0];
       if (mode !== '100644' && mode !== '100755') throw new Error('Expected a tracked regular file: ' + file);
-      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input: formatJson(value) });
+      const input = typeof value === 'string' ? value : formatJson(value);
+      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input });
       git(['update-index', '--cacheinfo', mode + ',' + blob + ',' + file], { env });
     }
     return git(['write-tree'], { env });
@@ -214,8 +234,12 @@ function release(input, { skipChecks } = {}) {
   const tagRef = 'refs/tags/' + tag;
   const [existingType, , existingCommit] = tagFields(tagRef);
   if (existingType) {
-    const metadataMatches = edits.every(([name, value]) =>
-      JSON.stringify(readJson(base, name)) === JSON.stringify(value));
+    const metadataMatches = edits.every(([name, value]) => {
+      if (typeof value === 'string') {
+        return readOptionalText(base, name) === value;
+      }
+      return JSON.stringify(readJson(base, name)) === JSON.stringify(value);
+    });
     if (current === version && metadataMatches && existingType === 'tag' && existingCommit === base) {
       console.log(tag + ' already released at ' + base + ' (no changes)');
       return;
