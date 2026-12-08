@@ -344,6 +344,7 @@ export class DshOrchestrator {
     this.#notifyTimers.clear();
     this.#saveFailures.clear();
     this.#unreadableSince.clear();
+    this.#earlyTurnJobs.clear();
     this.#onChanged?.();
   }
 
@@ -788,11 +789,13 @@ export class DshOrchestrator {
       } catch (error) {
         this.#spawning.delete(job.jobId);
         // A reset during the save already wiped the store: never write the pre-reset job or a
-        // stale breaker release back into it.
-        if (!epochStale()) {
-          this.#store.removeJob(job.jobId);
-          this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
+        // stale breaker release back into it, and cancel cleanly instead of surfacing the
+        // generation-changed write abort.
+        if (epochStale()) {
+          return { status: "canceled", message: "任务在派发落盘期间因状态重置已取消。" };
         }
+        this.#store.removeJob(job.jobId);
+        this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
         throw error;
       }
       if (epochStale()) {
@@ -857,6 +860,7 @@ export class DshOrchestrator {
           throw error;
         }
         this.#store.removeJob(job.jobId);
+        this.#earlyTurnJobs.delete(job.jobId);
         this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
         const kind = classifySupplierFailure({ message: errorMessage(error) });
         if (kind === "none") {
@@ -995,6 +999,7 @@ export class DshOrchestrator {
     }
     if (job.phase.kind === "terminal") return { ok: false, delivered: false };
     this.#unreadableSince.delete(job.jobId);
+    this.#earlyTurnJobs.delete(job.jobId);
 
     const nowMs = params.nowMs ?? this.#now();
     const previousPhase = structuredClone(job.phase);
@@ -1416,24 +1421,26 @@ export class DshOrchestrator {
     job.updatedAt = now;
     this.#store.upsertJob(job);
     this.#spawning.add(job.jobId);
+    // Every step after the add (save, directory resolution, spawn) must stay inside this one
+    // try/finally: a throw from #resolveDirectory used to escape both cleanup blocks and leak
+    // the #spawning entry, permanently shielding the job from reconcile and recovery wake-ups.
     try {
-      await this.#store.save(now);
-    } catch (error) {
-      this.#spawning.delete(job.jobId);
-      if (epochStale()) return { ok: false, aborted: true, error: "reset" };
-      restoreJob(job, before);
-      this.#store.upsertJob(job);
-      return { ok: false, error: errorMessage(error) };
-    }
-    this.#onChanged?.();
+      try {
+        await this.#store.save(now);
+      } catch (error) {
+        if (epochStale()) return { ok: false, aborted: true, error: "reset" };
+        restoreJob(job, before);
+        this.#store.upsertJob(job);
+        return { ok: false, error: errorMessage(error) };
+      }
+      this.#onChanged?.();
 
-    let useWorkspace = false;
-    if (job.workspaceId) {
-      const resolved = await this.#resolveDirectory(params.paseo, job.workspaceId);
-      useWorkspace = resolved.kind === "ok" && sameDirectory(resolved.directory, job.cwd);
-    }
+      let useWorkspace = false;
+      if (job.workspaceId) {
+        const resolved = await this.#resolveDirectory(params.paseo, job.workspaceId);
+        useWorkspace = resolved.kind === "ok" && sameDirectory(resolved.directory, job.cwd);
+      }
 
-    try {
       const handle = await this.#spawnChild({
         paseo: params.paseo, job, attempt: spec, candidate, settings: params.settings, requestedThinking: params.requestedThinking, cwd: job.cwd,
         workspaceId: job.workspaceId, useWorkspace, title: params.title, prompt: params.prompt, signal: params.signal,

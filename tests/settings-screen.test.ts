@@ -1237,6 +1237,43 @@ test("JSON merge import toast includes refill reminder when strippedRedactedHead
   handle.instance.unmount();
 });
 
+test("JSON merge import toast shows apiKeyEnv stripping and combined sensitive header reminder", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+  }));
+  clientMocks.rpcImpls.set(importSuppliersJson.name, async () => ({
+    registry: { document: { version: 1, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] }, suppliers: [], hasActiveManagedSuppliers: false, legacyFallbackActive: true },
+    importedCount: 2,
+    catalogRefreshed: true,
+    strippedRedactedHeaderCount: 2,
+    strippedApiKeyEnvCount: 1,
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-supplier-tools-toggle");
+  press(handle, "dsh-tools-json-toggle");
+  handle.tree = handle.rerender();
+
+  (findByTestId(handle.tree, "dsh-json-textarea")!.props.onChangeText as (t: string) => void)("{}")
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-json-import-merge-btn");
+  await flush();
+  const successToast = clientMocks.toasts.find((t) => t.variant === "success");
+  assert.ok(successToast, "success toast should be shown");
+  assert.ok(successToast!.message.includes("已合并导入 2 个供应商"));
+  assert.ok(successToast!.message.includes("已忽略 2 个脱敏占位敏感头"));
+  assert.ok(successToast!.message.includes("已剥离 1 个外部环境变量绑定"));
+  handle.instance.unmount();
+});
+
 test("handleResetState closes confirmation dialog even on error", async () => {
   setupScreen();
   const snapshot = makeSnapshot({ persistenceError: "bad file" });

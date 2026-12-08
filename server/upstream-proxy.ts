@@ -70,6 +70,12 @@ const MAX_SSE_LINE_CHARS = 65_536;
 // forwarding is never affected.
 const MAX_SSE_EVENT_BYTES = 64 * 1024;
 const MAX_SSE_EVENT_LINES = 512;
+// Hard cap for the raw-deflate fallback inspection buffer: a hostile or broken "deflate" body can
+// keep the zlib decoder hungry for input without ever producing output (e.g. endless empty
+// dynamic-Huffman blocks), which would otherwise grow the pending replay buffer without bound in
+// a 7x24h process. Exceeding the cap aborts only the side-channel inspection; main HTTP forwarding
+// is never affected.
+export const MAX_DEFLATE_FALLBACK_BUFFER_BYTES = 1024 * 1024;
 
 function ipv4ToBytes(text: string): Uint8Array | null {
   const parts = text.split(".");
@@ -678,8 +684,9 @@ function headerFirstValue(
  * without the zlib header. If the first packets fail with Z_DATA_ERROR before any output was
  * produced, the buffered input is replayed through `createInflateRaw()` instead.
  */
-function createDeflateDecoderWithRawFallback(): Transform {
+export function createDeflateDecoderWithRawFallback(maxFallbackBufferBytes = MAX_DEFLATE_FALLBACK_BUFFER_BYTES): Transform {
   const pending: Buffer[] = [];
+  let pendingBytes = 0;
   let decided = false;
   let inputEnded = false;
   let inner: Transform = createInflate({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
@@ -690,7 +697,20 @@ function createDeflateDecoderWithRawFallback(): Transform {
 
   const wrapper = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
-      if (!decided) pending.push(Buffer.from(chunk));
+      if (!decided) {
+        pendingBytes += chunk.length;
+        if (pendingBytes > maxFallbackBufferBytes) {
+          // Release the buffered input and the parked write lane, then fail the inspection stream.
+          // callback(err) destroys this wrapper; the proxy's "error" handler marks the side channel
+          // broken while raw forwarding continues untouched.
+          pending.length = 0;
+          pendingCallback = null;
+          inner.destroy();
+          callback(new Error(`Deflate fallback inspection buffer exceeded ${maxFallbackBufferBytes} bytes`));
+          return;
+        }
+        pending.push(Buffer.from(chunk));
+      }
       const target = inner;
       const canContinue = target.write(chunk);
       if (canContinue) {
@@ -733,12 +753,14 @@ function createDeflateDecoderWithRawFallback(): Transform {
     stream.on("data", (chunk: Buffer) => {
       decided = true;
       pending.length = 0;
+      pendingBytes = 0;
       wrapper.push(chunk);
     });
     stream.on("error", (err: Error) => {
       if (allowFallback && !decided && (err as NodeJS.ErrnoException).code === "Z_DATA_ERROR") {
         decided = true;
         const replay = pending.splice(0);
+        pendingBytes = 0;
         stream.destroy();
         const rawDecoder = createInflateRaw({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
         attach(rawDecoder, false);

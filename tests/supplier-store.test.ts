@@ -853,3 +853,130 @@ test("SupplierStore.load() keeps loadError secret-safe and atomic when secrets.j
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("SupplierStore.importBundleJson strips external apiKeyEnv unless local binding matches exactly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-apikey-env-"));
+  try {
+    const localStore = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await localStore.load();
+
+    // 本地直接调用 importSuppliers（~/.dsh 导入路径）必须保持 apiKeyEnv 原样。
+    const localRes = await localStore.importSuppliers({
+      suppliers: [makeSupplier("tp1", ["qwen4-max"], { apiKeyEnv: "DSH_TP1_KEY" })],
+      mode: "merge",
+    });
+    assert.equal(localRes.strippedApiKeyEnvCount, 0);
+    assert.equal(localStore.getDocument().suppliers[0]!.apiKeyEnv, "DSH_TP1_KEY");
+
+    // replace 模式：外部来源的新供应商应被剥离 apiKeyEnv。
+    const replaceBundle = JSON.stringify({
+      version: 1,
+      exportedAt: 1,
+      includeSecrets: false,
+      suppliers: [makeSupplier("new1", ["qwen4-max"], { apiKeyEnv: "DSH_NEW1_KEY" })],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    });
+    const replaceRes = await localStore.importBundleJson(replaceBundle, "replace");
+    assert.equal(replaceRes.strippedApiKeyEnvCount, 1);
+    assert.equal(localStore.getDocument().suppliers.length, 1);
+    assert.equal(localStore.getDocument().suppliers[0]!.id, "new1");
+    assert.equal(localStore.getDocument().suppliers[0]!.apiKeyEnv, undefined);
+
+    // merge 新供应商：外部来源的新 apiKeyEnv 同样被剥离。
+    const mergeRes = await localStore.importBundleJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: 2,
+        includeSecrets: false,
+        suppliers: [makeSupplier("new2", ["qwen4-max"], { apiKeyEnv: "DSH_NEW2_KEY" })],
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+      }),
+      "merge",
+    );
+    assert.equal(mergeRes.strippedApiKeyEnvCount, 1);
+    const new2 = localStore.getDocument().suppliers.find((s) => s.id === "new2")!;
+    assert.equal(new2!.apiKeyEnv, undefined);
+
+    // merge 既有供应商且本机原值相同：保留。
+    const keepRes = await localStore.importBundleJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: 3,
+        includeSecrets: false,
+        suppliers: [makeSupplier("new1", ["qwen4-max"], { apiKeyEnv: "DSH_REPLACED_KEY" })],
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+      }),
+      "merge",
+    );
+    assert.equal(keepRes.strippedApiKeyEnvCount, 1);
+    assert.equal(localStore.getDocument().suppliers.find((s) => s.id === "new1")!.apiKeyEnv, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.importBundleJson keeps apiKeyEnv when merging an same existing binding", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-apikey-keep-"));
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: makeSupplier("existing", ["qwen4-max"], { apiKeyEnv: "DSH_EXISTING_KEY" }),
+      apiKey: "sk-existing",
+    });
+
+    const sameRes = await store.importBundleJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: 1,
+        includeSecrets: false,
+        suppliers: [makeSupplier("existing", ["qwen4-max"], { apiKeyEnv: "DSH_EXISTING_KEY" })],
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+      }),
+      "merge",
+    );
+    assert.equal(sameRes.strippedApiKeyEnvCount, 0);
+    assert.equal(store.getDocument().suppliers[0]!.apiKeyEnv, "DSH_EXISTING_KEY");
+
+    const diffRes = await store.importBundleJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: 2,
+        includeSecrets: false,
+        suppliers: [makeSupplier("existing", ["qwen4-max"], { apiKeyEnv: "DSH_DIFFERENT_KEY" })],
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+      }),
+      "merge",
+    );
+    assert.equal(diffRes.strippedApiKeyEnvCount, 1);
+    // 同地址下外部新环境变量名被忽略，但本机既有绑定必须保留以免无故断开认证。
+    assert.equal(store.getDocument().suppliers[0]!.apiKeyEnv, "DSH_EXISTING_KEY");
+
+    // 一旦导入改变了 baseURL，即使环境变量名同名也必须剥离，严禁将本机凭据绑定发往新地址。
+    const diffUrlRes = await store.importBundleJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: 3,
+        includeSecrets: false,
+        suppliers: [
+          makeSupplier("existing", ["qwen4-max"], {
+            apiKeyEnv: "DSH_EXISTING_KEY",
+            baseURL: "https://changed-endpoint.example.com/v1",
+          }),
+        ],
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+      }),
+      "merge",
+    );
+    assert.equal(diffUrlRes.strippedApiKeyEnvCount, 1);
+    assert.equal(store.getDocument().suppliers[0]!.apiKeyEnv, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

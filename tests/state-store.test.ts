@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -737,6 +737,55 @@ test("resetAfterCorruption works without an existing file and archives a healthy
   assert.match(await readFile(join(dir, backups[0]!), "utf8"), /"m"/);
   store.dispose();
   await rm(dir, { recursive: true, force: true });
+});
+
+test("resetAfterCorruption rotates backups immediately: 12 consecutive resets without load() keep at most 10 on disk", async () => {
+  const dir = await tempDir();
+  const filePath = join(dir, "state.json");
+  await writeFile(filePath, "{ not json", "utf8");
+  const store = new StateStore(filePath, { retryDelaysMs: [0] });
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    await store.load();
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(store.isDegraded, true);
+  const backupNames = () => readdir(dir).then((files) => files.filter((name) => name.startsWith("state.json.corrupt-") && name.endsWith(".bak")));
+  try {
+    // The load() quarantine already left one .corrupt-*.bak; every reset archives the previous
+    // snapshot again. Rotation must run inside each reset (no load() in between), so the on-disk
+    // count never exceeds the 10-newest retention contract at any point.
+    for (let round = 1; round <= 12; round += 1) {
+      const reset = await store.resetAfterCorruption();
+      assert.deepEqual(reset.breakers, {});
+      assert.deepEqual(reset.jobs, {});
+      assert.equal(store.isDegraded, false);
+      const left = await backupNames();
+      assert.ok(left.length <= 10, `round ${round}: expected <= 10 backups, found ${left.length}`);
+    }
+    const left = await backupNames();
+    assert.equal(left.length, 10);
+    // The newest backup (the snapshot archived by the final reset) must survive the rotation.
+    const ranked = await Promise.all(left.map(async (name) => ({ name, mtimeMs: (await stat(join(dir, name))).mtimeMs })));
+    ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const newest = JSON.parse(await readFile(join(dir, ranked[0]!.name), "utf8")) as { version: number; breakers: Record<string, unknown>; jobs: Record<string, unknown> };
+    assert.equal(newest.version, 1);
+    assert.deepEqual(newest.breakers, {});
+    assert.deepEqual(newest.jobs, {});
+    // The live state file remains a clean empty snapshot and the store stays writable.
+    const persisted = JSON.parse(await readFile(filePath, "utf8")) as { version: number; breakers: Record<string, unknown>; jobs: Record<string, unknown> };
+    assert.equal(persisted.version, 1);
+    assert.deepEqual(persisted.breakers, {});
+    assert.deepEqual(persisted.jobs, {});
+    store.recordFailure({ modelId: "m", supplier: "s", modelName: "deepseek-v4.1-flash-1017" }, "rate_limit_burst", "429", Date.now());
+    await store.save();
+    assert.ok((await backupNames()).length <= 10);
+  } finally {
+    store.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("load persists dropped-entry sanitization once and later loads stay silent", async () => {

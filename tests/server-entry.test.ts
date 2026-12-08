@@ -6,7 +6,7 @@ import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
-import { exportSuppliersJson, exportToLocalDsh, getSnapshot, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
+import { exportSuppliersJson, exportToLocalDsh, getSnapshot, importSuppliersJson, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
@@ -1151,6 +1151,182 @@ test("corrupt providers.json startup allows recovery and auto-reload after repai
       { paseo: api },
     )) as { registry: { suppliers: unknown[] } };
     assert.equal(upsertRes.registry.suppliers.length, 2, "upsertSupplier should add a new supplier after repair");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+function minimalStateJson(breakers: Record<string, unknown>) {
+  return JSON.stringify({ version: 1, breakers, jobs: {} });
+}
+
+function makeBreakerEntry(modelId: string, supplier: string, modelName: string): Record<string, unknown> {
+  return {
+    modelId,
+    supplier,
+    modelName,
+    state: "open",
+    tripKind: "quota",
+    trippedAt: 1000,
+    resetAt: 2000,
+    lastError: "quota",
+    tripCount: 1,
+    consecutiveBurstTrips: 0,
+    probeInFlightJobId: null,
+    probeLeaseExpiresAt: null,
+    lastSuccessAt: null,
+  };
+}
+
+function createEntryTestDeps(home: string) {
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+  const fake = fakeServer();
+  const stateDir = join(home, "plugin-data", "dsh-orchestrator");
+  return { paseo, api, fake, stateDir };
+}
+
+test("getSnapshot in legacy mode prunes stale breakers after a successful catalog refresh", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-prune-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { paseo, api, fake, stateDir } = createEntryTestDeps(home);
+
+  const activeModelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  const staleModelId = JSON.stringify(["tp1", "gone-model"]);
+  paseo.models = [
+    { id: activeModelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }] },
+  ];
+
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    minimalStateJson({
+      [activeModelId]: makeBreakerEntry(activeModelId, "tp1", DEFAULT_TARGET_MODEL),
+      [staleModelId]: makeBreakerEntry(staleModelId, "tp1", "gone-model"),
+    }),
+    "utf8",
+  );
+
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    const snapshot = (await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api })) as Record<string, unknown>;
+    assert.ok((snapshot.availableModels as unknown[]).length > 0, "catalog should contain active model");
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const state = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
+    assert.ok(state.breakers[activeModelId], "active model breaker should be kept");
+    assert.equal(state.breakers[staleModelId], undefined, "stale model breaker should be pruned");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("getSnapshot does not prune breakers when catalog refresh errors or returns empty", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-no-prune-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { paseo, api, fake, stateDir } = createEntryTestDeps(home);
+
+  const activeModelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  const staleModelId = JSON.stringify(["tp1", "gone-model"]);
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "state.json"),
+    minimalStateJson({
+      [activeModelId]: makeBreakerEntry(activeModelId, "tp1", DEFAULT_TARGET_MODEL),
+      [staleModelId]: makeBreakerEntry(staleModelId, "tp1", "gone-model"),
+    }),
+    "utf8",
+  );
+
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    paseo.catalogError = "catalog failed";
+    let snapshot = (await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api })) as Record<string, unknown>;
+    assert.equal((snapshot.availableModels as unknown[]).length, 0, "catalog should be empty on error");
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    let state = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
+    assert.ok(state.breakers[activeModelId], "breakers should be preserved on catalog error");
+    assert.ok(state.breakers[staleModelId], "stale breakers should be preserved on catalog error");
+
+    paseo.catalogError = null;
+    paseo.models = [];
+    snapshot = (await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api })) as Record<string, unknown>;
+    assert.equal((snapshot.availableModels as unknown[]).length, 0, "catalog should be empty when provider returns empty list");
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    state = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
+    assert.ok(state.breakers[activeModelId], "breakers should be preserved on empty catalog");
+    assert.ok(state.breakers[staleModelId], "stale breakers should be preserved on empty catalog");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("importSuppliersJson RPC returns strippedApiKeyEnvCount for external bundles", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-import-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { paseo, api, fake } = createEntryTestDeps(home);
+
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    const bundle = {
+      version: 1,
+      exportedAt: 1,
+      includeSecrets: false,
+      suppliers: [
+        {
+          id: "ext",
+          displayName: "External",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://ext.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: {},
+          headers: {},
+          models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+          apiKeyEnv: "DSH_EXT_KEY",
+        },
+      ],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    const res = (await fake.rpcs.get(importSuppliersJson.name)!({ json: JSON.stringify(bundle), mode: "merge" }, { paseo: api })) as { importedCount: number; strippedApiKeyEnvCount: number; registry: { suppliers: { apiKeyEnv?: string }[] } };
+    assert.equal(res.importedCount, 1);
+    assert.equal(res.strippedApiKeyEnvCount, 1);
+    assert.equal(res.registry.suppliers[0]!.apiKeyEnv, undefined);
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;

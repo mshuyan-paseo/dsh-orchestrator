@@ -7,7 +7,9 @@ import test from "node:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   LocalUpstreamProxy,
+  MAX_DEFLATE_FALLBACK_BUFFER_BYTES,
   buildProxyAuthorization,
+  createDeflateDecoderWithRawFallback,
   createResponseDecompressor,
   isLoopbackHost,
   resolveOutboundProxy,
@@ -1270,5 +1272,143 @@ test("HTTPS CONNECT tunnel to an IPv6 literal keeps bracketed authority and send
     await proxy.close();
     mockConnectProxy.closeAllConnections?.();
     await new Promise<void>((r) => mockConnectProxy.close(() => r()));
+  }
+});
+
+test("createDeflateDecoderWithRawFallback(64) aborts immediately when the inspection buffer exceeds the cap", { timeout: 8_000 }, async () => {
+  assert.equal(MAX_DEFLATE_FALLBACK_BUFFER_BYTES, 1024 * 1024);
+  // zlib 2-byte header + an unfinished dynamic-Huffman block header: inflate consumes these bytes
+  // without producing any output, so the fallback inspection buffer keeps growing until the cap.
+  const bits: number[] = [];
+  const push = (value: number, count: number) => {
+    for (let i = 0; i < count; i += 1) bits.push((value >> i) & 1);
+  };
+  push(1, 1); // BFINAL
+  push(2, 2); // BTYPE = dynamic
+  push(29, 5); // HLIT = 286 codes
+  push(29, 5); // HDIST = 30 codes
+  push(15, 4); // HCLEN = 19 code-length codes
+  const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  for (const sym of order) push(sym <= 3 ? 2 : 0, 3); // 4-symbol code-length tree, 2 bits per symbol
+  for (let i = 0; i < 300; i += 1) push(0, 2); // 300 of 316 code lengths: the header stays unfinished
+  const body = Buffer.alloc(Math.ceil(bits.length / 8));
+  bits.forEach((bit, index) => {
+    if (bit) body[index >> 3] |= 1 << (index & 7);
+  });
+  const prefix = Buffer.concat([Buffer.from([0x78, 0x9c]), body]);
+  assert.ok(prefix.length > 64);
+
+  const decoder = createDeflateDecoderWithRawFallback(64);
+  const chunks: Buffer[] = [];
+  decoder.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const writeOutcome: { error?: Error } = {};
+  const errored = new Promise<Error>((resolve) => decoder.once("error", resolve));
+  decoder.write(prefix, (err) => { if (err) writeOutcome.error = err; });
+  const error = await errored;
+  assert.match(error.message, /Deflate fallback inspection buffer exceeded 64 bytes/);
+  // The parked write lane is released with the same error instead of hanging.
+  assert.equal(writeOutcome.error?.message, error.message);
+  assert.equal(decoder.destroyed, true);
+  // The buffered input was dropped: nothing was replayed or emitted downstream.
+  assert.deepEqual(chunks, []);
+});
+
+test("createDeflateDecoderWithRawFallback keeps zlib, raw-deflate fallback and flush working under the cap", { timeout: 8_000 }, async () => {
+  const payload = Buffer.from("small payload that stays under the inspection cap");
+  for (const compressed of [deflateSync(payload), deflateRawSync(payload)]) {
+    const decoder = createDeflateDecoderWithRawFallback(64);
+    const chunks: Buffer[] = [];
+    decoder.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const settled = new Promise<void>((resolve, reject) => {
+      decoder.on("end", () => resolve());
+      decoder.on("error", reject);
+    });
+    decoder.write(compressed.subarray(0, 5));
+    decoder.write(compressed.subarray(5));
+    decoder.end();
+    await settled;
+    assert.deepEqual(Buffer.concat(chunks), payload);
+  }
+});
+
+test("a hostile deflate body over the 1 MiB inspection cap aborts only the side channel; main forwarding completes intact", { timeout: 20_000 }, async () => {
+  // Endless empty dynamic-Huffman blocks: each block parses a full header and ends at EOB without
+  // emitting a single output byte, so an uncapped fallback inspection buffer would grow forever.
+  const blockCount = 26_000; // ~1.04 MiB of headers > MAX_DEFLATE_FALLBACK_BUFFER_BYTES
+  const bitsPerBlock = 334;
+  const stream = Buffer.alloc(2 + Math.ceil((blockCount * bitsPerBlock) / 8));
+  stream[0] = 0x78;
+  stream[1] = 0x9c;
+  let bitPos = 16;
+  const push = (value: number, count: number) => {
+    for (let i = 0; i < count; i += 1) {
+      if ((value >> i) & 1) stream[bitPos >> 3] |= 1 << (bitPos & 7);
+      bitPos += 1;
+    }
+  };
+  const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  for (let block = 0; block < blockCount; block += 1) {
+    push(0, 1); // BFINAL = 0
+    push(2, 2); // BTYPE = dynamic
+    push(0, 5); // HLIT = 257 codes
+    push(1, 5); // HDIST = 2 codes
+    push(15, 4); // HCLEN = 19
+    for (const sym of order) push(sym === 0 || sym === 1 ? 1 : 0, 3);
+    push(1, 1); // literal/length symbol 0 -> length 1
+    for (let i = 0; i < 255; i += 1) push(0, 1);
+    push(1, 1); // symbol 256 (EOB) -> length 1
+    push(1, 1); // distance code 0 -> length 1
+    push(1, 1); // distance code 1 -> length 1
+    push(1, 1); // block body: EOB (canonical code 1)
+  }
+  const hostile = stream.subarray(0, Math.ceil(bitPos / 8));
+  assert.ok(hostile.length > MAX_DEFLATE_FALLBACK_BUFFER_BYTES);
+
+  let mode: "hostile" | "clean" = "hostile";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (mode === "clean") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
+    for (let offset = 0; offset < hostile.length; offset += 64 * 1024) {
+      res.write(hostile.subarray(offset, offset + 64 * 1024));
+    }
+    res.end();
+  });
+  const proxy = new LocalUpstreamProxy({ requestTimeoutMs: 10_000 });
+  try {
+    const { baseUrl } = await proxy.ensureStarted();
+    proxy.registerSessionRoutes("tok-cap", "sess-cap", new Map([["sup", upstream.baseUrl]]));
+
+    // Use a raw HTTP client: fetch/undici would auto-decompress the forwarded content-encoding
+    // body client-side, which is outside the forwarding contract under test (and pathological
+    // for this hostile stream). The proxy must deliver the encoded bytes untouched.
+    const res = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+      const req = httpRequest(`${baseUrl}/s/tok-cap/sup/chat/completions`, { method: "POST" }, (upstreamRes) => {
+        const chunks: Buffer[] = [];
+        upstreamRes.on("data", (chunk: Buffer) => chunks.push(chunk));
+        upstreamRes.on("end", () => resolve({ status: upstreamRes.statusCode ?? 0, body: Buffer.concat(chunks) }));
+        upstreamRes.on("error", reject);
+      });
+      req.on("error", reject);
+      req.end("{}");
+    });
+    assert.equal(res.status, 200);
+    // Main forwarding is byte-for-byte intact even though the inspection decoder was destroyed.
+    assert.deepEqual(res.body, hostile);
+    assert.equal(proxy.consumeLatestFailure("sess-cap", "sup"), null);
+
+    // The proxy survives the aborted inspection and keeps serving normal traffic.
+    mode = "clean";
+    const after = await fetch(`${baseUrl}/s/tok-cap/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(after.status, 200);
+    assert.deepEqual(await after.json(), { ok: true });
+    assert.equal(proxy.consumeLatestFailure("sess-cap", "sup"), null);
+  } finally {
+    await proxy.close();
+    await upstream.close();
   }
 });

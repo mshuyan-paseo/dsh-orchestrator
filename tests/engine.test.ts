@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -2979,5 +2979,236 @@ test("resetEpoch: flushNotifications suspended on the parent send never resurrec
   } finally {
     releaseSend?.();
     await harness.cleanup();
+  }
+});
+
+test("an early turn recorded during spawn is discarded on cancel-terminate; a reused jobId dispatches without a stale recheck", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-early-cancel-"));
+  const store = new StateStore(join(dir, "state.json"));
+  await store.load();
+  const paseo = new FakePaseo();
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.models = [modelEntry("tp1"), modelEntry("tp2")];
+  let rejectSpawn!: (error: Error) => void;
+  paseo.spawnGate = new Promise<void>((_resolve, reject) => { rejectSpawn = reject; });
+  const daemon = new FakeDaemon();
+  const catalog = new ModelCatalogCache(0);
+  const engine = new DshOrchestrator({
+    store, catalog, daemon: daemon as never,
+    randomId: () => "job-reused",
+    notifyRetryDelaysMs: [5, 5],
+    rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+  });
+  try {
+    const api = paseo.asApi();
+    const controller = new AbortController();
+    const dispatchPromise = engine.dispatchJob(
+      { title: "early-cancel", prompt: "task" },
+      toolContext(paseo, {}, controller.signal),
+      DEFAULT_SETTINGS,
+    );
+    await waitForJob(store, (job) => job.jobId === "job-reused" && job.phase.kind === "spawning");
+
+    // An early turn lands while the create RPC is suspended: it is remembered for the post-bind recheck.
+    const earlyAgent = paseo.addAgent({ id: "early-child", status: "idle", metadata: { "dsh-orchestrator.jobId": "job-reused" } });
+    await engine.handleTurnAfter(
+      { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
+      { paseo: api, signal: new AbortController().signal },
+      DEFAULT_SETTINGS,
+    );
+
+    // User cancel during spawn retains a canceling record; reconcile then terminates it. The
+    // terminate path must drop the pending early-turn record together with the job.
+    controller.abort();
+    rejectSpawn(new Error("spawn rejected after cancel"));
+    const canceled = await dispatchPromise;
+    assert.equal(canceled.status, "canceled");
+    assert.equal(store.getJob("job-reused")?.phase.kind, "canceling");
+    await engine.reconcile(api, DEFAULT_SETTINGS, { force: true, jobId: "job-reused" });
+    const settled = store.getJob("job-reused")!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "canceled");
+
+    // A brand-new dispatch reusing the same jobId must not inherit the stale early-turn flag.
+    paseo.spawnGate = null;
+    const redispatched = await engine.dispatchJob({ title: "reuse", prompt: "task again" }, toolContext(paseo), DEFAULT_SETTINGS);
+    assert.equal(redispatched.status, "dispatched");
+    assert.equal(redispatched.jobId, "job-reused");
+    const bound = store.getJob("job-reused")!;
+    assert.equal(bound.phase.kind, "running");
+    if (bound.phase.kind === "running") {
+      assert.equal(bound.phase.pendingTimelineCheck, false);
+      assert.equal(bound.phase.recheckAt, null);
+    }
+  } finally {
+    await engine.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("clearTransientStateForReset discards pending early-turn records: a post-reset dispatch with the same jobId binds cleanly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-early-reset-"));
+  const store = new StateStore(join(dir, "state.json"));
+  await store.load();
+  const paseo = new FakePaseo();
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.models = [modelEntry("tp1"), modelEntry("tp2")];
+  let releaseSpawn!: () => void;
+  const spawnGate = new Promise<void>((resolve) => { releaseSpawn = resolve; });
+  paseo.spawnGate = spawnGate;
+  const daemon = new FakeDaemon();
+  const catalog = new ModelCatalogCache(0);
+  const engine = new DshOrchestrator({
+    store, catalog, daemon: daemon as never,
+    randomId: () => "job-reused",
+    notifyRetryDelaysMs: [5, 5],
+    rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+  });
+  try {
+    const api = paseo.asApi();
+    const dispatchPromise = engine.dispatchJob({ title: "early-reset", prompt: "task" }, toolContext(paseo), DEFAULT_SETTINGS);
+    await waitFor(() => paseo.created.length >= 1);
+    const earlyAgent = paseo.addAgent({ id: "early-child", status: "idle", metadata: { "dsh-orchestrator.jobId": "job-reused" } });
+    await engine.handleTurnAfter(
+      { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
+      { paseo: api, signal: new AbortController().signal },
+      DEFAULT_SETTINGS,
+    );
+
+    // The reset lands while the spawn is suspended and an early-turn record is pending.
+    engine.clearTransientStateForReset();
+    await store.resetAfterCorruption();
+    releaseSpawn();
+    const result = await dispatchPromise;
+    assert.equal(result.status, "canceled");
+    assert.deepEqual(store.listJobs(), []);
+
+    // The next dispatch reuses the same jobId: the cleared record must not flag a stale recheck.
+    paseo.spawnGate = null;
+    const dispatched = await engine.dispatchJob({ title: "after-reset", prompt: "task" }, toolContext(paseo), DEFAULT_SETTINGS);
+    assert.equal(dispatched.status, "dispatched");
+    assert.equal(dispatched.jobId, "job-reused");
+    const bound = store.getJob("job-reused")!;
+    assert.equal(bound.phase.kind, "running");
+    if (bound.phase.kind === "running") {
+      assert.equal(bound.phase.pendingTimelineCheck, false);
+      assert.equal(bound.phase.recheckAt, null);
+    }
+  } finally {
+    releaseSpawn();
+    await engine.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a #resolveDirectory throw during replacement spawn never leaks #spawning: recovery sees and settles the job again", async () => {
+  let currentNow = 1_800_000_000_000;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  const root = await mkdtemp(join(tmpdir(), "dsh-ws-resolve-"));
+  try {
+    harness.paseo.workspaceDirectories.set("ws-1", root);
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "resolve-throw", prompt: "task" },
+      toolContext(harness.paseo, { workspaceId: "ws-1", cwd: root }),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    assert.equal(job.workspaceId, "ws-1");
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    harness.daemon.failSwitch = true;
+
+    // Sabotage the workspace ref AFTER dispatch: #resolveDirectory inside #spawnReplacement throws
+    // an uncertain transport error before the replacement child is created.
+    const originalRef = harness.paseo.workspacesApi.ref;
+    harness.paseo.workspacesApi.ref = () => {
+      throw Object.assign(new Error("workspace probe connection reset"), { code: "ECONNRESET" });
+    };
+
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+
+    // The uncertain branch retains the spawning phase (recheckAt stays null: the recovery
+    // scheduler owns the next wake-up) instead of leaking the #spawning guard on the throw path.
+    const retained = harness.store.getJob(jobId)!;
+    assert.equal(retained.phase.kind, "spawning");
+    if (retained.phase.kind === "spawning") {
+      assert.equal(retained.phase.recheckAt, null);
+    }
+
+    // The job must appear in the recovery signature immediately: a leaked #spawning entry would
+    // shield it from every future reconcile and recovery wake-up.
+    const signature = harness.engine.recoveryWorkSignature({ includeAllRunning: false, allowFailover: true, nowMs: currentNow });
+    assert.ok(signature.includes(`${jobId}|spawning|`), `recovery must see the job again, got: ${signature}`);
+
+    // And reconcile settles it end-to-end once the 60s bind window expires.
+    harness.paseo.workspacesApi.ref = originalRef;
+    currentNow += 61_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "failed");
+  } finally {
+    await harness.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("resetEpoch: dispatch suspended during initial store.save cancels cleanly without surfacing generation-changed abort", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-save-reset-"));
+  let releaseFirstSave!: () => void;
+  let markFirstSaveEntered!: () => void;
+  const firstSaveEntered = new Promise<void>((resolve) => { markFirstSaveEntered = resolve; });
+  const firstSaveGate = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  let blockedOnce = false;
+  const store = new StateStore(join(dir, "state.json"), {
+    writeFile: async (path, data, encoding) => {
+      if (!blockedOnce && path.endsWith(".tmp")) {
+        blockedOnce = true;
+        markFirstSaveEntered();
+        await firstSaveGate;
+      }
+      await writeFile(path, data, encoding);
+    },
+  });
+  await store.load();
+  const paseo = new FakePaseo();
+  paseo.addAgent({ id: "parent-1", status: "idle" });
+  paseo.models = [modelEntry("tp1")];
+  const daemon = new FakeDaemon();
+  const catalog = new ModelCatalogCache(0);
+  const engine = new DshOrchestrator({
+    store, catalog, daemon: daemon as never,
+    randomId: () => "job-save-reset",
+    notifyRetryDelaysMs: [5, 5],
+    rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+  });
+  try {
+    const dispatchPromise = engine.dispatchJob({ title: "save-reset", prompt: "task" }, toolContext(paseo), DEFAULT_SETTINGS);
+    await firstSaveEntered;
+
+    // Trigger reset while the initial save is mid-flight so beforeRename throws generation-changed.
+    engine.clearTransientStateForReset();
+    const resetPromise = store.resetAfterCorruption();
+    releaseFirstSave();
+
+    const [result] = await Promise.all([dispatchPromise, resetPromise]);
+    assert.equal(result.status, "canceled");
+    assert.equal(result.status === "canceled" ? result.message : "", "任务在派发落盘期间因状态重置已取消。");
+    assert.deepEqual(store.listJobs(), []);
+    assert.equal(paseo.created.length, 0);
+
+    // Subsequent dispatch after reset succeeds cleanly without leaking #spawning.
+    const next = await engine.dispatchJob({ title: "after-save-reset", prompt: "task" }, toolContext(paseo), DEFAULT_SETTINGS);
+    assert.equal(next.status, "dispatched");
+  } finally {
+    releaseFirstSave();
+    await engine.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

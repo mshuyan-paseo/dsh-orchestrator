@@ -288,6 +288,8 @@ export interface ModelCatalogCacheOptions {
   providerId?: string;
   fallbackProviderId?: string | null;
   localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
+  /** Called after a successful non-empty remote/daemon catalog refresh. */
+  onCatalogRefreshed?: (models: readonly RawProviderModel[]) => void;
   /** Upper bound on a shared in-flight fetch; a hung listModels can never poison the bucket forever. */
   inFlightTimeoutMs?: number;
 }
@@ -299,6 +301,7 @@ export class ModelCatalogCache {
   readonly #providerId: string;
   readonly #fallbackProviderId: string | null;
   readonly #localCatalogProvider?: () => { models: RawProviderModel[]; defaultModel?: string } | null;
+  readonly #onCatalogRefreshed?: (models: readonly RawProviderModel[]) => void;
   readonly #inFlightTimeoutMs: number;
   readonly #buckets = new Map<string, CatalogBucket>();
   #accessSeq = 0;
@@ -310,6 +313,7 @@ export class ModelCatalogCache {
       ? options.fallbackProviderId
       : this.#providerId === MANAGED_DSH_PROVIDER_ID ? DSH_PROVIDER_ID : null;
     this.#localCatalogProvider = options?.localCatalogProvider;
+    this.#onCatalogRefreshed = options?.onCatalogRefreshed;
     this.#inFlightTimeoutMs = options?.inFlightTimeoutMs ?? DEFAULT_IN_FLIGHT_TIMEOUT_MS;
   }
 
@@ -435,6 +439,23 @@ export class ModelCatalogCache {
         bucket.providerId = chosenProviderId;
         bucket.fetchedAt = Date.now();
         bucket.lastError = null;
+        if (this.#onCatalogRefreshed && !chosen.error) {
+          const merged = new Map<string, RawProviderModel>();
+          for (const b of this.#buckets.values()) {
+            if (b.cached.length === 0) continue;
+            for (const m of b.cached) {
+              if (m && typeof m.id === "string" && !merged.has(m.id)) {
+                merged.set(m.id, m);
+              }
+            }
+          }
+          const mergedModels = [...merged.values()];
+          if (mergedModels.length > 0) {
+            try {
+              this.#onCatalogRefreshed(mergedModels);
+            } catch {}
+          }
+        }
         return { models: [...bucket.cached], providerId: bucket.providerId, error: null };
       })();
       // A hung listModels must never poison the bucket forever: race the shared fetch against a

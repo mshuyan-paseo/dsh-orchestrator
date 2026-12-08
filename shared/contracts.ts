@@ -280,5 +280,6 @@ export const importSuppliersJson = defineRpc({
     importedCount: z.number().int().nonnegative(),
     catalogRefreshed: z.boolean(),
     strippedRedactedHeaderCount: z.number().int().nonnegative().optional(),
+    strippedApiKeyEnvCount: z.number().int().nonnegative().optional(),
   }),
 });

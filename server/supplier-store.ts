@@ -515,15 +515,37 @@ export class SupplierStore {
     secrets?: Readonly<Record<string, string>>;
     routingRoles?: Partial<RoutingRoles>;
     mode: "merge" | "replace";
-  }): Promise<{ importedCount: number; strippedRedactedHeaderCount: number }> {
+    stripExternalApiKeyEnv?: boolean;
+  }): Promise<{ importedCount: number; strippedRedactedHeaderCount: number; strippedApiKeyEnvCount: number }> {
     return this.#enqueueMutation(async () => {
       const validated = params.suppliers.map((item) => normalizeSupplierForStore(item));
       const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
       const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
       let strippedRedactedHeaderCount = 0;
+      let strippedApiKeyEnvCount = 0;
 
       for (const supplier of validated) {
         const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
+
+        if (params.stripExternalApiKeyEnv && supplier.apiKeyEnv) {
+          const existing = idx >= 0 ? nextDoc.suppliers[idx]! : null;
+          if (
+            existing
+            && existing.baseURL === supplier.baseURL
+            && existing.apiKeyEnv === supplier.apiKeyEnv
+          ) {
+            // 本机既有供应商在相同地址下已配置完全相同的环境变量名：保留。
+          } else {
+            strippedApiKeyEnvCount += 1;
+            if (existing && existing.baseURL === supplier.baseURL && existing.apiKeyEnv) {
+              // 仅忽略外部传入的新环境变量名，同地址下保留本机既有绑定，避免无故断开认证。
+              supplier.apiKeyEnv = existing.apiKeyEnv;
+            } else {
+              delete supplier.apiKeyEnv;
+            }
+          }
+        }
+
         if (idx >= 0) {
           const existingHeaders = nextDoc.suppliers[idx]!.headers;
           for (const [key, value] of Object.entries(supplier.headers)) {
@@ -565,11 +587,11 @@ export class SupplierStore {
       pruneRoutingRoles(nextDoc);
 
       await this.#persist(nextDoc, nextSecrets);
-      return { importedCount: validated.length, strippedRedactedHeaderCount };
+      return { importedCount: validated.length, strippedRedactedHeaderCount, strippedApiKeyEnvCount };
     });
   }
 
-  async importBundleJson(rawJson: string, mode: "merge" | "replace"): Promise<{ importedCount: number; strippedRedactedHeaderCount: number }> {
+  async importBundleJson(rawJson: string, mode: "merge" | "replace"): Promise<{ importedCount: number; strippedRedactedHeaderCount: number; strippedApiKeyEnvCount: number }> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawJson);
@@ -582,6 +604,7 @@ export class SupplierStore {
       secrets: bundle.secrets,
       routingRoles: bundle.routingRoles,
       mode,
+      stripExternalApiKeyEnv: true,
     });
   }
 }

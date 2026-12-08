@@ -54,6 +54,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
   return function contribute(server: PluginServerContext) {
     const store = new StateStore();
     const supplierStore = options?.supplierStore ?? new SupplierStore();
+    let disposed = false;
     const catalog = new ModelCatalogCache(30_000, {
       localCatalogProvider: () => {
         if (!supplierStore.hasActiveManagedSuppliers()) return null;
@@ -61,6 +62,12 @@ export function createServerContribution(options?: ServerContributionOptions) {
           models: supplierStore.buildRawProviderModels(),
           defaultModel: supplierStore.resolveEffectiveDefaultModelName() ?? undefined,
         };
+      },
+      onCatalogRefreshed: (models) => {
+        if (disposed || supplierStore.hasActiveManagedSuppliers() || models.length === 0) return;
+        const activeIds = new Set(models.map((m) => m.id.trim()).filter(Boolean));
+        if (activeIds.size === 0) return;
+        void store.pruneStaleBreakers(activeIds).catch(() => undefined);
       },
     });
     const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
@@ -78,7 +85,6 @@ export function createServerContribution(options?: ServerContributionOptions) {
     let startupFull = false;
     let activeSignature = "";
     let initialized = false;
-    let disposed = false;
     let syncRecovery: (opts?: { enableStartupFull?: boolean; resetAttempts?: boolean }) => void = () => {};
 
     const aclCleanup = options?.createAclCleanupScheduler?.() ?? createDshAclSkillCleanupScheduler();
@@ -586,6 +592,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         importedCount: res.importedCount,
         catalogRefreshed: sync.catalogRefreshed,
         strippedRedactedHeaderCount: res.strippedRedactedHeaderCount,
+        strippedApiKeyEnvCount: res.strippedApiKeyEnvCount,
       };
     });
 

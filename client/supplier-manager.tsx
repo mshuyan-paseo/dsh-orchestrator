@@ -49,6 +49,16 @@ import {
   type ThinkingLevelKey,
 } from "../shared/suppliers";
 
+function importStrippedSuffix(res: { strippedRedactedHeaderCount?: number; strippedApiKeyEnvCount?: number }): string {
+  const headerCount = res.strippedRedactedHeaderCount ?? 0;
+  const apiKeyEnvCount = res.strippedApiKeyEnvCount ?? 0;
+  if (headerCount === 0 && apiKeyEnvCount === 0) return "";
+  const parts: string[] = [];
+  if (headerCount > 0) parts.push(`已忽略 ${headerCount} 个脱敏占位敏感头`);
+  if (apiKeyEnvCount > 0) parts.push(`已剥离 ${apiKeyEnvCount} 个外部环境变量绑定`);
+  return `（${parts.join("、")}，请按需补填）`;
+}
+
 const COMPAT_PRESET_OPTIONS: readonly { label: string; value: CompatPreset }[] = [
   { label: "Qwen / 百炼 / 代理默认（推荐）", value: "qwen_compat" },
   { label: "通用 OpenAI 兼容", value: "openai_standard" },
@@ -1789,10 +1799,7 @@ export function SupplierManagerSection({
                           .then((res) => {
                             if (!mountedRef.current) return;
                             applyRegistry(res.registry);
-                            const strippedSuffix =
-                              (res.strippedRedactedHeaderCount ?? 0) > 0
-                                ? `（已忽略 ${res.strippedRedactedHeaderCount} 个脱敏占位敏感头，请按需补填）`
-                                : "";
+                            const strippedSuffix = importStrippedSuffix(res);
                             toast.show(`已合并导入 ${res.importedCount} 个供应商${strippedSuffix}`, { variant: "success" });
                           })
                           .catch((err) => {
@@ -1842,10 +1849,7 @@ export function SupplierManagerSection({
                                 if (!mountedRef.current) return;
                                 applyRegistry(res.registry);
                                 setConfirmJsonReplace(false);
-                                const strippedSuffix =
-                                  (res.strippedRedactedHeaderCount ?? 0) > 0
-                                    ? `（已忽略 ${res.strippedRedactedHeaderCount} 个脱敏占位敏感头，请按需补填）`
-                                    : "";
+                                const strippedSuffix = importStrippedSuffix(res);
                                 toast.show(`已覆盖导入 ${res.importedCount} 个供应商${strippedSuffix}`, { variant: "success" });
                               })
                               .catch((err) => {

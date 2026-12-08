@@ -30,6 +30,12 @@ export interface CleanupOrphanDshAclSkillDirsOptions {
   now?: () => number;
   safetyWindowMs?: number;
   liveProcessGraceMs?: number;
+  /**
+   * Absolute age cap (default 7 days). A DSH process that stays alive for weeks must not shield
+   * its scratch residue forever: directories older than this cap are cleaned even while the
+   * process that created them is still running. The safety window always wins over a smaller cap.
+   */
+  maxAgeMs?: number;
   probeLiveDsh?: () => Promise<LiveDshProbeResult>;
 }
 
@@ -224,6 +230,18 @@ export async function cleanupOrphanDshAclSkillDirs(
     probe.earliestStartMs === null
       ? probeStartedAtMs - safetyWindowMs
       : Math.min(probe.earliestStartMs - liveProcessGraceMs, probeStartedAtMs - safetyWindowMs);
+  // Long-lived-process backstop: never protect residue older than maxAgeMs (default 7 days), but
+  // also never tighten the cutoff below the ordinary safety window. With no live process (or a
+  // recent one) and maxAgeMs >= safetyWindowMs this collapses to exactly cutoffMs.
+  const maxAgeMs =
+    typeof options?.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs)
+      ? options.maxAgeMs
+      : 7 * 24 * 60 * 60 * 1000;
+  const absoluteCutoffMs = probeStartedAtMs - maxAgeMs;
+  const effectiveCutoffMs = Math.min(
+    probeStartedAtMs - safetyWindowMs,
+    Math.max(cutoffMs, absoluteCutoffMs),
+  );
 
   let removed = 0;
   let skipped = 0;
@@ -240,7 +258,7 @@ export async function cleanupOrphanDshAclSkillDirs(
         skipped += 1;
         continue;
       }
-      if (Math.max(info.mtimeMs, info.birthtimeMs) >= cutoffMs) {
+      if (Math.max(info.mtimeMs, info.birthtimeMs) >= effectiveCutoffMs) {
         skipped += 1;
         continue;
       }

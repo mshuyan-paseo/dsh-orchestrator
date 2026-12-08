@@ -432,3 +432,80 @@ test("scheduler dispose() cancels a pending debounced run", async () => {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("a 10-day-old long-lived DSH process no longer shields residue older than the 7-day absolute cap", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "dsh-acl-clean-"));
+  try {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+    const oldDir = await makeSkillDir(tempDir, "fff001");
+    const recentDir = await makeSkillDir(tempDir, "fff002");
+    // utimes only moves mtime; Windows birthtime stays at the real creation time. The injected
+    // clock therefore sits 10 days ahead of creation, and mtime places the directories 8 / 2 days
+    // before "now" while max(mtime, birthtime) stays exactly the intended effective age.
+    await utimes(oldDir, new Date(baseNow + 2 * dayMs), new Date(baseNow + 2 * dayMs));
+    await utimes(recentDir, new Date(baseNow + 8 * dayMs), new Date(baseNow + 8 * dayMs));
+    const result = await cleanupOrphanDshAclSkillDirs({
+      tempDir,
+      platform: "win32",
+      now: () => baseNow + 10 * dayMs,
+      safetyWindowMs: 5_000,
+      liveProcessGraceMs: 60_000,
+      probeLiveDsh: async () => ({ ok: true, earliestStartMs: baseNow }),
+    });
+    assert.deepEqual(result, { removed: 1, skipped: 1, probeOk: true });
+    await assert.rejects(() => lstat(oldDir));
+    await lstat(recentDir);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("an explicit maxAgeMs cleans older residue under a long-lived process while the safety window still protects fresh dirs", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "dsh-acl-clean-"));
+  try {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+    const agedDir = await makeSkillDir(tempDir, "fff003");
+    const freshDir = await makeSkillDir(tempDir, "fff004");
+    const nowMs = baseNow + 5 * dayMs;
+    await utimes(agedDir, new Date(baseNow + 3 * dayMs), new Date(baseNow + 3 * dayMs));
+    await utimes(freshDir, new Date(nowMs - 1_000), new Date(nowMs - 1_000));
+    const result = await cleanupOrphanDshAclSkillDirs({
+      tempDir,
+      platform: "win32",
+      now: () => nowMs,
+      safetyWindowMs: 5_000,
+      liveProcessGraceMs: 60_000,
+      maxAgeMs: dayMs,
+      probeLiveDsh: async () => ({ ok: true, earliestStartMs: baseNow }),
+    });
+    assert.deepEqual(result, { removed: 1, skipped: 1, probeOk: true });
+    await assert.rejects(() => lstat(agedDir));
+    await lstat(freshDir);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("a maxAgeMs smaller than the safety window never tightens the cutoff below the safety window", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "dsh-acl-clean-"));
+  try {
+    const baseNow = Date.now();
+    const dir = await makeSkillDir(tempDir, "fff005");
+    // Injected "now" is 2s after creation: inside the 5s safety window but past the 1s age cap.
+    // The outer safety-window floor must keep the directory protected.
+    const result = await cleanupOrphanDshAclSkillDirs({
+      tempDir,
+      platform: "win32",
+      now: () => baseNow + 2_000,
+      safetyWindowMs: 5_000,
+      maxAgeMs: 1_000,
+      probeLiveDsh: async () => ({ ok: true, earliestStartMs: null }),
+    });
+    assert.deepEqual(result, { removed: 0, skipped: 1, probeOk: true });
+    await lstat(dir);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

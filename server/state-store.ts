@@ -321,6 +321,10 @@ export class StateStore {
         this.#noteWriteFailure(error);
         throw error;
       }
+      // Rotate immediately after a successful reset snapshot: repeated resets (7x24h recovery
+      // loops) must not accumulate unbounded .corrupt-*.bak archives between load() calls. The
+      // cleanup keeps the 10 newest backups (including the one just written) and never throws.
+      await this.#cleanupOrphanArtifacts().catch(() => undefined);
       return this.#state;
     });
   }
