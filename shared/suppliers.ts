@@ -3,6 +3,17 @@ import { MODEL_THINKING_ORDER } from "./settings.ts";
 
 export const REDACTED_SECRET_PLACEHOLDER = "[REDACTED]" as const;
 
+/**
+ * 禁止出现在会被拼入提示词、工具描述、通知等配置来源字符串中的字符：
+ * 换行（\r、\n）、所有 ASCII/Latin-1 控制字符、反引号。
+ * 这些字符会破坏 prompt 结构或被利用为注入向量。
+ */
+export const PROMPT_CONFIG_TEXT_PATTERN = /[\r\n\u0000-\u001F\u007F-\u009F`]/;
+
+export function hasPromptConfigBoundaryChars(value: string): boolean {
+  return PROMPT_CONFIG_TEXT_PATTERN.test(value);
+}
+
 const SENSITIVE_SEGMENTS = new Set([
   "secret",
   "secrets",
@@ -162,7 +173,12 @@ export const THINKING_LABELS: Record<string, string> = {
 
 export const ReasoningEffortsValueSchema = z.union([
   z.literal(false),
-  z.record(z.string(), z.string().nullable()),
+  z.record(
+    z.string(),
+    z.string().nullable().refine((value) => value === null || !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+      message: "自定义 thinking wire 值不能包含换行、控制字符或反引号",
+    }),
+  ),
 ]);
 export type ReasoningEffortsValue = z.infer<typeof ReasoningEffortsValueSchema>;
 
@@ -189,8 +205,12 @@ export function clampMaxTokensForContextWindow(contextWindow: number, maxTokens:
 }
 
 const ManagedModelConfigObjectSchema = z.object({
-  id: z.string().trim().min(1),
-  name: z.string().trim().min(1),
+  id: z.string().trim().min(1).refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "模型 ID 不能包含换行、控制字符或反引号",
+  }),
+  name: z.string().trim().min(1).refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "模型名称不能包含换行、控制字符或反引号",
+  }),
   contextWindow: z.number().int().min(1024).max(10_000_000).default(128_000),
   maxTokens: z.number().int().min(256).max(2_000_000).default(16_384),
   input: z.array(z.enum(["text", "image"])).min(1).default(["text"]),
@@ -384,7 +404,9 @@ export function cloneReasoningEfforts(efforts: ReasoningEffortsValue): Reasoning
 
 export const ManagedSupplierConfigSchema = z.object({
   id: z.string().trim().min(1).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "供应商 ID 仅支持英文、数字、点、下划线和短横线"),
-  displayName: z.string().trim().min(1, "请填写供应商名称").max(80),
+  displayName: z.string().trim().min(1, "请填写供应商名称").max(80).refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "供应商名称不能包含换行、控制字符或反引号",
+  }),
   enabled: z.boolean().default(true),
   api: z.literal("openai-completions").default("openai-completions"),
   baseURL: z
@@ -411,9 +433,15 @@ export const ManagedSupplierConfigSchema = z.object({
 export type ManagedSupplierConfig = z.infer<typeof ManagedSupplierConfigSchema>;
 
 export const RoutingRolesSchema = z.object({
-  defaultModel: z.string().trim().default(""),
-  fastModel: z.string().trim().default(""),
-  complexModel: z.string().trim().default(""),
+  defaultModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "默认模型不能包含换行、控制字符或反引号",
+  }),
+  fastModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "快速模型不能包含换行、控制字符或反引号",
+  }),
+  complexModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "复杂模型不能包含换行、控制字符或反引号",
+  }),
 });
 export type RoutingRoles = z.infer<typeof RoutingRolesSchema>;
 

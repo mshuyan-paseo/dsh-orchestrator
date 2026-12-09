@@ -12,11 +12,15 @@ import {
   inferOfficialThinkingProfile,
   isSecretBearingHeaderName,
   ManagedModelConfigSchema,
+  ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
   reasoningEffortsFromLevels,
+  ReasoningEffortsValueSchema,
   REDACTED_SECRET_PLACEHOLDER,
+  RoutingRolesSchema,
+  SupplierExportBundleSchema,
   type ManagedSupplierConfig,
 } from "../shared/suppliers.ts";
 
@@ -1182,6 +1186,201 @@ test("SupplierStore.load sweeps crash tmp residues older than 24h and keeps fres
     assert.equal(files.includes("secrets.json.tmp-123-abcd"), false);
     assert.equal(files.includes("providers.json.tmp-999-fresh"), true, "24h 内的在途 tmp 不得误删");
     assert.equal(files.includes("state.json.tmp-123-abcd"), true, "无关文件不得误删");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("schemas reject prompt-boundary-forbidden characters in configurable fields", () => {
+  // ManagedSupplierConfigSchema.displayName
+  assert.throws(
+    () =>
+      ManagedSupplierConfigSchema.parse({
+        id: "tp-evil",
+        displayName: "evil\nname`",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://tp-evil.example.com/v1",
+        compatPreset: "qwen_compat",
+        compat: compatForPreset("qwen_compat"),
+        headers: {},
+        models: [],
+      }),
+    /供应商名称.*不能包含换行、控制字符或反引号/,
+  );
+
+  // ManagedModelConfigSchema.id / .name
+  assert.throws(
+    () =>
+      ManagedModelConfigSchema.parse({
+        id: "evil\nmodel",
+        name: "evil model",
+        contextWindow: 128_000,
+        maxTokens: 16_384,
+        input: ["text"],
+      }),
+    /模型 ID.*不能包含换行、控制字符或反引号/,
+  );
+  assert.throws(
+    () =>
+      ManagedModelConfigSchema.parse({
+        id: "evil-model",
+        name: "evil\rname\u0000`",
+        contextWindow: 128_000,
+        maxTokens: 16_384,
+        input: ["text"],
+      }),
+    /模型名称.*不能包含换行、控制字符或反引号/,
+  );
+
+  // RoutingRolesSchema
+  assert.throws(
+    () =>
+      RoutingRolesSchema.parse({
+        defaultModel: "evil\nmodel",
+        fastModel: "",
+        complexModel: "",
+      }),
+    /默认模型.*不能包含换行、控制字符或反引号/,
+  );
+  assert.throws(
+    () =>
+      RoutingRolesSchema.parse({
+        defaultModel: "",
+        fastModel: "fast\rmodel",
+        complexModel: "",
+      }),
+    /快速模型.*不能包含换行、控制字符或反引号/,
+  );
+  assert.throws(
+    () =>
+      RoutingRolesSchema.parse({
+        defaultModel: "",
+        fastModel: "",
+        complexModel: "complex\u0000model\u007F",
+      }),
+    /复杂模型.*不能包含换行、控制字符或反引号/,
+  );
+
+  // ReasoningEffortsValueSchema non-null wire values
+  assert.throws(
+    () => ReasoningEffortsValueSchema.parse({ off: "off\nvalue" }),
+    /自定义 thinking wire 值.*不能包含换行、控制字符或反引号/,
+  );
+  assert.throws(
+    () => ReasoningEffortsValueSchema.parse({ low: "low\rvalue`" }),
+    /自定义 thinking wire 值.*不能包含换行、控制字符或反引号/,
+  );
+  // Null wire values and false are still allowed.
+  assert.deepEqual(ReasoningEffortsValueSchema.parse({ off: null, low: "low" }), { off: null, low: "low" });
+  assert.equal(ReasoningEffortsValueSchema.parse(false), false);
+});
+
+test("SupplierStore.load() catches malformed providers.json and enters read-only protection without crashing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-corrupt-"));
+  try {
+    const providersFilePath = join(dir, "providers.json");
+    const secretsFilePath = join(dir, "secrets.json");
+
+    // Write an providers.json that contains a backtick / newline in a configurable field.
+    // This simulates an pre-v0.3.9 file that escaped the new schema restrictions.
+    const corruptedDoc = {
+      version: 1,
+      suppliers: [
+        {
+          id: "tp-old",
+          displayName: "old\nname`",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://tp-old.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: {},
+          headers: {},
+          models: [
+            {
+              id: "old-model",
+              name: "old model",
+              contextWindow: 128_000,
+              maxTokens: 16_384,
+              input: ["text"],
+              reasoningEfforts: { off: null, low: "low" },
+            },
+          ],
+        },
+      ],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    await writeFile(providersFilePath, JSON.stringify(corruptedDoc, null, 2), "utf8");
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    let loadRejected = false;
+    let loadReason: unknown;
+    try {
+      await store.load();
+    } catch (reason) {
+      loadRejected = true;
+      loadReason = reason;
+    }
+    assert.equal(loadRejected, true);
+    assert.ok(loadReason instanceof Error);
+    assert.match(loadReason.message, /不能包含换行、控制字符或反引号/);
+
+    // Store must enter read-only degraded mode, not crash.
+    assert.equal(store.isLoaded, false);
+    assert.ok(store.loadError);
+    assert.match(store.loadError!, /读取供应商配置失败/);
+    assert.match(store.loadError!, /已禁止覆盖写入/);
+
+    // Subsequent write attempts must be rejected with the same loadError.
+    await assert.rejects(store.upsertSupplier({ supplier: makeSupplier("tp-new", ["qwen4-max"]) }), /已禁止覆盖写入/);
+
+    // The original corrupted file must still be intact for manual recovery.
+    const raw = await readFile(providersFilePath, "utf8");
+    assert.ok(raw.includes('"displayName"'));
+    assert.ok(raw.includes("old") && raw.includes("name") && raw.includes("displayName"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.importBundleJson rejects bundles containing prompt-boundary-forbidden characters", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-import-"));
+  try {
+    const providersFilePath = join(dir, "providers.json");
+    const secretsFilePath = join(dir, "secrets.json");
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+
+    const bundle = {
+      version: 1,
+      exportedAt: Date.now(),
+      includeSecrets: false,
+      suppliers: [
+        {
+          id: "tp-import",
+          displayName: "imported\nname`",
+          enabled: true,
+          api: "openai-completions",
+          baseURL: "https://tp-import.example.com/v1",
+          compatPreset: "qwen_compat",
+          compat: {},
+          headers: {},
+          models: [
+            {
+              id: "import-model",
+              name: "import model",
+              contextWindow: 128_000,
+              maxTokens: 16_384,
+              input: ["text"],
+              reasoningEfforts: false,
+            },
+          ],
+        },
+      ],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+
+    await assert.rejects(store.importBundleJson(JSON.stringify(bundle), "merge"), /不能包含换行、控制字符或反引号/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

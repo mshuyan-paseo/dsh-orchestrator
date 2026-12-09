@@ -3229,3 +3229,273 @@ test("resetEpoch: dispatch suspended during initial store.save cancels cleanly w
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("E1 failover keeps full followup execution prompt across both in-place resume and replacement spawn", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2"), modelEntry("tp3")],
+  });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "e1-task", prompt: "初始核心需求" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const job = harness.store.getJob(jobId)!;
+    const firstChildId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const firstChild = harness.paseo.agents.get(firstChildId)!;
+    firstChild.timeline = assistantTimeline(
+      job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "",
+      "initial done",
+    );
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(firstChild), turnId: "turn-1", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    firstChild.status = "idle";
+    firstChild.activeTurn = null;
+
+    // Follow-up round 1 completes normally.
+    const round1 = await harness.engine.followupJob(
+      { jobId, prompt: "第1轮验收返工：补充边界检查" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(round1.status, "dispatched");
+    const r1Job = harness.store.getJob(jobId)!;
+    firstChild.timeline = assistantTimeline(
+      r1Job.phase.kind === "running" ? r1Job.phase.activeAttempt.promptMessageId : "",
+      "round1 done",
+    );
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(firstChild), turnId: "turn-2", outcome: { kind: "completed" } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    firstChild.status = "idle";
+    firstChild.activeTurn = null;
+
+    // Follow-up round 2 encounters 429 and fails over IN PLACE to tp2.
+    const round2 = await harness.engine.followupJob(
+      { jobId, prompt: "第2轮验收返工：修正错误码格式" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(round2.status, "dispatched");
+    const sendsBeforeResume = harness.paseo.sends.length;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(firstChild), turnId: "turn-3", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const resumeSend = harness.paseo.sends.slice(sendsBeforeResume).find((entry) => entry.agentId === firstChildId);
+    assert.ok(resumeSend, "in-place failover must send resume prompt");
+    assert.match(resumeSend.text, /初始核心需求/);
+    assert.match(resumeSend.text, /第1轮验收返工：补充边界检查/);
+    assert.match(resumeSend.text, /第2轮验收返工：修正错误码格式/);
+
+    // Next 429 fails in-place switch and spawns a REPLACEMENT child on tp3: replacement prompt must keep all follow-ups.
+    harness.daemon.failSwitch = true;
+    const createdBeforeReplacement = harness.paseo.created.length;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(firstChild), turnId: "turn-4", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const replacementCreated = harness.paseo.created[createdBeforeReplacement];
+    assert.ok(replacementCreated, "replacement failover must spawn a new child");
+    const replacementPrompt = String(replacementCreated.prompt ?? "");
+    assert.match(replacementPrompt, /初始核心需求/);
+    assert.match(replacementPrompt, /第1轮验收返工：补充边界检查/);
+    assert.match(replacementPrompt, /第2轮验收返工：修正错误码格式/);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("E2 followup only consumes firstHop reset on actual bind success: second-hop success resets triedModelIds", async () => {
+  const harness = await createEngineHarness({
+    models: [modelEntry("tp1"), modelEntry("tp2"), modelEntry("tp3")],
+  });
+  try {
+    const tp1 = targetModelId("tp1");
+    const tp2 = targetModelId("tp2");
+    const tp3 = targetModelId("tp3");
+
+    // Seed a terminal job whose prior round failed over from tp1 -> tp2; both are in triedModelIds.
+    const seed = makeTerminalJob("e2-job", {
+      triedModelIds: [tp1, tp2],
+      triedSuppliers: ["tp1", "tp2"],
+      phase: {
+        kind: "terminal",
+        status: "completed",
+        runtime: { childAgentId: "child-e2", providerId: "dsh-managed", modelId: tp2, supplier: "tp2" },
+        finishedAt: Date.now() - 10_000,
+        notification: null,
+        notificationFailedAt: null,
+        notificationError: null,
+      },
+    });
+    harness.paseo.addAgent({ id: "child-e2", status: "idle" });
+    tripBreaker(harness.store, "tp1");
+    harness.store.upsertJob(seed);
+    await harness.store.save();
+
+    // Force hop 1 (preferred tp2) to fail both in-place send AND replacement spawn with 429.
+    const origRef = harness.paseo.agentsApi.ref.bind(harness.paseo.agentsApi);
+    harness.paseo.agentsApi.ref = (agentId: string) => {
+      const handle = origRef(agentId);
+      if (agentId !== "child-e2") return handle;
+      return {
+        ...handle,
+        send: async () => {
+          throw new Error("429 upstream overloaded on tp2");
+        },
+      };
+    };
+    const origCreate = harness.paseo.agentsApi.create.bind(harness.paseo.agentsApi);
+    let rejectFirstReplacement = true;
+    harness.paseo.agentsApi.create = async (opts: Record<string, unknown>) => {
+      if (rejectFirstReplacement) {
+        rejectFirstReplacement = false;
+        throw new Error("429 quota exceeded on tp2");
+      }
+      return origCreate(opts);
+    };
+
+    const res = await harness.engine.followupJob(
+      { jobId: "e2-job", prompt: "second hop should still reset" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(res.status, "dispatched");
+    if (res.status === "dispatched") {
+      assert.equal(res.modelId, tp3);
+    }
+
+    // Because hop 1 (tp2) rolled back, firstHop stayed true and hop 2 (tp3) cleared stale tp1 from triedModelIds.
+    const bound = harness.store.getJob("e2-job")!;
+    assert.deepEqual(bound.triedModelIds, [tp3]);
+
+    // After tp1 recovers to closed, a subsequent 429 on tp3 fails over back to tp1.
+    delete harness.store.current.breakers[tp1];
+    const child3Id = bound.phase.kind === "running" ? bound.phase.runtime.childAgentId : "";
+    const child3 = harness.paseo.agents.get(child3Id)!;
+    harness.daemon.failSwitch = false;
+    await harness.engine.handleTurnAfter(
+      { agent: hookAgent(child3), turnId: "turn-e2-3", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+    const failedOver = harness.store.getJob("e2-job")!;
+    assert.equal(failedOver.phase.kind, "running");
+    if (failedOver.phase.kind === "running") {
+      assert.equal(failedOver.phase.runtime.modelId, tp1);
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("E3 shared #admit enforces MAX_INFLIGHT atomically across interleaved dispatchJob and followupJob calls", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const tp1 = targetModelId("tp1");
+    // Seed 3 active jobs + 4 completed terminal jobs (7 total, 3 currently in-flight -> 3 slots remaining).
+    for (let i = 1; i <= 3; i += 1) {
+      harness.store.upsertJob(
+        makeTerminalJob(`active-${i}`, {
+          phase: {
+            kind: "running",
+            runtime: { childAgentId: `child-a-${i}`, providerId: "dsh-managed", modelId: tp1, supplier: "tp1" },
+            activeAttempt: {
+              attempt: 1,
+              modelId: tp1,
+              supplier: "tp1",
+              providerId: "dsh-managed",
+              promptMessageId: `msg-a-${i}`,
+              startedAt: Date.now(),
+              breakerTripCount: 0,
+              isProbe: false,
+            },
+            resumeMessageId: null,
+            afterSeq: null,
+            priorTurnIds: [],
+            pendingTimelineCheck: false,
+            recheckAt: null,
+          },
+        }),
+      );
+      harness.paseo.addAgent({ id: `child-a-${i}`, status: "running" });
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      const cid = `child-f-${i}`;
+      harness.paseo.addAgent({ id: cid, status: "idle" });
+      harness.store.upsertJob(
+        makeTerminalJob(`follow-${i}`, {
+          phase: {
+            kind: "terminal",
+            status: "completed",
+            runtime: { childAgentId: cid, providerId: "dsh-managed", modelId: tp1, supplier: "tp1" },
+            finishedAt: Date.now() - 5_000,
+            notification: null,
+            notificationFailedAt: null,
+            notificationError: null,
+          },
+        }),
+      );
+    }
+    await harness.store.save();
+
+    // Pause both catalog lookup and in-place switch with deferred promises (no sleep) to create exact overlap.
+    let releaseCatalog!: () => void;
+    const catalogGate = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+    const origListModels = harness.paseo.providersApi.listModels.bind(harness.paseo.providersApi);
+    harness.paseo.providersApi.listModels = async () => {
+      await catalogGate;
+      return origListModels();
+    };
+
+    let releaseSwitch!: () => void;
+    const switchGate = new Promise<void>((resolve) => { releaseSwitch = resolve; });
+    harness.daemon.onSwitch = () => switchGate;
+
+    // Peak tracker checks durable inflight jobs never exceed MAX_INFLIGHT (6) at any microtask point.
+    let maxObservedDurable = 0;
+    const recordPeak = () => {
+      const count = harness.store.listJobs().filter((j) => j.phase.kind === "running" || j.phase.kind === "spawning").length;
+      if (count > maxObservedDurable) maxObservedDurable = count;
+    };
+
+    const promises = [
+      harness.engine.followupJob({ jobId: "follow-1", prompt: "r1" }, toolContext(harness.paseo), harness.settings),
+      harness.engine.dispatchJob({ title: "d1", prompt: "t1" }, toolContext(harness.paseo), harness.settings),
+      harness.engine.followupJob({ jobId: "follow-2", prompt: "r2" }, toolContext(harness.paseo), harness.settings),
+      harness.engine.dispatchJob({ title: "d2", prompt: "t2" }, toolContext(harness.paseo), harness.settings),
+      harness.engine.followupJob({ jobId: "follow-3", prompt: "r3" }, toolContext(harness.paseo), harness.settings),
+      harness.engine.followupJob({ jobId: "follow-4", prompt: "r4" }, toolContext(harness.paseo), harness.settings),
+    ];
+
+    // Flush microtasks so all followups settle past refresh/timelineTail and wait on catalogGate alongside dispatches.
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseCatalog();
+    await Promise.resolve();
+    await Promise.resolve();
+    recordPeak();
+    releaseSwitch();
+
+    const results = await Promise.all(promises);
+    recordPeak();
+
+    const dispatchedCount = results.filter((r) => r.status === "dispatched").length;
+    const rateLimitedCount = results.filter((r) => r.status === "rate_limited").length;
+    assert.equal(dispatchedCount, 3, `expected exactly 3 admitted slots, results=${JSON.stringify(results.map((r) => r.status))}`);
+    assert.equal(rateLimitedCount, 3, `expected exactly 3 rate-limited calls, results=${JSON.stringify(results.map((r) => r.status))}`);
+    assert.ok(maxObservedDurable <= 6, `durable in-flight peaked at ${maxObservedDurable} > 6`);
+  } finally {
+    await harness.cleanup();
+  }
+});

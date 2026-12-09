@@ -18,7 +18,7 @@ import {
   type DshModelCandidate,
   type ModelCatalogCache,
 } from "./models.ts";
-import { buildCompletionNotificationBody } from "./prompt.ts";
+import { buildCompletionNotificationBody, sanitizePromptConfigText } from "./prompt.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import {
   ACTIVE_JOB_WATCHDOG_MS,
@@ -173,19 +173,22 @@ const activeAttemptOf = (job: ManagedJob): AttemptSpec | null =>
 const runtimeOf = (job: ManagedJob) => (job.phase.kind === "spawning" ? null : job.phase.runtime);
 const currentModelId = (job: ManagedJob): string => runtimeOf(job)?.modelId ?? activeAttemptOf(job)?.modelId ?? "";
 const currentSupplier = (job: ManagedJob): string => runtimeOf(job)?.supplier ?? activeAttemptOf(job)?.supplier ?? "";
+const safeSupplier = (job: ManagedJob): string => sanitizePromptConfigText(currentSupplier(job));
 const terminalMessageId = (job: ManagedJob, status: string): string => `dsh-orch:terminal:${job.jobId}:r${job.followupCount}:${status}`;
 
-function buildResumePrompt(supplier: string, originalPrompt: string): string {
+function buildResumePrompt(supplier: string, executionPrompt: string): string {
+  const safeSupplier = sanitizePromptConfigText(supplier);
   return [
-    `上一供应商额度已耗尽或受限，系统已自动为你切换至备用供应商（${supplier}）。`,
+    `上一供应商额度已耗尽或受限，系统已自动为你切换至备用供应商（${safeSupplier}）。`,
     "如果当前会话仍保留前序进度，请结合工作区已有改动直接继续完成；如果前序上下文已丢失或上一轮尚未产出任何进度，请直接按下方原始任务完整执行并汇报最终结果：",
     "",
-    originalPrompt,
+    executionPrompt,
   ].join("\n");
 }
 
-function buildReplacementPrompt(supplier: string, originalPrompt: string): string {
-  return [`[自动故障转移续跑] 前置供应商因额度或限流未能完成该任务，现已切换至 ${supplier}。请先检查工作区当前已有改动，然后继续完成以下任务：`, "", originalPrompt].join("\n");
+function buildReplacementPrompt(supplier: string, executionPrompt: string): string {
+  const safeSupplier = sanitizePromptConfigText(supplier);
+  return [`[自动故障转移续跑] 前置供应商因额度或限流未能完成该任务，现已切换至 ${safeSupplier}。请先检查工作区当前已有改动，然后继续完成以下任务：`, "", executionPrompt].join("\n");
 }
 
 /**
@@ -287,6 +290,7 @@ export class DshOrchestrator {
    * in-flight coroutines (reconcile/failover/notify retry) that captured an older epoch can never
    * write a pre-reset job back into the freshly cleared StateStore or re-arm timers for it.
    */
+  readonly #admitted = new Map<string, { parentAgentId: string; epoch: number }>();
   #resetEpoch = 0;
   #reconciling: Promise<number> | null = null;
   #lastReconcileAt = 0;
@@ -318,6 +322,7 @@ export class DshOrchestrator {
     this.#closeTimers.clear();
     this.#notifyTimers.clear();
     this.#unreadableSince.clear();
+    this.#admitted.clear();
     await Promise.allSettled([...this.#jobQueues.values()].map((queue) => queue.catch(() => undefined)));
     await this.#selectionQueue.catch(() => undefined);
     if (this.#reconciling) await this.#reconciling.catch(() => undefined);
@@ -345,6 +350,7 @@ export class DshOrchestrator {
     this.#saveFailures.clear();
     this.#unreadableSince.clear();
     this.#earlyTurnJobs.clear();
+    this.#admitted.clear();
     this.#onChanged?.();
   }
 
@@ -436,21 +442,74 @@ export class DshOrchestrator {
     this.#store.recordFailure(candidate, kind, message, nowMs, { retryAfterMs });
   }
 
+  #selectAttempt(
+    candidates: readonly DshModelCandidate[],
+    excluded: ReadonlySet<string>,
+    jobId: string,
+    now: number,
+    preferModelId?: string | null,
+  ): PickedAttempt | null {
+    let selected: { candidate: DshModelCandidate; isProbe: boolean } | null = null;
+    const preferredId = preferModelId?.trim();
+    if (preferredId && !excluded.has(preferredId)) {
+      const preferred = candidates.find((candidate) => candidate.modelId === preferredId);
+      if (preferred && this.#store.effectiveState(preferred.modelId, now) === "closed") selected = { candidate: preferred, isProbe: false };
+    }
+    selected ??= this.#store.selectCandidate(candidates, excluded, now);
+    if (!selected) return null;
+    const breakerTripCount = this.#store.current.breakers[selected.candidate.modelId]?.tripCount ?? 0;
+    if (selected.isProbe) this.#store.claimProbe(selected.candidate, jobId, now);
+    return { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount };
+  }
+
   #pickCandidate(candidates: readonly DshModelCandidate[], excluded: ReadonlySet<string>, jobId: string, preferModelId?: string | null): Promise<PickedAttempt | null> {
     return this.#withSelectionLock(() => {
       if (this.#disposed) return null;
-      const now = this.#now();
-      let selected: { candidate: DshModelCandidate; isProbe: boolean } | null = null;
-      const preferredId = preferModelId?.trim();
-      if (preferredId && !excluded.has(preferredId)) {
-        const preferred = candidates.find((candidate) => candidate.modelId === preferredId);
-        if (preferred && this.#store.effectiveState(preferred.modelId, now) === "closed") selected = { candidate: preferred, isProbe: false };
+      return this.#selectAttempt(candidates, excluded, jobId, this.#now(), preferModelId);
+    });
+  }
+
+  #releaseAdmission(jobId: string, epoch: number): void {
+    const entry = this.#admitted.get(jobId);
+    if (entry && entry.epoch === epoch) this.#admitted.delete(jobId);
+  }
+
+  /**
+   * Single admission gate shared by `dispatchJob` and `followupJob`: atomically verifies
+   * `MAX_INFLIGHT` against durable + admitted jobs, picks a candidate, and reserves `#admitted`
+   * inside `#withSelectionLock`.
+   */
+  #admit<TExtra = undefined>(params: {
+    parentAgentId: string;
+    jobId: string;
+    candidates: readonly DshModelCandidate[];
+    excluded: ReadonlySet<string>;
+    preferModelId?: string | null;
+    expectedEpoch?: number;
+    onAdmitted?: (picked: PickedAttempt, epoch: number) => TExtra;
+  }): Promise<
+    | { kind: "rate_limited" }
+    | { kind: "stale" }
+    | { kind: "none" }
+    | { kind: "ok"; picked: PickedAttempt; epoch: number; extra: TExtra }
+  > {
+    return this.#withSelectionLock(() => {
+      if (this.#disposed) return { kind: "stale" as const };
+      const epoch = this.#resetEpoch;
+      if (params.expectedEpoch !== undefined && params.expectedEpoch !== epoch) {
+        return { kind: "stale" as const };
       }
-      selected ??= this.#store.selectCandidate(candidates, excluded, now);
-      if (!selected) return null;
-      const breakerTripCount = this.#store.current.breakers[selected.candidate.modelId]?.tripCount ?? 0;
-      if (selected.isProbe) this.#store.claimProbe(selected.candidate, jobId, now);
-      return { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount };
+      if (!this.#admitted.has(params.jobId) && this.#inflight(params.parentAgentId) >= MAX_INFLIGHT) {
+        return { kind: "rate_limited" as const };
+      }
+      const picked = this.#selectAttempt(params.candidates, params.excluded, params.jobId, this.#now(), params.preferModelId);
+      if (!picked) {
+        this.#releaseAdmission(params.jobId, epoch);
+        return { kind: "none" as const };
+      }
+      this.#admitted.set(params.jobId, { parentAgentId: params.parentAgentId, epoch });
+      const extra = params.onAdmitted ? params.onAdmitted(picked, epoch) : (undefined as TExtra);
+      return { kind: "ok" as const, picked, epoch, extra };
     });
   }
 
@@ -488,7 +547,16 @@ export class DshOrchestrator {
   }
 
   #inflight(parentAgentId: string): number {
-    return this.#store.listJobs().filter((job) => job.parentAgentId === parentAgentId && (job.phase.kind === "running" || job.phase.kind === "spawning")).length;
+    const activeIds = new Set<string>();
+    for (const job of this.#store.listJobs()) {
+      if (job.parentAgentId === parentAgentId && (job.phase.kind === "running" || job.phase.kind === "spawning")) {
+        activeIds.add(job.jobId);
+      }
+    }
+    for (const [jobId, entry] of this.#admitted) {
+      if (entry.parentAgentId === parentAgentId) activeIds.add(jobId);
+    }
+    return activeIds.size;
   }
 
   #noCandidate(
@@ -498,6 +566,7 @@ export class DshOrchestrator {
     followup: boolean,
   ): Extract<DispatchResult, { status: "probe_in_flight" | "all_exhausted" }> {
     const now = this.#now();
+    const safeTargetModel = sanitizePromptConfigText(targetModel);
     const probing = candidates.filter((candidate) =>
       !tried.has(candidate.modelId) &&
       this.#store.effectiveState(candidate.modelId, now) === "half-open" &&
@@ -505,20 +574,22 @@ export class DshOrchestrator {
     );
     if (probing.length) {
       const probingSuppliers = probing.map((candidate) => candidate.supplier);
+      const safeProbingSuppliers = probingSuppliers.map((supplier) => sanitizePromptConfigText(supplier));
       return {
         status: "probe_in_flight", targetModel, probingSuppliers,
         message: [
-          `目标模型 ${targetModel} 当前唯一未熔断候选（${probingSuppliers.join("、")}）正处于半开恢复探测中。`,
+          `目标模型 ${safeTargetModel} 当前唯一未熔断候选（${safeProbingSuppliers.join("、")}）正处于半开恢复探测中。`,
           `为避免并发探测误判，本次暂不重复派发；请先由你（主 Agent）处理本任务，待当前探测完成后后续任务可继续使用 ${followup ? "dsh_dispatch / dsh_followup" : "dsh_dispatch"}。`,
         ].join("\n"),
       };
     }
     const nextResetAt = this.#earliestResetAt(candidates, targetModel);
     const exhaustedSuppliers = candidates.map((candidate) => candidate.supplier);
+    const safeExhaustedSuppliers = exhaustedSuppliers.map((supplier) => sanitizePromptConfigText(supplier));
     return {
       status: "all_exhausted", targetModel, exhaustedSuppliers, nextResetAt,
       message: [
-        `所有匹配模型 ${targetModel} 的 DSH 供应商（${exhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`,
+        `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`,
         `最早将在 ${new Date(nextResetAt).toLocaleString("zh-CN", { hour12: false })} 自动进入试探恢复（也可在设置中手动清除熔断）。`,
         "【重要指令】本任务请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch 或手动创建 dsh 会话；用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。",
       ].join("\n"),
@@ -728,29 +799,30 @@ export class DshOrchestrator {
     for (;;) {
       if (context.signal?.aborted) return { status: "canceled", message: "任务在分配供应商时已被取消。" };
       const jobId = this.#randomId();
-      const begun = await this.#withSelectionLock(() => {
-        if (this.#disposed) return { kind: "none" as const };
-        if (this.#inflight(context.agent.id) >= MAX_INFLIGHT) return { kind: "rate_limited" as const };
-        const epoch = this.#resetEpoch;
-        const now = this.#now();
-        const selected = this.#store.selectCandidate(candidates, new Set(triedModelIds), now);
-        if (!selected) return { kind: "none" as const };
-        const tripCount = this.#store.current.breakers[selected.candidate.modelId]?.tripCount ?? 0;
-        if (selected.isProbe) this.#store.claimProbe(selected.candidate, jobId, now);
-        const attempt = this.#makeAttempt(selected.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, tripCount, selected.isProbe, now);
-        const job: ManagedJob = {
-          jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
-          followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
-          targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
-          attempts: 1, triedModelIds: [selected.candidate.modelId],
-          triedSuppliers: [selected.candidate.supplier], lastError: null, createdAt: now, updatedAt: now,
-          phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
-        };
-        this.#store.upsertJob(job);
-        this.#spawning.add(job.jobId);
-        return { kind: "ok" as const, job, epoch, picked: { candidate: selected.candidate, isProbe: selected.isProbe, now, breakerTripCount: tripCount } };
+      const begun = await this.#admit({
+        parentAgentId: context.agent.id,
+        jobId,
+        candidates,
+        excluded: new Set(triedModelIds),
+        onAdmitted: (picked) => {
+          const attempt = this.#makeAttempt(picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now);
+          const created: ManagedJob = {
+            jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
+            followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
+            targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
+            attempts: 1, triedModelIds: [picked.candidate.modelId],
+            triedSuppliers: [picked.candidate.supplier], lastError: null, createdAt: picked.now, updatedAt: picked.now,
+            phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
+          };
+          this.#store.upsertJob(created);
+          this.#spawning.add(created.jobId);
+          return created;
+        },
       });
 
+      if (begun.kind === "stale") {
+        throw new Error("dsh-orchestrator has been disposed.");
+      }
       if (begun.kind === "rate_limited") {
         return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再派发，或由你直接处理。` };
       }
@@ -781,13 +853,14 @@ export class DshOrchestrator {
         return this.#noCandidate(candidates, new Set(triedModelIds), effectiveTargetModel, false);
       }
 
-      const { job, picked, epoch } = begun;
+      const { extra: job, picked, epoch } = begun;
       const epochStale = (): boolean => this.#disposed || epoch !== this.#resetEpoch;
       const thinkingOptionId = resolveThinkingOptionForCandidate(effectiveRequestedThinking, picked.candidate);
       try {
         await this.#store.save(picked.now);
       } catch (error) {
         this.#spawning.delete(job.jobId);
+        this.#releaseAdmission(job.jobId, epoch);
         // A reset during the save already wiped the store: never write the pre-reset job or a
         // stale breaker release back into it, and cancel cleanly instead of surfacing the
         // generation-changed write abort.
@@ -800,6 +873,7 @@ export class DshOrchestrator {
       }
       if (epochStale()) {
         this.#spawning.delete(job.jobId);
+        this.#releaseAdmission(job.jobId, epoch);
         return { status: "canceled", message: "任务在派发落盘期间因状态重置已取消。" };
       }
 
@@ -810,7 +884,7 @@ export class DshOrchestrator {
           settings,
           requestedThinking: effectiveRequestedThinking,
           cwd: target.cwd, workspaceId: target.workspaceId,
-          useWorkspace: target.useWorkspace, title: job.title, prompt: input.prompt, signal: context.signal,
+          useWorkspace: target.useWorkspace, title: job.title, prompt: job.prompt, signal: context.signal,
         });
         if (epochStale()) {
           // The reset wiped the store while the child was being created: release the probe lease
@@ -873,6 +947,7 @@ export class DshOrchestrator {
         this.#onChanged?.();
       } finally {
         this.#spawning.delete(job.jobId);
+        this.#releaseAdmission(job.jobId, epoch);
       }
     }
   }
@@ -1160,7 +1235,7 @@ export class DshOrchestrator {
       expectedEpoch: epoch,
       notification: {
         sourceAgentId: params.childAgentId,
-        text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${currentSupplier(params.job)}）：\n${params.combinedError}`,
+        text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${safeSupplier(params.job)}）：\n${params.combinedError}`,
       },
       paseo: params.paseo,
     });
@@ -1594,7 +1669,7 @@ export class DshOrchestrator {
       const reason = refreshed.error ? `无法刷新 DSH 模型目录（${refreshed.error}）` : `刷新后未发现可用模型 "${params.targetModel}"`;
       await this.#terminateJob({
         job: params.job, status: "failed", nowMs: this.#now(), lastError: `${reason}：${params.combinedError}`,
-        notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${currentSupplier(params.job)}）。\n最近报错：${params.combinedError}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
+        notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${safeSupplier(params.job)}）。\n最近报错：${params.combinedError}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
         paseo: params.paseo,
         expectedEpoch: epoch,
       });
@@ -1632,7 +1707,7 @@ export class DshOrchestrator {
         providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
         thinkingOptionId: resolveThinkingOptionForCandidate(params.requestedThinking, picked.candidate),
         messageId: `dsh-orch:resume:${params.job.jobId}:${attempt}`,
-        messageText: buildResumePrompt(picked.candidate.supplier, params.job.originalPrompt),
+        messageText: buildResumePrompt(picked.candidate.supplier, params.job.prompt),
         afterSeq: params.preSwitchSeq ?? (params.job.phase.kind === "running" ? params.job.phase.afterSeq : null),
         priorTurnIds: [...priorTurnIds],
         switchedSupplier: picked.candidate.modelId !== currentModelId(params.job),
@@ -1648,7 +1723,7 @@ export class DshOrchestrator {
         job: params.job, paseo: params.paseo, failedChildAgentId: params.failedChildAgentId, candidate: picked.candidate,
         providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
         settings: params.settings, requestedThinking: params.requestedThinking, title: `${params.job.title} (${picked.candidate.supplier})`,
-        prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.originalPrompt), reason: "failover", signal: params.signal,
+        prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.prompt), reason: "failover", signal: params.signal,
         cancelOnAbort: params.cancelOnAbort,
         expectedEpoch: epoch,
       });
@@ -1667,7 +1742,7 @@ export class DshOrchestrator {
       if (kind === "none") {
         await this.#terminateJob({
           job: params.job, status: "failed", nowMs: this.#now(), lastError: latestError,
-          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${picked.candidate.supplier}，但续跑失败（任务：${params.job.title}）：\n${latestError}\n请改由你（主 Agent）直接处理。` },
+          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${latestError}\n请改由你（主 Agent）直接处理。` },
           paseo: params.paseo,
           expectedEpoch: epoch,
         });
@@ -1706,9 +1781,6 @@ export class DshOrchestrator {
           limit: MAX_FOLLOWUPS,
           message: `任务 ${jobId} 已返工 ${job.followupCount} 轮，达到上限 ${MAX_FOLLOWUPS}；请由主会话直接接手。`,
         };
-      }
-      if (this.#inflight(context.agent.id) >= MAX_INFLIGHT) {
-        return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再返工，或由你直接处理。` };
       }
 
       let catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, signal: context.signal });
@@ -1788,96 +1860,111 @@ export class DshOrchestrator {
       // Only this round's first hop resets the tried history; a failed hop's intra-round failover
       // keeps appending so a recovered historical source is never permanently excluded.
       let firstHop = true;
-      for (;;) {
-        const picked = await this.#pickCandidate(candidates, excluded, jobId, preferredModelId);
-        if (epochStale()) {
-          if (picked) this.#store.releaseProbe(picked.candidate.modelId, jobId);
-          if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
-          return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
-        }
-        if (!picked) {
-          if (!catalogRefreshed) {
-            catalogRefreshed = true;
-            catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, forceRefresh: true, signal: context.signal });
+      try {
+        for (;;) {
+          const admitted = await this.#admit({
+            parentAgentId: context.agent.id,
+            jobId,
+            candidates,
+            excluded,
+            preferModelId: preferredModelId,
+            expectedEpoch: epoch,
+          });
+          if (admitted.kind === "stale") {
             if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
-            if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
-            if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
-            if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-            candidates = filterMatchingCandidates(catalog.models, targetModel, priorityCsv);
-            if (!candidates.length) {
+            return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
+          }
+          if (admitted.kind === "rate_limited") {
+            return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再返工，或由你直接处理。` };
+          }
+          if (admitted.kind === "none") {
+            if (!catalogRefreshed) {
+              catalogRefreshed = true;
+              catalog = await this.#fetchCatalog(context.paseo, { cwd: job.cwd, forceRefresh: true, signal: context.signal });
+              if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+              if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
+              if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
+              if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
+              candidates = filterMatchingCandidates(catalog.models, targetModel, priorityCsv);
+              if (!candidates.length) {
+                return {
+                  status: "no_models", targetModel, discoveryError: catalog.error,
+                  message: catalog.error
+                    ? `刷新后仍无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接调整处理。`
+                    : `刷新后仍未在 DSH 中发现模型 "${targetModel}"，请改由你自己直接调整处理。`,
+                };
+              }
+              continue;
+            }
+            return this.#noCandidate(candidates, excluded, targetModel, true);
+          }
+          const { picked } = admitted;
+          excluded.add(picked.candidate.modelId);
+          const thinkingOptionId = resolveThinkingOptionForCandidate(requestedThinking, picked.candidate);
+          const switchedSupplier = picked.candidate.modelId !== preferredModelId;
+          const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
+          const resetTriedModelIds = firstHop;
+
+          if (reusedChild && childAgentId) {
+            const resumed = await this.#resumeInPlace({
+              job, paseo: context.paseo, childAgentId, candidate: picked.candidate, providerId: this.#providerId,
+              attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+              thinkingOptionId, messageId, messageText: `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`,
+              afterSeq, priorTurnIds, switchedSupplier, forceConfigApply: explicitConfig, followupUpdate,
+              resetTriedModelIds, signal: context.signal, expectedEpoch: epoch,
+            });
+            if (epochStale()) {
+              this.#store.releaseProbe(picked.candidate.modelId, jobId);
+              if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+              return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
+            }
+            if (resumed && !this.#disposed) {
+              firstHop = false;
               return {
-                status: "no_models", targetModel, discoveryError: catalog.error,
-                message: catalog.error
-                  ? `刷新后仍无法读取 DSH 模型列表（${catalog.error}），请改由你自己直接调整处理。`
-                  : `刷新后仍未在 DSH 中发现模型 "${targetModel}"，请改由你自己直接调整处理。`,
+                status: "dispatched", jobId, agentId: childAgentId, supplier: picked.candidate.supplier,
+                modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept,
+                isProbe: picked.isProbe, followupCount: round, reusedChild: true, switchedSupplier,
               };
             }
-            continue;
+            reusedChild = false;
           }
-          return this.#noCandidate(candidates, excluded, targetModel, true);
-        }
-        excluded.add(picked.candidate.modelId);
-        const thinkingOptionId = resolveThinkingOptionForCandidate(requestedThinking, picked.candidate);
-        const switchedSupplier = picked.candidate.modelId !== preferredModelId;
-        const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
-        const resetTriedModelIds = firstHop;
-        firstHop = false;
 
-        if (reusedChild && childAgentId) {
-          const resumed = await this.#resumeInPlace({
-            job, paseo: context.paseo, childAgentId, candidate: picked.candidate, providerId: this.#providerId,
-            attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
-            thinkingOptionId, messageId, messageText: `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`,
-            afterSeq, priorTurnIds, switchedSupplier, forceConfigApply: explicitConfig, followupUpdate,
-            resetTriedModelIds, signal: context.signal, expectedEpoch: epoch,
+          const replacement = await this.#spawnReplacement({
+            job, paseo: context.paseo, failedChildAgentId: childAgentId, candidate: picked.candidate,
+            providerId: this.#providerId, attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount,
+            isProbe: picked.isProbe, settings, requestedThinking,
+            title: job.title, prompt, reason: "followup",
+            followupUpdate, resetTriedModelIds, signal: context.signal, expectedEpoch: epoch,
           });
           if (epochStale()) {
             this.#store.releaseProbe(picked.candidate.modelId, jobId);
             if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
             return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
           }
-          if (resumed && !this.#disposed) {
+          if (replacement.ok) {
+            firstHop = false;
             return {
-              status: "dispatched", jobId, agentId: childAgentId, supplier: picked.candidate.supplier,
+              status: "dispatched", jobId, agentId: replacement.newChildAgentId ?? "", supplier: picked.candidate.supplier,
               modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept,
-              isProbe: picked.isProbe, followupCount: round, reusedChild: true, switchedSupplier,
+              isProbe: picked.isProbe, followupCount: round, reusedChild: false, switchedSupplier,
             };
           }
-          reusedChild = false;
-        }
-
-        const replacement = await this.#spawnReplacement({
-          job, paseo: context.paseo, failedChildAgentId: childAgentId, candidate: picked.candidate,
-          providerId: this.#providerId, attempt: job.attempts + 1, breakerTripCount: picked.breakerTripCount,
-          isProbe: picked.isProbe, settings, requestedThinking,
-          title: job.title, prompt, reason: "followup",
-          followupUpdate, resetTriedModelIds, signal: context.signal, expectedEpoch: epoch,
-        });
-        if (epochStale()) {
+          if (replacement.aborted) {
+            this.#store.releaseProbe(picked.candidate.modelId, jobId);
+            return { status: "canceled", message: "返工任务在创建替换子代理过程中已被取消。" };
+          }
+          if (replacement.uncertain) {
+            this.#onChanged?.();
+            throw new Error(replacement.error ?? "uncertain replacement spawn");
+          }
           this.#store.releaseProbe(picked.candidate.modelId, jobId);
-          if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
-          return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
+          const kind = classifySupplierFailure({ message: replacement.error ?? "" });
+          if (kind === "none") throw new Error(replacement.error ?? "replacement spawn failed");
+          this.#recordFailure(picked.candidate, kind, replacement.error ?? "", this.#now());
+          await this.#persistSafe(this.#now(), "followup replacement breaker");
         }
-        if (replacement.ok) {
-          return {
-            status: "dispatched", jobId, agentId: replacement.newChildAgentId ?? "", supplier: picked.candidate.supplier,
-            modelId: picked.candidate.modelId, thinkingOptionId, autoAccept: settings.autoAccept,
-            isProbe: picked.isProbe, followupCount: round, reusedChild: false, switchedSupplier,
-          };
-        }
-        if (replacement.aborted) {
-          this.#store.releaseProbe(picked.candidate.modelId, jobId);
-          return { status: "canceled", message: "返工任务在创建替换子代理过程中已被取消。" };
-        }
-        if (replacement.uncertain) {
-          this.#onChanged?.();
-          throw new Error(replacement.error ?? "uncertain replacement spawn");
-        }
-        this.#store.releaseProbe(picked.candidate.modelId, jobId);
-        const kind = classifySupplierFailure({ message: replacement.error ?? "" });
-        if (kind === "none") throw new Error(replacement.error ?? "replacement spawn failed");
-        this.#recordFailure(picked.candidate, kind, replacement.error ?? "", this.#now());
-        await this.#persistSafe(this.#now(), "followup replacement breaker");
+      } finally {
+        this.#releaseAdmission(jobId, epoch);
       }
     });
   }
@@ -2031,7 +2118,7 @@ export class DshOrchestrator {
       if (payload.outcome.kind === "canceled") {
         await this.#terminateJob({
           job, status: "canceled", nowMs: now,
-          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务已取消（任务：${job.title} | 供应商：${currentSupplier(job)}）。` },
+          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务已取消（任务：${job.title} | 供应商：${safeSupplier(job)}）。` },
           paseo: context.paseo,
           expectedEpoch: epoch,
         });
@@ -2049,7 +2136,7 @@ export class DshOrchestrator {
         const reason = `子代理会话不支持历史时间线读取，无法确认输出结果（${inspection.permanentUnreadableError}）`;
         await this.#terminateJob({
           job, status: "failed", nowMs: now, lastError: reason,
-          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务无法读取执行结果（任务：${job.title} | 供应商：${currentSupplier(job)}）：
+          notification: { sourceAgentId: payload.agent.id, text: `[dsh-orchestrator] DSH 子任务无法读取执行结果（任务：${job.title} | 供应商：${safeSupplier(job)}）：
 ${reason}
 请改由你（主 Agent）确认或直接处理。` },
           paseo: context.paseo,
@@ -2129,7 +2216,7 @@ ${reason}
       if (current.phase.kind === "running" && current.phase.runtime.childAgentId === agent.id) {
         await this.#terminateJob({
           job: current, status: "canceled", nowMs: this.#now(),
-          notification: paseo ? { sourceAgentId: agent.id, text: `[dsh-orchestrator] DSH 子任务已被手动归档取消（任务：${current.title} | 供应商：${currentSupplier(current)}）。` } : null,
+          notification: paseo ? { sourceAgentId: agent.id, text: `[dsh-orchestrator] DSH 子任务已被手动归档取消（任务：${current.title} | 供应商：${safeSupplier(current)}）。` } : null,
           ...(paseo ? { paseo } : {}),
           expectedEpoch: epoch,
         });
@@ -2494,7 +2581,7 @@ ${reason}
         }
         return (await this.#terminateJob({
           job, status: "failed", nowMs: this.#now(), lastError: "子代理创建过程中断且未在守护进程中找回对应会话",
-          notification: { sourceAgentId: job.parentAgentId, text: `[dsh-orchestrator] DSH 子任务创建失败或中断（对账补偿，任务：${job.title} | 供应商：${phase.attempt.supplier}）。\n请改由你（主 Agent）确认或直接处理。` },
+          notification: { sourceAgentId: job.parentAgentId, text: `[dsh-orchestrator] DSH 子任务创建失败或中断（对账补偿，任务：${job.title} | 供应商：${sanitizePromptConfigText(phase.attempt.supplier)}）。\n请改由你（主 Agent）确认或直接处理。` },
           paseo,
           expectedEpoch: epoch,
         })).ok;
@@ -2573,7 +2660,7 @@ ${reason}
         }
         return (await this.#terminateJob({
           job, status: "canceled", nowMs: now,
-          notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已取消或被清理（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）。` }, paseo,
+          notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已取消或被清理（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）。` }, paseo,
           expectedEpoch: epoch,
         })).ok;
       }
@@ -2593,7 +2680,7 @@ ${reason}
           const reason = `子代理在守护进程重启或异常后已关闭，且会话历史不可恢复（${inspection.permanentUnreadableError}）`;
           return (await this.#terminateJob({
             job, status: "failed", nowMs: now, lastError: reason,
-            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已停止且历史不可恢复（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已停止且历史不可恢复（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：
 ${reason}
 请改由你（主 Agent）确认或直接处理。` },
             paseo,
@@ -2605,7 +2692,7 @@ ${reason}
             const reason = "子代理已停止且时间线连续不可读超过 2 分钟";
             return (await this.#terminateJob({
               job, status: "failed", nowMs: now, lastError: reason,
-              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务异常停止且无法读取结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务异常停止且无法读取结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：
 ${reason}
 请改由你（主 Agent）确认或直接处理。` },
               paseo,
@@ -2646,7 +2733,7 @@ ${reason}
             const reason = "子代理变为空闲且时间线连续不可读超过 5 分钟";
             return (await this.#terminateJob({
               job, status: "failed", nowMs: now, lastError: reason,
-              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务无法读取结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务无法读取结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：
 ${reason}
 请改由你（主 Agent）确认或直接处理。` },
               paseo,
@@ -2679,7 +2766,7 @@ ${reason}
           const reason = `子代理变为空闲，但会话历史不可恢复（${inspection.permanentUnreadableError}）`;
           return (await this.#terminateJob({
             job, status: "failed", nowMs: now, lastError: reason,
-            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务历史不可恢复（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务历史不可恢复（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：
 ${reason}
 请检查子代理状态或改由你（主 Agent）直接处理。` },
             paseo,
@@ -2707,7 +2794,7 @@ ${reason}
             : "子任务已停止但未观察到最终文本回复（可能被取消或异常中断，未触发熔断）";
           return (await this.#terminateJob({
             job, status: "failed", nowMs: now, lastError: emptyReason,
-            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${currentSupplier(job)}）：\n${emptyReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` }, paseo,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${emptyReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` }, paseo,
             expectedEpoch: epoch,
           })).ok;
         }

@@ -43,6 +43,31 @@ const MODEL_SELECTION_TIERS =
   "复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：`model: \"qwen4-max\", thinkingOptionId: \"max\"`（最高质量）；" +
   "其他已启用的编程/通用模型可作备选，或某模型全源受限时切换。";
 
+const CONTROL_CHARACTERS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/g;
+
+/**
+ * 将来自配置目录 / 外部输入的可配置字符串压缩为安全的单行文本，
+ * 用于插入系统提示词、工具描述与完成通知，防止换行、控制字符、
+ * 反引号等破坏 prompt 结构或被利用为注入向量。
+ */
+export function sanitizePromptConfigText(value: string): string {
+  return value
+    .replace(/\r/g, " ")
+    .replace(/\n/g, " ")
+    .replace(CONTROL_CHARACTERS_PATTERN, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * 对清洗后的单行值生成安全的 JSON 字面量字符串（含双引号），
+ * 可直接放入 `model: "..."` 示例与列表文本中，避免双引号或反斜杠逃逸。
+ */
+export function quotePromptJsonLiteral(value: string): string {
+  return JSON.stringify(sanitizePromptConfigText(value));
+}
+
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
@@ -116,16 +141,19 @@ function buildDynamicModelSelectionTiers(context?: DynamicPromptContext): string
   const maxOrBest = (m: AvailableModel) => m.highestThinkingOptionId || "high";
 
   const modelSummary = models
-    .map(
-      (m) =>
-        `\`${m.modelName}\`（${m.suppliers.length} 源，最高 \`${m.highestThinkingOptionId}\`）[档位: ${m.thinkingOptionIds.length ? m.thinkingOptionIds.join("/") : m.highestThinkingOptionId || "auto"}；擅长: ${inferModelSpecialty(m.modelName)}]`,
-    )
+    .map((m) => {
+      const safeModelName = sanitizePromptConfigText(m.modelName);
+      const safeHighest = sanitizePromptConfigText(m.highestThinkingOptionId);
+      const safeThinkingIds = m.thinkingOptionIds.map(sanitizePromptConfigText).filter(Boolean);
+      const safeSpecialty = inferModelSpecialty(safeModelName);
+      return `\`${safeModelName}\`（${m.suppliers.length} 源，最高 \`${safeHighest}\`）[档位: ${safeThinkingIds.length ? safeThinkingIds.join("/") : safeHighest || "auto"}；擅长: ${safeSpecialty}]`;
+    })
     .join("、");
 
   return (
-    `复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：\`model: "${complexM.modelName}", thinkingOptionId: "${maxOrBest(complexM)}"\`（最高质量）；` +
-    `中等功能实现 / 重构 / 写单测 / 常规排障：\`model: "${codingM.modelName}", thinkingOptionId: "${qualityThinkingForMedium(codingM)}"\`（质量优先，避免降档返工）；` +
-    `确定性高的只读摸底 / 跨目录检索 / 简单机械修改：\`model: "${fastM.modelName}", thinkingOptionId: "${highOrBest(fastM)}"\`（质量有把握前提下提速）。` +
+    `复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：\`model: ${quotePromptJsonLiteral(complexM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(maxOrBest(complexM))}\`（最高质量）；` +
+    `中等功能实现 / 重构 / 写单测 / 常规排障：\`model: ${quotePromptJsonLiteral(codingM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(qualityThinkingForMedium(codingM))}\`（质量优先，避免降档返工）；` +
+    `确定性高的只读摸底 / 跨目录检索 / 简单机械修改：\`model: ${quotePromptJsonLiteral(fastM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(highOrBest(fastM))}\`（质量有把握前提下提速）。` +
     `当前已启用模型：${modelSummary}，请按任务特性自主选用最匹配模型，某模型全源受限时可改选其他可用模型。`
   );
 }
@@ -165,12 +193,13 @@ export function buildCompletionNotificationBody(params: {
   reconciled?: boolean;
 }): string {
   const followupCount = params.followupCount ?? 0;
+  const safeSupplier = sanitizePromptConfigText(params.supplier);
   const header = [
     params.reconciled ? "对账补偿" : "",
     `任务：${params.title}`,
     `jobId：${params.jobId}`,
     `子代理：${params.childAgentId}`,
-    `供应商：${params.supplier}`,
+    `供应商：${safeSupplier}`,
     `尝试次数：${params.attempts}`,
     followupCount > 0 ? `返工轮次：${followupCount}` : "",
   ].filter(Boolean);
