@@ -137,10 +137,6 @@ interface SessionRecord {
   awaitingInnerClosed: boolean;
   /** Internal auto-close: swallow the confirming session.closed so it cannot kill a reopened gen. */
   suppressClosedEventOnConfirm: boolean;
-  /** Host close request.completed already arrived (SDK order is closed→completed; fakes may reverse). */
-  closeCompletedAlready: boolean;
-  /** A session.closed for this generation has been received/forwarded (absorbs duplicate late closed). */
-  closedReceived: boolean;
 
   fallbackCloseTimer: TimerHandle | null;
   ownedTimers: Set<TimerHandle>;
@@ -522,7 +518,6 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const promptRegistry = new Map<string, { sessionId: string; routeToken: string }>();
       const transientRequests = new Set<string>();
       const generationCounterBySession = new Map<string, number>();
-      const closedGenCountBySession = new Map<string, number>();
       const pendingCleanups = new Set<Promise<void>>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
@@ -696,23 +691,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         releaseRecordResources(record, false);
         deleteRegistryForToken(record.routeToken, true);
         removeRecordMaps(record);
-        closedGenCountBySession.set(record.sessionId, (closedGenCountBySession.get(record.sessionId) ?? 0) + 1);
         wakeCloseWaiters(record, true);
         if (forwardEvent) emitToAll(forwardEvent);
-      };
-
-      /**
-       * A host-closed generation stays in awaitingCloseById until BOTH its session.closed and its
-       * close request terminal have arrived, so a duplicate/late closed (e.g. spontaneous retirement
-       * racing the host close) is absorbed here instead of being mis-attributed to a reopened gen.
-       */
-      const finalizeAwaitingHostClose = (record: SessionRecord) => {
-        if (!record.closedReceived || !record.closeCompletedAlready) return;
-        clearRecordTimers(record);
-        deleteRegistryForToken(record.routeToken, true);
-        removeRecordMaps(record);
-        closedGenCountBySession.set(record.sessionId, (closedGenCountBySession.get(record.sessionId) ?? 0) + 1);
-        wakeCloseWaiters(record, true);
       };
 
       /** Open failed before/at dispatch: settle parked + pending, release, remove. */
@@ -754,7 +734,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const attemptAutoClose = (record: SessionRecord, attempt: number) => {
         const inner = activeInner;
         const autoClose = record.autoClose;
-        if (!inner || closed || !autoClose) return;
+        // Only retry while this generation is still closing; once confirmed closed (or reopened),
+        // a late retry must not send another auto-close (would be mis-attributed to a newer gen).
+        if (!inner || closed || !autoClose || record.phase !== "closing") return;
         requestRegistry.set(autoClose.requestId, {
           sessionId: record.sessionId,
           routeToken: record.routeToken,
@@ -939,27 +921,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
 
         if (event.type === "session.closed") {
-          const awaiting = awaitingCloseById.get(event.sessionId);
-          if (awaiting) {
-            if (awaiting.suppressClosedEventOnConfirm) {
-              // Internal auto-close: swallow the confirming closed, finalize and wake reopen.
-              confirmGenerationClosed(awaiting, null);
-              return;
-            }
-            // Host close: forward the first closed, absorb any duplicate/late closed.
-            if (!awaiting.closedReceived) {
-              awaiting.closedReceived = true;
-              clearRecordTimers(awaiting);
-              settleOutstandingRequests(awaiting);
-              releaseRecordResources(awaiting, false);
-              emitToAll(event);
-            }
-            finalizeAwaitingHostClose(awaiting);
+          // SDK 原子退役 + 每次登记最多一条 closed（CHECKPOINT2-REVIEW-1 §2）：closed 唯一归属当前
+          // 待关闭代次或当前代次；确认后即移除并唤醒重开。无法归属的 closed 一律吞掉并记日志。
+          const record = awaitingCloseById.get(event.sessionId) ?? sessionsById.get(event.sessionId);
+          if (!record) {
+            console.warn(`[dsh-orchestrator] swallowed unattributable session.closed for ${event.sessionId}`);
             return;
           }
-          const record = sessionsById.get(event.sessionId);
-          if (!record) return; // I1: no live generation, swallow
-          confirmGenerationClosed(record, event);
+          confirmGenerationClosed(record, record.suppressClosedEventOnConfirm ? null : event);
           return;
         }
 
@@ -1039,12 +1008,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
           if (owner.kind === "close") {
             requestRegistry.delete(event.requestId);
-            if (record) {
-              record.pendingCloseRequestIds.delete(event.requestId);
-              record.closeCompletedAlready = true;
-            }
+            record?.pendingCloseRequestIds.delete(event.requestId);
             emitToAll(event);
-            if (record) finalizeAwaitingHostClose(record);
             return;
           }
           // interrupt
@@ -1108,12 +1073,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
           if (owner.kind === "close") {
             requestRegistry.delete(event.requestId);
-            if (record) {
-              record.pendingCloseRequestIds.delete(event.requestId);
-              record.closeCompletedAlready = true;
-            }
+            record?.pendingCloseRequestIds.delete(event.requestId);
             emitToAll(event);
-            if (record) finalizeAwaitingHostClose(record);
             return;
           }
           requestRegistry.delete(event.requestId);
@@ -1418,9 +1379,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             // Keep the record awaiting a late session.closed; settle the host close once as failed.
             record.pendingCloseRequestIds.delete(input.requestId);
             requestRegistry.delete(input.requestId);
-            record.closeCompletedAlready = true;
             failRequest(input.requestId, errorMessage(err));
-            finalizeAwaitingHostClose(record);
           }
           return;
         }
@@ -1687,8 +1646,6 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             autoClose: null,
             awaitingInnerClosed: false,
             suppressClosedEventOnConfirm: false,
-            closeCompletedAlready: false,
-            closedReceived: false,
             fallbackCloseTimer: null,
             ownedTimers: new Set(),
             closeWaiters: [],
@@ -1811,33 +1768,45 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         closed = true;
         // Settle every outstanding host request BEFORE clearing listeners (I3).
         const allRecords = [...sessionsById.values(), ...awaitingCloseById.values()];
+        const settledHere = new Set<string>();
+        const failOnce = (reqId: string, msg: string) => {
+          if (settledHere.has(reqId)) return;
+          settledHere.add(reqId);
+          failRequest(reqId, msg);
+        };
         for (const record of allRecords) {
           clearRecordTimers(record);
           settleParkedCancelRequests(record);
           settlePendingWhileOpeningFailed(record);
           if (!record.openSettled) {
-            failRequest(record.openRequestId, "连接已关闭");
+            failOnce(record.openRequestId, "连接已关闭");
             record.openSettled = true;
           }
-          for (const reqId of record.pendingConfigRequests.keys()) failRequest(reqId, "连接已关闭");
+          for (const reqId of record.pendingConfigRequests.keys()) failOnce(reqId, "连接已关闭");
           record.pendingConfigRequests.clear();
           for (const cmid of record.pendingPromptClientMessageIds) failPrompt(record.sessionId, cmid, "连接已关闭");
           record.pendingPromptClientMessageIds.clear();
-          for (const reqId of record.pendingCloseRequestIds) failRequest(reqId, "连接已关闭");
+          for (const reqId of record.pendingCloseRequestIds) failOnce(reqId, "连接已关闭");
           record.pendingCloseRequestIds.clear();
-          for (const reqId of record.pendingInterruptRequestIds) failRequest(reqId, "连接已关闭");
+          for (const reqId of record.pendingInterruptRequestIds) failOnce(reqId, "连接已关闭");
           record.pendingInterruptRequestIds.clear();
           wakeCloseWaiters(record, false, "连接已关闭");
         }
-        for (const reqId of transientRequests) failRequest(reqId, "连接已关闭");
+        for (const reqId of transientRequests) failOnce(reqId, "连接已关闭");
         transientRequests.clear();
+        // Sweep registry for host CLOSE requests whose generation was already removed (session.closed
+        // arrived but request.completed(close) never did): still settle once. Other kinds are handled
+        // by the record loop above or deleted on settlement.
+        for (const [reqId, owner] of requestRegistry) {
+          if (owner.kind !== "close" || owner.settled) continue;
+          failOnce(reqId, "连接已关闭");
+        }
         requestRegistry.clear();
         promptRegistry.clear();
         unsubscribeInner?.();
         unsubscribeInner = null;
         listeners.clear();
         generationCounterBySession.clear();
-        closedGenCountBySession.clear();
         const finishCleanup = async () => {
           for (const record of allRecords) releaseRecordResources(record, true);
           await Promise.allSettled([...pendingCleanups]);
