@@ -16,6 +16,7 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
+import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import {
   buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
@@ -190,6 +191,19 @@ interface SessionRecord {
   queueTail: Promise<void>;
   /** Patch/route resources already released (idempotent cleanup across auto-close/closed/close()). */
   resourcesReleased: boolean;
+
+  // Ephemeral native-session self-cleanup (Layer A). `ephemeral` is decided ONCE at the
+  // session.open entry: `config.persist === false` AND no incoming `persistence` handle.
+  // A resume (persistence present) is NEVER ephemeral even when the caller passes
+  // persist:false, and the no-patch direct fallback can be fully persistent — absence
+  // of DSH_ORCH_PATCH_FILE is deliberately NOT a deletion criterion.
+  ephemeral: boolean;
+  /** Native DSH session ID extracted from session.opened persistence; null until then. */
+  ephemeralNativeSessionId: string | null;
+  /** Effective DSH home captured at open setup (null → cleaner resolves DSH_HOME/~/.dsh). */
+  ephemeralDshHome: string | null;
+  /** Idempotence latch: cleanup scheduled at most once per generation. */
+  ephemeralCleaned: boolean;
 }
 
 interface RequestOwner {
@@ -576,6 +590,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       if (managedActiveAtConnect && managedImageCapable) {
         wrappedEnv.DSH_ORCH_ALLOW_PROBE_IMAGE = "1";
       }
+      // Layer B probe flag: connection-level launches (capability probe / catalog) run
+      // `initialize` + `session/new` inside the base provider and never emit session.opened
+      // to the host, so the launcher itself must clean their header-only residue on exit.
+      // Strip any stale host-provided variant (any casing) before setting the canonical key;
+      // a residual EPHEMERAL_SESSION flag must never leak into the connection-level env.
+      deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_PROBE");
+      deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_SESSION");
+      wrappedEnv.DSH_ORCH_EPHEMERAL_PROBE = "1";
       const wrappedLaunch: ProviderLaunch = {
         command: process.execPath,
         args: [launcherPath, baseCmd, ...baseArgs],
@@ -592,6 +614,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const transientRequests = new Set<string>();
       const generationCounterBySession = new Map<string, number>();
       const pendingCleanups = new Set<Promise<void>>();
+      const ephemeralCleaner = createEphemeralDshCleaner();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
       let activeInner: ProviderConnection | null = null;
@@ -760,6 +783,35 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       };
 
       /**
+       * Layer A: schedule the idempotent native-session cleanup of an ephemeral generation.
+       * ONLY called at terminal points after the inner DSH child process has exited
+       * (confirmGenerationClosed / cleanupOpenFailure / abortClosedOpen / close()) — never
+       * from startAutoClose, where the child may still be running. Best-effort: scheduling
+       * failures warn and never throw; the job joins `pendingCleanups` for the bounded
+       * close() wait. The cleaner itself dedups concurrent schedules per native ID.
+       */
+      const scheduleEphemeralSessionCleanup = (record: SessionRecord): void => {
+        if (!record.ephemeral || !record.ephemeralNativeSessionId || record.ephemeralCleaned) return;
+        record.ephemeralCleaned = true;
+        try {
+          const job = ephemeralCleaner.schedule(record.ephemeralNativeSessionId, {
+            dshHome: record.ephemeralDshHome ?? undefined,
+          });
+          const cleanup: Promise<void> = job.then(() => undefined);
+          pendingCleanups.add(cleanup);
+          void cleanup.then(
+            () => pendingCleanups.delete(cleanup),
+            () => pendingCleanups.delete(cleanup),
+          );
+        } catch (err) {
+          console.warn(
+            `[dsh-orchestrator] Failed to schedule ephemeral session cleanup for ${record.sessionId}:`,
+            err,
+          );
+        }
+      };
+
+      /**
        * Settle every outstanding host request of a generation that reached a terminal inner state
        * (session.closed / runtime_failed) and release its resources. Host close requests keep their
        * registry entry until the SDK's request.completed(close) arrives (SDK order: closed→completed).
@@ -768,6 +820,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         clearRecordTimers(record);
         settleOutstandingRequests(record);
         releaseRecordResources(record, false);
+        scheduleEphemeralSessionCleanup(record);
         deleteRegistryForToken(record.routeToken, true);
         removeRecordMaps(record);
         wakeCloseWaiters(record, true);
@@ -783,6 +836,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         requestRegistry.delete(record.openRequestId);
         record.openSettled = true;
         releaseRecordResources(record, false);
+        scheduleEphemeralSessionCleanup(record);
         deleteRegistryForToken(record.routeToken, false);
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, message);
@@ -804,6 +858,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           await cleanupPatchFile(extraPatchPath).catch(() => undefined);
         }
         await releaseRecordResources(record, true);
+        scheduleEphemeralSessionCleanup(record);
         deleteRegistryForToken(record.routeToken, false);
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, "连接已关闭");
@@ -967,6 +1022,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             // Real inner capabilities BEFORE deferred clipping: authoritative fallback for
             // the per-request image preflight when no managed model record matches.
             record.innerOpenedCapabilities = new Set(event.capabilities ?? []);
+            // Layer A: cache the native DSH session ID of an ephemeral generation from the
+            // SDK persistence handle ({version:1,data:{sessionId}}). Extraction validates
+            // the ID shape; an unsafe/absent handle leaves null and disables cleanup.
+            if (record.ephemeral && !record.ephemeralNativeSessionId) {
+              record.ephemeralNativeSessionId = extractDshNativeSessionId(event.persistence);
+            }
             emitToAll(clipOpenedCapabilities(event));
             if (record.closeRequested && !record.fallbackCloseTimer) {
               const timer = setTimeout(() => {
@@ -1616,6 +1677,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             return;
           }
 
+          const effectiveDshHome =
+            nonEmptyEnvValue(options.dshHome) ??
+            nonEmptyEnvValue(input.config.env.DSH_HOME) ??
+            nonEmptyEnvValue(baseEnv.DSH_HOME);
           const nextEnv: Record<string, string> = { ...input.config.env };
           if (isElectronHost) {
             if (
@@ -1627,15 +1692,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             deleteEnvKeyCaseInsensitive(nextEnv, "ELECTRON_RUN_AS_NODE");
             nextEnv.ELECTRON_RUN_AS_NODE = "1";
           }
+          // Layer A env contract: UNCONDITIONALLY strip both internal ephemeral flags (any
+          // casing) so every persisted or resumed session — including the no-patch direct
+          // fallback — never inherits the connection-level DSH_ORCH_EPHEMERAL_PROBE from
+          // wrappedEnv or a stale host-provided variant. Only a genuinely ephemeral
+          // generation gets DSH_ORCH_EPHEMERAL_SESSION, and its effective DSH home is
+          // captured for the post-exit cleanup. (Overlay extraEnv only ever carries
+          // DSH_ORCH_PROXY_KEY, so nothing below can re-introduce these flags.)
+          deleteEnvKeyCaseInsensitive(nextEnv, "DSH_ORCH_EPHEMERAL_PROBE");
+          deleteEnvKeyCaseInsensitive(nextEnv, "DSH_ORCH_EPHEMERAL_SESSION");
+          if (record.ephemeral) {
+            nextEnv.DSH_ORCH_EPHEMERAL_SESSION = "1";
+            record.ephemeralDshHome = effectiveDshHome ?? null;
+          }
 
           if (proxyBaseUrl !== null) {
             record.reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, record.routeToken);
             record.reservedPatchKey = normalizePatchPathKey(record.reservedPatchPath);
             activePatchFiles.add(record.reservedPatchKey);
-            const effectiveDshHome =
-              nonEmptyEnvValue(options.dshHome) ??
-              nonEmptyEnvValue(input.config.env.DSH_HOME) ??
-              nonEmptyEnvValue(baseEnv.DSH_HOME);
             try {
               if (options.supplierStore) await options.supplierStore.ensureLoaded();
               if (closed) {
@@ -1773,6 +1847,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           }
           const generation = (generationCounterBySession.get(input.sessionId) ?? 0) + 1;
           generationCounterBySession.set(input.sessionId, generation);
+          // Layer A ephemerality decision (single authoritative point): a throwaway session is
+          // `persist: false` AND NOT a resume. An incoming persistence handle means the host is
+          // reopening an existing native session — never ephemeral, even with persist:false.
+          const isResuming = input.persistence !== undefined && input.persistence !== null;
+          const ephemeral = input.config.persist === false && !isResuming;
           const record: SessionRecord = {
             sessionId: input.sessionId,
             routeToken: randomUUID(),
@@ -1812,6 +1891,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             registeredSuppliers: null,
             resourcesReleased: false,
             queueTail: Promise.resolve(),
+            ephemeral,
+            ephemeralNativeSessionId: null,
+            ephemeralDshHome: null,
+            ephemeralCleaned: false,
           };
           sessionsById.set(input.sessionId, record);
           requestRegistry.set(input.requestId, { sessionId: input.sessionId, routeToken: record.routeToken, kind: "open" });
@@ -1960,7 +2043,23 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         generationCounterBySession.clear();
         const finishCleanup = async () => {
           for (const record of allRecords) releaseRecordResources(record, true);
-          await Promise.allSettled([...pendingCleanups]);
+          // Layer A: runs only AFTER closeInnerOnce / the bounded inner-close race, i.e. once
+          // the inner DSH child processes have exited (Windows file-lock safety). Sweep every
+          // still-registered ephemeral generation that no terminal event cleaned yet; the
+          // per-record latch keeps this idempotent with earlier trigger points.
+          for (const record of allRecords) scheduleEphemeralSessionCleanup(record);
+          // Bounded wait (2s, same order as the inner-close race below) so a stuck cleanup
+          // can never hang connection close; residue left behind is handled by the next pass.
+          const cleanupSnapshot = [...pendingCleanups];
+          if (cleanupSnapshot.length > 0) {
+            let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+            const cleanupTimeout = new Promise<void>((resolve) => {
+              cleanupTimer = setTimeout(resolve, 2_000);
+              cleanupTimer.unref?.();
+            });
+            await Promise.race([Promise.allSettled(cleanupSnapshot).then(() => undefined), cleanupTimeout]);
+            if (cleanupTimer) clearTimeout(cleanupTimer);
+          }
           for (const record of allRecords) {
             removeRecordMaps(record);
           }

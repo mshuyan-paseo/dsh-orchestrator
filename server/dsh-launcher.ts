@@ -34,6 +34,21 @@
  * per-session `input.config.env` carrying `DSH_ORCH_PATCH_FILE` / `DSH_ORCH_PROXY_KEY` /
  * the `ELECTRON_RUN_AS_NODE` strip flag.
  *
+ * ## Ephemeral probe/session self-cleanup (Layer B)
+ *
+ * Connection-level capability probes / `catalog` launches run `initialize` + `session/new`
+ * inside the base provider and never emit `session.opened` to the host, so only this launcher
+ * can clean their header-only DSH residue. With `DSH_ORCH_EPHEMERAL_PROBE=1` (set by
+ * `managed-provider.connect` on `wrappedEnv`) or `DSH_ORCH_EPHEMERAL_SESSION=1` (set per
+ * `persist: false` non-resume session open), the launcher tracks `session/new` request ids,
+ * captures the validated native `sessionId` from the responses, and after the dsh child exits
+ * removes `<dshHome>/sessions/<slug>/<id>` plus `session_projcache/sessions/<id>.{json,tmp}`
+ * (bounded 1500ms budget, Windows transient-lock retries, stderr warnings only, exit code
+ * untouched, `workspace.json` never read/written). Probe mode never cleans when a real
+ * `session/prompt` was sent. Both flags are stripped from the child env; ordinary persistent
+ * launches keep the zero-decode fast path with no extra parsing. Layer A (managed-provider +
+ * dsh-ephemeral-cleanup.ts) covers ephemeral business sessions after confirmed close/failure.
+ *
  * ## Windows `%` expansion defense
  *
  * `cmd.exe /d /s /c` expands `%VAR%` even inside double quotes. The primary path parses
@@ -48,6 +63,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
+import { isSafeDshSessionId } from "./dsh-ephemeral-cleanup.ts";
 
 function hasPathSeparator(value: string): boolean {
   return value.includes("/") || value.includes("\\");
@@ -305,6 +321,69 @@ export function rewriteDshLineForClient(
   return changed ? JSON.stringify(msg) : null;
 }
 
+/**
+ * Ephemeral session tracking (Layer B). Capability probes / `catalog` launches run
+ * `initialize` + `session/new` inside the base provider and never emit `session.opened`
+ * to the host, so only the launcher process itself can clean their header-only residue.
+ * When `DSH_ORCH_EPHEMERAL_PROBE=1` or `DSH_ORCH_EPHEMERAL_SESSION=1` is set, the launcher
+ * tracks `session/new` request ids (type-keyed like initialize ids), captures the native
+ * `sessionId` from the matching responses (validated against DSH_SESSION_ID_SHAPE), and
+ * remembers whether any real `session/prompt` was sent. Ordinary persistent launches keep
+ * the zero-decode fast path: these helpers are never fed and nothing extra is parsed.
+ * The pure helpers below mirror the LAUNCHER_BODY implementations 1:1.
+ */
+export interface EphemeralSessionTrackingState {
+  pendingNewSessionIds: Set<string>;
+  capturedEphemeralSessionIds: Set<string>;
+  sawPrompt: boolean;
+}
+
+export function createEphemeralSessionTrackingState(): EphemeralSessionTrackingState {
+  return {
+    pendingNewSessionIds: new Set<string>(),
+    capturedEphemeralSessionIds: new Set<string>(),
+    sawPrompt: false,
+  };
+}
+
+/** Client → DSH: track session/new request ids and any session/prompt (never rewrites). */
+export function trackEphemeralClientLine(text: string, state: EphemeralSessionTrackingState): void {
+  if (!text.includes("session/new") && !text.includes("session/prompt")) return;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!isPlainObject(msg)) return;
+  if (msg.method === "session/new" && msg.id !== undefined) {
+    state.pendingNewSessionIds.add(initializeIdKey(msg.id));
+  }
+  if (msg.method === "session/prompt") {
+    state.sawPrompt = true;
+  }
+}
+
+/** DSH → Client: capture the validated native sessionId of a tracked session/new response. */
+export function trackEphemeralDshLine(text: string, state: EphemeralSessionTrackingState): void {
+  if (state.pendingNewSessionIds.size === 0) return;
+  if (!text.includes('"id"')) return;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!isPlainObject(msg) || msg.id === undefined) return;
+  const key = initializeIdKey(msg.id);
+  if (!state.pendingNewSessionIds.has(key)) return;
+  state.pendingNewSessionIds.delete(key);
+  const sessionId = isPlainObject(msg.result) ? msg.result.sessionId : undefined;
+  if (typeof sessionId === "string" && isSafeDshSessionId(sessionId)) {
+    state.capturedEphemeralSessionIds.add(sessionId);
+  }
+}
+
 export interface NdJsonLineSplitter {
   /** Returns complete line payloads (bytes before each `0x0a`, optional trailing `\r` kept). */
   push(chunk: Buffer): Buffer[];
@@ -449,8 +528,16 @@ const LAUNCHER_BODY = String.raw`// dsh-launcher: zero-dependency launcher for d
 // promptCapabilities.image=true; real --patch sessions are never image-tampered. Resume
 // errors pass through untouched (no silent session/new fallback). RETIREMENT: remove this
 // bridge once the Paseo SDK natively supports session/resume.
+// Ephemeral self-cleanup (Layer B): DSH_ORCH_EPHEMERAL_PROBE=1 (connection-level probe/catalog)
+// or DSH_ORCH_EPHEMERAL_SESSION=1 (persist:false throwaway session) enables session/new tracking
+// and post-exit removal of the captured native session's transcript dir + session_projcache
+// files (probe mode never cleans after a real session/prompt; budget <=1500ms; warnings only;
+// exit code untouched; workspace.json never touched; both flags stripped from the child env).
+// Ordinary persistent launches keep the zero-decode fast path with no extra parsing.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { lstat, readdir, rm, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 
 function hasPathSeparator(value) {
@@ -579,6 +666,54 @@ function isPlainObject(value) {
 
 function initializeIdKey(id) {
   return typeof id + ":" + String(id);
+}
+
+// Ephemeral session tracking (Layer B) — 1:1 mirror of the exported TS helpers above.
+// DSH_SESSION_ID_SHAPE must stay identical to server/dsh-ephemeral-cleanup.ts (mirror-guard test).
+const DSH_SESSION_ID_SHAPE = /^(?:(?:[a-z][a-z0-9-]*-)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?:orchestrator|worker)-[0-9a-fA-F]{32})$/;
+
+function isSafeDshSessionId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && DSH_SESSION_ID_SHAPE.test(id);
+}
+
+function createEphemeralSessionTrackingState() {
+  return { pendingNewSessionIds: new Set(), capturedEphemeralSessionIds: new Set(), sawPrompt: false };
+}
+
+function trackEphemeralClientLine(text, state) {
+  if (!text.includes("session/new") && !text.includes("session/prompt")) return;
+  let msg;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!isPlainObject(msg)) return;
+  if (msg.method === "session/new" && msg.id !== undefined) {
+    state.pendingNewSessionIds.add(initializeIdKey(msg.id));
+  }
+  if (msg.method === "session/prompt") {
+    state.sawPrompt = true;
+  }
+}
+
+function trackEphemeralDshLine(text, state) {
+  if (state.pendingNewSessionIds.size === 0) return;
+  if (!text.includes('"id"')) return;
+  let msg;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!isPlainObject(msg) || msg.id === undefined) return;
+  const key = initializeIdKey(msg.id);
+  if (!state.pendingNewSessionIds.has(key)) return;
+  state.pendingNewSessionIds.delete(key);
+  const sessionId = isPlainObject(msg.result) ? msg.result.sessionId : undefined;
+  if (typeof sessionId === "string" && isSafeDshSessionId(sessionId)) {
+    state.capturedEphemeralSessionIds.add(sessionId);
+  }
 }
 
 function rewriteClientLineForDsh(text, pendingInitializeIds) {
@@ -742,6 +877,12 @@ const patchFile = process.env.DSH_ORCH_PATCH_FILE?.trim();
 const stripElectronEnv = process.env.DSH_ORCH_STRIP_ELECTRON_ENV === "1";
 const allowProbeImage = process.env.DSH_ORCH_ALLOW_PROBE_IMAGE === "1";
 const probeLaunch = !patchFile;
+// Layer B: connection-level probe launches (DSH_ORCH_EPHEMERAL_PROBE) and ephemeral business
+// sessions (DSH_ORCH_EPHEMERAL_SESSION) self-clean their header-only native session residue on
+// exit. Ordinary persistent launches set neither flag and keep the zero-decode fast path.
+const ephemeralProbe = process.env.DSH_ORCH_EPHEMERAL_PROBE === "1";
+const ephemeralSession = process.env.DSH_ORCH_EPHEMERAL_SESSION === "1";
+const cleanupOnExit = ephemeralProbe || ephemeralSession;
 // Windows env is case-insensitive: a mixed-case variant (Dsh_Orch_Patch_File) is the SAME
 // variable to the child, so strip every casing on win32; POSIX keys are case-sensitive.
 const deleteEnvKey = (env, name) => {
@@ -758,6 +899,9 @@ const childEnv = { ...process.env };
 deleteEnvKey(childEnv, "DSH_ORCH_PATCH_FILE");
 deleteEnvKey(childEnv, "DSH_ORCH_STRIP_ELECTRON_ENV");
 deleteEnvKey(childEnv, "DSH_ORCH_ALLOW_PROBE_IMAGE");
+// Internal orchestration flags must NEVER reach the dsh grandchild (any casing on Windows).
+deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_PROBE");
+deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_SESSION");
 if (stripElectronEnv) {
   deleteEnvKey(childEnv, "ELECTRON_RUN_AS_NODE");
 }
@@ -818,7 +962,10 @@ if (shim) {
 const LF = Buffer.from("\n");
 const INIT_MARKER = Buffer.from("initialize");
 const LOAD_MARKER = Buffer.from("session/load");
+const NEW_SESSION_MARKER = Buffer.from("session/new");
+const PROMPT_MARKER = Buffer.from("session/prompt");
 const pendingInitializeIds = new Set();
+const ephemeralTracking = createEphemeralSessionTrackingState();
 const clientSplitter = createNdJsonLineSplitter();
 const dshSplitter = createNdJsonLineSplitter();
 
@@ -827,23 +974,32 @@ process.stdout.on("error", () => undefined);
 process.stdin.on("error", () => undefined);
 
 // Zero-decode fast paths: non-target lines are never toString'd or JSON-parsed, so multi-MB
-// base64 image messages pass through as raw bytes without decode/copy overhead.
+// base64 image messages pass through as raw bytes without decode/copy overhead. With
+// cleanupOnExit the client fast path additionally decodes session/new + session/prompt lines
+// and the DSH fast path decodes responses while a session/new id is pending; ordinary
+// persistent launches never parse session/new or session/prompt at all.
 const clientLineToChunk = (line) => {
-  if (!line.includes(INIT_MARKER) && !line.includes(LOAD_MARKER)) return Buffer.concat([line, LF]);
+  const ephemeralTarget = cleanupOnExit && (line.includes(NEW_SESSION_MARKER) || line.includes(PROMPT_MARKER));
+  if (!line.includes(INIT_MARKER) && !line.includes(LOAD_MARKER) && !ephemeralTarget) return Buffer.concat([line, LF]);
   const text = line.toString("utf8").replace(/\r$/, "");
+  if (cleanupOnExit) trackEphemeralClientLine(text, ephemeralTracking);
   const rewritten = rewriteClientLineForDsh(text, pendingInitializeIds);
   return rewritten === null ? Buffer.concat([line, LF]) : Buffer.from(rewritten + "\n", "utf8");
 };
 const dshLineToChunk = (line) => {
-  if (pendingInitializeIds.size === 0) return Buffer.concat([line, LF]);
+  const ephemeralTarget = cleanupOnExit && ephemeralTracking.pendingNewSessionIds.size > 0;
+  if (pendingInitializeIds.size === 0 && !ephemeralTarget) return Buffer.concat([line, LF]);
   const text = line.toString("utf8").replace(/\r$/, "");
+  if (ephemeralTarget) trackEphemeralDshLine(text, ephemeralTracking);
   const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage);
   return rewritten === null ? Buffer.concat([line, LF]) : Buffer.from(rewritten + "\n", "utf8");
 };
 // Unterminated DSH residue keeps its no-\n form; only a tracked initialize may rewrite it.
 const dshRestToChunk = (rest) => {
-  if (pendingInitializeIds.size === 0) return rest;
+  const ephemeralTarget = cleanupOnExit && ephemeralTracking.pendingNewSessionIds.size > 0;
+  if (pendingInitializeIds.size === 0 && !ephemeralTarget) return rest;
   const text = rest.toString("utf8").replace(/\r$/, "");
+  if (ephemeralTarget) trackEphemeralDshLine(text, ephemeralTracking);
   const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage);
   return rewritten === null ? rest : Buffer.from(rewritten, "utf8");
 };
@@ -884,8 +1040,153 @@ child.on("error", (err) => {
 
 const SIGNAL_EXIT_CODES = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
 
+// ---- Layer B exit cleanup (mirror of server/dsh-ephemeral-cleanup.ts, zero-dependency) ----
+// Hard invariants: never touch storages/workspace.json; only validated session IDs; path
+// containment + symlink/junction refusal; bounded Windows transient-lock retries; total
+// budget <= 1500ms so exit is never blocked; failures warn on stderr and NEVER change the
+// process exit code. Runs only after the dsh child exited and dshPipe.done flushed every byte.
+const EPHEMERAL_RETRY_DELAYS_MS = [50, 150, 300];
+const EPHEMERAL_CLEANUP_BUDGET_MS = 1500;
+
+function isEphemeralTransientLock(code) {
+  return code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
+}
+
+async function ephemeralRemoveTree(target, deadline) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(target, { recursive: true });
+      return true;
+    } catch (err) {
+      const code = err && err.code;
+      if (code === "ENOENT") return false;
+      if (isEphemeralTransientLock(code) && attempt < EPHEMERAL_RETRY_DELAYS_MS.length && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, EPHEMERAL_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function ephemeralUnlinkFile(target, deadline) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await unlink(target);
+      return true;
+    } catch (err) {
+      const code = err && err.code;
+      if (code === "ENOENT") return false;
+      if (isEphemeralTransientLock(code) && attempt < EPHEMERAL_RETRY_DELAYS_MS.length && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, EPHEMERAL_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function cleanupEphemeralDshSessionArtifacts(dshHome, nativeSessionId, deadline) {
+  const candidates = [...new Set([nativeSessionId, nativeSessionId.replace(/^session-/, "")])];
+  let deleted = false;
+  const sessionsRoot = join(dshHome, "sessions");
+  const resolvedSessionsRoot = resolve(sessionsRoot);
+  let slugs = [];
+  try {
+    slugs = await readdir(sessionsRoot, { withFileTypes: true });
+  } catch {
+    // No sessions root: nothing to clean (projcache may still exist).
+  }
+  for (const slug of slugs) {
+    if (Date.now() >= deadline) return deleted;
+    // Dirent flags Windows junctions that lstat misses; only plain directories.
+    if (!slug.isDirectory() || slug.isSymbolicLink()) continue;
+    const slugDir = join(sessionsRoot, slug.name);
+    const resolvedSlugDir = resolve(slugDir);
+    if (!resolvedSlugDir.startsWith(resolvedSessionsRoot + sep)) continue;
+    let entries;
+    try {
+      entries = await readdir(slugDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const candidate of candidates) {
+      if (Date.now() >= deadline) return deleted;
+      const entry = entries.find((e) => e.name === candidate);
+      if (!entry || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const victim = join(slugDir, candidate);
+      if (!resolve(victim).startsWith(resolvedSlugDir + sep)) continue;
+      // Fail-closed on internal links: never recurse through a junction.
+      let inner;
+      try {
+        inner = await readdir(victim, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      if (inner.some((e) => e.isSymbolicLink())) continue;
+      try {
+        if (await ephemeralRemoveTree(victim, deadline)) deleted = true;
+      } catch (err) {
+        process.stderr.write("dsh-launcher: ephemeral transcript cleanup failed for " + victim + ": " + (err && err.message ? err.message : String(err)) + "\n");
+      }
+    }
+  }
+  const projcacheDir = join(dshHome, "storages", "session_projcache", "sessions");
+  const resolvedProjcacheDir = resolve(projcacheDir);
+  for (const candidate of candidates) {
+    for (const name of [candidate + ".json", "." + candidate + ".tmp"]) {
+      if (Date.now() >= deadline) return deleted;
+      const target = join(projcacheDir, name);
+      if (!resolve(target).startsWith(resolvedProjcacheDir + sep)) continue;
+      try {
+        const info = await lstat(target);
+        if (info.isSymbolicLink() || !info.isFile()) continue;
+      } catch {
+        continue;
+      }
+      try {
+        if (await ephemeralUnlinkFile(target, deadline)) deleted = true;
+      } catch (err) {
+        process.stderr.write("dsh-launcher: ephemeral projcache cleanup failed for " + target + ": " + (err && err.message ? err.message : String(err)) + "\n");
+      }
+    }
+  }
+  return deleted;
+}
+
+async function cleanupCapturedEphemeralSessions() {
+  const dshHome = getEnvCaseInsensitive(childEnv, "dsh_home")?.trim() || join(homedir(), ".dsh");
+  const deadline = Date.now() + EPHEMERAL_CLEANUP_BUDGET_MS;
+  for (const id of ephemeralTracking.capturedEphemeralSessionIds) {
+    if (Date.now() >= deadline) {
+      process.stderr.write("dsh-launcher: ephemeral cleanup budget exhausted; residue left for the next pass\n");
+      break;
+    }
+    if (!isSafeDshSessionId(id)) continue;
+    try {
+      await cleanupEphemeralDshSessionArtifacts(dshHome, id, deadline);
+    } catch (err) {
+      process.stderr.write("dsh-launcher: ephemeral cleanup failed for " + id + ": " + (err && err.message ? err.message : String(err)) + "\n");
+    }
+  }
+}
+
 child.on("close", (code, signal) => {
-  void dshPipe.done.then(() => {
+  void dshPipe.done.then(async () => {
+    // Layer B self-cleanup: probe mode additionally requires that NO real session/prompt was
+    // ever sent to this process (double insurance against a stale env flag deleting a live
+    // conversation); explicit ephemeral-session mode cleans even after prompts. Best-effort:
+    // any failure only warns and never alters the exit code below.
+    const shouldClean =
+      ephemeralTracking.capturedEphemeralSessionIds.size > 0 &&
+      (ephemeralSession || (ephemeralProbe && !ephemeralTracking.sawPrompt));
+    if (shouldClean) {
+      try {
+        await cleanupCapturedEphemeralSessions();
+      } catch (err) {
+        process.stderr.write("dsh-launcher: ephemeral cleanup failed: " + (err && err.message ? err.message : String(err)) + "\n");
+      }
+    }
     let exited = false;
     const doExit = () => {
       if (exited) return;

@@ -12,12 +12,14 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { copyFile, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import test from "node:test";
 import {
+  createEphemeralSessionTrackingState,
   createLinePipe,
   createNdJsonLineSplitter,
   DSH_LAUNCHER_SOURCE,
@@ -30,7 +32,10 @@ import {
   resolveNpmCmdShim,
   rewriteClientLineForDsh,
   rewriteDshLineForClient,
+  trackEphemeralClientLine,
+  trackEphemeralDshLine,
 } from "../server/dsh-launcher.ts";
+import { DSH_SESSION_ID_SHAPE } from "../server/dsh-ephemeral-cleanup.ts";
 
 // ---------------------------------------------------------------------------
 // 纯函数：Client → DSH 改写
@@ -316,6 +321,8 @@ appendFileSync(logPath, "ENV:" + JSON.stringify({
   allowProbeImage: process.env.DSH_ORCH_ALLOW_PROBE_IMAGE ?? null,
   patchFile: process.env.DSH_ORCH_PATCH_FILE ?? null,
   pct: process.env.__DSH_ORCH_PCT__ ?? null,
+  ephemeralProbe: process.env.DSH_ORCH_EPHEMERAL_PROBE ?? null,
+  ephemeralSession: process.env.DSH_ORCH_EPHEMERAL_SESSION ?? null,
 }) + "\\n");
 function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
 function handleLine(line) {
@@ -342,6 +349,15 @@ function handleLine(line) {
   }
   if (msg.method === "session/load") {
     send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "UNEXPECTED session/load reached the agent" } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    // Test-controlled native sessionId (real DSH generates it); defaults to a safe UUID.
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params?.sessionId ?? "2c376bd9-d367-491b-b22e-5d7171f0424c" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
     return;
   }
   if (msg.method === "echo/params") {
@@ -393,6 +409,8 @@ async function startLauncherHarness(
   dir: string,
   env: Record<string, string>,
   extraArgs: string[] = [],
+  /** Full env override (no process.env merge) — mirrors runLauncherForArgv's fullEnv contract. */
+  fullEnv?: Record<string, string>,
 ): Promise<LauncherHarness> {
   const launcherPath = join(dir, "dsh-launcher.mjs");
   await ensureLauncherFile(launcherPath);
@@ -403,7 +421,7 @@ async function startLauncherHarness(
   await writeFile(logPath, "", "utf8");
   await writeFile(rawLogPath, "", "utf8");
   const child = spawn(process.execPath, [launcherPath, process.execPath, agentPath, logPath, rawLogPath, ...extraArgs], {
-    env: { ...process.env, ...env },
+    env: fullEnv ?? { ...process.env, ...env },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   }) as ChildProcessWithoutNullStreams;
@@ -1265,4 +1283,313 @@ test("深度审计: LAUNCHER_BODY 镜像包含本轮全部修复的关键结构�
   assert.ok(body.includes('getEnvCaseInsensitive(childEnv, "path")'));
   assert.ok(body.includes('getEnvCaseInsensitive(childEnv, "pathext")'));
   assert.ok(body.includes('import { existsSync, readFileSync, statSync } from "node:fs";'));
+});
+
+// ---------------------------------------------------------------------------
+// 派单 J（TASK-J）Layer B：探测/临时会话自清理
+// ---------------------------------------------------------------------------
+
+const EPHEMERAL_NATIVE_ID = "2c376bd9-d367-491b-b22e-5d7171f0424c";
+const EPHEMERAL_OTHER_ID = "04e0dc44-58c4-4a95-93ba-98d4350d2be4";
+const EPHEMERAL_WORKSPACE_BYTES = Buffer.from('{"workspaces":[{"id":"ws-1"}],"version":3}\n', "utf8");
+
+test("trackEphemeralClientLine tracks session/new ids with typed keys and flags any session/prompt", () => {
+  const state = createEphemeralSessionTrackingState();
+  trackEphemeralClientLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/new", params: {} }), state);
+  assert.ok(state.pendingNewSessionIds.has("number:7"));
+  trackEphemeralClientLine(JSON.stringify({ jsonrpc: "2.0", id: "7", method: "session/new", params: {} }), state);
+  assert.ok(state.pendingNewSessionIds.has("string:7"));
+  assert.equal(state.pendingNewSessionIds.size, 2, "string:7 and number:7 must never collide");
+  assert.equal(state.sawPrompt, false);
+  trackEphemeralClientLine(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "session/prompt", params: {} }), state);
+  assert.equal(state.sawPrompt, true);
+  // Malformed lines, non-target methods, and id-less notifications are ignored.
+  trackEphemeralClientLine('{"method":"session/new", broken', state);
+  trackEphemeralClientLine(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "echo/params" }), state);
+  trackEphemeralClientLine(JSON.stringify({ jsonrpc: "2.0", method: "session/new" }), state);
+  assert.equal(state.pendingNewSessionIds.size, 2);
+});
+
+test("trackEphemeralDshLine captures only tracked safe sessionIds, consumes ids once, rejects traversal", () => {
+  const state = createEphemeralSessionTrackingState();
+  state.pendingNewSessionIds.add("number:2");
+  trackEphemeralDshLine(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: EPHEMERAL_NATIVE_ID } }), state);
+  assert.ok(state.capturedEphemeralSessionIds.has(EPHEMERAL_NATIVE_ID));
+  assert.equal(state.pendingNewSessionIds.size, 0);
+  // Unsafe sessionId: id consumed, nothing captured.
+  state.pendingNewSessionIds.add("number:3");
+  trackEphemeralDshLine(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { sessionId: "../../evil" } }), state);
+  assert.equal(state.capturedEphemeralSessionIds.size, 1);
+  assert.equal(state.pendingNewSessionIds.size, 0);
+  // Untracked id: untouched. Error response: consumed, nothing captured.
+  trackEphemeralDshLine(JSON.stringify({ jsonrpc: "2.0", id: 99, result: { sessionId: EPHEMERAL_OTHER_ID } }), state);
+  state.pendingNewSessionIds.add("number:4");
+  trackEphemeralDshLine(JSON.stringify({ jsonrpc: "2.0", id: 4, error: { code: -1, message: "x" } }), state);
+  assert.equal(state.capturedEphemeralSessionIds.size, 1);
+  assert.equal(state.pendingNewSessionIds.size, 0);
+  // Empty pending set: never parses (zero-overhead guard).
+  trackEphemeralDshLine(JSON.stringify({ jsonrpc: "2.0", id: 5, result: { sessionId: EPHEMERAL_OTHER_ID } }), state);
+  assert.equal(state.capturedEphemeralSessionIds.size, 1);
+});
+
+interface EphemeralDshHomeFixture {
+  dshHome: string;
+  victimDir: string;
+  victimProjcache: string[];
+  survivorDir: string;
+  survivorProjcache: string;
+  workspaceJsonPath: string;
+}
+
+async function makeEphemeralDshHome(root: string, id: string = EPHEMERAL_NATIVE_ID): Promise<EphemeralDshHomeFixture> {
+  const dshHome = join(root, ".dsh");
+  const victimDir = join(dshHome, "sessions", "--E-work-proj--", id);
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(join(victimDir, "session.v4.jsonl.zstd"), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x09, 0x00, 0x00]));
+  const survivorDir = join(dshHome, "sessions", "--E-work-proj--", EPHEMERAL_OTHER_ID);
+  await mkdir(survivorDir, { recursive: true });
+  await writeFile(join(survivorDir, "session.v4.jsonl.zstd"), "keep-me");
+  const projcacheDir = join(dshHome, "storages", "session_projcache", "sessions");
+  await mkdir(projcacheDir, { recursive: true });
+  const victimProjcache = [join(projcacheDir, `${id}.json`), join(projcacheDir, `.${id}.tmp`)];
+  for (const file of victimProjcache) await writeFile(file, '{"headerOnly":true}');
+  const survivorProjcache = join(projcacheDir, `${EPHEMERAL_OTHER_ID}.json`);
+  await writeFile(survivorProjcache, '{"keep":true}');
+  const workspaceJsonPath = join(dshHome, "storages", "workspace.json");
+  await writeFile(workspaceJsonPath, EPHEMERAL_WORKSPACE_BYTES);
+  return { dshHome, victimDir, victimProjcache, survivorDir, survivorProjcache, workspaceJsonPath };
+}
+
+async function assertEphemeralFixtureIntact(fx: EphemeralDshHomeFixture): Promise<void> {
+  assert.ok(existsSync(join(fx.victimDir, "session.v4.jsonl.zstd")), "victim transcript must survive");
+  for (const file of fx.victimProjcache) assert.ok(existsSync(file), `projcache must survive: ${file}`);
+  assert.ok(existsSync(join(fx.survivorDir, "session.v4.jsonl.zstd")));
+  assert.ok(existsSync(fx.survivorProjcache));
+  assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), EPHEMERAL_WORKSPACE_BYTES), 0);
+}
+
+async function assertEphemeralVictimCleaned(fx: EphemeralDshHomeFixture): Promise<void> {
+  assert.equal(existsSync(fx.victimDir), false, "victim transcript dir must be removed");
+  for (const file of fx.victimProjcache) assert.equal(existsSync(file), false, `projcache must be removed: ${file}`);
+  // Unrelated persisted artifacts and workspace.json are never touched.
+  assert.ok(existsSync(join(fx.survivorDir, "session.v4.jsonl.zstd")));
+  assert.ok(existsSync(fx.survivorProjcache));
+  assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), EPHEMERAL_WORKSPACE_BYTES), 0, "workspace.json bytes must be identical");
+}
+
+/** Runs initialize + session/new (test-controlled native id) and optionally a real prompt. */
+async function driveEphemeralLauncher(
+  harness: LauncherHarness,
+  options: { nativeSessionId?: string; sendPrompt?: boolean } = {},
+): Promise<void> {
+  harness.sendLine({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  await harness.waitForResponse(1);
+  harness.sendLine({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "session/new",
+    params: { cwd: "E:\\work", mcpServers: [], sessionId: options.nativeSessionId ?? EPHEMERAL_NATIVE_ID },
+  });
+  const created = await harness.waitForResponse(2);
+  assert.equal((created.result as { sessionId: string }).sessionId, options.nativeSessionId ?? EPHEMERAL_NATIVE_ID);
+  if (options.sendPrompt) {
+    harness.sendLine({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: options.nativeSessionId ?? EPHEMERAL_NATIVE_ID, prompt: [{ type: "text", text: "hi" }] } });
+    await harness.waitForResponse(3);
+  }
+}
+
+async function readAgentEnvSeen(dir: string): Promise<Record<string, string | null>> {
+  const agentLines = (await readFile(join(dir, "agent-lines.log"), "utf8")).split("\n").filter(Boolean);
+  const envLine = agentLines.find((l) => l.startsWith("ENV:"));
+  assert.ok(envLine, "agent must log its env");
+  return JSON.parse(envLine!.slice(4)) as Record<string, string | null>;
+}
+
+test("Layer B E2E: ephemeralProbe=1 without session/prompt cleans transcript + projcache on exit, strips flags, keeps exit code 0", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-probe-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    harness = await startLauncherHarness(dir, { DSH_ORCH_EPHEMERAL_PROBE: "1", DSH_HOME: fx.dshHome });
+    await driveEphemeralLauncher(harness);
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0, "cleanup must never change the exit code");
+    await assertEphemeralVictimCleaned(fx);
+    const envSeen = await readAgentEnvSeen(dir);
+    assert.equal(envSeen.ephemeralProbe, null, "DSH_ORCH_EPHEMERAL_PROBE must not leak to dsh");
+    assert.equal(envSeen.ephemeralSession, null, "DSH_ORCH_EPHEMERAL_SESSION must not leak to dsh");
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: ephemeralProbe=1 but a real session/prompt was sent → double insurance, NEVER cleans", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-prompt-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    harness = await startLauncherHarness(dir, { DSH_ORCH_EPHEMERAL_PROBE: "1", DSH_HOME: fx.dshHome });
+    await driveEphemeralLauncher(harness, { sendPrompt: true });
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    await assertEphemeralFixtureIntact(fx);
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: ephemeralSession=1 cleans on exit even after a real session/prompt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-session-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    harness = await startLauncherHarness(dir, { DSH_ORCH_EPHEMERAL_SESSION: "1", DSH_HOME: fx.dshHome });
+    await driveEphemeralLauncher(harness, { sendPrompt: true });
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    await assertEphemeralVictimCleaned(fx);
+    const envSeen = await readAgentEnvSeen(dir);
+    assert.equal(envSeen.ephemeralSession, null);
+    assert.equal(envSeen.ephemeralProbe, null);
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: no flags (ordinary persistent launch) → zero touch, session/new passes through intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-none-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    harness = await startLauncherHarness(dir, { DSH_HOME: fx.dshHome });
+    await driveEphemeralLauncher(harness, { sendPrompt: true });
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    await assertEphemeralFixtureIntact(fx);
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: malicious sessionId (../../evil) is rejected — nothing outside the validated shape is ever deleted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-evil-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    // A real directory outside dshHome that a traversal payload would target.
+    const evilTarget = join(dir, "evil-target");
+    await mkdir(evilTarget, { recursive: true });
+    await writeFile(join(evilTarget, "precious.txt"), "do-not-delete");
+    harness = await startLauncherHarness(dir, { DSH_ORCH_EPHEMERAL_PROBE: "1", DSH_HOME: fx.dshHome });
+    await driveEphemeralLauncher(harness, { nativeSessionId: "../../evil" });
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    assert.ok(existsSync(join(evilTarget, "precious.txt")), "traversal target must survive");
+    // Nothing was captured, so even the safe fixture stays untouched.
+    await assertEphemeralFixtureIntact(fx);
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: session- prefixed native id cleans the stripped on-disk candidate; DSH_HOME is respected", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-prefix-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    // On-disk artifacts WITHOUT the prefix; the wire handle carries session-<uuid>.
+    const fx = await makeEphemeralDshHome(dir, EPHEMERAL_NATIVE_ID);
+    harness = await startLauncherHarness(dir, {
+      DSH_ORCH_EPHEMERAL_SESSION: "1",
+      DSH_HOME: fx.dshHome,
+    });
+    await driveEphemeralLauncher(harness, { nativeSessionId: `session-${EPHEMERAL_NATIVE_ID}` });
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    await assertEphemeralVictimCleaned(fx);
+    // The real ~/.dsh must never be touched: everything lived under the isolated DSH_HOME.
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer B E2E: Windows mixed-case Dsh_Orch_Ephemeral_Probe / Dsh_Home are recognized AND stripped", { skip: process.platform !== "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-eph-case-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    const fx = await makeEphemeralDshHome(dir);
+    // Build an env whose ONLY dsh_home / ephemeral keys are the mixed-case variants.
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (typeof v !== "string") continue;
+      const lower = k.toLowerCase();
+      if (lower === "dsh_home" || lower === "dsh_orch_ephemeral_probe" || lower === "dsh_orch_ephemeral_session") continue;
+      env[k] = v;
+    }
+    env.Dsh_Home = fx.dshHome;
+    env.Dsh_Orch_Ephemeral_Probe = "1";
+    // fullEnv override: the ambient process may itself run inside a DSH session with an exact
+    // DSH_HOME key; merging would leave two casings pointing at different homes.
+    harness = await startLauncherHarness(dir, {}, [], env);
+    await driveEphemeralLauncher(harness);
+    const child = harness.child;
+    await harness.close();
+    harness = null;
+    assert.equal(child.exitCode, 0);
+    await assertEphemeralVictimCleaned(fx);
+    const envSeen = await readAgentEnvSeen(dir);
+    assert.equal(envSeen.ephemeralProbe, null, "mixed-case probe flag must be stripped from the child env");
+    assert.equal(envSeen.ephemeralSession, null);
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("深度审计: LAUNCHER_BODY 镜像 Layer B 清理契约（ID 正则一致/标志剥离/双重保险/限时预算/零触碰 workspace.json）", () => {
+  const body = DSH_LAUNCHER_SOURCE;
+  // The zero-dependency body must carry the EXACT canonical ID shape regex.
+  assert.ok(body.includes(DSH_SESSION_ID_SHAPE.source), "body ID shape regex drifted from dsh-ephemeral-cleanup.ts");
+  assert.ok(body.includes('const ephemeralProbe = process.env.DSH_ORCH_EPHEMERAL_PROBE === "1";'));
+  assert.ok(body.includes('const ephemeralSession = process.env.DSH_ORCH_EPHEMERAL_SESSION === "1";'));
+  assert.ok(body.includes("const cleanupOnExit = ephemeralProbe || ephemeralSession;"));
+  assert.ok(body.includes('deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_PROBE");'));
+  assert.ok(body.includes('deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_SESSION");'));
+  // Fast paths stay gated on cleanupOnExit: persistent launches never parse session/new|prompt.
+  assert.ok(body.includes("const ephemeralTarget = cleanupOnExit && (line.includes(NEW_SESSION_MARKER) || line.includes(PROMPT_MARKER));"));
+  assert.ok(body.includes("if (cleanupOnExit) trackEphemeralClientLine(text, ephemeralTracking);"));
+  assert.ok(body.includes("const ephemeralTarget = cleanupOnExit && ephemeralTracking.pendingNewSessionIds.size > 0;"));
+  // Double insurance + bounded budget + retries + DSH_HOME resolution.
+  assert.ok(body.includes("(ephemeralSession || (ephemeralProbe && !ephemeralTracking.sawPrompt))"));
+  assert.ok(body.includes("const EPHEMERAL_CLEANUP_BUDGET_MS = 1500;"));
+  assert.ok(body.includes("const EPHEMERAL_RETRY_DELAYS_MS = [50, 150, 300];"));
+  assert.ok(body.includes('getEnvCaseInsensitive(childEnv, "dsh_home")'));
+  assert.ok(body.includes("function trackEphemeralClientLine(text, state)"));
+  assert.ok(body.includes("function trackEphemeralDshLine(text, state)"));
+  assert.ok(body.includes("function isSafeDshSessionId(id)"));
+  // workspace.json is never a cleanup target (no quoted literal anywhere in the body).
+  assert.equal(body.includes('"workspace.json"'), false, "body must never reference workspace.json as a path");
+  // Cleanup runs after dshPipe.done and before doExit inside child.on("close").
+  const closeIdx = body.indexOf('child.on("close", (code, signal) => {');
+  const pipeDoneIdx = body.indexOf("void dshPipe.done.then(async () => {", closeIdx);
+  const shouldCleanIdx = body.indexOf("const shouldClean =", pipeDoneIdx);
+  const doExitIdx = body.indexOf("const doExit = () => {", pipeDoneIdx);
+  assert.ok(closeIdx >= 0 && pipeDoneIdx > closeIdx && shouldCleanIdx > pipeDoneIdx && doExitIdx > shouldCleanIdx);
 });

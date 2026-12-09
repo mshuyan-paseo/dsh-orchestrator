@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3327,6 +3328,547 @@ test("session.open: close() during ensureLoaded suspension releases reserved pat
   } finally {
     releaseGate();
     await proxy.close().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 派单 J（TASK-J）Layer A：临时业务会话兜底自清理
+// （persist:false 且非恢复；终态点触发；绝不触碰持久化/恢复会话与 workspace.json）
+// ---------------------------------------------------------------------------
+
+const EPHEMERAL_NATIVE_ID = "6ef5b124-897a-47b2-bef5-5ce7d02e94ab";
+const EPHEMERAL_RESUME_ID = "2b7e51e9-8263-4f40-8cd1-79b0781197f9";
+const EPHEMERAL_SURVIVOR_ID = "4e19754e-86b5-4e8d-894a-928886ec5378";
+const EPHEMERAL_WORKSPACE_BYTES = Buffer.from('{"workspaces":[{"id":"ws-keep"}],"version":7}\n', "utf8");
+
+/** Platform-aware env presence: Windows keys are case-insensitive, POSIX keys are exact. */
+const envHasKey = (env: Readonly<Record<string, string>>, key: string): boolean => {
+  if (process.platform !== "win32") return env[key] !== undefined;
+  const lower = key.toLowerCase();
+  return Object.keys(env).some((k) => k.toLowerCase() === lower);
+};
+
+const waitForPathRemoved = async (target: string, timeoutMs = 4000): Promise<void> => {
+  const start = Date.now();
+  while (existsSync(target)) {
+    if (Date.now() - start > timeoutMs) throw new Error(`waitForPathRemoved: still exists: ${target}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+interface EphemeralVictimFixture {
+  victimDir: string;
+  projcacheJson: string;
+  projcacheTmp: string;
+  survivorDir: string;
+  workspaceJsonPath: string;
+}
+
+const makeEphemeralVictim = async (dshHome: string, id: string): Promise<EphemeralVictimFixture> => {
+  const victimDir = join(dshHome, "sessions", "--E-work-proj--", id);
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(join(victimDir, "session.v4.jsonl.zstd"), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00]));
+  const survivorDir = join(dshHome, "sessions", "--E-work-proj--", EPHEMERAL_SURVIVOR_ID);
+  await mkdir(survivorDir, { recursive: true });
+  await writeFile(join(survivorDir, "session.v4.jsonl.zstd"), "keep-me");
+  const projcacheDir = join(dshHome, "storages", "session_projcache", "sessions");
+  await mkdir(projcacheDir, { recursive: true });
+  const projcacheJson = join(projcacheDir, `${id}.json`);
+  const projcacheTmp = join(projcacheDir, `.${id}.tmp`);
+  await writeFile(projcacheJson, '{"headerOnly":true}');
+  await writeFile(projcacheTmp, '{"headerOnly":true}');
+  const workspaceJsonPath = join(dshHome, "storages", "workspace.json");
+  await writeFile(workspaceJsonPath, EPHEMERAL_WORKSPACE_BYTES);
+  return { victimDir, projcacheJson, projcacheTmp, survivorDir, workspaceJsonPath };
+};
+
+const assertEphemeralVictimIntact = async (fx: EphemeralVictimFixture): Promise<void> => {
+  assert.ok(existsSync(join(fx.victimDir, "session.v4.jsonl.zstd")), "victim transcript must survive");
+  assert.ok(existsSync(fx.projcacheJson));
+  assert.ok(existsSync(fx.projcacheTmp));
+  assert.ok(existsSync(join(fx.survivorDir, "session.v4.jsonl.zstd")));
+  assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), EPHEMERAL_WORKSPACE_BYTES), 0);
+};
+
+const assertEphemeralVictimCleaned = async (fx: EphemeralVictimFixture): Promise<void> => {
+  await waitForPathRemoved(fx.victimDir);
+  await waitForPathRemoved(fx.projcacheJson);
+  await waitForPathRemoved(fx.projcacheTmp);
+  assert.ok(existsSync(join(fx.survivorDir, "session.v4.jsonl.zstd")), "unrelated persisted session must survive");
+  assert.equal(
+    Buffer.compare(await readFile(fx.workspaceJsonPath), EPHEMERAL_WORKSPACE_BYTES),
+    0,
+    "workspace.json bytes must be identical",
+  );
+};
+
+const ephemeralOpenInput = (
+  requestId: string,
+  sessionId: string,
+  cwd: string,
+  options?: {
+    persist?: boolean;
+    persistence?: { version: number; data: { sessionId: string } };
+    env?: Record<string, string>;
+  },
+): ProviderInput => ({
+  type: "session.open",
+  requestId,
+  sessionId,
+  history: "skip",
+  ...(options?.persistence ? { persistence: options.persistence } : {}),
+  config: {
+    cwd,
+    env: options?.env ?? {},
+    mcpServers: {},
+    settings: {},
+    persist: options?.persist ?? false,
+  },
+});
+
+const ephemeralOpened = (requestId: string, sessionId: string, cwd: string, nativeId: string | null): ProviderEvent => ({
+  type: "session.opened",
+  requestId,
+  sessionId,
+  capabilities: ["prompt.message"],
+  restoration: "core",
+  cwd,
+  ...(nativeId ? { persistence: { version: 1, data: { sessionId: nativeId } } } : {}),
+});
+
+const makeEphemeralProvider = (options: {
+  proxy: LocalUpstreamProxy;
+  dshHome: string;
+  patchDir: string;
+  fake: FakeInner;
+  onConnect?: (req: ProviderConnectRequest) => void;
+  openSendThrows?: boolean;
+}) =>
+  createManagedDshProvider({
+    proxy: options.proxy,
+    dshHome: options.dshHome,
+    patchDir: options.patchDir,
+    createBaseProvider: () => ({
+      id: "dsh-managed",
+      label: "DSH",
+      connect: async (req: ProviderConnectRequest): Promise<ProviderConnection> => {
+        options.onConnect?.(req);
+        if (options.openSendThrows) {
+          return {
+            ...options.fake.inner,
+            send: async (input: ProviderInput) => {
+              if (input.type === "session.open") throw new Error("synthetic open dispatch failure");
+              await options.fake.inner.send(input);
+            },
+          };
+        }
+        return options.fake.inner;
+      },
+    }),
+  });
+
+test("Layer A: wrappedLaunch.env always carries DSH_ORCH_EPHEMERAL_PROBE=1 and strips residual ephemeral flags (any casing)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-env-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    const captured: { env: Record<string, string> | null } = { env: null };
+    const provider = makeEphemeralProvider({
+      proxy,
+      dshHome,
+      patchDir: join(dir, "patches"),
+      fake,
+      onConnect: (req) => {
+        captured.env = req.launch?.env ?? null;
+      },
+    });
+    const staleEnv: Record<string, string> = { DSH_ORCH_EPHEMERAL_SESSION: "1" };
+    if (process.platform === "win32") staleEnv.Dsh_Orch_Ephemeral_Probe = "stale";
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: staleEnv },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const launchEnv = captured.env;
+    assert.ok(launchEnv, "base connect must receive wrappedLaunch.env");
+    assert.equal(launchEnv.DSH_ORCH_EPHEMERAL_PROBE, "1");
+    assert.equal(envHasKey(launchEnv, "DSH_ORCH_EPHEMERAL_SESSION"), false, "residual session flag must be stripped");
+    if (process.platform === "win32") {
+      assert.equal(
+        Object.keys(launchEnv).filter((k) => k.toLowerCase() === "dsh_orch_ephemeral_probe").length,
+        1,
+        "exactly one canonical probe key after mixed-case stripping",
+      );
+    }
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: persistent session.open strips both ephemeral flags on the managed AND no-patch fallback paths", async () => {
+  const staleEnv: Record<string, string> = {
+    DSH_ORCH_EPHEMERAL_PROBE: "1",
+    DSH_ORCH_EPHEMERAL_SESSION: "1",
+    KEEP_ME: "1",
+  };
+  if (process.platform === "win32") staleEnv.Dsh_Orch_Ephemeral_Session = "1";
+
+  // Managed path (live proxy + patch overlay).
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-persist-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-p", "sess-p", dir, { persist: true, env: staleEnv }));
+    const sent = fake.sent.find((m) => m.type === "session.open");
+    assert.ok(sent && sent.type === "session.open");
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false);
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false);
+    assert.equal(sent.config.env.KEEP_ME, "1");
+    assert.ok(sent.config.env.DSH_ORCH_PATCH_FILE, "managed path keeps its patch overlay");
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // No-patch direct fallback (proxy already closed): persistent, flag-free, patch-free.
+  const dir2 = await mkdtemp(join(tmpdir(), "dsh-managed-eph-fallback-"));
+  const closedProxy = new LocalUpstreamProxy();
+  await closedProxy.close();
+  try {
+    const dshHome = join(dir2, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy: closedProxy, dshHome, patchDir: join(dir2, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-f", "sess-f", dir2, { persist: true, env: staleEnv }));
+    const sent = fake.sent.find((m) => m.type === "session.open");
+    assert.ok(sent && sent.type === "session.open");
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false, "fallback must not inherit the probe flag");
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false);
+    assert.equal(sent.config.env.DSH_ORCH_PATCH_FILE, undefined);
+    assert.equal(sent.config.env.KEEP_ME, "1");
+    await conn.close();
+  } finally {
+    await closedProxy.close().catch(() => undefined);
+    await rm(dir2, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: persist:false without persistence injects DSH_ORCH_EPHEMERAL_SESSION=1 (managed and fallback)", async () => {
+  for (const mode of ["managed", "fallback"] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `dsh-managed-eph-inject-${mode}-`));
+    const proxy = new LocalUpstreamProxy();
+    if (mode === "fallback") await proxy.close();
+    try {
+      const dshHome = join(dir, ".dsh");
+      await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+      const fake = makeFakeInner();
+      const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+      const conn = await provider.connect({
+        launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+        versions: [1],
+        capabilities: ["prompt.message"],
+      });
+      await conn.send(ephemeralOpenInput("open-e", "sess-e", dir));
+      const sent = fake.sent.find((m) => m.type === "session.open");
+      assert.ok(sent && sent.type === "session.open");
+      assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_SESSION, "1", `${mode}: ephemeral session flag injected`);
+      assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false, `${mode}: probe flag never per-session`);
+      await conn.close();
+    } finally {
+      await proxy.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Layer A: a resume carrying persistence is NEVER ephemeral even with persist:false — no flag, no cleanup, ever", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-resume-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_RESUME_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(
+      ephemeralOpenInput("open-r", "sess-r", dir, {
+        persist: false,
+        persistence: { version: 1, data: { sessionId: EPHEMERAL_RESUME_ID } },
+      }),
+    );
+    const sent = fake.sent.find((m) => m.type === "session.open");
+    assert.ok(sent && sent.type === "session.open");
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false, "resume must not be flagged ephemeral");
+    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false);
+    fake.emit(ephemeralOpened("open-r", "sess-r", dir, EPHEMERAL_RESUME_ID));
+    fake.emit({ type: "session.ready", requestId: "open-r", sessionId: "sess-r" });
+    fake.emit({ type: "session.closed", sessionId: "sess-r" });
+    await new Promise((r) => setTimeout(r, 80));
+    await assertEphemeralVictimIntact(fx);
+    await conn.close();
+    await new Promise((r) => setTimeout(r, 40));
+    await assertEphemeralVictimIntact(fx);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: session.opened caches the native id; session.closed triggers cleanup — never while the session is open", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-closed-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-c", "sess-c", dir));
+    fake.emit(ephemeralOpened("open-c", "sess-c", dir, EPHEMERAL_NATIVE_ID));
+    fake.emit({ type: "session.ready", requestId: "open-c", sessionId: "sess-c" });
+    await new Promise((r) => setTimeout(r, 60));
+    await assertEphemeralVictimIntact(fx); // open session: absolutely no early cleanup
+    fake.emit({ type: "session.closed", sessionId: "sess-c" });
+    await assertEphemeralVictimCleaned(fx);
+    // A duplicate late closed event is swallowed and never deletes twice.
+    fake.emit({ type: "session.closed", sessionId: "sess-c" });
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: session.runtime_failed triggers ephemeral cleanup at the terminal point", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-runtime-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-rt", "sess-rt", dir));
+    fake.emit(ephemeralOpened("open-rt", "sess-rt", dir, EPHEMERAL_NATIVE_ID));
+    fake.emit({ type: "session.ready", requestId: "open-rt", sessionId: "sess-rt" });
+    fake.emit({ type: "session.runtime_failed", sessionId: "sess-rt", error: { message: "runtime crashed" } });
+    await assertEphemeralVictimCleaned(fx);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: a late request.failed for the open request cleans the captured ephemeral native session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-openfail-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-lf", "sess-lf", dir));
+    // opened arrived (native id captured) but the open request then fails before ready.
+    fake.emit(ephemeralOpened("open-lf", "sess-lf", dir, EPHEMERAL_NATIVE_ID));
+    fake.emit({ type: "request.failed", requestId: "open-lf", error: { message: "late open failure" } });
+    await assertEphemeralVictimCleaned(fx);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: close() sweeps still-registered ephemeral generations after inner close and waits (bounded) for cleanup", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-close-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-cl", "sess-cl", dir));
+    fake.emit(ephemeralOpened("open-cl", "sess-cl", dir, EPHEMERAL_NATIVE_ID));
+    // No ready / closed events: the generation is still registered when close() lands.
+    await assertEphemeralVictimIntact(fx);
+    await conn.close();
+    // close() awaited the bounded pendingCleanups window: the victim is already gone.
+    assert.equal(existsSync(fx.victimDir), false);
+    assert.equal(existsSync(fx.projcacheJson), false);
+    assert.equal(existsSync(fx.projcacheTmp), false);
+    assert.ok(existsSync(join(fx.survivorDir, "session.v4.jsonl.zstd")));
+    assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), EPHEMERAL_WORKSPACE_BYTES), 0);
+    assert.equal(fake.closeCount(), 1, "inner connection closed exactly once");
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: startAutoClose NEVER cleans early — cleanup waits for the confirming session.closed (ready-driven and timer-driven)", async () => {
+  // Scenario 1: close parked during opening, released at session.ready → startAutoClose.
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-autoclose-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-ac", "sess-ac", dir));
+    await conn.send({ type: "session.close", requestId: "close-ac", sessionId: "sess-ac" });
+    fake.emit(ephemeralOpened("open-ac", "sess-ac", dir, EPHEMERAL_NATIVE_ID));
+    fake.emit({ type: "session.ready", requestId: "open-ac", sessionId: "sess-ac" });
+    // startAutoClose ran synchronously at ready; the inner close was dispatched...
+    assert.ok(fake.sent.some((m) => m.type === "session.close" && m.sessionId === "sess-ac"));
+    await new Promise((r) => setTimeout(r, 80));
+    // ...but the child has NOT confirmed exit: residue must still be untouched.
+    await assertEphemeralVictimIntact(fx);
+    fake.emit({ type: "session.closed", sessionId: "sess-ac" });
+    await assertEphemeralVictimCleaned(fx);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // Scenario 2: opened-stage fallback timer (50ms) drives startAutoClose without ready.
+  const dir2 = await mkdtemp(join(tmpdir(), "dsh-managed-eph-autoclose-timer-"));
+  const proxy2 = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir2, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy: proxy2, dshHome, patchDir: join(dir2, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-ac2", "sess-ac2", dir2));
+    await conn.send({ type: "session.close", requestId: "close-ac2", sessionId: "sess-ac2" });
+    fake.emit(ephemeralOpened("open-ac2", "sess-ac2", dir2, EPHEMERAL_NATIVE_ID));
+    await new Promise((r) => setTimeout(r, 120)); // fallback timer fired → startAutoClose
+    assert.ok(fake.sent.some((m) => m.type === "session.close" && m.sessionId === "sess-ac2"));
+    await assertEphemeralVictimIntact(fx); // still no early cleanup
+    fake.emit({ type: "session.closed", sessionId: "sess-ac2" });
+    await assertEphemeralVictimCleaned(fx);
+    await conn.close();
+  } finally {
+    await proxy2.close();
+    await rm(dir2, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: open dispatch failure settles honestly; without a captured native id nothing is deleted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-dispatch-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake, openSendThrows: true });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+    await conn.send(ephemeralOpenInput("open-df", "sess-df", dir));
+    assert.ok(
+      received.some((e) => e.type === "request.failed" && e.requestId === "open-df"),
+      "dispatch failure must settle the open request as failed",
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    // session.opened never arrived → no native id → fail-closed: nothing deleted.
+    await assertEphemeralVictimIntact(fx);
+    await conn.close();
+    await assertEphemeralVictimIntact(fx);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Layer A: an unsafe native id in session.opened persistence disables cleanup (fail-closed)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-eph-unsafe-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fx = await makeEphemeralVictim(dshHome, EPHEMERAL_NATIVE_ID);
+    const fake = makeFakeInner();
+    const provider = makeEphemeralProvider({ proxy, dshHome, patchDir: join(dir, "patches"), fake });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    await conn.send(ephemeralOpenInput("open-us", "sess-us", dir));
+    fake.emit(ephemeralOpened("open-us", "sess-us", dir, "../../evil"));
+    fake.emit({ type: "session.ready", requestId: "open-us", sessionId: "sess-us" });
+    fake.emit({ type: "session.closed", sessionId: "sess-us" });
+    await new Promise((r) => setTimeout(r, 80));
+    await assertEphemeralVictimIntact(fx);
+    await conn.close();
+    await assertEphemeralVictimIntact(fx);
+  } finally {
+    await proxy.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
