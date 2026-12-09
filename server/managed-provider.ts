@@ -595,6 +595,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       // to the host, so the launcher itself must clean their header-only residue on exit.
       // Strip any stale host-provided variant (any casing) before setting the canonical key;
       // a residual EPHEMERAL_SESSION flag must never leak into the connection-level env.
+      // This PROBE="1" is a CONNECTION-level default only: every session-level launch
+      // explicitly overrides it to "0" in openSetup, because the SDK session-spawn merge
+      // ({ ...launch.env, ...config.env }) is override-only — deleting a session-env key
+      // cannot undo this connection-level value (TASK-J2 BLOCKER-1).
       deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_PROBE");
       deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_SESSION");
       wrappedEnv.DSH_ORCH_EPHEMERAL_PROBE = "1";
@@ -1692,17 +1696,26 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             deleteEnvKeyCaseInsensitive(nextEnv, "ELECTRON_RUN_AS_NODE");
             nextEnv.ELECTRON_RUN_AS_NODE = "1";
           }
-          // Layer A env contract: UNCONDITIONALLY strip both internal ephemeral flags (any
-          // casing) so every persisted or resumed session — including the no-patch direct
-          // fallback — never inherits the connection-level DSH_ORCH_EPHEMERAL_PROBE from
-          // wrappedEnv or a stale host-provided variant. Only a genuinely ephemeral
-          // generation gets DSH_ORCH_EPHEMERAL_SESSION, and its effective DSH home is
-          // captured for the post-exit cleanup. (Overlay extraEnv only ever carries
-          // DSH_ORCH_PROXY_KEY, so nothing below can re-introduce these flags.)
+          // Session-level env contract (TASK-J2 BLOCKER-1 fix — single authoritative entry):
+          // the SDK spawns session processes with env: { ...launch.env, ...config.env }
+          // (@getpaseo/plugin acp-internal/connection.js, AcpRuntime.start). A spread merge
+          // only OVERRIDES keys present in config.env — DELETING a key here can never remove
+          // the connection-level DSH_ORCH_EPHEMERAL_PROBE="1" that wrappedEnv carries for
+          // probe/catalog launches (fail-unsafe). Every session-level launch — persisted,
+          // resumed, or no-patch direct fallback — therefore gets an explicit PROBE="0";
+          // only a genuinely ephemeral generation gets SESSION="1". Stale host-provided
+          // variants (any casing) are stripped first so exactly one canonical key per flag
+          // survives the merge. The probe-only image boost flag is neutralized the same way:
+          // session launches must report honest capabilities (patched sessions never boost;
+          // a fallback session must not claim the managed image capability). Overlay extraEnv
+          // only ever carries DSH_ORCH_PROXY_KEY, so nothing below re-introduces these flags.
           deleteEnvKeyCaseInsensitive(nextEnv, "DSH_ORCH_EPHEMERAL_PROBE");
           deleteEnvKeyCaseInsensitive(nextEnv, "DSH_ORCH_EPHEMERAL_SESSION");
+          deleteEnvKeyCaseInsensitive(nextEnv, "DSH_ORCH_ALLOW_PROBE_IMAGE");
+          nextEnv.DSH_ORCH_EPHEMERAL_PROBE = "0";
+          nextEnv.DSH_ORCH_EPHEMERAL_SESSION = record.ephemeral ? "1" : "0";
+          nextEnv.DSH_ORCH_ALLOW_PROBE_IMAGE = "0";
           if (record.ephemeral) {
-            nextEnv.DSH_ORCH_EPHEMERAL_SESSION = "1";
             record.ephemeralDshHome = effectiveDshHome ?? null;
           }
 

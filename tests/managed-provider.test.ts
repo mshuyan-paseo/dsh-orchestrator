@@ -3510,7 +3510,7 @@ test("Layer A: wrappedLaunch.env always carries DSH_ORCH_EPHEMERAL_PROBE=1 and s
   }
 });
 
-test("Layer A: persistent session.open strips both ephemeral flags on the managed AND no-patch fallback paths", async () => {
+test("Layer A: persistent session.open explicitly neutralizes both ephemeral flags to 0 on the managed AND no-patch fallback paths", async () => {
   const staleEnv: Record<string, string> = {
     DSH_ORCH_EPHEMERAL_PROBE: "1",
     DSH_ORCH_EPHEMERAL_SESSION: "1",
@@ -3534,8 +3534,16 @@ test("Layer A: persistent session.open strips both ephemeral flags on the manage
     await conn.send(ephemeralOpenInput("open-p", "sess-p", dir, { persist: true, env: staleEnv }));
     const sent = fake.sent.find((m) => m.type === "session.open");
     assert.ok(sent && sent.type === "session.open");
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false);
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false);
+    // TASK-J2: the SDK merge ({...launch.env, ...config.env}) is override-only, so the
+    // session env must carry EXPLICIT "0" values — a deleted key would inherit PROBE="1".
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_PROBE, "0");
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_SESSION, "0");
+    assert.equal(sent.config.env.DSH_ORCH_ALLOW_PROBE_IMAGE, "0", "session launches never boost probe image capability");
+    if (process.platform === "win32") {
+      for (const key of ["dsh_orch_ephemeral_probe", "dsh_orch_ephemeral_session", "dsh_orch_allow_probe_image"]) {
+        assert.equal(Object.keys(sent.config.env).filter((k) => k.toLowerCase() === key).length, 1, `exactly one canonical key: ${key}`);
+      }
+    }
     assert.equal(sent.config.env.KEEP_ME, "1");
     assert.ok(sent.config.env.DSH_ORCH_PATCH_FILE, "managed path keeps its patch overlay");
     await conn.close();
@@ -3561,8 +3569,9 @@ test("Layer A: persistent session.open strips both ephemeral flags on the manage
     await conn.send(ephemeralOpenInput("open-f", "sess-f", dir2, { persist: true, env: staleEnv }));
     const sent = fake.sent.find((m) => m.type === "session.open");
     assert.ok(sent && sent.type === "session.open");
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false, "fallback must not inherit the probe flag");
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false);
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_PROBE, "0", "fallback must explicitly override the connection-level probe flag");
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_SESSION, "0");
+    assert.equal(sent.config.env.DSH_ORCH_ALLOW_PROBE_IMAGE, "0");
     assert.equal(sent.config.env.DSH_ORCH_PATCH_FILE, undefined);
     assert.equal(sent.config.env.KEEP_ME, "1");
     await conn.close();
@@ -3591,7 +3600,7 @@ test("Layer A: persist:false without persistence injects DSH_ORCH_EPHEMERAL_SESS
       const sent = fake.sent.find((m) => m.type === "session.open");
       assert.ok(sent && sent.type === "session.open");
       assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_SESSION, "1", `${mode}: ephemeral session flag injected`);
-      assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false, `${mode}: probe flag never per-session`);
+      assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_PROBE, "0", `${mode}: probe flag explicitly off per-session`);
       await conn.close();
     } finally {
       await proxy.close().catch(() => undefined);
@@ -3622,8 +3631,8 @@ test("Layer A: a resume carrying persistence is NEVER ephemeral even with persis
     );
     const sent = fake.sent.find((m) => m.type === "session.open");
     assert.ok(sent && sent.type === "session.open");
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_SESSION"), false, "resume must not be flagged ephemeral");
-    assert.equal(envHasKey(sent.config.env, "DSH_ORCH_EPHEMERAL_PROBE"), false);
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_SESSION, "0", "resume must not be flagged ephemeral");
+    assert.equal(sent.config.env.DSH_ORCH_EPHEMERAL_PROBE, "0");
     fake.emit(ephemeralOpened("open-r", "sess-r", dir, EPHEMERAL_RESUME_ID));
     fake.emit({ type: "session.ready", requestId: "open-r", sessionId: "sess-r" });
     fake.emit({ type: "session.closed", sessionId: "sess-r" });

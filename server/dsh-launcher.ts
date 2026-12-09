@@ -38,15 +38,23 @@
  *
  * Connection-level capability probes / `catalog` launches run `initialize` + `session/new`
  * inside the base provider and never emit `session.opened` to the host, so only this launcher
- * can clean their header-only DSH residue. With `DSH_ORCH_EPHEMERAL_PROBE=1` (set by
- * `managed-provider.connect` on `wrappedEnv`) or `DSH_ORCH_EPHEMERAL_SESSION=1` (set per
- * `persist: false` non-resume session open), the launcher tracks `session/new` request ids,
- * captures the validated native `sessionId` from the responses, and after the dsh child exits
- * removes `<dshHome>/sessions/<slug>/<id>` plus `session_projcache/sessions/<id>.{json,tmp}`
- * (bounded 1500ms budget, Windows transient-lock retries, stderr warnings only, exit code
- * untouched, `workspace.json` never read/written). Probe mode never cleans when a real
- * `session/prompt` was sent. Both flags are stripped from the child env; ordinary persistent
- * launches keep the zero-decode fast path with no extra parsing. Layer A (managed-provider +
+ * can clean their header-only DSH residue. Cleanup is FAIL-SAFE: a flag enables it only when
+ * its value is strictly `"1"`; missing, empty, `"0"`, or any other value means off.
+ * `DSH_ORCH_EPHEMERAL_PROBE=1` is a CONNECTION-level default (set by `managed-provider.connect`
+ * on `wrappedEnv`); every session-level launch explicitly overrides it to `"0"` in `openSetup`
+ * (and sets `DSH_ORCH_EPHEMERAL_SESSION` to `"1"` only for a `persist: false` non-resume open,
+ * `"0"` otherwise), because the SDK session-spawn env merge `{ ...launch.env, ...config.env }`
+ * is override-only — a deleted session-env key cannot undo the connection-level value.
+ * When enabled, the launcher tracks `session/new` request ids and captures the validated native
+ * `sessionId` ONLY from those responses: ids surfacing via `session/load`/resume or any other
+ * method are never deletion candidates, even under PROBE=1. After the dsh child exits it removes
+ * `<dshHome>/sessions/<slug>/<id>` plus `session_projcache/sessions/<id>.{json,tmp}` (soft
+ * 1500ms budget checked between operations — a single in-flight rm/unlink syscall cannot be
+ * interrupted and retry sleeps may overshoot by up to 300ms; Windows transient-lock retries,
+ * stderr warnings only, exit code untouched, `workspace.json` never read/written). Probe mode
+ * never cleans when a real `session/prompt` was sent. Both flags are stripped from the child
+ * env (the dsh grandchild sees neither `"0"` nor `"1"`); ordinary persistent launches keep the
+ * zero-decode fast path with no extra parsing. Layer A (managed-provider +
  * dsh-ephemeral-cleanup.ts) covers ephemeral business sessions after confirmed close/failure.
  *
  * ## Windows `%` expansion defense
@@ -528,12 +536,16 @@ const LAUNCHER_BODY = String.raw`// dsh-launcher: zero-dependency launcher for d
 // promptCapabilities.image=true; real --patch sessions are never image-tampered. Resume
 // errors pass through untouched (no silent session/new fallback). RETIREMENT: remove this
 // bridge once the Paseo SDK natively supports session/resume.
-// Ephemeral self-cleanup (Layer B): DSH_ORCH_EPHEMERAL_PROBE=1 (connection-level probe/catalog)
-// or DSH_ORCH_EPHEMERAL_SESSION=1 (persist:false throwaway session) enables session/new tracking
-// and post-exit removal of the captured native session's transcript dir + session_projcache
-// files (probe mode never cleans after a real session/prompt; budget <=1500ms; warnings only;
-// exit code untouched; workspace.json never touched; both flags stripped from the child env).
-// Ordinary persistent launches keep the zero-decode fast path with no extra parsing.
+// Ephemeral self-cleanup (Layer B): a flag enables cleanup only when strictly "1" (missing,
+// empty, "0", or any other value = off). DSH_ORCH_EPHEMERAL_PROBE=1 is a connection-level
+// default (probe/catalog); every session-level launch explicitly overrides PROBE="0" and sets
+// DSH_ORCH_EPHEMERAL_SESSION="1" only for a persist:false throwaway open ("0" otherwise),
+// because the SDK session env merge {...launch.env, ...config.env} is override-only. Tracking
+// captures native ids ONLY from this process's session/new responses (never session/load or
+// resume ids); post-exit removal targets the captured transcript dir + session_projcache files
+// (probe mode never cleans after a real session/prompt; soft budget 1500ms checked between
+// operations; warnings only; exit code untouched; workspace.json never touched; both flags
+// stripped from the child env). Ordinary persistent launches keep the zero-decode fast path.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
@@ -877,9 +889,10 @@ const patchFile = process.env.DSH_ORCH_PATCH_FILE?.trim();
 const stripElectronEnv = process.env.DSH_ORCH_STRIP_ELECTRON_ENV === "1";
 const allowProbeImage = process.env.DSH_ORCH_ALLOW_PROBE_IMAGE === "1";
 const probeLaunch = !patchFile;
-// Layer B: connection-level probe launches (DSH_ORCH_EPHEMERAL_PROBE) and ephemeral business
-// sessions (DSH_ORCH_EPHEMERAL_SESSION) self-clean their header-only native session residue on
-// exit. Ordinary persistent launches set neither flag and keep the zero-decode fast path.
+// Layer B: connection-level probe launches (DSH_ORCH_EPHEMERAL_PROBE="1") and ephemeral
+// business sessions (DSH_ORCH_EPHEMERAL_SESSION="1") self-clean their header-only native session
+// residue on exit. Strict "1" only: session-level launches carry explicit "0" values written
+// by openSetup (the SDK env merge is override-only), so they keep the zero-decode fast path.
 const ephemeralProbe = process.env.DSH_ORCH_EPHEMERAL_PROBE === "1";
 const ephemeralSession = process.env.DSH_ORCH_EPHEMERAL_SESSION === "1";
 const cleanupOnExit = ephemeralProbe || ephemeralSession;
@@ -1041,10 +1054,13 @@ child.on("error", (err) => {
 const SIGNAL_EXIT_CODES = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
 
 // ---- Layer B exit cleanup (mirror of server/dsh-ephemeral-cleanup.ts, zero-dependency) ----
-// Hard invariants: never touch storages/workspace.json; only validated session IDs; path
-// containment + symlink/junction refusal; bounded Windows transient-lock retries; total
-// budget <= 1500ms so exit is never blocked; failures warn on stderr and NEVER change the
-// process exit code. Runs only after the dsh child exited and dshPipe.done flushed every byte.
+// Hard invariants: never touch storages/workspace.json; only validated session IDs captured
+// from THIS process's session/new responses; path containment + symlink/junction refusal;
+// bounded Windows transient-lock retries; SOFT budget of 1500ms checked between operations
+// and retries (a single in-flight rm/unlink syscall cannot be interrupted, and retry sleeps
+// may overshoot by up to 300ms) so exit is never hard-blocked; failures warn on stderr and
+// NEVER change the process exit code. Runs only after the dsh child exited and dshPipe.done
+// flushed every byte.
 const EPHEMERAL_RETRY_DELAYS_MS = [50, 150, 300];
 const EPHEMERAL_CLEANUP_BUDGET_MS = 1500;
 

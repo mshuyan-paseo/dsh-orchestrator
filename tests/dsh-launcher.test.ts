@@ -35,7 +35,7 @@ import {
   trackEphemeralClientLine,
   trackEphemeralDshLine,
 } from "../server/dsh-launcher.ts";
-import { DSH_SESSION_ID_SHAPE } from "../server/dsh-ephemeral-cleanup.ts";
+import { DSH_SESSION_ID_SHAPE, isSafeDshSessionId } from "../server/dsh-ephemeral-cleanup.ts";
 
 // ---------------------------------------------------------------------------
 // 纯函数：Client → DSH 改写
@@ -1592,4 +1592,131 @@ test("深度审计: LAUNCHER_BODY 镜像 Layer B 清理契约（ID 正则一致/
   const shouldCleanIdx = body.indexOf("const shouldClean =", pipeDoneIdx);
   const doExitIdx = body.indexOf("const doExit = () => {", pipeDoneIdx);
   assert.ok(closeIdx >= 0 && pipeDoneIdx > closeIdx && shouldCleanIdx > pipeDoneIdx && doExitIdx > shouldCleanIdx);
+});
+
+// ---------------------------------------------------------------------------
+// TASK-J2 N2 采纳：镜像守卫从“关键行字符串包含”升级为行为级对照。
+// 把 body 的自包含纯函数块作为真实模块加载，与 TS 助手跑同一组向量，
+// 逐步断言状态完全一致（含 128/129 长度上限、typed id、一次性消费、
+// 非 session/new 响应永不捕获）。任何一侧行为漂移都会在此失败。
+// ---------------------------------------------------------------------------
+interface BodyTrackingState {
+  pendingNewSessionIds: Set<string>;
+  capturedEphemeralSessionIds: Set<string>;
+  sawPrompt: boolean;
+}
+
+test("N2 加固: LAUNCHER_BODY Layer B 纯函数与 TS 助手行为级一致（真实加载 body 函数块跑同一向量）", async () => {
+  const body = DSH_LAUNCHER_SOURCE;
+  const startMarker = "function isPlainObject(value) {";
+  const endMarker = "function rewriteClientLineForDsh(text, pendingInitializeIds) {";
+  const start = body.indexOf(startMarker);
+  const end = body.indexOf(endMarker);
+  assert.ok(start >= 0 && end > start, "body pure-function block markers must exist");
+  const snippet = body.slice(start, end);
+  const moduleUrl =
+    "data:text/javascript," +
+    encodeURIComponent(
+      snippet +
+        "\nexport { isPlainObject, initializeIdKey, DSH_SESSION_ID_SHAPE, isSafeDshSessionId, createEphemeralSessionTrackingState, trackEphemeralClientLine, trackEphemeralDshLine };\n",
+    );
+  const bodyFns = (await import(moduleUrl)) as {
+    isPlainObject(value: unknown): boolean;
+    initializeIdKey(id: unknown): string;
+    DSH_SESSION_ID_SHAPE: RegExp;
+    isSafeDshSessionId(id: unknown): boolean;
+    createEphemeralSessionTrackingState(): BodyTrackingState;
+    trackEphemeralClientLine(text: string, state: BodyTrackingState): void;
+    trackEphemeralDshLine(text: string, state: BodyTrackingState): void;
+  };
+  assert.equal(bodyFns.DSH_SESSION_ID_SHAPE.source, DSH_SESSION_ID_SHAPE.source, "body regex source must match");
+
+  const snapshot = (state: BodyTrackingState) => ({
+    pending: [...state.pendingNewSessionIds].sort(),
+    captured: [...state.capturedEphemeralSessionIds].sort(),
+    sawPrompt: state.sawPrompt,
+  });
+
+  // initializeIdKey parity (string/number typed keys never collide).
+  for (const id of [7, "7", 0, "0", 123456789, "123456789"]) {
+    assert.equal(bodyFns.initializeIdKey(id), initializeIdKey(id), `initializeIdKey parity for ${JSON.stringify(id)}`);
+  }
+
+  // Client-line tracking parity: identical state after every line.
+  const clientLines = [
+    JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/new", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: "7", method: "session/new", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 9, method: "session/prompt", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", method: "session/prompt" }),
+    '{"method":"session/new", broken',
+    JSON.stringify({ jsonrpc: "2.0", id: 10, method: "echo/params", params: { note: "session/new session/prompt" } }),
+    JSON.stringify({ jsonrpc: "2.0", method: "session/new" }),
+    "not json at all",
+    JSON.stringify({ jsonrpc: "2.0", id: 0, method: "session/new", params: {} }),
+  ];
+  const tsClient = createEphemeralSessionTrackingState();
+  const bodyClient = bodyFns.createEphemeralSessionTrackingState();
+  for (const line of clientLines) {
+    trackEphemeralClientLine(line, tsClient);
+    bodyFns.trackEphemeralClientLine(line, bodyClient);
+    assert.deepEqual(snapshot(bodyClient), snapshot(tsClient), `client-line parity: ${line}`);
+  }
+
+  // DSH-line capture parity: seed the same pending ids, then feed identical responses.
+  const uuid = "2c376bd9-d367-491b-b22e-5d7171f0424c";
+  const longId128 = "a".repeat(91) + "-" + uuid; // 91 + 1 + 36 = 128 (accepted)
+  const longId129 = "a".repeat(92) + "-" + uuid; // 129 (rejected by the length cap)
+  const tsDsh = createEphemeralSessionTrackingState();
+  const bodyDsh = bodyFns.createEphemeralSessionTrackingState();
+  for (const key of ["number:7", "string:7", "number:9", "number:0", "number:11", "number:12", "number:13"]) {
+    tsDsh.pendingNewSessionIds.add(key);
+    bodyDsh.pendingNewSessionIds.add(key);
+  }
+  const dshLines = [
+    JSON.stringify({ jsonrpc: "2.0", id: 7, result: { sessionId: uuid } }),
+    JSON.stringify({ jsonrpc: "2.0", id: "7", result: { sessionId: "../../evil" } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 99, result: { sessionId: uuid } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 9, error: { code: -1, message: "x" } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 0, result: { sessionId: longId128 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 11, result: { sessionId: longId129 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 12, result: { sessionId: 123 } }),
+    '{"id":',
+    JSON.stringify({ jsonrpc: "2.0", id: 13 }),
+    JSON.stringify({ jsonrpc: "2.0", id: 7, result: { sessionId: uuid } }),
+  ];
+  for (const line of dshLines) {
+    trackEphemeralDshLine(line, tsDsh);
+    bodyFns.trackEphemeralDshLine(line, bodyDsh);
+    assert.deepEqual(snapshot(bodyDsh), snapshot(tsDsh), `dsh-line parity: ${line}`);
+  }
+  assert.ok(tsDsh.capturedEphemeralSessionIds.has(longId128), "128-char prefixed id must be captured");
+  assert.equal(tsDsh.capturedEphemeralSessionIds.has(longId129), false, "129-char id must be rejected");
+
+  // isSafeDshSessionId parity across shapes, traversal, whitespace, types, and the length cap.
+  const idVectors: unknown[] = [
+    uuid,
+    `session-${uuid}`,
+    "orchestrator-" + "ab".repeat(16),
+    "worker-" + "0123456789abcdef".repeat(2),
+    "../../evil",
+    "a/b",
+    "a\\b",
+    "",
+    " ",
+    uuid + "\n",
+    longId128,
+    longId129,
+    123,
+    null,
+    undefined,
+    { sessionId: uuid },
+    "orchestrator-" + "ab".repeat(15) + "g",
+  ];
+  for (const vector of idVectors) {
+    assert.equal(
+      bodyFns.isSafeDshSessionId(vector),
+      isSafeDshSessionId(vector),
+      `isSafeDshSessionId parity for ${JSON.stringify(vector)}`,
+    );
+  }
 });
