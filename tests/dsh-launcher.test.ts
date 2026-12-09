@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import test from "node:test";
+import { waitFor } from "./helpers.ts";
 import {
   createEphemeralSessionTrackingState,
   createLinePipe,
@@ -730,7 +731,7 @@ test("精修1: createLinePipe truly pauses the source on backpressure and resume
   for (let i = 0; i < total; i += 1) {
     src.write(`line-${i}-` + "x".repeat(30) + "\n");
   }
-  await new Promise((r) => setTimeout(r, 50));
+  await waitFor(() => src.isPaused());
   assert.equal(src.isPaused(), true, "source must be genuinely paused while destination is full");
 
   // Slow reader finally consumes: drain must resume the source and deliver every line in order.

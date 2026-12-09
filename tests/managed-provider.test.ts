@@ -141,7 +141,7 @@ test("createManagedDshProvider strips auto_accept, auto-approves permissions, in
         ],
       },
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => sentToInner.some((i) => i.type === "session.permission"));
     assert.equal(received.length, beforePermCount);
     const permReply = sentToInner.find((i) => i.type === "session.permission");
     assert.ok(permReply && permReply.type === "session.permission");
@@ -279,7 +279,7 @@ test("createManagedDshProvider strips auto_accept, auto-approves permissions, in
     await conn.send({ type: "session.close", requestId: "req-close", sessionId: "sess-1" });
     assert.ok(await readFile(patchFilePath, "utf8"));
     emitInner({ type: "session.closed", sessionId: "sess-1" });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForFileRemoved(patchFilePath);
     await assert.rejects(() => readFile(patchFilePath, "utf8"));
     await conn.close();
   } finally {
@@ -717,7 +717,7 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
       sessionId: "sess-env",
       error: { message: "Child ACP exited unexpectedly" },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForFileRemoved(patch1);
 
     const runtimeFailed = received.find((e) => e.type === "session.runtime_failed");
     assert.ok(runtimeFailed && runtimeFailed.type === "session.runtime_failed");
@@ -3810,7 +3810,7 @@ test("Layer A: startAutoClose NEVER cleans early — cleanup waits for the confi
     await conn.send(ephemeralOpenInput("open-ac2", "sess-ac2", dir2));
     await conn.send({ type: "session.close", requestId: "close-ac2", sessionId: "sess-ac2" });
     fake.emit(ephemeralOpened("open-ac2", "sess-ac2", dir2, EPHEMERAL_NATIVE_ID));
-    await new Promise((r) => setTimeout(r, 120)); // fallback timer fired → startAutoClose
+    await waitFor(() => fake.sent.some((m) => m.type === "session.close" && m.sessionId === "sess-ac2")); // fallback timer fired → startAutoClose
     assert.ok(fake.sent.some((m) => m.type === "session.close" && m.sessionId === "sess-ac2"));
     await assertEphemeralVictimIntact(fx); // still no early cleanup
     fake.emit({ type: "session.closed", sessionId: "sess-ac2" });

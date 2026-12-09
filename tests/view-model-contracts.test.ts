@@ -8,7 +8,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { clearBreaker, getSnapshot, statusUpdates } from "../shared/contracts.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
-import { createEngineHarness, FakePaseo } from "./helpers.ts";
+import { createEngineHarness, FakePaseo, waitFor } from "./helpers.ts";
 
 const noopAclCleanupScheduler = () => ({
   schedule: () => undefined,
@@ -141,7 +141,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
       { model: "glm-5.3" },
       { paseo: api, push: async (event: unknown) => { events.push(event as { targetModel: string }); }, signal: controller.signal } as never,
     );
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => events.length >= 1);
     controller.abort();
     await subscription;
     assert.ok(events.length >= 1);
@@ -153,7 +153,7 @@ test("entry handlers pass model/viewModel through to snapshot, clear-breaker and
       {},
       { paseo: api, push: async (event: unknown) => { defaultEvents.push(event as { targetModel: string }); }, signal: defaultController.signal } as never,
     );
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => defaultEvents.length >= 1);
     defaultController.abort();
     await defaultSubscription;
     assert.ok(defaultEvents.length >= 1);

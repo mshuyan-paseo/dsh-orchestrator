@@ -1403,7 +1403,7 @@ test("exhausted local notification backoff yields a stable attempts-free recover
       const current = harness.store.getJob(jobId);
       return current?.phase.kind === "terminal" && current.phase.notification?.attempts === 2;
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(() => onChangedCount > changedAfterTerminate);
     assert.equal(failingSends, 2);
     // The local queue is exhausted, so the engine hands the long tail back to the outer scheduler.
     assert.ok(onChangedCount > changedAfterTerminate);

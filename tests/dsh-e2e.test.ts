@@ -380,7 +380,13 @@ test(
       await conn.close();
       conn = null;
 
-      await new Promise((r) => setTimeout(r, 30));
+      const patchCleanupDeadline = Date.now() + 5_000;
+      for (;;) {
+        const remaining = (await readdir(patchDir)).filter((name) => name.endsWith(".yml"));
+        if (remaining.length === 0) break;
+        if (Date.now() > patchCleanupDeadline) throw new Error("timed out waiting for patch cleanup after close");
+        await new Promise((r) => setTimeout(r, 10));
+      }
       const remainingPatchFiles = (await readdir(patchDir)).filter((name) => name.endsWith(".yml"));
       assert.equal(remainingPatchFiles.length, 0);
     } finally {

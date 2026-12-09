@@ -421,7 +421,13 @@ test(
       assert.equal(ymlRightAfterSendClose.length, 1);
 
       await waitForEvent(events, (e) => e.type === "session.closed" && e.sessionId === "sess-real-int");
-      await new Promise((r) => setTimeout(r, 30));
+      const patchCleanupDeadline = Date.now() + 5_000;
+      for (;;) {
+        const remaining = (await readdir(patchDir)).filter((name) => name.endsWith(".yml"));
+        if (remaining.length === 0) break;
+        if (Date.now() > patchCleanupDeadline) throw new Error("timed out waiting for patch cleanup after session.closed");
+        await new Promise((r) => setTimeout(r, 10));
+      }
       const ymlAfterClosed = (await readdir(patchDir)).filter((name) => name.endsWith(".yml"));
       assert.equal(ymlAfterClosed.length, 0);
 

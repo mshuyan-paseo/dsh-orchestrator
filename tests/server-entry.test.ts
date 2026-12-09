@@ -227,7 +227,7 @@ test("entry registers tools with validation, injects the prompt and exposes snap
     assert.equal((cleared as { targetModel: string }).targetModel, DEFAULT_TARGET_MODEL);
 
     // Startup recovery is driven by the single scheduler and passes a real signal through withPaseoApi.
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await waitFor(() => daemon.calls >= 1 && paseo.archives.includes("old-child"));
     assert.ok(daemon.calls >= 1);
     assert.ok(daemon.signals.every((signal) => signal instanceof AbortSignal));
     assert.ok(paseo.archives.includes("old-child"));
@@ -455,7 +455,7 @@ test("entry status subscription pushes snapshots and releases on abort", async (
         signal: controller.signal,
       } as never,
     );
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(() => events.length >= 1);
     controller.abort();
     await subscription;
     assert.ok(events.length >= 1);
@@ -1090,7 +1090,7 @@ test("corrupt providers.json startup allows recovery and auto-reload after repai
   })(fake.server);
 
   try {
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await waitFor(() => daemon.calls >= 1 && paseo.archives.includes("old-child"));
     assert.ok(daemon.calls >= 1, "recovery watchdog should run with corrupt providers.json");
     assert.ok(paseo.archives.includes("old-child"), "old child should be archived during recovery");
 
@@ -1226,7 +1226,13 @@ test("getSnapshot in legacy mode prunes stale breakers after a successful catalo
     const snapshot = (await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api })) as Record<string, unknown>;
     assert.ok((snapshot.availableModels as unknown[]).length > 0, "catalog should contain active model");
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const pruneDeadline = Date.now() + 2_000;
+    for (;;) {
+      const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
+      if (persisted.breakers[activeModelId] && persisted.breakers[staleModelId] === undefined) break;
+      if (Date.now() > pruneDeadline) throw new Error("timed out waiting for stale breaker prune to persist");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     const state = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
     assert.ok(state.breakers[activeModelId], "active model breaker should be kept");
     assert.equal(state.breakers[staleModelId], undefined, "stale model breaker should be pruned");

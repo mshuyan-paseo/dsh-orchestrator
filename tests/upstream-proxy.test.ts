@@ -17,6 +17,7 @@ import {
   safeDecodeProxyCredential,
   type UpstreamRouteConfig,
 } from "../server/upstream-proxy.ts";
+import { waitFor } from "./helpers.ts";
 
 async function startMockUpstream(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);
@@ -300,7 +301,7 @@ test("LocalUpstreamProxy decompresses gzip 402/429/SSE, captures early-aborted 4
       });
       clientReq.end("{}");
     });
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => proxy.peekLatestFailure("sess-gz", "tp1")?.httpStatus === 429);
     const abortedFail = proxy.consumeLatestFailure("sess-gz", "tp1");
     assert.equal(abortedFail?.httpStatus, 429);
     assert.equal(abortedFail?.retryAfterMs, 75_000);

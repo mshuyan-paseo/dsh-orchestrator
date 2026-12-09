@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LocalDaemonClient } from "../server/local-daemon.ts";
+import { waitFor } from "./helpers.ts";
 
 test("LocalDaemonClient enforces switchAgentModelInPlace timeout and rejects calls after dispose", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-timeout-"));
@@ -154,7 +155,7 @@ test("LocalDaemonClient skips setAgentModel and setAgentThinkingOption if timeou
     );
 
     releaseConnect();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => closeCalls >= 1);
 
     assert.equal(setModelCalls, 0);
     assert.equal(setThinkingCalls, 0);
