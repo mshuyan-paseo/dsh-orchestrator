@@ -2,7 +2,11 @@ import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { SupplierRegistryDocument } from "../shared/suppliers.ts";
+import type {
+  ManagedModelConfig,
+  ManagedSupplierConfig,
+  SupplierRegistryDocument,
+} from "../shared/suppliers.ts";
 import { defaultStateFilePath } from "./state-store.ts";
 import { buildManagedProvidersPatchObject } from "./supplier-store.ts";
 import type { UpstreamRouteConfig } from "./upstream-proxy.ts";
@@ -33,6 +37,13 @@ export interface ManagedSessionPatchOverlayResult {
   patchFilePath: string | null;
   routes: Map<string, UpstreamRouteConfig>;
   extraEnv: Record<string, string>;
+  /**
+   * Whether the `acp` launch model (the one dsh-acp computes `imagePromptEnabled` from at
+   * `initialize()`) accepts image input. dsh-acp never recomputes that closure on
+   * `setSessionConfigOption` / `resumeSession`, so the wrapper must remember this launch-time
+   * truth to preflight images honestly. Always `false` on skipped return paths.
+   */
+  acpDefaultImageCapable: boolean;
   skippedReason?: string;
 }
 
@@ -212,44 +223,69 @@ export async function buildSessionPatchOverlay(
   return { patchFilePath, routes };
 }
 
-function parseSelectedProviderAndModel(
-  selectedModelId: string | undefined,
+export interface EnabledManagedModelMatch {
+  supplier: ManagedSupplierConfig;
+  model: ManagedModelConfig;
+}
+
+/**
+ * Resolves a model selection (explicit `["supplier","model"]` JSON tuple OR plain model id)
+ * against enabled managed suppliers. Returns null when nothing matches — callers decide
+ * their own fallback. Shared by patch overlay selection and the per-request image preflight
+ * so both entry points use one authoritative resolution rule.
+ */
+export function findEnabledManagedModel(
+  document: Pick<SupplierRegistryDocument, "suppliers">,
+  modelId: string | null | undefined,
+): EnabledManagedModelMatch | null {
+  const enabledSuppliers = document.suppliers.filter((s) => s.enabled && s.models.length > 0);
+  if (enabledSuppliers.length === 0) return null;
+  if (typeof modelId !== "string" || !modelId.trim()) return null;
+  const trimmedId = modelId.trim();
+  try {
+    const parsed: unknown = JSON.parse(trimmedId);
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      const hitSupplier = enabledSuppliers.find((s) => s.id === parsed[0].trim());
+      const hitModel = hitSupplier?.models.find((m) => m.id === parsed[1].trim());
+      if (hitSupplier && hitModel) {
+        return { supplier: hitSupplier, model: hitModel };
+      }
+    }
+  } catch {
+    // Non-tuple selections fall through to plain model ID lookup below.
+  }
+  for (const supplier of enabledSuppliers) {
+    const hit = supplier.models.find((m) => m.id === trimmedId);
+    if (hit) {
+      return { supplier, model: hit };
+    }
+  }
+  return null;
+}
+
+/**
+ * Single authoritative effective-model resolution shared by the patch overlay and the
+ * per-request image preflight: explicit selection first (`findEnabledManagedModel`), then
+ * `routingRoles.defaultModel`, then the first enabled supplier's first model. Returns null
+ * only when no enabled managed supplier exists.
+ */
+export function resolveEffectiveManagedModel(
   document: SupplierRegistryDocument,
-): { provider: string; model: string } | null {
+  selectedModelId: string | undefined,
+): EnabledManagedModelMatch | null {
   const enabledSuppliers = document.suppliers.filter((s) => s.enabled && s.models.length > 0);
   if (enabledSuppliers.length === 0) return null;
 
-  if (typeof selectedModelId === "string" && selectedModelId.trim()) {
-    const trimmedId = selectedModelId.trim();
-    try {
-      const parsed: unknown = JSON.parse(trimmedId);
-      if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
-        const hitSupplier = enabledSuppliers.find((s) => s.id === parsed[0].trim());
-        const hitModel = hitSupplier?.models.find((m) => m.id === parsed[1].trim());
-        if (hitSupplier && hitModel) {
-          return { provider: hitSupplier.id, model: hitModel.id };
-        }
-      }
-    } catch {
-      // Non-tuple selections fall through to plain model ID lookup below.
-    }
-    for (const supplier of enabledSuppliers) {
-      const hit = supplier.models.find((m) => m.id === trimmedId);
-      if (hit) {
-        return { provider: supplier.id, model: hit.id };
-      }
-    }
-  }
+  const direct = findEnabledManagedModel(document, selectedModelId);
+  if (direct) return direct;
 
   const preferred = document.routingRoles.defaultModel.trim();
   if (preferred) {
-    for (const supplier of enabledSuppliers) {
-      const hit = supplier.models.find((m) => m.id === preferred);
-      if (hit) return { provider: supplier.id, model: hit.id };
-    }
+    const preferredHit = findEnabledManagedModel(document, preferred);
+    if (preferredHit) return preferredHit;
   }
   const firstSupplier = enabledSuppliers[0]!;
-  return { provider: firstSupplier.id, model: firstSupplier.models[0]!.id };
+  return { supplier: firstSupplier, model: firstSupplier.models[0]! };
 }
 
 /**
@@ -266,13 +302,21 @@ export async function buildManagedSessionPatchOverlay(
   try {
     new URL(options.proxyBaseUrl);
   } catch {
-    return { patchFilePath: null, routes, extraEnv, skippedReason: "invalid_proxy_url" };
+    return { patchFilePath: null, routes, extraEnv, acpDefaultImageCapable: false, skippedReason: "invalid_proxy_url" };
   }
 
-  const acpDefault = parseSelectedProviderAndModel(options.selectedModelId, options.document);
-  if (!acpDefault) {
-    return { patchFilePath: null, routes, extraEnv, skippedReason: "no_active_managed_suppliers" };
+  const acpDefaultMatch = resolveEffectiveManagedModel(options.document, options.selectedModelId);
+  if (!acpDefaultMatch) {
+    return {
+      patchFilePath: null,
+      routes,
+      extraEnv,
+      acpDefaultImageCapable: false,
+      skippedReason: "no_active_managed_suppliers",
+    };
   }
+  const acpDefault = { provider: acpDefaultMatch.supplier.id, model: acpDefaultMatch.model.id };
+  const acpDefaultImageCapable = acpDefaultMatch.model.input.includes("image");
 
   let usesProxyPlaceholderKey = false;
   for (const supplier of options.document.suppliers) {
@@ -310,7 +354,7 @@ export async function buildManagedSessionPatchOverlay(
   await mkdir(patchDir, { recursive: true, mode: 0o700 });
   await writeFile(patchFilePath, JSON.stringify(patchEntries, null, 2), { encoding: "utf8", mode: 0o600 });
 
-  return { patchFilePath, routes, extraEnv };
+  return { patchFilePath, routes, extraEnv, acpDefaultImageCapable };
 }
 
 export async function cleanupPatchFile(patchFilePath: string | null | undefined): Promise<void> {

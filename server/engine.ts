@@ -508,8 +508,15 @@ export class DshOrchestrator {
         return { kind: "none" as const };
       }
       this.#admitted.set(params.jobId, { parentAgentId: params.parentAgentId, epoch });
-      const extra = params.onAdmitted ? params.onAdmitted(picked, epoch) : (undefined as TExtra);
-      return { kind: "ok" as const, picked, epoch, extra };
+      try {
+        const extra = params.onAdmitted ? params.onAdmitted(picked, epoch) : (undefined as TExtra);
+        return { kind: "ok" as const, picked, epoch, extra };
+      } catch (err) {
+        // onAdmitted (e.g. durable job upsert) failed: the reserved slot must not leak,
+        // otherwise MAX_INFLIGHT fills permanently with phantom admissions.
+        this.#releaseAdmission(params.jobId, epoch);
+        throw err;
+      }
     });
   }
 

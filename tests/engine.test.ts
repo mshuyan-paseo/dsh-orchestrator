@@ -3504,3 +3504,46 @@ test("E3 shared #admit enforces MAX_INFLIGHT atomically across interleaved dispa
     await harness.cleanup();
   }
 });
+
+test("修复5: onAdmitted failure releases the admission slot — MAX_INFLIGHT never fills with phantom jobs", async () => {
+  const harness = await createEngineHarness();
+  try {
+    // Simulate the durable upsert inside #admit's onAdmitted callback throwing. Before the fix,
+    // every such failure leaked one permanent #admitted entry; six failures would phantom-fill
+    // MAX_INFLIGHT (6) and rate-limit every later dispatch forever.
+    const originalUpsert = harness.store.upsertJob.bind(harness.store);
+    let failUpsert = true;
+    harness.store.upsertJob = (job) => {
+      if (failUpsert) throw new Error("simulated durable upsert failure");
+      originalUpsert(job);
+    };
+
+    for (let i = 0; i < 6; i += 1) {
+      await assert.rejects(
+        () =>
+          harness.engine.dispatchJob(
+            { title: `admit-fail-${i}`, prompt: "do work" },
+            toolContext(harness.paseo),
+            harness.settings,
+          ),
+        /simulated durable upsert failure/,
+      );
+    }
+    assert.equal(harness.store.listJobs().length, 0, "failed admissions must not leave durable jobs");
+
+    // Restore the store: a fresh dispatch must still be admitted (no phantom slot occupied).
+    failUpsert = false;
+    const result = await harness.engine.dispatchJob(
+      { title: "after-failures", prompt: "do work" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(
+      result.status,
+      "dispatched",
+      `admission leaked after onAdmitted failures: ${JSON.stringify(result)}`,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

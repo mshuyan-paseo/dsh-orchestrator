@@ -21,7 +21,9 @@ import {
   buildSessionPatchOverlay,
   cleanupPatchFile,
   defaultPatchDir,
+  findEnabledManagedModel,
   normalizePatchPathKey,
+  resolveEffectiveManagedModel,
   resolveSessionPatchFilePath,
 } from "./dsh-patch.ts";
 import {
@@ -30,6 +32,7 @@ import {
   type StructuredUpstreamFailure,
 } from "./errors.ts";
 import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
+import type { SupplierRegistryDocument } from "../shared/suppliers.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
 
@@ -79,6 +82,22 @@ interface PendingConfigUpdate {
   sessionId: string;
   pendingAutoAccept?: boolean;
   pendingSupplier?: string;
+  pendingModelId?: string;
+}
+
+/**
+ * Whether any enabled managed supplier advertises at least one model with `"image"` input
+ * modality. Drives connect-level `prompt.image` convergence: with no image-capable enabled
+ * model the deferred set drops `prompt.image` and the probe must NOT be image-boosted;
+ * otherwise `DSH_ORCH_ALLOW_PROBE_IMAGE=1` lets the launcher align the capability probe
+ * (which negotiates against the user's default model, not the patched session model).
+ */
+export function hasAnyImageCapableManagedModel(
+  document: Pick<SupplierRegistryDocument, "suppliers">,
+): boolean {
+  return document.suppliers.some(
+    (supplier) => supplier.enabled && supplier.models.some((model) => model.input.includes("image")),
+  );
 }
 
 type TimerHandle = ReturnType<typeof setTimeout>;
@@ -148,6 +167,18 @@ interface SessionRecord {
   reservedPatchPath: string | null;
   reservedPatchKey: string | null;
   activeSupplier: string;
+  /** Real per-session model id (tuple or plain), tracked across open/configure for image preflight. */
+  activeModelId: string;
+  /**
+   * Whether the DSH ACP process of THIS generation was launched with an image-capable acp
+   * default model (overlay.acpDefaultImageCapable). dsh-acp computes `imagePromptEnabled` once
+   * at initialize() and never recomputes it on model switch/resume, so a text-launched process
+   * rejects images in English even after switching to an image model. null = unknown (non-managed
+   * launch or overlay not written); only an explicit false triggers the second-layer preflight.
+   */
+  launchImageCapable: boolean | null;
+  /** Inner session.opened capabilities BEFORE deferred clipping; null until opened arrives. */
+  innerOpenedCapabilities: ReadonlySet<string> | null;
   autoAccept: boolean;
   lastConfig: ProviderConfigState | null;
   activeTurnId: string | null;
@@ -184,6 +215,9 @@ export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 60_000;
 export const MANAGED_DSH_CONNECT_GRACE_MS = 18_000;
 
 // Capabilities advertised when the base connect is still pending (deferred handshake).
+// `session.persistence` is required so the SDK negotiates it through to `session.opened`
+// and enables `canReopen`; the launcher bridges the SDK's `session/load` to DSH's
+// `session/resume` and injects `loadSession=true` into the capability probe response.
 export const DEFAULT_DEFERRED_CAPABILITIES = [
   "prompt.message",
   "prompt.command",
@@ -191,6 +225,7 @@ export const DEFAULT_DEFERRED_CAPABILITIES = [
   "permission",
   "prompt.image",
   "session.list",
+  "session.persistence",
   "session.launch_wrap",
   "request.cancel",
 ] as const;
@@ -232,6 +267,29 @@ function nonEmptyEnvValue(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Windows env is case-insensitive: a mixed-case key variant (`Dsh_Orch_Allow_Probe_Image`)
+ * is the SAME variable to a Windows child process. Presence checks and deletions of
+ * plugin-contract env keys must therefore cover every casing on win32; POSIX env keys are
+ * case-sensitive and keep exact semantics.
+ */
+function hasEnvKeyCaseInsensitive(env: Readonly<Record<string, string>>, key: string): boolean {
+  if (process.platform !== "win32") return env[key] !== undefined;
+  const lower = key.toLowerCase();
+  return Object.keys(env).some((k) => k.toLowerCase() === lower);
+}
+
+function deleteEnvKeyCaseInsensitive(env: Record<string, string>, key: string): void {
+  if (process.platform !== "win32") {
+    delete env[key];
+    return;
+  }
+  const lower = key.toLowerCase();
+  for (const k of Object.keys(env)) {
+    if (k.toLowerCase() === lower) delete env[k];
+  }
 }
 
 function stripKey(
@@ -489,6 +547,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       if (options.supplierStore) {
         await options.supplierStore.ensureLoaded();
       }
+      // Connect-level prompt.image convergence (DISPATCH 修复 2): the deferred static set must
+      // only advertise prompt.image when some enabled managed model actually accepts images.
+      const managedActiveAtConnect = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+      const managedImageCapable =
+        managedActiveAtConnect && options.supplierStore
+          ? hasAnyImageCapableManagedModel(options.supplierStore.getDocument())
+          : false;
       if (useManagedLauncherFile) {
         await ensureLauncherFile(launcherPath);
       }
@@ -498,10 +563,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const isElectronHost = Boolean(process.versions.electron);
       const wrappedEnv: Record<string, string> = { ...baseEnv };
       if (isElectronHost) {
-        if (wrappedEnv.ELECTRON_RUN_AS_NODE === undefined) {
+        if (!hasEnvKeyCaseInsensitive(wrappedEnv, "ELECTRON_RUN_AS_NODE")) {
           wrappedEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
         }
+        deleteEnvKeyCaseInsensitive(wrappedEnv, "ELECTRON_RUN_AS_NODE");
         wrappedEnv.ELECTRON_RUN_AS_NODE = "1";
+      }
+      // The capability probe runs WITHOUT --patch and negotiates against the user's default
+      // model; only when an enabled managed model supports images may the launcher boost the
+      // probe's promptCapabilities.image. Never leak a stale host-provided flag (any casing).
+      deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_ALLOW_PROBE_IMAGE");
+      if (managedActiveAtConnect && managedImageCapable) {
+        wrappedEnv.DSH_ORCH_ALLOW_PROBE_IMAGE = "1";
       }
       const wrappedLaunch: ProviderLaunch = {
         command: process.execPath,
@@ -527,9 +600,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       let innerClosePromise: Promise<void> | null = null;
       // Only fall back to the full default set when capabilities were not provided at all;
       // an explicit empty array is respected as an empty capability set.
-      const deferredCapabilities = Array.isArray(request.capabilities)
+      const deferredCapabilitiesBase = Array.isArray(request.capabilities)
         ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
         : [...DEFAULT_DEFERRED_CAPABILITIES];
+      // No enabled managed model accepts images: drop prompt.image from the deferred set
+      // (also filtered out of the static set forwarded to the inner SDK via ensureInner).
+      const deferredCapabilities =
+        managedActiveAtConnect && !managedImageCapable
+          ? deferredCapabilitiesBase.filter((cap) => cap !== "prompt.image")
+          : deferredCapabilitiesBase;
       let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
       let connectionQueueTail: Promise<void> = Promise.resolve();
@@ -885,6 +964,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           if (event.type === "session.opened") {
             record.seenOpened = true;
             record.openSettled = true;
+            // Real inner capabilities BEFORE deferred clipping: authoritative fallback for
+            // the per-request image preflight when no managed model record matches.
+            record.innerOpenedCapabilities = new Set(event.capabilities ?? []);
             emitToAll(clipOpenedCapabilities(event));
             if (record.closeRequested && !record.fallbackCloseTimer) {
               const timer = setTimeout(() => {
@@ -994,6 +1076,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
               record.pendingConfigRequests.delete(event.requestId);
               if (pending) {
                 if (pending.pendingSupplier) record.activeSupplier = pending.pendingSupplier;
+                if (pending.pendingModelId !== undefined) record.activeModelId = pending.pendingModelId;
                 if (pending.pendingAutoAccept !== undefined) {
                   record.autoAccept = pending.pendingAutoAccept;
                   if (record.lastConfig) {
@@ -1115,6 +1198,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
           if (record) {
             const supplier = supplierFromModelId(event.config.model);
             if (supplier) record.activeSupplier = supplier;
+            if (typeof event.config.model === "string") record.activeModelId = event.config.model;
             record.lastConfig = enrichConfigState(event.config, record.autoAccept);
             emitToAll({ ...event, config: record.lastConfig });
             return;
@@ -1293,6 +1377,51 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         return slot;
       };
 
+      /**
+       * Per-request image preflight (DISPATCH 修复 2 + 第 2 轮精修 3 + 深度缺陷 A). Returns a Chinese
+       * denial reason when the session's real model cannot accept images, or null to proceed.
+       * Managed mode: a non-empty tracked model is looked up exactly (miss → inner opened
+       * capabilities fallback); an empty tracked model resolves the same effective default as the
+       * patch overlay via resolveEffectiveManagedModel. Two denial layers: (1) the active model
+       * itself is text-only; (2) the active model accepts images but this generation's DSH ACP
+       * process was launched with a text-only acp default (launchImageCapable === false), whose
+       * initialize-time imagePromptEnabled closure dsh-acp never recomputes on switch/resume.
+       * Non-managed mode relies on the inner opened capabilities alone.
+       */
+      const imagePromptDenialReason = (record: SessionRecord): string | null => {
+        const noImageCapability =
+          "当前会话未协商图片输入能力（prompt.image），请移除图片附件或切换到支持图片的模型";
+        if (options.supplierStore?.hasActiveManagedSuppliers()) {
+          const document = options.supplierStore.getDocument();
+          // Non-empty tracked model: exact lookup only — a miss means it is not in the enabled
+          // managed list, so fall back to the inner opened capabilities. Empty tracked model:
+          // resolve the SAME effective default the patch overlay actually launched with.
+          const match = record.activeModelId
+            ? findEnabledManagedModel(document, record.activeModelId)
+            : resolveEffectiveManagedModel(document, undefined);
+          if (match) {
+            if (!match.model.input.includes("image")) {
+              return `当前模型 "${match.model.id}"（供应商 "${match.supplier.id}"）不支持图片输入，请移除图片附件或切换到支持图片的模型`;
+            }
+            // Second layer: the active model accepts images, but dsh-acp computed imagePromptEnabled
+            // once at initialize() from the launch model and never recomputes it on switch/resume.
+            // A text-launched process would reject the image in English; deny here in Chinese instead.
+            if (record.launchImageCapable === false) {
+              return `当前模型 "${match.model.id}" 支持图片输入，但本会话启动时 DSH ACP 进程未开启图片通道；请新建会话并直接选择该模型后再发送图片`;
+            }
+            return null;
+          }
+          if (record.innerOpenedCapabilities && !record.innerOpenedCapabilities.has("prompt.image")) {
+            return noImageCapability;
+          }
+          return null;
+        }
+        if (record.innerOpenedCapabilities && !record.innerOpenedCapabilities.has("prompt.image")) {
+          return noImageCapability;
+        }
+        return null;
+      };
+
       /** Forward a session input now that its generation is open (also used to flush parked inputs). */
       const forwardOpenPhaseInput = async (record: SessionRecord, input: ProviderInput): Promise<void> => {
         if (closed) return;
@@ -1335,11 +1464,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             );
             return;
           }
-          if (nextAutoAccept !== undefined || pendingSupplier) {
+          const pendingModelId =
+            typeof strippedChanges.model === "string" ? strippedChanges.model : undefined;
+          if (nextAutoAccept !== undefined || pendingSupplier || pendingModelId !== undefined) {
             record.pendingConfigRequests.set(input.requestId, {
               sessionId: input.sessionId,
               ...(nextAutoAccept !== undefined ? { pendingAutoAccept: nextAutoAccept } : {}),
               ...(pendingSupplier ? { pendingSupplier } : {}),
+              ...(pendingModelId !== undefined ? { pendingModelId } : {}),
             });
           }
           requestRegistry.set(input.requestId, { sessionId: record.sessionId, routeToken: record.routeToken, kind: "configure" });
@@ -1354,6 +1486,17 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
         if (input.type === "session.prompt") {
           const cmid = input.prompt.clientMessageId;
+          const promptInput = input.prompt.input;
+          const hasImageBlock =
+            promptInput.type === "message" && promptInput.content.some((block) => block.type === "image");
+          if (hasImageBlock) {
+            const denial = imagePromptDenialReason(record);
+            if (denial) {
+              // Fail fast at the wrapper boundary: never forward an image the real model rejects.
+              failPrompt(input.sessionId, cmid, denial);
+              return;
+            }
+          }
           record.pendingPromptClientMessageIds.add(cmid);
           promptRegistry.set(cmid, { sessionId: record.sessionId, routeToken: record.routeToken });
           try {
@@ -1475,9 +1618,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
           const nextEnv: Record<string, string> = { ...input.config.env };
           if (isElectronHost) {
-            if (baseEnv.ELECTRON_RUN_AS_NODE === undefined && input.config.env.ELECTRON_RUN_AS_NODE === undefined) {
+            if (
+              !hasEnvKeyCaseInsensitive(baseEnv, "ELECTRON_RUN_AS_NODE") &&
+              !hasEnvKeyCaseInsensitive(input.config.env, "ELECTRON_RUN_AS_NODE")
+            ) {
               nextEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
             }
+            deleteEnvKeyCaseInsensitive(nextEnv, "ELECTRON_RUN_AS_NODE");
             nextEnv.ELECTRON_RUN_AS_NODE = "1";
           }
 
@@ -1511,6 +1658,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
                 }
                 if (overlay.patchFilePath && overlay.routes.size > 0) {
                   record.patchFilePath = overlay.patchFilePath;
+                  record.launchImageCapable = overlay.acpDefaultImageCapable;
                   record.registeredSuppliers = new Set(overlay.routes.keys());
                   options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
                   nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
@@ -1653,6 +1801,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             reservedPatchPath: null,
             reservedPatchKey: null,
             activeSupplier: "",
+            activeModelId: typeof input.config.model === "string" ? input.config.model : "",
+            launchImageCapable: null,
+            innerOpenedCapabilities: null,
             autoAccept: false,
             lastConfig: null,
             activeTurnId: null,

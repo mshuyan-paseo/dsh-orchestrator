@@ -9,6 +9,28 @@ export function isRetryableFsError(error: unknown): boolean {
   return code === "EPERM" || code === "EBUSY" || code === "EACCES";
 }
 
+/**
+ * Bounded backoff retry for transient Windows filesystem locks (EPERM/EBUSY/EACCES).
+ * Shared by every fallible phase of the atomic write (temp-file write AND rename) so a
+ * lock held during the write phase is retried exactly like one held during rename.
+ * Non-retryable errors and exhausted schedules rethrow the original error untouched.
+ */
+export async function retryOnTransientFsError<T>(
+  retryDelaysMs: readonly number[],
+  op: () => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await op();
+    } catch (error) {
+      if (!isRetryableFsError(error) || attempt >= retryDelaysMs.length) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+}
+
 export interface AtomicWriteOptions {
   /** Posix file mode passed on create and chmod (non-Windows). Defaults to 0o600. */
   mode?: number;
@@ -42,33 +64,27 @@ export async function atomicWriteFileWithRetry(
 
   await mkdir(dirname(filePath), { recursive: true, mode: dirMode });
   try {
-    if (options?.writeFileImpl) {
-      await options.writeFileImpl(tmpPath, content, "utf8");
-    } else if (options?.fsync) {
-      const handle = await open(tmpPath, "w", mode);
-      try {
-        await handle.writeFile(content, { encoding: "utf8" });
-        await handle.sync();
-      } finally {
-        await handle.close();
+    // Write phase: retried on transient locks just like rename. In fsync mode every attempt
+    // opens its own handle and closes it in finally, so retries never leak descriptors.
+    await retryOnTransientFsError(retryDelaysMs, async () => {
+      if (options?.writeFileImpl) {
+        await options.writeFileImpl(tmpPath, content, "utf8");
+      } else if (options?.fsync) {
+        const handle = await open(tmpPath, "w", mode);
+        try {
+          await handle.writeFile(content, { encoding: "utf8" });
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } else {
+        await writeFile(tmpPath, content, { encoding: "utf8", mode });
       }
-    } else {
-      await writeFile(tmpPath, content, { encoding: "utf8", mode });
-    }
+    });
 
     options?.beforeRename?.();
 
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(tmpPath, filePath);
-        break;
-      } catch (error) {
-        if (!isRetryableFsError(error) || attempt >= retryDelaysMs.length) {
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
-      }
-    }
+    await retryOnTransientFsError(retryDelaysMs, () => rename(tmpPath, filePath));
 
     if (process.platform !== "win32") {
       await chmod(filePath, mode).catch(() => undefined);
