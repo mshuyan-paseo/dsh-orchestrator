@@ -94,6 +94,19 @@ test("createManagedDshProvider strips auto_accept, auto-approves permissions, in
     assert.equal(forwardedOpen.config.providerOptions?.otherFlag, "keep");
     assert.ok(forwardedOpen.config.env.DSH_ORCH_PATCH_FILE?.endsWith(".yml"));
 
+    // 修正 1（CHECKPOINT1-REVIEW，DISPATCH §1F）：真实 SDK 仅在 session.ready 前一刻才登记会话
+    // （@getpaseo/plugin@0.20.2 acp-internal/connection.js:141,208,391-396），ready 之前的
+    // configure/permission 会被同步拒绝 Unknown session。补发 opened+ready 以符合 SDK 契约。
+    emitInner({
+      type: "session.opened",
+      requestId: "req-open",
+      sessionId: "sess-1",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    emitInner({ type: "session.ready", requestId: "req-open", sessionId: "sess-1" });
+
     // 2. session.config adds auto_accept control with active value
     emitInner({
       type: "session.config",
@@ -495,6 +508,19 @@ test("createManagedDshProvider filters empty thinking option IDs, preserves grou
     assert.ok(openInput && openInput.type === "session.open");
     assert.equal(Object.hasOwn(openInput.config, "thinkingOption"), false);
 
+    // 修正 1（CHECKPOINT1-REVIEW，DISPATCH §1F）：SDK 仅在 session.ready 前一刻登记会话
+    // （acp-internal/connection.js:141,208,391-396）；ready 前的 configure 会被拒绝 Unknown session。
+    // 补发 opened+ready 使后续 configure 符合真实 SDK 契约。
+    emitInner({
+      type: "session.opened",
+      requestId: "req-open",
+      sessionId: "sess-1",
+      capabilities: ["prompt.message"],
+      restoration: "core",
+      cwd: dir,
+    });
+    emitInner({ type: "session.ready", requestId: "req-open", sessionId: "sess-1" });
+
     // 4. session.configure with thinkingOption: "" maps to null, and transformer.configure handles clearing
     await conn.send({
       type: "session.configure",
@@ -654,25 +680,30 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
     assert.match(rewrittenUrl, /\/s\/.*\/sessup$/);
     assert.equal(patchJson1[0]?.config?.providers?.baseup, undefined);
 
-    // 2. Duplicate session.open for active sess-env is rejected locally (never forwarded bare),
-    //    and the live route/patch stay intact (Track 2 single-flight contract).
-    await conn.send({
-      type: "session.open",
-      requestId: "open-dup",
-      sessionId: "sess-env",
-      history: "skip",
-      config: {
-        cwd: dir,
-        env: { DSH_HOME: sessionDshHome },
-        mcpServers: {},
-        settings: {},
-        persist: true,
-      },
-    });
+    // 2. Duplicate session.open for active sess-env is rejected (never forwarded bare), and the live
+    //    route/patch stay intact (Track 2 single-flight contract). Per the real SDK contract
+    //    (acp-internal/connection.js:199-200,371-372) a duplicate open of a registered id is rejected
+    //    synchronously ("Session already exists"), i.e. conn.send rejects; that rejection is itself the
+    //    request's single settlement (DISPATCH §1F / CHECKPOINT1-REVIEW 修正 3, I3 send-rejection口径).
+    await assert.rejects(
+      () =>
+        conn.send({
+          type: "session.open",
+          requestId: "open-dup",
+          sessionId: "sess-env",
+          history: "skip",
+          config: {
+            cwd: dir,
+            env: { DSH_HOME: sessionDshHome },
+            mcpServers: {},
+            settings: {},
+            persist: true,
+          },
+        }),
+      /拒绝重复打开会话 sess-env/,
+    );
     assert.equal(sentToInner.length, 1);
-    const dupFailure = received.find((e) => e.type === "request.failed" && e.requestId === "open-dup");
-    assert.ok(dupFailure && dupFailure.type === "request.failed");
-    assert.match(dupFailure.error.message, /拒绝重复打开会话 sess-env/);
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "open-dup"), false);
     assert.equal((await readdir(patchDir)).filter((f) => f.endsWith(".yml")).length, 1);
     assert.ok(await readFile(patch1, "utf8"));
     const liveReqAfterDupFail = await fetch(`${rewrittenUrl}/chat/completions`, { method: "POST", body: "{}" });
@@ -1930,12 +1961,16 @@ test("single-flight: duplicate open mid-opening is rejected; parked close auto-c
     const routeUrl = patchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
     assert.ok(routeUrl);
 
-    // Duplicate open while the first is still opening: rejected locally, nothing extra forwarded.
-    await conn.send(managedOpenInput("open-race-dup", "sess-race", dir));
+    // Duplicate open while the first is still opening: rejected, nothing extra forwarded. Per the real
+    // SDK contract (acp-internal/connection.js:199-200,371-372) a duplicate open is rejected synchronously
+    // ("Session already exists") → conn.send rejects, which is the request's single settlement
+    // (DISPATCH §1F / CHECKPOINT1-REVIEW 修正 3, I3 send-rejection口径).
+    await assert.rejects(
+      () => conn.send(managedOpenInput("open-race-dup", "sess-race", dir)),
+      /拒绝重复打开会话 sess-race/,
+    );
     assert.equal(fake.sent.filter((i) => i.type === "session.open").length, 1);
-    const dupFail = received.find((e) => e.type === "request.failed" && e.requestId === "open-race-dup");
-    assert.ok(dupFail && dupFail.type === "request.failed");
-    assert.match(dupFail.error.message, /拒绝重复打开会话 sess-race/);
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "open-race-dup"), false);
 
     // Close arrives mid-opening: parked, not sent to the not-yet-ready SDK.
     await conn.send({ type: "session.close", requestId: "close-early", sessionId: "sess-race" });
@@ -2698,9 +2733,18 @@ test("generation guard: late session.closed for an auto-closed opening does not 
     assert.ok(received.some((e) => e.type === "request.completed" && e.requestId === "close-s1"));
     await waitFor(() => activePatchFiles.size === 0);
 
-    // S2 reopens with the SAME sessionId and reaches ready (a new generation / routeToken).
-    await conn.send(managedOpenInput("open-s2", "sess-reopen", dir));
+    // 修正 2（CHECKPOINT1-REVIEW，DISPATCH §1F）：S1 的 session.closed 尚未到达时，同 id 的 S2 重开
+    // 必须在该会话队列里等待，不得提前向下层发 open——真实 SDK 对已登记 id 再次 open 会同步抛
+    // Session already exists（acp-internal/connection.js:199-200,371-372）。先不 await open-s2，验证挂起。
+    const s2OpenPromise = conn.send(managedOpenInput("open-s2", "sess-reopen", dir));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-s2"), false);
+
+    // S1 迟到的 session.closed 到达：必须被吞掉（不外发、不拆 S2），并唤醒等待中的 S2 重开。
+    fake.emit({ type: "session.closed", sessionId: "sess-reopen" });
+    await s2OpenPromise;
     await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.requestId === "open-s2"));
+    assert.equal(received.some((e) => e.type === "session.closed" && e.sessionId === "sess-reopen"), false);
     const s2Open = fake.sent.find((i) => i.type === "session.open" && i.requestId === "open-s2");
     assert.ok(s2Open && s2Open.type === "session.open");
     const s2PatchPath = s2Open.config.env.DSH_ORCH_PATCH_FILE!;
@@ -2713,12 +2757,6 @@ test("generation guard: late session.closed for an auto-closed opening does not 
     fake.emit({ type: "session.ready", requestId: "open-s2", sessionId: "sess-reopen" });
     await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-s2"));
     assert.equal(activePatchFiles.size, 1);
-
-    // The OLD generation's late session.closed arrives now: it must be swallowed (no cleanup of S2,
-    // no session.closed forwarded to the host that would kill the reopened session).
-    fake.emit({ type: "session.closed", sessionId: "sess-reopen" });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(received.some((e) => e.type === "session.closed" && e.sessionId === "sess-reopen"), false);
 
     // S2's patch and proxy route remain fully intact.
     assert.equal(activePatchFiles.size, 1);

@@ -75,58 +75,102 @@ export function buildManagedDshCatalogCacheKey(options: ProviderCatalogOptions):
     .digest("hex");
 }
 
-interface ManagedSessionState {
-  routeToken: string;
-  patchFilePath: string | null;
-  activeSupplier: string;
-  autoAccept: boolean;
-  lastConfig: ProviderConfigState | null;
-  activeTurnId: string | null;
-  lastTurnErrorText: string;
-  activeTurnStartedAt: number | null;
-  /**
-   * Supplier ids registered into the proxy at session open (managed mode). `null` in non-managed
-   * mode. Used to reject an in-place `session.configure` switch to a supplier hot-added to the store
-   * after this session opened — such a supplier has no route/patch in this session and requires a
-   * new session to load. Legitimate switches between already-registered suppliers are unaffected.
-   */
-  registeredSuppliers: ReadonlySet<string> | null;
-}
-
 interface PendingConfigUpdate {
   sessionId: string;
   pendingAutoAccept?: boolean;
   pendingSupplier?: string;
 }
 
+type TimerHandle = ReturnType<typeof setTimeout>;
+type SessionPhase = "opening" | "open" | "closing" | "closed";
+
 /**
- * Single-flight bookkeeping for a `session.open` that has been dispatched to the inner SDK but
- * has not produced `session.ready` / `request.completed` yet. Close/interrupt requests arriving
- * during this window are parked here instead of hitting a not-yet-ready session ("Unknown session").
+ * v0.3.9 redesign (DISPATCH 4.2 / CHECKPOINT1-REVIEW 修正 1、2): one record per sessionId generation.
+ * Replaces the eight scattered v0.3.8 containers (sessions / openingSessions / pendingOpenRequests /
+ * pendingConfigRequests / pendingTransientRequests / internalAutoCloseRequestIds /
+ * pendingAutoClosedSessionCounts / queueChain). Every host input and inner event is decided against
+ * this record's `phase` through a single transition path; there is no queue-bypassing hot path.
  *
- * `closeRequested` is set ONLY by `session.close` and means "terminate the session once it opens".
- * `session.interrupt` never sets it: an interrupt must not kill the session, so its request ids are
- * parked separately and acknowledged (request.completed) once the open settles, keeping the session
- * alive for further conversation.
+ * 修正 1（方案 B）: while `phase === "opening"` (before this generation's `session.ready`), all
+ * session-level configure/prompt/permission inputs park in `pendingWhileOpening` and close/interrupt
+ * park in `closeRequestIds`/`interruptRequestIds`; nothing reaches the inner SDK before ready.
+ *
+ * 修正 2: at most one generation per sessionId is registered in the inner SDK. A reopen whose
+ * previous generation has not confirmed `session.closed` waits in `closeWaiters` (the previous
+ * record lives in `awaitingCloseById`) before dispatching its own `session.open`.
  */
-interface OpeningSessionState {
-  /**
-   * Generation token minted at `session.open` entry, shared with the `ManagedSessionState` it
-   * becomes. Lets cleanup distinguish this opening from a same-id session reopened later, so a late
-   * `session.closed` for the old generation cannot tear down the new one.
-   */
-  routeToken: string;
-  requestId: string;
+interface SessionRecord {
+  readonly sessionId: string;
+  /** Generation token minted at open entry; isolates routes/patch/timers/events across same-id reopens. */
+  readonly routeToken: string;
+  readonly generation: number;
+  phase: SessionPhase;
+  openRequestId: string;
+  /** inner.send(open) has been executed for this generation. */
+  openDispatched: boolean;
+  /** open reached a terminal confirmation (ready / completed / failed). */
+  openSettled: boolean;
+  seenOpened: boolean;
+  seenReady: boolean;
+
+  // 修正 1: host requests parked during opening, released only at this generation's session.ready.
   closeRequested: boolean;
   closeRequestIds: string[];
   interruptRequestIds: string[];
-  /**
-   * Fallback auto-close timer armed on `session.opened` while a close is parked. The real SDK
-   * registers the session (`sessions.set`) only between `opened` and `ready`, so closing right
-   * after `opened` races registration ("Unknown session" -> zombie child). `session.ready`
-   * clears this timer and closes immediately; SDK fakes that emit only `opened` rely on it.
-   */
-  fallbackCloseTimer?: ReturnType<typeof setTimeout>;
+  pendingWhileOpening: ProviderInput[];
+
+  // Forwarded requests awaiting their terminal event.
+  pendingConfigRequests: Map<string, PendingConfigUpdate>;
+  pendingPromptClientMessageIds: Set<string>;
+  pendingCloseRequestIds: Set<string>;
+  pendingInterruptRequestIds: Set<string>;
+
+  // Internal auto-close (canceled opening) bookkeeping, owned by this record.
+  autoClose: {
+    requestId: string;
+    retryTimer: TimerHandle | null;
+    failedExhausted: boolean;
+    /** auto-close send hit "Unknown session" before ready; re-dispatch when ready arrives. */
+    waitReady: boolean;
+  } | null;
+  /** Expecting one inner session.closed for this generation (auto-close or host close). */
+  awaitingInnerClosed: boolean;
+  /** Internal auto-close: swallow the confirming session.closed so it cannot kill a reopened gen. */
+  suppressClosedEventOnConfirm: boolean;
+  /** Host close request.completed already arrived (SDK order is closed→completed; fakes may reverse). */
+  closeCompletedAlready: boolean;
+  /** A session.closed for this generation has been received/forwarded (absorbs duplicate late closed). */
+  closedReceived: boolean;
+
+  fallbackCloseTimer: TimerHandle | null;
+  ownedTimers: Set<TimerHandle>;
+  /** Reopen waiters blocked until this generation confirms closed (修正 2). */
+  closeWaiters: Array<(ok: boolean, reason?: string) => void>;
+
+  // Business state (formerly ManagedSessionState).
+  patchFilePath: string | null;
+  reservedPatchPath: string | null;
+  reservedPatchKey: string | null;
+  activeSupplier: string;
+  autoAccept: boolean;
+  lastConfig: ProviderConfigState | null;
+  activeTurnId: string | null;
+  lastTurnErrorText: string;
+  activeTurnStartedAt: number | null;
+  registeredSuppliers: ReadonlySet<string> | null;
+
+  // Per-session serial queue (eliminates the v0.3.8 :1524 hot path).
+  queueTail: Promise<void>;
+  /** Patch/route resources already released (idempotent cleanup across auto-close/closed/close()). */
+  resourcesReleased: boolean;
+}
+
+interface RequestOwner {
+  sessionId: string;
+  routeToken: string;
+  kind: "open" | "configure" | "close" | "interrupt" | "auto-close" | "transient";
+  /** Already settled locally (e.g. failed on session.closed); a late inner terminal must be swallowed. */
+  settled?: boolean;
 }
 
 // Bounded backoff for the auto-close send: right after opened/ready the inner SDK may briefly
@@ -471,23 +515,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
       const connectStartedAt = Date.now();
 
-      const sessions = new Map<string, ManagedSessionState>();
-      const openingSessions = new Map<string, OpeningSessionState>();
-      const pendingOpenRequests = new Map<string, string>();
-      const pendingConfigRequests = new Map<string, PendingConfigUpdate>();
-      const pendingTransientRequests = new Set<string>();
-      // closeRequestId -> sessionId, so an async `request.failed` for an internal auto-close can roll
-      // back the expected late-close count of the right session instead of leaking it.
-      const internalAutoCloseRequestIds = new Map<string, string>();
-      // Per-session count of auto-closes whose `session.close` was dispatched and whose late
-      // `session.closed` we still expect. The old generation is already cleaned by routeToken, so a
-      // matching late `session.closed` must not run cleanup again nor kill a same-id reopened session.
-      const pendingAutoClosedSessionCounts = new Map<string, number>();
-      const decrementPendingAutoCloseCount = (sessionId: string): void => {
-        const remaining = (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) - 1;
-        if (remaining > 0) pendingAutoClosedSessionCounts.set(sessionId, remaining);
-        else pendingAutoClosedSessionCounts.delete(sessionId);
-      };
+      // ---- v0.3.9 single session-record lifecycle (DISPATCH 4.2 / 修正 1、2) ----
+      const sessionsById = new Map<string, SessionRecord>();
+      const awaitingCloseById = new Map<string, SessionRecord>();
+      const requestRegistry = new Map<string, RequestOwner>();
+      const promptRegistry = new Map<string, { sessionId: string; routeToken: string }>();
+      const transientRequests = new Set<string>();
+      const generationCounterBySession = new Map<string, number>();
+      const closedGenCountBySession = new Map<string, number>();
+      const pendingCleanups = new Set<Promise<void>>();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
       let activeInner: ProviderConnection | null = null;
@@ -501,9 +537,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         : [...DEFAULT_DEFERRED_CAPABILITIES];
       let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
-      let queueChain: Promise<void> = Promise.resolve();
-      let queuedCount = 0;
+      let connectionQueueTail: Promise<void> = Promise.resolve();
       let attemptStartedAt = connectStartedAt;
+
+      const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
       const closeInnerOnce = (inner: ProviderConnection): Promise<void> => {
         if (!innerClosePromise) {
@@ -518,506 +555,263 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         }
       };
 
-      const completeOpeningCancelRequests = (opening: OpeningSessionState) => {
-        const requestIds = [...opening.closeRequestIds, ...opening.interruptRequestIds];
-        // Clear first so a second settle signal (opened -> ready) cannot double-complete a request.
-        opening.closeRequestIds.length = 0;
-        opening.interruptRequestIds.length = 0;
-        for (const requestId of requestIds) {
-          emitToAll({ type: "request.completed", requestId });
+      const completeRequest = (requestId: string) => emitToAll({ type: "request.completed", requestId });
+      const failRequest = (requestId: string, message: string) =>
+        emitToAll({ type: "request.failed", requestId, error: { message } });
+      const failPrompt = (sessionId: string, clientMessageId: string, message: string) =>
+        emitToAll({
+          type: "session.prompt_result",
+          sessionId,
+          clientMessageId,
+          result: { type: "failed", error: { message } },
+        });
+
+      const clearRecordTimers = (record: SessionRecord) => {
+        if (record.fallbackCloseTimer) {
+          clearTimeout(record.fallbackCloseTimer);
+          record.fallbackCloseTimer = null;
         }
+        if (record.autoClose?.retryTimer) {
+          clearTimeout(record.autoClose.retryTimer);
+          record.autoClose.retryTimer = null;
+        }
+        for (const timer of record.ownedTimers) clearTimeout(timer);
+        record.ownedTimers.clear();
+      };
+
+      const wakeCloseWaiters = (record: SessionRecord, ok: boolean, reason?: string) => {
+        const waiters = record.closeWaiters.splice(0);
+        for (const waiter of waiters) waiter(ok, reason);
+      };
+
+      const recordForToken = (sessionId: string, routeToken: string): SessionRecord | null => {
+        const cur = sessionsById.get(sessionId);
+        if (cur && cur.routeToken === routeToken) return cur;
+        const awaiting = awaitingCloseById.get(sessionId);
+        if (awaiting && awaiting.routeToken === routeToken) return awaiting;
+        return null;
+      };
+
+      const deleteRegistryForToken = (routeToken: string, keepClose: boolean) => {
+        for (const [reqId, owner] of requestRegistry) {
+          if (owner.routeToken !== routeToken) continue;
+          if (owner.settled) continue;
+          if (keepClose && (owner.kind === "close" || owner.kind === "auto-close")) continue;
+          requestRegistry.delete(reqId);
+        }
+        for (const [cmid, owner] of promptRegistry) {
+          if (owner.routeToken === routeToken) promptRegistry.delete(cmid);
+        }
+      };
+
+      /** Release patch/route resources owned by this generation. Fires onProcessFinished once. */
+      const releaseRecordResources = (record: SessionRecord, silent: boolean): Promise<void> => {
+        if (record.resourcesReleased) return Promise.resolve();
+        record.resourcesReleased = true;
+        options.proxy.unregisterSessionRoutes(record.routeToken);
+        options.proxy.clearSessionFailures(record.sessionId);
+        if (record.reservedPatchKey !== null) {
+          activePatchFiles.delete(record.reservedPatchKey);
+          record.reservedPatchKey = null;
+        }
+        const paths = new Set<string>();
+        if (record.patchFilePath) paths.add(record.patchFilePath);
+        if (record.reservedPatchPath) paths.add(record.reservedPatchPath);
+        record.patchFilePath = null;
+        record.reservedPatchPath = null;
+        const cleanup = (async () => {
+          for (const filePath of paths) await cleanupPatchFile(filePath).catch(() => undefined);
+        })();
+        pendingCleanups.add(cleanup);
+        void cleanup.then(
+          () => pendingCleanups.delete(cleanup),
+          () => pendingCleanups.delete(cleanup),
+        );
+        if (!silent && record.openDispatched) options.onProcessFinished?.();
+        return cleanup;
+      };
+
+      const settleParkedCancelRequests = (record: SessionRecord) => {
+        const ids = [...record.closeRequestIds, ...record.interruptRequestIds];
+        record.closeRequestIds.length = 0;
+        record.interruptRequestIds.length = 0;
+        for (const requestId of ids) completeRequest(requestId);
+      };
+
+      const settlePendingWhileOpeningFailed = (record: SessionRecord) => {
+        const parked = record.pendingWhileOpening.splice(0);
+        for (const input of parked) {
+          if (input.type === "session.configure") {
+            failRequest(input.requestId, "会话打开失败，配置请求已取消");
+          } else if (input.type === "session.prompt") {
+            failPrompt(input.sessionId, input.prompt.clientMessageId, "会话打开失败，提示请求已取消");
+          }
+          // session.permission has no host-visible terminal; drop it.
+        }
+      };
+
+      const removeRecordMaps = (record: SessionRecord) => {
+        if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
+        if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
+        record.phase = "closed";
+      };
+
+      const settleOutstandingRequests = (record: SessionRecord) => {
+        const markSettled = (reqId: string) => {
+          const owner = requestRegistry.get(reqId);
+          if (owner) owner.settled = true;
+        };
+        for (const reqId of record.pendingConfigRequests.keys()) {
+          failRequest(reqId, "会话已关闭");
+          markSettled(reqId);
+        }
+        record.pendingConfigRequests.clear();
+        for (const cmid of record.pendingPromptClientMessageIds) {
+          failPrompt(record.sessionId, cmid, "会话已关闭");
+          promptRegistry.delete(cmid);
+        }
+        record.pendingPromptClientMessageIds.clear();
+        for (const reqId of record.pendingInterruptRequestIds) {
+          failRequest(reqId, "会话已关闭");
+          markSettled(reqId);
+        }
+        record.pendingInterruptRequestIds.clear();
+        if (!record.openSettled) {
+          failRequest(record.openRequestId, "会话在就绪前已关闭");
+          markSettled(record.openRequestId);
+          record.openSettled = true;
+        }
+        settleParkedCancelRequests(record);
+        settlePendingWhileOpeningFailed(record);
       };
 
       /**
-       * The open finished in the inner SDK but a close/interrupt was parked while it was opening:
-       * forward a `session.close` to terminate the freshly spawned child, release routes/patch,
-       * and complete the parked requests. The close send retries with bounded backoff because
-       * the SDK may still be registering the session ("Unknown session") for a short window.
+       * Settle every outstanding host request of a generation that reached a terminal inner state
+       * (session.closed / runtime_failed) and release its resources. Host close requests keep their
+       * registry entry until the SDK's request.completed(close) arrives (SDK order: closed→completed).
        */
-      const autoCloseCanceledOpening = (
-        sessionId: string,
-        innerConn: ProviderConnection,
-        expectedRouteToken: string,
-      ) => {
-        const closeRequestId = `dsh-orch-auto-close-${randomUUID()}`;
-        internalAutoCloseRequestIds.set(closeRequestId, sessionId);
-        pendingAutoClosedSessionCounts.set(
-          sessionId,
-          (pendingAutoClosedSessionCounts.get(sessionId) ?? 0) + 1,
+      const confirmGenerationClosed = (record: SessionRecord, forwardEvent: ProviderEvent | null) => {
+        clearRecordTimers(record);
+        settleOutstandingRequests(record);
+        releaseRecordResources(record, false);
+        deleteRegistryForToken(record.routeToken, true);
+        removeRecordMaps(record);
+        closedGenCountBySession.set(record.sessionId, (closedGenCountBySession.get(record.sessionId) ?? 0) + 1);
+        wakeCloseWaiters(record, true);
+        if (forwardEvent) emitToAll(forwardEvent);
+      };
+
+      /**
+       * A host-closed generation stays in awaitingCloseById until BOTH its session.closed and its
+       * close request terminal have arrived, so a duplicate/late closed (e.g. spontaneous retirement
+       * racing the host close) is absorbed here instead of being mis-attributed to a reopened gen.
+       */
+      const finalizeAwaitingHostClose = (record: SessionRecord) => {
+        if (!record.closedReceived || !record.closeCompletedAlready) return;
+        clearRecordTimers(record);
+        deleteRegistryForToken(record.routeToken, true);
+        removeRecordMaps(record);
+        closedGenCountBySession.set(record.sessionId, (closedGenCountBySession.get(record.sessionId) ?? 0) + 1);
+        wakeCloseWaiters(record, true);
+      };
+
+      /** Open failed before/at dispatch: settle parked + pending, release, remove. */
+      const cleanupOpenFailure = (record: SessionRecord, emitFailed: boolean, message: string) => {
+        clearRecordTimers(record);
+        settleParkedCancelRequests(record);
+        settlePendingWhileOpeningFailed(record);
+        if (emitFailed) failRequest(record.openRequestId, message);
+        requestRegistry.delete(record.openRequestId);
+        record.openSettled = true;
+        releaseRecordResources(record, false);
+        deleteRegistryForToken(record.routeToken, false);
+        removeRecordMaps(record);
+        wakeCloseWaiters(record, false, message);
+      };
+
+      const failManagedOpen = (record: SessionRecord, reason: string, cause?: unknown) => {
+        const causeText = cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : "";
+        cleanupOpenFailure(
+          record,
+          true,
+          `托管模式初始化失败，已拒绝无补丁直连全局 ~/.dsh：${reason}${causeText ? `（${causeText}）` : ""}`,
         );
-        const attemptClose = async (attempt: number): Promise<void> => {
-          try {
-            await innerConn.send({ type: "session.close", requestId: closeRequestId, sessionId });
-          } catch (err) {
+      };
+
+      /** close() landed while open setup was suspended: tear down silently, emit nothing. */
+      const abortClosedOpen = async (record: SessionRecord, extraPatchPath?: string | null) => {
+        clearRecordTimers(record);
+        if (extraPatchPath && extraPatchPath !== record.patchFilePath && extraPatchPath !== record.reservedPatchPath) {
+          await cleanupPatchFile(extraPatchPath).catch(() => undefined);
+        }
+        await releaseRecordResources(record, true);
+        deleteRegistryForToken(record.routeToken, false);
+        removeRecordMaps(record);
+        wakeCloseWaiters(record, false, "连接已关闭");
+      };
+
+      // ---- internal auto-close of a canceled opening (bounded retry, owned by the record) ----
+      const attemptAutoClose = (record: SessionRecord, attempt: number) => {
+        const inner = activeInner;
+        const autoClose = record.autoClose;
+        if (!inner || closed || !autoClose) return;
+        requestRegistry.set(autoClose.requestId, {
+          sessionId: record.sessionId,
+          routeToken: record.routeToken,
+          kind: "auto-close",
+        });
+        void inner
+          .send({ type: "session.close", requestId: autoClose.requestId, sessionId: record.sessionId })
+          .catch((err) => {
             if (closed) return;
-            if (attempt < AUTO_CLOSE_RETRY_DELAYS_MS.length) {
-              await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, AUTO_CLOSE_RETRY_DELAYS_MS[attempt]);
-                timer.unref?.();
-              });
-              if (closed) return;
-              await attemptClose(attempt + 1);
+            const msg = errorMessage(err);
+            if (/Unknown session/i.test(msg) && !record.seenReady) {
+              // Registration not complete yet: do not consume a retry; re-dispatch when ready arrives.
+              autoClose.waitReady = true;
               return;
             }
-            // Retries exhausted without delivering `session.close`: no late `session.closed` will
-            // arrive for this auto-close, so roll the expected count back.
-            decrementPendingAutoCloseCount(sessionId);
-            internalAutoCloseRequestIds.delete(closeRequestId);
+            if (attempt < AUTO_CLOSE_RETRY_DELAYS_MS.length) {
+              const timer = setTimeout(() => {
+                record.ownedTimers.delete(timer);
+                if (record.autoClose) record.autoClose.retryTimer = null;
+                attemptAutoClose(record, attempt + 1);
+              }, AUTO_CLOSE_RETRY_DELAYS_MS[attempt]);
+              timer.unref?.();
+              autoClose.retryTimer = timer;
+              record.ownedTimers.add(timer);
+              return;
+            }
+            autoClose.failedExhausted = true;
+            requestRegistry.delete(autoClose.requestId);
+            if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
             console.warn(
-              `[dsh-orchestrator] Failed to auto-close canceled opening session ${sessionId}:`,
+              `[dsh-orchestrator] Failed to auto-close canceled opening session ${record.sessionId}:`,
               err,
             );
-          }
+            wakeCloseWaiters(record, false, "上一代次自动关闭失败");
+          });
+      };
+
+      const startAutoClose = (record: SessionRecord) => {
+        record.phase = "closing";
+        record.openSettled = true;
+        record.awaitingInnerClosed = true;
+        record.suppressClosedEventOnConfirm = true;
+        if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
+        awaitingCloseById.set(record.sessionId, record);
+        settleParkedCancelRequests(record);
+        settlePendingWhileOpeningFailed(record);
+        releaseRecordResources(record, false);
+        record.autoClose = {
+          requestId: `dsh-orch-auto-close-${randomUUID()}`,
+          retryTimer: null,
+          failedExhausted: false,
+          waitReady: false,
         };
-        void attemptClose(0);
-        void cleanupSession(sessionId, expectedRouteToken);
+        attemptAutoClose(record, 0);
       };
 
-      const clearPendingForSession = (sessionId: string) => {
-        for (const [reqId, sid] of pendingOpenRequests) {
-          if (sid === sessionId) {
-            pendingOpenRequests.delete(reqId);
-          }
-        }
-        for (const [reqId, entry] of pendingConfigRequests) {
-          if (entry.sessionId === sessionId) {
-            pendingConfigRequests.delete(reqId);
-          }
-        }
-      };
-
-      const cleanupSession = async (sessionId: string, expectedRouteToken?: string) => {
-        const opening = openingSessions.get(sessionId);
-        const session = sessions.get(sessionId);
-
-        // Generation-guarded cleanup: only touch entries belonging to `expectedRouteToken`. If the
-        // id is already owned by a newer generation (same-id reopen), leave its pending records,
-        // routes, failures and patch entirely untouched.
-        if (expectedRouteToken !== undefined) {
-          const openingMatches = opening !== undefined && opening.routeToken === expectedRouteToken;
-          const sessionMatches = session !== undefined && session.routeToken === expectedRouteToken;
-          if (!openingMatches && !sessionMatches) return;
-          if (openingMatches && opening) {
-            if (opening.fallbackCloseTimer) {
-              clearTimeout(opening.fallbackCloseTimer);
-              opening.fallbackCloseTimer = undefined;
-            }
-            openingSessions.delete(sessionId);
-            completeOpeningCancelRequests(opening);
-          }
-          if (sessionMatches && session) {
-            sessions.delete(sessionId);
-            options.proxy.unregisterSessionRoutes(session.routeToken);
-            options.proxy.clearSessionFailures(sessionId);
-            if (session.patchFilePath) {
-              activePatchFiles.delete(normalizePatchPathKey(session.patchFilePath));
-            }
-            await cleanupPatchFile(session.patchFilePath);
-            options.onProcessFinished?.();
-          }
-          return;
-        }
-
-        // Full cleanup (no generation guard): runtime_failed / connection-level close.
-        clearPendingForSession(sessionId);
-        if (opening) {
-          if (opening.fallbackCloseTimer) {
-            clearTimeout(opening.fallbackCloseTimer);
-            opening.fallbackCloseTimer = undefined;
-          }
-          openingSessions.delete(sessionId);
-          completeOpeningCancelRequests(opening);
-        }
-        if (!session) return;
-        sessions.delete(sessionId);
-        options.proxy.unregisterSessionRoutes(session.routeToken);
-        options.proxy.clearSessionFailures(sessionId);
-        if (session.patchFilePath) {
-          activePatchFiles.delete(normalizePatchPathKey(session.patchFilePath));
-        }
-        await cleanupPatchFile(session.patchFilePath);
-        options.onProcessFinished?.();
-      };
-
-      const resetSessionTurnState = (session: ManagedSessionState | undefined) => {
-        if (!session) return;
-        session.activeTurnId = null;
-        session.lastTurnErrorText = "";
-        session.activeTurnStartedAt = null;
-      };
-
-      const attachInner = (inner: ProviderConnection) => {
-        if (activeInner === inner) return;
-        if (closed) {
-          void closeInnerOnce(inner);
-          return;
-        }
-        activeInner = inner;
-        unsubscribeInner = inner.onEvent((event) => {
-        if (closed) return;
-
-        if (event.type === "catalog") {
-          pendingTransientRequests.delete(event.requestId);
-          emitToAll({
-            ...event,
-            catalog: sanitizeProviderCatalog(event.catalog),
-          });
-          options.onProcessFinished?.();
-          return;
-        }
-
-        if (event.type === "sessions") {
-          pendingTransientRequests.delete(event.requestId);
-          emitToAll(event);
-          options.onProcessFinished?.();
-          return;
-        }
-
-        if (event.type === "session.opened" || event.type === "session.ready") {
-          if (event.requestId) {
-            pendingOpenRequests.delete(event.requestId);
-          }
-          for (const [reqId, sid] of pendingOpenRequests) {
-            if (sid === event.sessionId) {
-              pendingOpenRequests.delete(reqId);
-            }
-          }
-          const opening = openingSessions.get(event.sessionId);
-          if (opening) {
-            if (opening.closeRequested) {
-              if (event.type === "session.ready") {
-                // The real SDK has completed sessions.set by ready, so the close is guaranteed to
-                // be admitted now. Disarm the opened-stage fallback and terminate immediately.
-                if (opening.fallbackCloseTimer) {
-                  clearTimeout(opening.fallbackCloseTimer);
-                  opening.fallbackCloseTimer = undefined;
-                }
-                emitToAll(event);
-                autoCloseCanceledOpening(event.sessionId, inner, opening.routeToken);
-                return;
-              }
-              // session.opened: the inner SDK may not have registered the session yet, so sending
-              // session.close now would be rejected ("Unknown session") and leak the child. Only
-              // forward the event and keep the opening parked; a 50ms fallback timer still closes
-              // fakes that emit only opened and never ready.
-              if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
-                emitToAll({
-                  ...event,
-                  capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
-                });
-              } else {
-                emitToAll(event);
-              }
-              if (!opening.fallbackCloseTimer) {
-                opening.fallbackCloseTimer = setTimeout(() => {
-                  opening.fallbackCloseTimer = undefined;
-                  const current = openingSessions.get(event.sessionId);
-                  if (current && current.closeRequested) {
-                    autoCloseCanceledOpening(event.sessionId, inner, current.routeToken);
-                  }
-                }, 50);
-                opening.fallbackCloseTimer.unref?.();
-              }
-              return;
-            }
-            // No close parked. Parked interrupts must NOT kill the session: acknowledge them and
-            // keep the session alive for further conversation.
-            if (event.type === "session.ready") {
-              // Open fully settled: release the opening bookkeeping so subsequent close/interrupt
-              // requests go straight to the inner SDK instead of being parked.
-              openingSessions.delete(event.sessionId);
-              completeOpeningCancelRequests(opening);
-              emitToAll(event);
-              return;
-            }
-            // session.opened without a parked close: acknowledge any parked interrupts now, but
-            // retain openingSessions until session.ready so a close arriving in the opened -> ready
-            // gap is still parked and honored instead of hitting a not-yet-ready session.
-            completeOpeningCancelRequests(opening);
-            if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
-              emitToAll({
-                ...event,
-                capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
-              });
-            } else {
-              emitToAll(event);
-            }
-            return;
-          }
-          if (event.type === "session.opened" && advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
-            emitToAll({
-              ...event,
-              capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)),
-            });
-            return;
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "timeline.item") {
-          const session = sessions.get(event.sessionId);
-          if (session) {
-            if (
-              event.item.type === "assistant_message" &&
-              "text" in event.item &&
-              typeof event.item.text === "string"
-            ) {
-              const trimmed = event.item.text.trim();
-              if (trimmed.startsWith("[System Error]")) {
-                session.lastTurnErrorText = trimmed.slice(0, 500);
-              }
-            } else if (
-              event.item.type === "error" &&
-              "message" in event.item &&
-              typeof event.item.message === "string" &&
-              event.item.message.trim()
-            ) {
-              session.lastTurnErrorText = event.item.message.trim().slice(0, 500);
-            }
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "session.config") {
-          const session = sessions.get(event.sessionId);
-          if (session) {
-            const supplier = supplierFromModelId(event.config.model);
-            if (supplier) {
-              session.activeSupplier = supplier;
-            }
-            const enriched = enrichConfigState(event.config, session.autoAccept);
-            session.lastConfig = enriched;
-            emitToAll({
-              ...event,
-              config: enriched,
-            });
-            return;
-          }
-          emitToAll({
-            ...event,
-            config: sanitizeConfigState(event.config),
-          });
-          return;
-        }
-
-        if (event.type === "session.permission") {
-          const session = sessions.get(event.sessionId);
-          if (session?.autoAccept) {
-            const actions = event.request.actions ?? [];
-            const allowAction =
-              actions.find((action) => action.id === "allow-once" && action.behavior === "allow") ??
-              actions.find((action) => action.behavior === "allow");
-            if (allowAction) {
-              void Promise.resolve()
-                .then(() =>
-                  inner.send({
-                    type: "session.permission",
-                    sessionId: event.sessionId,
-                    permissionId: event.request.id,
-                    response: {
-                      behavior: "allow",
-                      selectedActionId: allowAction.id,
-                    },
-                  }),
-                )
-                .catch((err) => {
-                  console.warn(
-                    "[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt:",
-                    err,
-                  );
-                  if (!closed && sessions.has(event.sessionId)) {
-                    emitToAll(event);
-                  }
-                });
-              return;
-            }
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "session.turn") {
-          const session = sessions.get(event.sessionId);
-          if (event.state === "started") {
-            options.proxy.clearSessionFailures(event.sessionId);
-            if (session) {
-              session.activeTurnId = event.turnId;
-              session.lastTurnErrorText = "";
-              // Anchor failure-cache consumption to this turn's start so stale/unrelated failures
-              // cached before it cannot flip an already-successful turn.
-              session.activeTurnStartedAt = Date.now();
-            }
-            emitToAll(event);
-            return;
-          }
-
-          if (event.state === "canceled") {
-            options.proxy.clearSessionFailures(event.sessionId);
-            resetSessionTurnState(session);
-            emitToAll(event);
-            return;
-          }
-
-          if (event.state === "failed") {
-            const structured = options.proxy.consumeLatestFailure(
-              event.sessionId,
-              session?.activeSupplier,
-              session?.activeTurnStartedAt ?? undefined,
-            );
-            const lastErrText = session?.lastTurnErrorText ?? "";
-            resetSessionTurnState(session);
-            if (structured) {
-              emitToAll({
-                ...event,
-                error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText),
-              });
-              return;
-            }
-            emitToAll(event);
-            return;
-          }
-
-          if (event.state === "completed") {
-            // Only consume a failure observed at/after this turn started (and prefer the active
-            // supplier) so a concurrent or stale failure cannot re-judge a successful turn as failed.
-            const structured = options.proxy.consumeLatestFailure(
-              event.sessionId,
-              session?.activeSupplier,
-              session?.activeTurnStartedAt ?? undefined,
-            );
-            const lastErrText = session?.lastTurnErrorText ?? "";
-            resetSessionTurnState(session);
-            if (structured) {
-              emitToAll({
-                type: "session.turn",
-                sessionId: event.sessionId,
-                turnId: event.turnId,
-                state: "failed",
-                error: buildStructuredProviderError(structured, lastErrText),
-              });
-              return;
-            }
-            emitToAll(event);
-            return;
-          }
-        }
-
-        if (event.type === "request.completed") {
-          if (internalAutoCloseRequestIds.delete(event.requestId)) return;
-          pendingOpenRequests.delete(event.requestId);
-          for (const [sid, opening] of openingSessions) {
-            if (opening.requestId === event.requestId) {
-              if (opening.closeRequested) {
-                autoCloseCanceledOpening(sid, inner, opening.routeToken);
-              } else {
-                // Open settled via request.completed (no session.ready will follow): acknowledge any
-                // parked interrupts and release the opening bookkeeping.
-                completeOpeningCancelRequests(opening);
-                openingSessions.delete(sid);
-              }
-              break;
-            }
-          }
-          const pendingCfg = pendingConfigRequests.get(event.requestId);
-          if (pendingCfg) {
-            pendingConfigRequests.delete(event.requestId);
-            const session = sessions.get(pendingCfg.sessionId);
-            if (session) {
-              if (pendingCfg.pendingSupplier) {
-                session.activeSupplier = pendingCfg.pendingSupplier;
-              }
-              if (pendingCfg.pendingAutoAccept !== undefined) {
-                session.autoAccept = pendingCfg.pendingAutoAccept;
-                if (session.lastConfig) {
-                  const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
-                  session.lastConfig = enriched;
-                  emitToAll({
-                    type: "session.config",
-                    sessionId: pendingCfg.sessionId,
-                    config: enriched,
-                  });
-                }
-              }
-            }
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "request.failed") {
-          const failedAutoCloseSessionId = internalAutoCloseRequestIds.get(event.requestId);
-          if (failedAutoCloseSessionId !== undefined) {
-            internalAutoCloseRequestIds.delete(event.requestId);
-            decrementPendingAutoCloseCount(failedAutoCloseSessionId);
-            console.warn(
-              `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${failedAutoCloseSessionId}:`,
-              event.error,
-            );
-            return;
-          }
-          pendingConfigRequests.delete(event.requestId);
-          const wasTransient = pendingTransientRequests.delete(event.requestId);
-          const failedOpenSessionId = pendingOpenRequests.get(event.requestId);
-          if (failedOpenSessionId) {
-            pendingOpenRequests.delete(event.requestId);
-            void cleanupSession(failedOpenSessionId);
-          } else if (wasTransient) {
-            options.onProcessFinished?.();
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "session.runtime_failed") {
-          // An auto-closed old generation may terminate via runtime_failed without ever emitting
-          // session.closed: roll back its expected count so residue cannot swallow a later real close.
-          if (
-            !sessions.has(event.sessionId) &&
-            !openingSessions.has(event.sessionId) &&
-            (pendingAutoClosedSessionCounts.get(event.sessionId) ?? 0) > 0
-          ) {
-            decrementPendingAutoCloseCount(event.sessionId);
-          }
-          const session = sessions.get(event.sessionId);
-          const structured = options.proxy.consumeLatestFailure(event.sessionId, session?.activeSupplier);
-          const lastErrText = session?.lastTurnErrorText ?? "";
-          resetSessionTurnState(session);
-          void cleanupSession(event.sessionId);
-          if (structured) {
-            emitToAll({
-              ...event,
-              error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText),
-            });
-            return;
-          }
-          emitToAll(event);
-          return;
-        }
-
-        if (event.type === "session.closed") {
-          const pendingAutoClosed = pendingAutoClosedSessionCounts.get(event.sessionId) ?? 0;
-          if (pendingAutoClosed > 0) {
-            // This is the late `session.closed` for an auto-canceled opening. That old generation was
-            // already cleaned by routeToken in autoCloseCanceledOpening, so do NOT clean up again.
-            decrementPendingAutoCloseCount(event.sessionId);
-            // A same-id session has already been reopened / is opening: swallow the stale event so the
-            // host never sees a `session.closed` that would kill the new generation.
-            if (sessions.has(event.sessionId) || openingSessions.has(event.sessionId)) return;
-            // No live session for this id: forward normally (single-session parked-close compat).
-            emitToAll(event);
-            return;
-          }
-          void cleanupSession(event.sessionId);
-          emitToAll(event);
-          return;
-        }
-
-        emitToAll(event);
-        });
-      };
-
+      // ---- inner connection ----
       const ensureInner = (): Promise<ProviderConnection> => {
         if (activeInner) return Promise.resolve(activeInner);
         if (!innerPromise) {
@@ -1054,6 +848,420 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         return innerPromise;
       };
 
+      const clipOpenedCapabilities = (event: Extract<ProviderEvent, { type: "session.opened" }>) => {
+        if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
+          return { ...event, capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)) };
+        }
+        return event;
+      };
+
+      const resetTurnState = (record: SessionRecord) => {
+        record.activeTurnId = null;
+        record.lastTurnErrorText = "";
+        record.activeTurnStartedAt = null;
+      };
+
+      // ---- single transition entry for inner events ----
+      const handleInnerEvent = (event: ProviderEvent) => {
+        if (closed) return;
+
+        if (event.type === "catalog") {
+          transientRequests.delete(event.requestId);
+          requestRegistry.delete(event.requestId);
+          emitToAll({ ...event, catalog: sanitizeProviderCatalog(event.catalog) });
+          options.onProcessFinished?.();
+          return;
+        }
+        if (event.type === "sessions") {
+          transientRequests.delete(event.requestId);
+          requestRegistry.delete(event.requestId);
+          emitToAll(event);
+          options.onProcessFinished?.();
+          return;
+        }
+
+        if (event.type === "session.opened" || event.type === "session.ready") {
+          let record: SessionRecord | null = null;
+          if (event.requestId) {
+            const owner = requestRegistry.get(event.requestId);
+            if (owner && owner.kind === "open") record = recordForToken(owner.sessionId, owner.routeToken);
+          } else {
+            const cur = sessionsById.get(event.sessionId);
+            if (cur && cur.phase === "opening" && cur.openDispatched) record = cur;
+          }
+          if (!record) return; // stale / unmatched generation: swallow (M2 root cause eliminated)
+          if (record.phase !== "opening") {
+            // Late ready for an auto-closed generation that skipped retry before registration:
+            // re-dispatch the auto-close now, but never forward the late ready (M2).
+            if (event.type === "session.ready" && record.autoClose?.waitReady && record.awaitingInnerClosed) {
+              record.autoClose.waitReady = false;
+              record.seenReady = true;
+              attemptAutoClose(record, 0);
+            }
+            return;
+          }
+          if (event.type === "session.opened") {
+            record.seenOpened = true;
+            record.openSettled = true;
+            emitToAll(clipOpenedCapabilities(event));
+            if (record.closeRequested && !record.fallbackCloseTimer) {
+              const timer = setTimeout(() => {
+                record.ownedTimers.delete(timer);
+                record.fallbackCloseTimer = null;
+                if (record.phase === "opening" && record.closeRequested) startAutoClose(record);
+              }, 50);
+              timer.unref?.();
+              record.fallbackCloseTimer = timer;
+              record.ownedTimers.add(timer);
+            }
+            return;
+          }
+          // session.ready
+          record.seenReady = true;
+          if (record.fallbackCloseTimer) {
+            clearTimeout(record.fallbackCloseTimer);
+            record.ownedTimers.delete(record.fallbackCloseTimer);
+            record.fallbackCloseTimer = null;
+          }
+          if (record.closeRequested) {
+            emitToAll(event);
+            startAutoClose(record);
+            return;
+          }
+          record.phase = "open";
+          record.openSettled = true;
+          requestRegistry.delete(record.openRequestId);
+          settleParkedCancelRequests(record);
+          emitToAll(event);
+          const parked = record.pendingWhileOpening.splice(0);
+          for (const input of parked) enqueueSession(record, () => forwardOpenPhaseInput(record, input));
+          return;
+        }
+
+        if (event.type === "session.closed") {
+          const awaiting = awaitingCloseById.get(event.sessionId);
+          if (awaiting) {
+            if (awaiting.suppressClosedEventOnConfirm) {
+              // Internal auto-close: swallow the confirming closed, finalize and wake reopen.
+              confirmGenerationClosed(awaiting, null);
+              return;
+            }
+            // Host close: forward the first closed, absorb any duplicate/late closed.
+            if (!awaiting.closedReceived) {
+              awaiting.closedReceived = true;
+              clearRecordTimers(awaiting);
+              settleOutstandingRequests(awaiting);
+              releaseRecordResources(awaiting, false);
+              emitToAll(event);
+            }
+            finalizeAwaitingHostClose(awaiting);
+            return;
+          }
+          const record = sessionsById.get(event.sessionId);
+          if (!record) return; // I1: no live generation, swallow
+          confirmGenerationClosed(record, event);
+          return;
+        }
+
+        if (event.type === "session.runtime_failed") {
+          const record = sessionsById.get(event.sessionId) ?? awaitingCloseById.get(event.sessionId);
+          if (!record) return;
+          const structured = options.proxy.consumeLatestFailure(event.sessionId, record.activeSupplier);
+          const lastErrText = record.lastTurnErrorText;
+          resetTurnState(record);
+          const forward = structured
+            ? { ...event, error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText) }
+            : event;
+          confirmGenerationClosed(record, forward);
+          return;
+        }
+
+        if (event.type === "request.completed") {
+          const owner = requestRegistry.get(event.requestId);
+          if (!owner) {
+            emitToAll(event); // unknown external request: preserve passthrough
+            return;
+          }
+          if (owner.settled) {
+            requestRegistry.delete(event.requestId);
+            return; // already settled locally; swallow late inner terminal (I3)
+          }
+          if (owner.kind === "auto-close") {
+            requestRegistry.delete(event.requestId);
+            return; // swallowed
+          }
+          if (owner.kind === "transient") {
+            transientRequests.delete(event.requestId);
+            requestRegistry.delete(event.requestId);
+            emitToAll(event);
+            options.onProcessFinished?.();
+            return;
+          }
+          const record = recordForToken(owner.sessionId, owner.routeToken);
+          if (owner.kind === "open") {
+            requestRegistry.delete(event.requestId);
+            if (record && record.phase === "opening") {
+              record.openSettled = true;
+              record.seenReady = true;
+              if (record.closeRequested) {
+                emitToAll(event);
+                startAutoClose(record);
+                return;
+              }
+              record.phase = "open";
+              settleParkedCancelRequests(record);
+              emitToAll(event);
+              const parked = record.pendingWhileOpening.splice(0);
+              for (const input of parked) enqueueSession(record, () => forwardOpenPhaseInput(record, input));
+              return;
+            }
+            emitToAll(event);
+            return;
+          }
+          if (owner.kind === "configure") {
+            requestRegistry.delete(event.requestId);
+            if (record) {
+              const pending = record.pendingConfigRequests.get(event.requestId);
+              record.pendingConfigRequests.delete(event.requestId);
+              if (pending) {
+                if (pending.pendingSupplier) record.activeSupplier = pending.pendingSupplier;
+                if (pending.pendingAutoAccept !== undefined) {
+                  record.autoAccept = pending.pendingAutoAccept;
+                  if (record.lastConfig) {
+                    record.lastConfig = enrichConfigState(record.lastConfig, record.autoAccept);
+                    emitToAll({ type: "session.config", sessionId: record.sessionId, config: record.lastConfig });
+                  }
+                }
+              }
+            }
+            emitToAll(event);
+            return;
+          }
+          if (owner.kind === "close") {
+            requestRegistry.delete(event.requestId);
+            if (record) {
+              record.pendingCloseRequestIds.delete(event.requestId);
+              record.closeCompletedAlready = true;
+            }
+            emitToAll(event);
+            if (record) finalizeAwaitingHostClose(record);
+            return;
+          }
+          // interrupt
+          requestRegistry.delete(event.requestId);
+          record?.pendingInterruptRequestIds.delete(event.requestId);
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "request.failed") {
+          const owner = requestRegistry.get(event.requestId);
+          if (!owner) {
+            emitToAll(event); // unknown external request: passthrough, no transient cleanup
+            return;
+          }
+          if (owner.settled) {
+            requestRegistry.delete(event.requestId);
+            return; // already settled locally; swallow late inner terminal (I3)
+          }
+          if (owner.kind === "auto-close") {
+            requestRegistry.delete(event.requestId);
+            const record = recordForToken(owner.sessionId, owner.routeToken);
+            const msg = event.error?.message ?? "";
+            if (record && /Unknown session/i.test(msg) && record.seenReady) {
+              // 修正 2 / test 34: inner confirms no registration remains; no session.closed will come.
+              clearRecordTimers(record);
+              if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
+              wakeCloseWaiters(record, true);
+            } else if (record && /Unknown session/i.test(msg) && !record.seenReady) {
+              if (record.autoClose) record.autoClose.waitReady = true;
+            } else if (record) {
+              if (record.autoClose) record.autoClose.failedExhausted = true;
+              if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
+              console.warn(
+                `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${record.sessionId}:`,
+                event.error,
+              );
+              wakeCloseWaiters(record, false, "上一代次自动关闭失败");
+            }
+            return; // swallowed
+          }
+          if (owner.kind === "transient") {
+            transientRequests.delete(event.requestId);
+            requestRegistry.delete(event.requestId);
+            emitToAll(event);
+            options.onProcessFinished?.();
+            return;
+          }
+          const record = recordForToken(owner.sessionId, owner.routeToken);
+          if (owner.kind === "open") {
+            requestRegistry.delete(event.requestId);
+            if (record) cleanupOpenFailure(record, false, event.error?.message ?? "会话打开失败");
+            emitToAll(event);
+            return;
+          }
+          if (owner.kind === "configure") {
+            requestRegistry.delete(event.requestId);
+            record?.pendingConfigRequests.delete(event.requestId);
+            emitToAll(event);
+            return;
+          }
+          if (owner.kind === "close") {
+            requestRegistry.delete(event.requestId);
+            if (record) {
+              record.pendingCloseRequestIds.delete(event.requestId);
+              record.closeCompletedAlready = true;
+            }
+            emitToAll(event);
+            if (record) finalizeAwaitingHostClose(record);
+            return;
+          }
+          requestRegistry.delete(event.requestId);
+          record?.pendingInterruptRequestIds.delete(event.requestId);
+          emitToAll(event);
+          return;
+        }
+
+        if (event.type === "session.prompt_result") {
+          const owner = promptRegistry.get(event.clientMessageId);
+          if (!owner) return; // late duplicate after settlement: swallow (I3)
+          promptRegistry.delete(event.clientMessageId);
+          recordForToken(owner.sessionId, owner.routeToken)?.pendingPromptClientMessageIds.delete(event.clientMessageId);
+          emitToAll(event);
+          return;
+        }
+
+        // ---- content events: attribute to the current generation only ----
+        const record = sessionsById.get(event.sessionId);
+        if (event.type === "timeline.item") {
+          if (record) {
+            if (event.item.type === "assistant_message" && "text" in event.item && typeof event.item.text === "string") {
+              const trimmed = event.item.text.trim();
+              if (trimmed.startsWith("[System Error]")) record.lastTurnErrorText = trimmed.slice(0, 500);
+            } else if (
+              event.item.type === "error" &&
+              "message" in event.item &&
+              typeof event.item.message === "string" &&
+              event.item.message.trim()
+            ) {
+              record.lastTurnErrorText = event.item.message.trim().slice(0, 500);
+            }
+            emitToAll(event);
+          }
+          return;
+        }
+        if (event.type === "session.config") {
+          if (record) {
+            const supplier = supplierFromModelId(event.config.model);
+            if (supplier) record.activeSupplier = supplier;
+            record.lastConfig = enrichConfigState(event.config, record.autoAccept);
+            emitToAll({ ...event, config: record.lastConfig });
+            return;
+          }
+          if (!awaitingCloseById.has(event.sessionId)) {
+            emitToAll({ ...event, config: sanitizeConfigState(event.config) }); // orphan compat
+          }
+          return;
+        }
+        if (event.type === "session.permission") {
+          if (record?.autoAccept) {
+            const actions = event.request.actions ?? [];
+            const allowAction =
+              actions.find((action) => action.id === "allow-once" && action.behavior === "allow") ??
+              actions.find((action) => action.behavior === "allow");
+            if (allowAction) {
+              const inner = activeInner;
+              void Promise.resolve()
+                .then(() =>
+                  inner?.send({
+                    type: "session.permission",
+                    sessionId: event.sessionId,
+                    permissionId: event.request.id,
+                    response: { behavior: "allow", selectedActionId: allowAction.id },
+                  }),
+                )
+                .catch((err) => {
+                  console.warn(
+                    "[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt:",
+                    err,
+                  );
+                  if (!closed && sessionsById.has(event.sessionId)) emitToAll(event);
+                });
+              return;
+            }
+          }
+          if (record) emitToAll(event);
+          return;
+        }
+        if (event.type === "session.turn") {
+          if (!record) return;
+          if (event.state === "started") {
+            options.proxy.clearSessionFailures(event.sessionId);
+            record.activeTurnId = event.turnId;
+            record.lastTurnErrorText = "";
+            record.activeTurnStartedAt = Date.now();
+            emitToAll(event);
+            return;
+          }
+          if (event.state === "canceled") {
+            options.proxy.clearSessionFailures(event.sessionId);
+            resetTurnState(record);
+            emitToAll(event);
+            return;
+          }
+          if (event.state === "failed") {
+            const structured = options.proxy.consumeLatestFailure(
+              event.sessionId,
+              record.activeSupplier,
+              record.activeTurnStartedAt ?? undefined,
+            );
+            const lastErrText = record.lastTurnErrorText;
+            resetTurnState(record);
+            emitToAll(
+              structured
+                ? { ...event, error: buildStructuredProviderError(structured, event.error?.message?.trim() || lastErrText) }
+                : event,
+            );
+            return;
+          }
+          if (event.state === "completed") {
+            const structured = options.proxy.consumeLatestFailure(
+              event.sessionId,
+              record.activeSupplier,
+              record.activeTurnStartedAt ?? undefined,
+            );
+            const lastErrText = record.lastTurnErrorText;
+            resetTurnState(record);
+            if (structured) {
+              emitToAll({
+                type: "session.turn",
+                sessionId: event.sessionId,
+                turnId: event.turnId,
+                state: "failed",
+                error: buildStructuredProviderError(structured, lastErrText),
+              });
+              return;
+            }
+            emitToAll(event);
+            return;
+          }
+          return;
+        }
+        // Unknown event kinds: forward only when a current generation owns them.
+        if (record) emitToAll(event);
+      };
+
+      const attachInner = (inner: ProviderConnection) => {
+        if (activeInner === inner) return;
+        if (closed) {
+          void closeInnerOnce(inner);
+          return;
+        }
+        activeInner = inner;
+        unsubscribeInner = inner.onEvent(handleInnerEvent);
+      };
+
+      // ---- configure helpers ----
       const prepareConfigure = (input: Extract<ProviderInput, { type: "session.configure" }>) => {
         const nextAutoAccept = extractAutoAcceptValue(input.changes.providerOptions, input.changes.settings);
         const strippedProviderOptions = stripOptionalRecordKey(input.changes.providerOptions, AUTO_ACCEPT_KEY);
@@ -1082,45 +1290,28 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
 
       const applyLocalAutoAccept = (
         input: Extract<ProviderInput, { type: "session.configure" }>,
-        session: ManagedSessionState | undefined,
+        record: SessionRecord | undefined,
         nextAutoAccept: boolean | undefined,
       ) => {
-        if (session && nextAutoAccept !== undefined) {
-          session.autoAccept = nextAutoAccept;
-          if (session.lastConfig) {
-            const enriched = enrichConfigState(session.lastConfig, session.autoAccept);
-            session.lastConfig = enriched;
-            emitToAll({
-              type: "session.config",
-              sessionId: input.sessionId,
-              config: enriched,
-            });
+        if (record && nextAutoAccept !== undefined) {
+          record.autoAccept = nextAutoAccept;
+          if (record.lastConfig) {
+            record.lastConfig = enrichConfigState(record.lastConfig, record.autoAccept);
+            emitToAll({ type: "session.config", sessionId: input.sessionId, config: record.lastConfig });
           }
         }
-        emitToAll({
-          type: "request.completed",
-          requestId: input.requestId,
-        });
+        completeRequest(input.requestId);
       };
 
       const emitDeferredSendFailure = (input: ProviderInput, err: unknown) => {
         if ((input as { type: string }).type === "request.cancel") return;
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         if (input.type === "session.prompt") {
-          emitToAll({
-            type: "session.prompt_result",
-            sessionId: input.sessionId,
-            clientMessageId: input.prompt.clientMessageId,
-            result: { type: "failed", error: { message } },
-          });
+          failPrompt(input.sessionId, input.prompt.clientMessageId, message);
           return;
         }
         if ("requestId" in input) {
-          emitToAll({
-            type: "request.failed",
-            requestId: input.requestId,
-            error: { message },
-          });
+          failRequest(input.requestId, message);
           return;
         }
         console.warn(
@@ -1129,375 +1320,313 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
         );
       };
 
-      const dispatchWithInner = async (innerConn: ProviderConnection, input: ProviderInput): Promise<void> => {
-          if (input.type === "session.open") {
-            // Atomic single-flight guard (before any await): reject duplicate opens instead of
-            // forwarding them bare, which would leak routes or spawn unpatched child processes.
-            if (sessions.has(input.sessionId) || openingSessions.has(input.sessionId)) {
-              emitToAll({
-                type: "request.failed",
-                requestId: input.requestId,
-                error: {
-                  message: `拒绝重复打开会话 ${input.sessionId}：该会话已存在或正在打开`,
-                },
-              });
+      // ---- per-session serial queue (no hot path) ----
+      const enqueueSession = (record: SessionRecord, fn: () => Promise<void> | void): Promise<void> => {
+        const slot = record.queueTail.then(() => fn());
+        record.queueTail = slot.catch(() => undefined);
+        return slot;
+      };
+      const enqueueConnection = (fn: () => Promise<void> | void): Promise<void> => {
+        const slot = connectionQueueTail.then(() => fn());
+        connectionQueueTail = slot.catch(() => undefined);
+        return slot;
+      };
+
+      /** Forward a session input now that its generation is open (also used to flush parked inputs). */
+      const forwardOpenPhaseInput = async (record: SessionRecord, input: ProviderInput): Promise<void> => {
+        if (closed) return;
+        if (record.phase !== "open") {
+          settleNonOpenInput(record, input);
+          return;
+        }
+        const inner = activeInner ?? (await ensureInner().catch(() => null));
+        if (closed || !inner) {
+          if (!closed) emitDeferredSendFailure(input, new Error("inner connection unavailable"));
+          return;
+        }
+        if (input.type === "session.configure") {
+          const { nextAutoAccept, strippedChanges } = prepareConfigure(input);
+          const pendingSupplier =
+            typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
+          const explicitSupplier =
+            typeof strippedChanges.model === "string" ? explicitSupplierFromModelId(strippedChanges.model) : null;
+          const registeredSuppliers = record.registeredSuppliers;
+          if (
+            explicitSupplier &&
+            registeredSuppliers &&
+            registeredSuppliers.size > 0 &&
+            !registeredSuppliers.has(explicitSupplier)
+          ) {
+            failRequest(
+              input.requestId,
+              `当前会话启动时未注册供应商 "${explicitSupplier}"，请新建会话以加载最新供应商配置`,
+            );
+            return;
+          }
+          if (
+            explicitSupplier &&
+            registeredSuppliers === null &&
+            options.supplierStore?.hasActiveManagedSuppliers()
+          ) {
+            failRequest(
+              input.requestId,
+              `当前会话以旧版配置启动，无法就地切换到托管供应商 "${explicitSupplier}"，请新建会话以加载托管配置`,
+            );
+            return;
+          }
+          if (nextAutoAccept !== undefined || pendingSupplier) {
+            record.pendingConfigRequests.set(input.requestId, {
+              sessionId: input.sessionId,
+              ...(nextAutoAccept !== undefined ? { pendingAutoAccept: nextAutoAccept } : {}),
+              ...(pendingSupplier ? { pendingSupplier } : {}),
+            });
+          }
+          requestRegistry.set(input.requestId, { sessionId: record.sessionId, routeToken: record.routeToken, kind: "configure" });
+          try {
+            await inner.send({ ...input, changes: strippedChanges });
+          } catch (err) {
+            record.pendingConfigRequests.delete(input.requestId);
+            requestRegistry.delete(input.requestId);
+            failRequest(input.requestId, errorMessage(err));
+          }
+          return;
+        }
+        if (input.type === "session.prompt") {
+          const cmid = input.prompt.clientMessageId;
+          record.pendingPromptClientMessageIds.add(cmid);
+          promptRegistry.set(cmid, { sessionId: record.sessionId, routeToken: record.routeToken });
+          try {
+            await inner.send(input);
+          } catch (err) {
+            record.pendingPromptClientMessageIds.delete(cmid);
+            promptRegistry.delete(cmid);
+            failPrompt(input.sessionId, cmid, errorMessage(err));
+          }
+          return;
+        }
+        if (input.type === "session.close") {
+          record.phase = "closing";
+          record.awaitingInnerClosed = true;
+          record.suppressClosedEventOnConfirm = false;
+          if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
+          awaitingCloseById.set(record.sessionId, record);
+          record.pendingCloseRequestIds.add(input.requestId);
+          requestRegistry.set(input.requestId, { sessionId: record.sessionId, routeToken: record.routeToken, kind: "close" });
+          try {
+            await inner.send(input);
+          } catch (err) {
+            // Keep the record awaiting a late session.closed; settle the host close once as failed.
+            record.pendingCloseRequestIds.delete(input.requestId);
+            requestRegistry.delete(input.requestId);
+            record.closeCompletedAlready = true;
+            failRequest(input.requestId, errorMessage(err));
+            finalizeAwaitingHostClose(record);
+          }
+          return;
+        }
+        if (input.type === "session.interrupt") {
+          record.pendingInterruptRequestIds.add(input.requestId);
+          requestRegistry.set(input.requestId, { sessionId: record.sessionId, routeToken: record.routeToken, kind: "interrupt" });
+          try {
+            await inner.send(input);
+          } catch (err) {
+            record.pendingInterruptRequestIds.delete(input.requestId);
+            requestRegistry.delete(input.requestId);
+            failRequest(input.requestId, errorMessage(err));
+          }
+          return;
+        }
+        // session.permission response
+        try {
+          await inner.send(input);
+        } catch {
+          // permission responses have no host-visible terminal; swallow send rejection.
+        }
+      };
+
+      /** Local settlement for an input whose generation is not open (closing/closed/absent). */
+      const settleNonOpenInput = (record: SessionRecord | null | undefined, input: ProviderInput) => {
+        if (input.type === "session.configure") {
+          failRequest(input.requestId, "会话不存在或已关闭");
+        } else if (input.type === "session.prompt") {
+          failPrompt(input.sessionId, input.prompt.clientMessageId, "会话不存在或已关闭");
+        } else if (input.type === "session.close" || input.type === "session.interrupt") {
+          completeRequest(input.requestId);
+        }
+      };
+
+      // ---- open setup (runs in the session's serial queue) ----
+      const openSetup = async (record: SessionRecord, input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> => {
+        try {
+          // 修正 2: wait for the previous generation to confirm closed before dispatching a new open.
+          const prev = awaitingCloseById.get(record.sessionId);
+          if (prev && prev !== record) {
+            const ok = await new Promise<boolean>((resolve) => {
+              prev.closeWaiters.push((waiterOk) => resolve(waiterOk));
+            });
+            if (closed) {
+              await abortClosedOpen(record);
               return;
             }
-            // Mint the generation token at entry (before any await) so the opening bookkeeping and the
-            // session it becomes share one routeToken; a same-id reopen gets a distinct token.
-            const routeToken = randomUUID();
-            openingSessions.set(input.sessionId, {
-              routeToken,
-              requestId: input.requestId,
-              closeRequested: false,
-              closeRequestIds: [],
-              interruptRequestIds: [],
-            });
-            const autoAccept =
-              extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false;
-            const strippedSettings = (stripKey(input.config.settings, AUTO_ACCEPT_KEY) ?? {}) as typeof input.config.settings;
-            const strippedProviderOptions = stripOptionalRecordKey(
-              input.config.providerOptions,
-              AUTO_ACCEPT_KEY,
-            );
-            const initialSupplier = supplierFromModelId(input.config.model);
+            if (!ok) {
+              cleanupOpenFailure(record, true, `上一代次关闭失败或连接已关闭，无法重开会话 ${record.sessionId}`);
+              return;
+            }
+          }
+          let innerConn: ProviderConnection;
+          try {
+            innerConn = await ensureInner();
+          } catch (err) {
+            if (closed) {
+              await abortClosedOpen(record);
+              return;
+            }
+            cleanupOpenFailure(record, true, errorMessage(err));
+            return;
+          }
+          if (closed || record.phase !== "opening") {
+            await abortClosedOpen(record);
+            return;
+          }
 
-            let patchFilePath: string | null = null;
-            let reservedPatchPath: string | null = null;
-            let reservedPatchKey: string | null = null;
-            let registeredSuppliers: ReadonlySet<string> | null = null;
-            let proxyBaseUrl: string | null = null;
-            let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
-            const failManagedOpen = (reason: string, cause?: unknown) => {
-              const opening = openingSessions.get(input.sessionId);
-              if (opening) {
-                // Complete any close/interrupt parked while this open was in flight so they do not
-                // hang waiting for a session that will never settle.
-                completeOpeningCancelRequests(opening);
-                openingSessions.delete(input.sessionId);
-              }
-              const causeText =
-                cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : "";
-              emitToAll({
-                type: "request.failed",
-                requestId: input.requestId,
-                error: {
-                  message: `托管模式初始化失败，已拒绝无补丁直连全局 ~/.dsh：${reason}${causeText ? `（${causeText}）` : ""}`,
-                },
-              });
-            };
-            // close() may land while this open is suspended on an await. On resume we must tear down
-            // any reserved/patch/route state and return silently: close() already completed parked
-            // close/interrupt requests and cleared listeners, so no further event may be emitted and
-            // nothing may reach the inner SDK.
-            const abortClosedOpen = async (extraPatchPath?: string | null): Promise<void> => {
-              const opening = openingSessions.get(input.sessionId);
-              if (opening && opening.routeToken === routeToken) {
-                openingSessions.delete(input.sessionId);
-              }
-              if (reservedPatchKey !== null) {
-                activePatchFiles.delete(reservedPatchKey);
-              }
-              options.proxy.unregisterSessionRoutes(routeToken);
-              const paths = new Set<string>();
-              if (patchFilePath) paths.add(patchFilePath);
-              if (reservedPatchPath) paths.add(reservedPatchPath);
-              if (extraPatchPath) paths.add(extraPatchPath);
-              for (const filePath of paths) {
-                await cleanupPatchFile(filePath);
-              }
-            };
+          const autoAccept = extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false;
+          const strippedSettings = (stripKey(input.config.settings, AUTO_ACCEPT_KEY) ?? {}) as typeof input.config.settings;
+          const strippedProviderOptions = stripOptionalRecordKey(input.config.providerOptions, AUTO_ACCEPT_KEY);
+          record.autoAccept = autoAccept;
+          record.activeSupplier = supplierFromModelId(input.config.model);
+
+          let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+          let proxyBaseUrl: string | null = null;
+          try {
+            proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
+          } catch (err) {
+            if (useManagedStore) {
+              failManagedOpen(record, "本地上游代理启动失败", err);
+              return;
+            }
+            console.warn(
+              `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${record.sessionId}:`,
+              err,
+            );
+          }
+          if (closed) {
+            await abortClosedOpen(record);
+            return;
+          }
+
+          const nextEnv: Record<string, string> = { ...input.config.env };
+          if (isElectronHost) {
+            if (baseEnv.ELECTRON_RUN_AS_NODE === undefined && input.config.env.ELECTRON_RUN_AS_NODE === undefined) {
+              nextEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
+            }
+            nextEnv.ELECTRON_RUN_AS_NODE = "1";
+          }
+
+          if (proxyBaseUrl !== null) {
+            record.reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, record.routeToken);
+            record.reservedPatchKey = normalizePatchPathKey(record.reservedPatchPath);
+            activePatchFiles.add(record.reservedPatchKey);
+            const effectiveDshHome =
+              nonEmptyEnvValue(options.dshHome) ??
+              nonEmptyEnvValue(input.config.env.DSH_HOME) ??
+              nonEmptyEnvValue(baseEnv.DSH_HOME);
             try {
-              proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
+              if (options.supplierStore) await options.supplierStore.ensureLoaded();
+              if (closed) {
+                await abortClosedOpen(record);
+                return;
+              }
+              useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
+              if (useManagedStore && options.supplierStore) {
+                const overlay = await buildManagedSessionPatchOverlay({
+                  routeToken: record.routeToken,
+                  proxyBaseUrl,
+                  document: options.supplierStore.getDocument(),
+                  secrets: options.supplierStore.getSecretsSnapshot(),
+                  selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
+                  patchDir: resolvedPatchDir,
+                });
+                if (closed) {
+                  await abortClosedOpen(record, overlay.patchFilePath);
+                  return;
+                }
+                if (overlay.patchFilePath && overlay.routes.size > 0) {
+                  record.patchFilePath = overlay.patchFilePath;
+                  record.registeredSuppliers = new Set(overlay.routes.keys());
+                  options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
+                  nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                  Object.assign(nextEnv, overlay.extraEnv);
+                } else {
+                  failManagedOpen(
+                    record,
+                    `托管供应商配置未生成有效路由${overlay.skippedReason ? `（${overlay.skippedReason}）` : ""}`,
+                  );
+                  return;
+                }
+              } else {
+                const overlay = await buildSessionPatchOverlay({
+                  routeToken: record.routeToken,
+                  proxyBaseUrl,
+                  dshHome: effectiveDshHome,
+                  patchDir: resolvedPatchDir,
+                });
+                if (closed) {
+                  await abortClosedOpen(record, overlay.patchFilePath);
+                  return;
+                }
+                if (overlay.patchFilePath && overlay.routes.size > 0) {
+                  record.patchFilePath = overlay.patchFilePath;
+                  options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
+                  nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
+                }
+              }
             } catch (err) {
               if (useManagedStore) {
-                // Pure managed mode must never silently fall back to an unpatched direct connection.
-                failManagedOpen("本地上游代理启动失败", err);
+                failManagedOpen(record, "托管会话补丁构建失败", err);
                 return;
               }
               console.warn(
-                `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${input.sessionId}:`,
+                `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}:`,
                 err,
               );
             }
-            if (closed) {
-              await abortClosedOpen();
-              return;
-            }
+          }
 
-            const nextEnv: Record<string, string> = { ...input.config.env };
-            if (isElectronHost) {
-              if (
-                baseEnv.ELECTRON_RUN_AS_NODE === undefined &&
-                input.config.env.ELECTRON_RUN_AS_NODE === undefined
-              ) {
-                nextEnv.DSH_ORCH_STRIP_ELECTRON_ENV = "1";
-              }
-              nextEnv.ELECTRON_RUN_AS_NODE = "1";
-            }
+          if (useManagedStore && proxyBaseUrl === null) {
+            failManagedOpen(record, "本地上游代理不可用");
+            return;
+          }
+          if (closed) {
+            await abortClosedOpen(record);
+            return;
+          }
 
-            if (proxyBaseUrl !== null) {
-              reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, routeToken);
-              reservedPatchKey = normalizePatchPathKey(reservedPatchPath);
-              activePatchFiles.add(reservedPatchKey);
-
-              const effectiveDshHome =
-                nonEmptyEnvValue(options.dshHome) ??
-                nonEmptyEnvValue(input.config.env.DSH_HOME) ??
-                nonEmptyEnvValue(baseEnv.DSH_HOME);
-
-              try {
-                if (options.supplierStore) {
-                  await options.supplierStore.ensureLoaded();
-                }
-                if (closed) {
-                  await abortClosedOpen();
-                  return;
-                }
-                useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
-                if (useManagedStore && options.supplierStore) {
-                  const overlay = await buildManagedSessionPatchOverlay({
-                    routeToken,
-                    proxyBaseUrl,
-                    document: options.supplierStore.getDocument(),
-                    secrets: options.supplierStore.getSecretsSnapshot(),
-                    selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
-                    patchDir: resolvedPatchDir,
-                  });
-                  if (closed) {
-                    await abortClosedOpen(overlay.patchFilePath);
-                    return;
-                  }
-                  if (overlay.patchFilePath && overlay.routes.size > 0) {
-                    patchFilePath = overlay.patchFilePath;
-                    registeredSuppliers = new Set(overlay.routes.keys());
-                    options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
-                    nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
-                    Object.assign(nextEnv, overlay.extraEnv);
-                  } else {
-                    activePatchFiles.delete(reservedPatchKey);
-                    await cleanupPatchFile(reservedPatchPath);
-                    failManagedOpen(
-                      `托管供应商配置未生成有效路由${overlay.skippedReason ? `（${overlay.skippedReason}）` : ""}`,
-                    );
-                    return;
-                  }
-                } else {
-                  const overlay = await buildSessionPatchOverlay({
-                    routeToken,
-                    proxyBaseUrl,
-                    dshHome: effectiveDshHome,
-                    patchDir: resolvedPatchDir,
-                  });
-                  if (closed) {
-                    await abortClosedOpen(overlay.patchFilePath);
-                    return;
-                  }
-                  if (overlay.patchFilePath && overlay.routes.size > 0) {
-                    patchFilePath = overlay.patchFilePath;
-                    options.proxy.registerSessionRoutes(routeToken, input.sessionId, overlay.routes);
-                    nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
-                  } else {
-                    activePatchFiles.delete(reservedPatchKey);
-                  }
-                }
-              } catch (err) {
-                activePatchFiles.delete(reservedPatchKey);
-                await cleanupPatchFile(reservedPatchPath);
-                if (useManagedStore) {
-                  failManagedOpen("托管会话补丁构建失败", err);
-                  return;
-                }
-                console.warn(
-                  `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${input.sessionId}:`,
-                  err,
-                );
-              }
-            }
-
-            if (useManagedStore && proxyBaseUrl === null) {
-              // Managed mode flipped on after a legacy proxy-start failure: still refuse direct open.
-              failManagedOpen("本地上游代理不可用");
-              return;
-            }
-
-            if (closed) {
-              await abortClosedOpen();
-              return;
-            }
-
-            sessions.set(input.sessionId, {
-              routeToken,
-              patchFilePath,
-              activeSupplier: initialSupplier,
-              autoAccept,
-              lastConfig: null,
-              activeTurnId: null,
-              lastTurnErrorText: "",
-              activeTurnStartedAt: null,
-              registeredSuppliers,
+          record.openDispatched = true;
+          try {
+            const { thinkingOption, ...restConfig } = input.config;
+            await innerConn.send({
+              ...input,
+              config: {
+                ...restConfig,
+                ...(typeof thinkingOption === "string" && thinkingOption.length > 0 ? { thinkingOption } : {}),
+                env: nextEnv,
+                settings: strippedSettings,
+                ...(strippedProviderOptions !== undefined ? { providerOptions: strippedProviderOptions } : {}),
+              },
             });
-            pendingOpenRequests.set(input.requestId, input.sessionId);
-
-            try {
-              const { thinkingOption, ...restConfig } = input.config;
-              await innerConn.send({
-                ...input,
-                config: {
-                  ...restConfig,
-                  ...(typeof thinkingOption === "string" && thinkingOption.length > 0
-                    ? { thinkingOption }
-                    : {}),
-                  env: nextEnv,
-                  settings: strippedSettings,
-                  ...(strippedProviderOptions !== undefined
-                    ? { providerOptions: strippedProviderOptions }
-                    : {}),
-                },
-              });
-            } catch (err) {
-              pendingOpenRequests.delete(input.requestId);
-              await cleanupSession(input.sessionId, routeToken);
-              throw err;
-            }
-            return;
+          } catch (err) {
+            cleanupOpenFailure(record, true, errorMessage(err));
           }
-
-          if (input.type === "session.close" || input.type === "session.interrupt") {
-            const opening = openingSessions.get(input.sessionId);
-            if (opening) {
-              // The session is still opening in the inner SDK: park the intent instead of sending it
-              // to a not-yet-ready session (which would fail with "Unknown session" and lose it).
-              if (input.type === "session.close") {
-                // A close terminates the session once the open settles.
-                opening.closeRequested = true;
-                opening.closeRequestIds.push(input.requestId);
-              } else {
-                // An interrupt must NOT kill the session: only park its request id to be acknowledged
-                // once the open settles, keeping the session alive for further conversation.
-                opening.interruptRequestIds.push(input.requestId);
-              }
-              return;
-            }
-          }
-
-          if (input.type === "session.configure") {
-            const session = sessions.get(input.sessionId);
-            const { nextAutoAccept, strippedChanges, hasOtherChanges } = prepareConfigure(input);
-
-            if (!hasOtherChanges) {
-              applyLocalAutoAccept(input, session, nextAutoAccept);
-              return;
-            }
-
-            const pendingSupplier =
-              typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
-
-            // The hot-add guards below key off an EXPLICIT `["supplier","model"]` tuple only. Plain
-            // model ids yield null and pass through untouched in both managed and legacy sessions:
-            // supplierFromModelId's "default" fallback is activeSupplier bookkeeping, not a real
-            // supplier identity, and must never drive a rejection.
-            const explicitSupplier =
-              typeof strippedChanges.model === "string" ? explicitSupplierFromModelId(strippedChanges.model) : null;
-            const registeredSuppliers = session?.registeredSuppliers;
-            // Branch A: managed session with a frozen open-time supplier snapshot — reject an in-place
-            // switch to a supplier hot-added to the store after this session opened (it has no
-            // route/patch in this generation). Switches between already-registered suppliers pass.
-            if (
-              explicitSupplier &&
-              registeredSuppliers &&
-              registeredSuppliers.size > 0 &&
-              !registeredSuppliers.has(explicitSupplier)
-            ) {
-              emitToAll({
-                type: "request.failed",
-                requestId: input.requestId,
-                error: {
-                  message: `当前会话启动时未注册供应商 "${explicitSupplier}"，请新建会话以加载最新供应商配置`,
-                },
-              });
-              return;
-            }
-            // Branch B: legacy session opened before any managed supplier existed — a managed supplier
-            // hot-added to the store since open cannot be loaded in place; require a new session.
-            if (
-              explicitSupplier &&
-              session &&
-              registeredSuppliers === null &&
-              options.supplierStore?.hasActiveManagedSuppliers()
-            ) {
-              emitToAll({
-                type: "request.failed",
-                requestId: input.requestId,
-                error: {
-                  message: `当前会话以旧版配置启动，无法就地切换到托管供应商 "${explicitSupplier}"，请新建会话以加载托管配置`,
-                },
-              });
-              return;
-            }
-
-            if (session && (nextAutoAccept !== undefined || pendingSupplier)) {
-              pendingConfigRequests.set(input.requestId, {
-                sessionId: input.sessionId,
-                ...(nextAutoAccept !== undefined ? { pendingAutoAccept: nextAutoAccept } : {}),
-                ...(pendingSupplier ? { pendingSupplier } : {}),
-              });
-            }
-
-            try {
-              await innerConn.send({
-                ...input,
-                changes: strippedChanges,
-              });
-            } catch (err) {
-              pendingConfigRequests.delete(input.requestId);
-              throw err;
-            }
-            return;
-          }
-
-          if (input.type === "catalog" || input.type === "sessions") {
-            pendingTransientRequests.add(input.requestId);
-            try {
-              await innerConn.send(input);
-            } catch (err) {
-              pendingTransientRequests.delete(input.requestId);
-              options.onProcessFinished?.();
-              throw err;
-            }
-            return;
-          }
-
-          await innerConn.send(input);
-      };
-
-      const runQueuedSend = async (
-        input: ProviderInput,
-        innerAttempt: Promise<ProviderConnection> | null,
-      ): Promise<void> => {
-        if (closed) return;
-        if (input.type === "session.configure") {
-          const { nextAutoAccept, hasOtherChanges } = prepareConfigure(input);
-          if (!hasOtherChanges) {
-            applyLocalAutoAccept(input, sessions.get(input.sessionId), nextAutoAccept);
-            return;
-          }
-        }
-        let reachedDispatch = false;
-        try {
-          const innerConn = await (innerAttempt ?? ensureInner());
-          reachedDispatch = true;
-          if (closed) return;
-          await dispatchWithInner(innerConn, input);
         } catch (err) {
-          if (closed) return;
-          if (!reachedDispatch && (input.type === "catalog" || input.type === "sessions")) {
-            options.onProcessFinished?.();
+          if (closed) {
+            await abortClosedOpen(record);
+            return;
           }
-          emitDeferredSendFailure(input, err);
+          cleanupOpenFailure(record, true, errorMessage(err));
         }
       };
 
+      // ---- host input entry ----
       const send = async (input: ProviderInput): Promise<void> => {
         if (closed) {
           throw new Error("Managed DSH provider connection is closed.");
@@ -1511,31 +1640,163 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
             const catalog = sanitizeProviderCatalog(options.supplierStore.buildProviderCatalog());
             queueMicrotask(() => {
               if (closed) return;
-              emitToAll({
-                type: "catalog",
-                requestId: input.requestId,
-                catalog,
-              });
+              emitToAll({ type: "catalog", requestId: input.requestId, catalog });
               options.onProcessFinished?.();
             });
             return;
           }
         }
-        if (activeInner && queuedCount === 0) {
-          await dispatchWithInner(activeInner, input);
+
+        // Pure auto_accept configure settles locally in every phase (never touches inner).
+        if (input.type === "session.configure") {
+          const { nextAutoAccept, hasOtherChanges } = prepareConfigure(input);
+          if (!hasOtherChanges) {
+            applyLocalAutoAccept(input, sessionsById.get(input.sessionId), nextAutoAccept);
+            return;
+          }
+        }
+
+        if (input.type === "session.open") {
+          if (sessionsById.has(input.sessionId)) {
+            // SDK contract (acp-internal/connection.js:199-200): a duplicate open of a registered id
+            // is rejected synchronously ("Session already exists"). Mirror that as a send rejection,
+            // which is a legitimate single settlement (I3) and avoids attributing a local failure
+            // event to the live generation.
+            throw new Error(`拒绝重复打开会话 ${input.sessionId}：该会话已存在或正在打开`);
+          }
+          const generation = (generationCounterBySession.get(input.sessionId) ?? 0) + 1;
+          generationCounterBySession.set(input.sessionId, generation);
+          const record: SessionRecord = {
+            sessionId: input.sessionId,
+            routeToken: randomUUID(),
+            generation,
+            phase: "opening",
+            openRequestId: input.requestId,
+            openDispatched: false,
+            openSettled: false,
+            seenOpened: false,
+            seenReady: false,
+            closeRequested: false,
+            closeRequestIds: [],
+            interruptRequestIds: [],
+            pendingWhileOpening: [],
+            pendingConfigRequests: new Map(),
+            pendingPromptClientMessageIds: new Set(),
+            pendingCloseRequestIds: new Set(),
+            pendingInterruptRequestIds: new Set(),
+            autoClose: null,
+            awaitingInnerClosed: false,
+            suppressClosedEventOnConfirm: false,
+            closeCompletedAlready: false,
+            closedReceived: false,
+            fallbackCloseTimer: null,
+            ownedTimers: new Set(),
+            closeWaiters: [],
+            patchFilePath: null,
+            reservedPatchPath: null,
+            reservedPatchKey: null,
+            activeSupplier: "",
+            autoAccept: false,
+            lastConfig: null,
+            activeTurnId: null,
+            lastTurnErrorText: "",
+            activeTurnStartedAt: null,
+            registeredSuppliers: null,
+            resourcesReleased: false,
+            queueTail: Promise.resolve(),
+          };
+          sessionsById.set(input.sessionId, record);
+          requestRegistry.set(input.requestId, { sessionId: input.sessionId, routeToken: record.routeToken, kind: "open" });
+          const slot = enqueueSession(record, () => openSetup(record, input));
+          // A fresh open completes its dispatch within send() (tests read sentToInner right after
+          // await). A reopen that must wait for the previous generation's session.closed (修正 2)
+          // cannot complete synchronously: the real host tracks open completion via the session.ready
+          // event (plugin-provider.js openSession awaits `ready`, not send()), so send() returns once
+          // the open is queued and the dispatch proceeds asynchronously when the previous gen closes.
+          const mustWaitPrevClose = awaitingCloseById.has(input.sessionId);
+          if (activeInner && !mustWaitPrevClose) await slot;
           return;
         }
-        const isLocalAutoAccept =
-          input.type === "session.configure" && !prepareConfigure(input).hasOtherChanges;
-        const attempt = isLocalAutoAccept ? null : ensureInner();
-        void attempt?.catch(() => undefined);
-        queuedCount += 1;
-        queueChain = queueChain
-          .then(() => runQueuedSend(input, attempt))
-          .catch(() => undefined)
-          .then(() => {
-            queuedCount -= 1;
-          });
+
+        if (input.type === "session.close" || input.type === "session.interrupt") {
+          const record = sessionsById.get(input.sessionId);
+          if (record && record.phase === "opening") {
+            // Synchronous park (bypasses the async open setup queue) so a close/interrupt issued
+            // while open is suspended returns immediately and stays pending until the open settles.
+            if (input.type === "session.close") {
+              record.closeRequested = true;
+              record.closeRequestIds.push(input.requestId);
+            } else {
+              record.interruptRequestIds.push(input.requestId);
+            }
+            return;
+          }
+          if (record && record.phase === "open") {
+            const slot = enqueueSession(record, () => forwardOpenPhaseInput(record, input));
+            if (activeInner) await slot;
+            return;
+          }
+          if (record && record.phase === "closing") {
+            if (input.type === "session.close") {
+              record.closeRequestIds.push(input.requestId); // idempotent merge, settled at closed
+            } else {
+              completeRequest(input.requestId);
+            }
+            return;
+          }
+          completeRequest(input.requestId); // no live generation: idempotent
+          return;
+        }
+
+        if (
+          input.type === "session.configure" ||
+          input.type === "session.prompt" ||
+          input.type === "session.permission"
+        ) {
+          const record = sessionsById.get(input.sessionId);
+          if (record && record.phase === "opening") {
+            record.pendingWhileOpening.push(input); // 修正 1: gate until this generation's ready
+            return;
+          }
+          if (record && record.phase === "open") {
+            const slot = enqueueSession(record, () => forwardOpenPhaseInput(record, input));
+            if (activeInner) await slot;
+            return;
+          }
+          settleNonOpenInput(record, input);
+          return;
+        }
+
+        // Connection-level channel: catalog / sessions / request.cancel.
+        const slot = enqueueConnection(async () => {
+          if (closed) return;
+          let inner: ProviderConnection;
+          try {
+            inner = await ensureInner();
+          } catch (err) {
+            if (closed) return;
+            if (input.type === "catalog" || input.type === "sessions") options.onProcessFinished?.();
+            emitDeferredSendFailure(input, err);
+            return;
+          }
+          if (closed) return;
+          if (input.type === "catalog" || input.type === "sessions") {
+            transientRequests.add(input.requestId);
+            requestRegistry.set(input.requestId, { sessionId: "", routeToken: "", kind: "transient" });
+          }
+          try {
+            await inner.send(input);
+          } catch (err) {
+            if (input.type === "catalog" || input.type === "sessions") {
+              transientRequests.delete(input.requestId);
+              requestRegistry.delete(input.requestId);
+              options.onProcessFinished?.();
+            }
+            if (closed) return;
+            emitDeferredSendFailure(input, err);
+          }
+        });
+        if (activeInner) await slot;
       };
 
       const onEvent = (listener: (event: ProviderEvent) => void): (() => void) => {
@@ -1548,25 +1809,43 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
       const close = async (): Promise<void> => {
         if (closed) return;
         closed = true;
-        for (const opening of openingSessions.values()) {
-          if (opening.fallbackCloseTimer) {
-            clearTimeout(opening.fallbackCloseTimer);
-            opening.fallbackCloseTimer = undefined;
+        // Settle every outstanding host request BEFORE clearing listeners (I3).
+        const allRecords = [...sessionsById.values(), ...awaitingCloseById.values()];
+        for (const record of allRecords) {
+          clearRecordTimers(record);
+          settleParkedCancelRequests(record);
+          settlePendingWhileOpeningFailed(record);
+          if (!record.openSettled) {
+            failRequest(record.openRequestId, "连接已关闭");
+            record.openSettled = true;
           }
-          completeOpeningCancelRequests(opening);
+          for (const reqId of record.pendingConfigRequests.keys()) failRequest(reqId, "连接已关闭");
+          record.pendingConfigRequests.clear();
+          for (const cmid of record.pendingPromptClientMessageIds) failPrompt(record.sessionId, cmid, "连接已关闭");
+          record.pendingPromptClientMessageIds.clear();
+          for (const reqId of record.pendingCloseRequestIds) failRequest(reqId, "连接已关闭");
+          record.pendingCloseRequestIds.clear();
+          for (const reqId of record.pendingInterruptRequestIds) failRequest(reqId, "连接已关闭");
+          record.pendingInterruptRequestIds.clear();
+          wakeCloseWaiters(record, false, "连接已关闭");
         }
-        openingSessions.clear();
+        for (const reqId of transientRequests) failRequest(reqId, "连接已关闭");
+        transientRequests.clear();
+        requestRegistry.clear();
+        promptRegistry.clear();
         unsubscribeInner?.();
         unsubscribeInner = null;
         listeners.clear();
-        pendingOpenRequests.clear();
-        pendingConfigRequests.clear();
-        pendingTransientRequests.clear();
-        internalAutoCloseRequestIds.clear();
-        pendingAutoClosedSessionCounts.clear();
-        const activeSessionIds = Array.from(sessions.keys());
+        generationCounterBySession.clear();
+        closedGenCountBySession.clear();
         const finishCleanup = async () => {
-          await Promise.allSettled(activeSessionIds.map((id) => cleanupSession(id)));
+          for (const record of allRecords) releaseRecordResources(record, true);
+          await Promise.allSettled([...pendingCleanups]);
+          for (const record of allRecords) {
+            removeRecordMaps(record);
+          }
+          sessionsById.clear();
+          awaitingCloseById.clear();
           options.onProcessFinished?.();
         };
         if (activeInner) {
