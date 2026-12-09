@@ -3008,6 +3008,11 @@ test("an early turn recorded during spawn is discarded on cancel-terminate; a re
   paseo.models = [modelEntry("tp1"), modelEntry("tp2")];
   let rejectSpawn!: (error: Error) => void;
   paseo.spawnGate = new Promise<void>((_resolve, reject) => { rejectSpawn = reject; });
+  // 与 :1008/:1090/:2486 同款防护：waitForJob 以 5ms 轮询内存状态，spawning 可见时真实 fs 落盘
+  // （engine.ts:860）可能尚未完成、create 还未 await spawnGate（helpers.ts:92）；此时 rejectSpawn
+  // 会让 gate promise 以无处理器状态拒绝，被 node:test 记为未处理拒绝而误杀测试。no-op catch 不改变
+  // 引擎对拒绝的消费与任何断言。
+  paseo.spawnGate.catch(() => undefined);
   const daemon = new FakeDaemon();
   const catalog = new ModelCatalogCache(0);
   const engine = new DshOrchestrator({
