@@ -35,6 +35,7 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
   const rpcs = new Map<string, Handler>();
   const subscriptions = new Map<string, Handler>();
   const cleanups: Array<() => void> = [];
+  const notificationCalls: Array<Record<string, unknown>> = [];
   let provider: unknown;
 
   const server = {
@@ -56,6 +57,12 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
     registerProvider: (value: unknown) => {
       provider = value;
     },
+    notifications: {
+      send: async (input: Record<string, unknown>) => {
+        notificationCalls.push(input);
+        return { status: "sent", notificationId: `n-${notificationCalls.length}` };
+      },
+    },
   } as unknown as PluginServerContext;
 
   return {
@@ -64,6 +71,7 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
     rpcs,
     subscriptions,
     cleanups,
+    notificationCalls,
     getProvider: () => provider,
     setReady(values: Partial<OrchestratorSettingsValues>) {
       settingsState = { status: "ready", revision: String(Date.now()), values: { ...DEFAULT_SETTINGS, ...values } };
@@ -1451,6 +1459,73 @@ test("testSupplierConnection/fetchSupplierModels enforce same-origin saved-key r
     serverB.closeAllConnections?.();
     await new Promise<void>((resolve) => serverA.close(() => resolve()));
     await new Promise<void>((resolve) => serverB.close(() => resolve()));
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("entry wires server.notifications into the engine: failover exhaustion pushes the user", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-notify-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [
+    { id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+    { id: JSON.stringify(["tp2", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp2" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+  ];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  try {
+    const opened = (await fake.hooks.get("agent.open.before")!({ request: openRequest() }, { paseo: api, signal: new AbortController().signal })) as {
+      tools: Array<{ name: string; execute: Handler }>;
+    };
+    const dispatch = opened.tools.find((tool) => tool.name === "dsh_dispatch")!;
+    const context = { agent: parentAgent, paseo: api, signal: new AbortController().signal };
+    const dispatched = (await dispatch.execute({ title: "entry exhaustion", prompt: "do work" }, context)) as { structuredContent: { status: string; jobId: string } };
+    assert.equal(dispatched.structuredContent.status, "dispatched");
+    const jobId = dispatched.structuredContent.jobId;
+    const childId = [...paseo.agents.keys()].find((id) => id !== "parent-1")!;
+    const child = paseo.agents.get(childId)!;
+    const turnAfter = fake.hooks.get("agent.turn.after")!;
+    const hookPayload = (turnId: string) => ({
+      agent: {
+        id: childId,
+        workspaceId: null,
+        parentAgentId: "parent-1",
+        provider: "dsh-managed",
+        cwd: process.cwd(),
+        title: "worker",
+        background: false,
+        metadata: child.metadata,
+      },
+      turnId,
+      outcome: { kind: "failed", error: { message: "429 insufficient_quota" } },
+    });
+
+    // Turn 1 trips tp1 and fails over to tp2 in place; no user push yet.
+    await turnAfter(hookPayload("turn-1"), { paseo: api, signal: new AbortController().signal });
+    assert.equal(fake.notificationCalls.length, 0);
+    // Turn 2 trips tp2; every supplier is open -> all_exhausted terminal -> official user push.
+    await turnAfter(hookPayload("turn-2"), { paseo: api, signal: new AbortController().signal });
+    await waitFor(() => fake.notificationCalls.length > 0);
+    assert.equal(fake.notificationCalls.length, 1);
+    const call = fake.notificationCalls[0]!;
+    assert.equal(call.key, `dsh-orch:all-exhausted:${jobId}:r0`);
+    assert.deepEqual(call.open, { type: "agent", agentId: "parent-1" });
+    assert.match(String(call.title), /全源耗尽/);
+  } finally {
+    await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });

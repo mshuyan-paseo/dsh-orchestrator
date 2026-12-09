@@ -116,6 +116,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
       daemon,
       supplierStore,
       managedProviderId: MANAGED_DSH_PROVIDER_ID,
+      // Official user-facing push channel for dead-letter / all-exhausted events. Guarded so a
+      // host (or test fake) without the member degrades to agent-only notifications.
+      ...(server.notifications ? { userNotifications: server.notifications } : {}),
       ...(options?.notifyRetryDelaysMs ? { notifyRetryDelaysMs: options.notifyRetryDelaysMs } : {}),
       onChanged: () => {
         notifySubscribers();

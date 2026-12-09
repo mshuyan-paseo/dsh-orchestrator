@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AvailabilityReason, JobStatus, Snapshot } from "../shared/contracts.ts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy.ts";
 import { DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION, type OrchestratorSettingsValues, type ThinkingLevel } from "../shared/settings.ts";
@@ -107,6 +107,12 @@ export interface EngineDeps {
   randomId?: () => string;
   onChanged?: () => void;
   notifyRetryDelaysMs?: readonly number[];
+  /**
+   * Official user-facing notification channel (`server.notifications`). Used only for events the
+   * user must know about even when no agent turn is watching: dead-lettered parent notifications
+   * and all-suppliers-exhausted terminals. Optional so unit harnesses and older hosts stay valid.
+   */
+  userNotifications?: PluginNotifications;
   rpcTimeoutMs?: Partial<RpcTimeouts>;
   activeWatchdogMs?: number;
 }
@@ -272,6 +278,7 @@ export class DshOrchestrator {
   readonly #randomId: () => string;
   readonly #onChanged?: () => void;
   readonly #notifyRetryDelays: readonly number[];
+  readonly #userNotifications?: PluginNotifications;
   readonly #timeouts: RpcTimeouts;
   readonly #watchdogMs: number;
   #selectionQueue: Promise<void> = Promise.resolve();
@@ -306,6 +313,7 @@ export class DshOrchestrator {
     this.#randomId = deps.randomId ?? (() => randomUUID());
     this.#onChanged = deps.onChanged;
     this.#notifyRetryDelays = deps.notifyRetryDelaysMs ?? NOTIFY_RETRY_DELAYS;
+    this.#userNotifications = deps.userNotifications;
     this.#timeouts = { ...DEFAULT_RPC_TIMEOUTS, ...(deps.rpcTimeoutMs ?? {}) };
     this.#watchdogMs = deps.activeWatchdogMs ?? ACTIVE_JOB_WATCHDOG_MS;
   }
@@ -959,6 +967,22 @@ export class DshOrchestrator {
     }
   }
 
+  /**
+   * Best-effort user-facing push for events the user must know about (dead-lettered parent
+   * notification, all-suppliers-exhausted terminal). Fire-and-forget by design: Paseo's official
+   * notification plan owns dedup/rate limiting and mobile push routing, and a send failure must
+   * never block or roll back the durable job transition. `key` is stable per job generation so
+   * recovery retries cannot re-push the same event inside the 60s dedup window; `open` points at
+   * the parent agent that owns the task.
+   */
+  #notifyUser(input: { title: string; body: string; key: string; agentId: string }): void {
+    const notifications = this.#userNotifications;
+    if (this.#disposed || !notifications || !input.agentId) return;
+    void notifications
+      .send({ title: input.title, body: input.body, key: input.key, open: { type: "agent", agentId: input.agentId } })
+      .catch((error) => console.warn("[dsh-orchestrator] Failed to send user notification:", error));
+  }
+
   async #deadLetterNotification(job: ManagedJob, pending: { lastError: string | null }, expectedEpoch?: number): Promise<false> {
     const phase = job.phase;
     if (phase.kind !== "terminal") return false;
@@ -967,6 +991,14 @@ export class DshOrchestrator {
     phase.notification = null;
     this.#clearNotifyTimer(job.jobId);
     await this.#commitJob(job, "notification dead letter", true, expectedEpoch);
+    // The parent agent never received the terminal callback: surface the dead letter to the user
+    // directly so the task result is not silently lost.
+    this.#notifyUser({
+      title: "DSH 子任务通知投递失败",
+      body: `任务「${sanitizePromptConfigText(job.title)}」的结果通知多次投递失败（死信），父会话未收到回调：${sanitizePromptConfigText(phase.notificationError ?? "")}。请打开会话手动确认任务结果。`,
+      key: `dsh-orch:dead-letter:${job.jobId}:r${job.followupCount}`,
+      agentId: job.parentAgentId,
+    });
     return false;
   }
 
@@ -1140,6 +1172,19 @@ export class DshOrchestrator {
       this.#store.upsertJob(job);
       this.#onChanged?.();
       return { ok: false, delivered: false };
+    }
+
+    // Every supplier for the job's target model is breaker-open and failover found no candidate:
+    // the user must know the task stopped even when the parent agent is idle or away. Sent after
+    // the durable terminal save so a rolled-back transition can never push a phantom exhaustion.
+    if (params.status === "all_exhausted" && !(params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch)) {
+      const modelName = job.targetModel || parseDshModelEntry({ id: currentModelId(job) }).modelName;
+      this.#notifyUser({
+        title: "DSH 供应商全源耗尽",
+        body: `任务「${sanitizePromptConfigText(job.title)}」的目标模型 ${sanitizePromptConfigText(modelName)} 全部供应商已熔断，自动切源未能完成。最近报错：${sanitizePromptConfigText(job.lastError ?? "")}。可在插件设置查看熔断状态、手动清除或等待自动恢复。`,
+        key: `dsh-orch:all-exhausted:${job.jobId}:r${job.followupCount}`,
+        agentId: job.parentAgentId,
+      });
     }
 
     const delivered = notification && params.paseo ? await this.#deliverNotification(job, params.paseo, params.expectedEpoch) : false;

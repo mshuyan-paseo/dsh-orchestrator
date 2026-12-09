@@ -1,4 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
+import type { PluginNotifications } from "@getpaseo/plugin/server";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -216,6 +217,7 @@ export async function createEngineHarness(
     onChanged?: () => void;
     spawnGate?: Promise<void>;
     notifyRetryDelaysMs?: readonly number[];
+    userNotifications?: PluginNotifications;
     withPaseoApi?: WithPaseoApi;
     catalogTtlMs?: number;
     corruptState?: boolean;
@@ -259,6 +261,7 @@ export async function createEngineHarness(
     randomId: (() => `job-${Math.random().toString(36).slice(2, 10)}`),
     ...(options.onChanged ? { onChanged: options.onChanged } : {}),
     notifyRetryDelaysMs: options.notifyRetryDelaysMs ?? [5, 5],
+    ...(options.userNotifications ? { userNotifications: options.userNotifications } : {}),
     rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
   });
 
