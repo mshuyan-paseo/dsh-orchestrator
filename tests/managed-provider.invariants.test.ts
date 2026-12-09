@@ -1,13 +1,21 @@
 /**
- * v0.3.9 · 4.2 / DISPATCH 第 5 节：managed-provider 会话生命周期不变量随机交错测试。
+ * v0.3.9 · 4.2 / DISPATCH 第 5 节 + 审查「修正 3」：managed-provider 会话生命周期不变量随机交错测试。
  *
- * 设计依据：evidence/managed-provider-session-design.md（SessionRecord + 代次隔离 + 无绕过队列）。
- * 本文件在 v0.3.8 原代码上应当 FAIL（取证 M1=I2 热路径抢跑、M2=I1 自动关闭后迟到 ready 透传），
- * 在按设计重设计后的代码上应当全部通过。
+ * 假下层严格遵守 `@getpaseo/plugin@0.20.2` (`dist/server/acp-internal/connection.js`) 真实契约：
+ * - `send()` 同步执行 `validateAdmission()` 后经 `Promise.resolve().then(dispatch)` 立即返回；
+ * - 未登记会话收到 `configure`/`prompt`/`interrupt`/`close`/`permission` 时同步抛出 `Unknown session: <id>`；
+ * - 已登记会话收到 `session.open` 时同步抛出 `Session already exists: <id>`；
+ * - 仅在待发池真正发出 `session.ready` 那一刻才登记会话；
+ * - 正常 `session.close` 执行时先发 `session.closed`（并发出时刻注销登记），再发 `request.completed`；
+ * - 支持无 `close` 请求的随机运行时主动退役（先注销登记，带 `error` 的 `session.closed` 入待发池延迟投递）；
+ * - 支持随机省略可选 `requestId`（覆盖 `dist/server/provider.d.ts:738-758`）与 `throwOnSend` 故障注入；
+ * - 全部下层响应/事件进入待发事件池（`pendingEvents`），由带种子调度器跨会话乱序/延迟取出发送。
  *
- * 约束：仅用 Node 内置 node:test / node:assert/strict / fs / os / path；自写 Mulberry32 带种子伪随机；
- * 不引入任何 npm 依赖；不修改 server/shared/client 源码；不读取真实凭据（store 用占位测试 key）。
+ * 测试两组各 500 个固定种子（每场景 >= 30 步）：
+ * 1) 探针 + 随机交错（500 种子）
+ * 2) 关闭探针、纯随机交错（500 种子）
  *
+ * 约束：仅使用 Node 内置模块；自写 Mulberry32；不引入任何 npm 依赖；不读取真实凭据。
  * 运行：node --test tests/managed-provider.invariants.test.ts
  */
 import assert from "node:assert/strict";
@@ -41,9 +49,7 @@ function mulberry32(seed: number): () => number {
 }
 
 // ---------------------------------------------------------------------------
-// 可控假定时器：替换 globalThis.setTimeout/clearTimeout，提供确定性推进与存活计数（I4）。
-// 代理已预先 ensureStarted（缓存），managed 模式 connect 不走 grace，故场景内定时器主要是
-// fallbackCloseTimer(50ms) 与 auto-close 重试；全部由本时钟确定性驱动。
+// 可控假定时器：替换 globalThis.setTimeout/clearTimeout，确定性推进并统计泄漏（I4）。
 // ---------------------------------------------------------------------------
 interface FakeTimer { id: number; at: number; fn: () => void }
 class FakeClock {
@@ -52,6 +58,10 @@ class FakeClock {
   private now = 0;
   private origSet = globalThis.setTimeout;
   private origClear = globalThis.clearTimeout;
+
+  realDelay(ms: number): Promise<void> {
+    return new Promise((resolve) => this.origSet(resolve, ms));
+  }
 
   install(): void {
     const self = this;
@@ -77,7 +87,6 @@ class FakeClock {
     globalThis.clearTimeout = this.origClear;
   }
 
-  /** 推进 ms，按到期顺序触发（含触发中新建的定时器）。 */
   advance(ms: number): void {
     const target = this.now + ms;
     for (;;) {
@@ -93,9 +102,8 @@ class FakeClock {
     this.now = target;
   }
 
-  /** 触发所有剩余定时器（用于终态清理校验前）。 */
-  runAll(): void {
-    for (;;) {
+  runAll(maxFirings = 1000): void {
+    for (let i = 0; i < maxFirings; i++) {
       let next: FakeTimer | null = null;
       for (const t of this.timers.values()) {
         if (next === null || t.at < next.at || (t.at === next.at && t.id < next.id)) next = t;
@@ -112,39 +120,371 @@ class FakeClock {
   }
 }
 
-/** 排空微任务与已完成的真实 I/O（setImmediate 未被假时钟替换）。 */
-async function drain(rounds = 12): Promise<void> {
+async function drain(rounds = 4): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
 // ---------------------------------------------------------------------------
-// 可控假下层连接：记录 send 序列与步序；支持脚本化抛错；事件由调度器显式 emit。
+// 严格建模 SDK 0.20.2 (`acp-internal/connection.js`) 的假下层 + 待发事件池
 // ---------------------------------------------------------------------------
-class FakeInnerConnection implements ProviderConnection {
+interface PoolEvent {
+  id: number;
+  sessionId: string | null;
+  kind:
+    | "opened"
+    | "ready"
+    | "open_failed"
+    | "closed_from_close"
+    | "closed_spontaneous"
+    | "close_completed"
+    | "close_failed"
+    | "cfg_done"
+    | "prompt_done"
+    | "int_done"
+    | "transient_done";
+  afterEventId: number | null;
+  cancelRequestId?: string;
+  openMeta?: { genTag: string; openRequestId: string };
+  retireGenTag?: string;
+  event: ProviderEvent;
+}
+
+interface AdmissionRejection {
+  kind: "unknown_session" | "session_already_exists";
+  sessionId: string;
+  input: ProviderInput;
+  isInternalAutoClose: boolean;
+  hadUndeliveredSpontaneousRetirement: boolean;
+  idx: number;
+}
+
+class FakeAcpInnerConnection implements ProviderConnection {
   readonly version = 1;
   readonly capabilities: readonly string[] = ["prompt.message", "session.configure", "permission"];
+
+  /** 已接纳转发（通过 validateAdmission 且未在 send 前抛错）的输入序列。 */
   readonly sent: { input: ProviderInput; idx: number }[] = [];
+  /** 同步准入拒绝记录（Unknown session / Session already exists）。 */
+  readonly admissionRejections: AdmissionRejection[] = [];
+  /** 当前已在下层登记、尚未注销的 sessionId（`connection.js:391` 新增，`:124` 删除）。 */
+  readonly registeredSessions = new Set<string>();
+  /** 当前在下层登记中的代次标记。 */
+  readonly registeredGenTags = new Map<string, { genTag: string; openRequestId: string }>();
+  /** 尚在待发池中、未投递给包装层的「主动退役」事件列表。 */
+  readonly undeliveredSpontaneous = new Map<string, Array<{ genTag: string; eventId: number }>>();
+  /** 待发事件池（跨会话乱序/延迟取出）。 */
+  readonly pendingEvents: PoolEvent[] = [];
+  readonly emittedEventIds = new Set<number>();
+
   private listeners = new Set<(e: ProviderEvent) => void>();
+  onBeforeDeliver?: (item: PoolEvent) => void;
+  closed = false;
   closeCount = 0;
-  /** 脚本：对某 requestId 的 send 抛错（同步/异步）。 */
+
+  /** 脚本注入：按 requestId 让 send 抛错，或让异步 dispatch 失败、或省略 opened/ready 的 requestId。 */
   throwOnSend = new Map<string, "sync" | "async">();
+  asyncFailRequests = new Set<string>();
+  omitOptionalReqId = new Set<string>();
+
   private step = 0;
+  private nextPoolId = 1;
+  private innerGenSeq = 0;
+  private readonly rnd: () => number;
+
+  constructor(rnd: () => number) {
+    this.rnd = rnd;
+  }
+
+  private enqueue(item: Omit<PoolEvent, "id">): PoolEvent {
+    const full: PoolEvent = { id: this.nextPoolId++, ...item };
+    this.pendingEvents.push(full);
+    return full;
+  }
 
   async send(input: ProviderInput): Promise<void> {
+    if (this.closed) {
+      throw new Error("ACP provider connection is closed");
+    }
+
+    // 同步 validateAdmission()（acp-internal/connection.js:141, 197-210）
+    if (input.type === "session.open") {
+      if (this.registeredSessions.has(input.sessionId)) {
+        const idx = this.step++;
+        const undelivered = (this.undeliveredSpontaneous.get(input.sessionId)?.length ?? 0) > 0;
+        this.admissionRejections.push({
+          kind: "session_already_exists",
+          sessionId: input.sessionId,
+          input,
+          isInternalAutoClose: false,
+          hadUndeliveredSpontaneousRetirement: undelivered,
+          idx,
+        });
+        throw new Error(`Session already exists: ${input.sessionId}`);
+      }
+    } else if (
+      input.type === "session.configure" ||
+      input.type === "session.prompt" ||
+      input.type === "session.interrupt" ||
+      input.type === "session.close" ||
+      input.type === "session.permission"
+    ) {
+      if (!this.registeredSessions.has(input.sessionId)) {
+        const idx = this.step++;
+        const isInternalAutoClose =
+          input.type === "session.close" && input.requestId.startsWith("dsh-orch-auto-close-");
+        const undelivered = (this.undeliveredSpontaneous.get(input.sessionId)?.length ?? 0) > 0;
+        this.admissionRejections.push({
+          kind: "unknown_session",
+          sessionId: input.sessionId,
+          input,
+          isInternalAutoClose,
+          hadUndeliveredSpontaneousRetirement: undelivered,
+          idx,
+        });
+        throw new Error(`Unknown session: ${input.sessionId}`);
+      }
+    }
+
+    if (input.type === "request.cancel") {
+      // connection.js:142-145：直接取消待发池中同 reqId 的 catalog/sessions
+      for (let i = this.pendingEvents.length - 1; i >= 0; i--) {
+        if (this.pendingEvents[i].cancelRequestId === input.requestId) {
+          this.pendingEvents.splice(i, 1);
+        }
+      }
+      return;
+    }
+
     const idx = this.step++;
     this.sent.push({ input, idx });
-    const rid = (input as { requestId?: string }).requestId;
-    const mode = rid ? this.throwOnSend.get(rid) : undefined;
-    if (mode === "sync") throw new Error(`fake inner send sync failure for ${rid}`);
-    if (mode === "async") {
+
+    const rid = "requestId" in input ? input.requestId : input.type === "session.prompt" ? input.prompt.clientMessageId : undefined;
+    const throwMode = rid ? this.throwOnSend.get(rid) : undefined;
+    if (throwMode === "sync") {
+      throw new Error(`fake inner send sync failure for ${rid}`);
+    }
+    if (throwMode === "async") {
       await Promise.resolve();
       throw new Error(`fake inner send async failure for ${rid}`);
     }
+
+    // 校验通过：立即返回（仅将响应/事件放入 pendingEvents，不立即 emit）
+    if (input.type === "session.open") {
+      if (this.asyncFailRequests.has(input.requestId)) {
+        this.enqueue({
+          sessionId: input.sessionId,
+          kind: "open_failed",
+          afterEventId: null,
+          event: { type: "request.failed", requestId: input.requestId, error: { message: "async inner open failed" } },
+        });
+        return;
+      }
+      const genTag = `ig-${++this.innerGenSeq}`;
+      const stripReqId = this.omitOptionalReqId.has(input.requestId);
+      const evOpened = this.enqueue({
+        sessionId: input.sessionId,
+        kind: "opened",
+        afterEventId: null,
+        openMeta: { genTag, openRequestId: input.requestId },
+        event: {
+          type: "session.opened",
+          ...(stripReqId ? {} : { requestId: input.requestId }),
+          sessionId: input.sessionId,
+          capabilities: ["prompt.message"],
+          restoration: "core",
+          cwd: input.config.cwd,
+        },
+      });
+      this.enqueue({
+        sessionId: input.sessionId,
+        kind: "ready",
+        afterEventId: evOpened.id,
+        openMeta: { genTag, openRequestId: input.requestId },
+        event: {
+          type: "session.ready",
+          ...(stripReqId ? {} : { requestId: input.requestId }),
+          sessionId: input.sessionId,
+        },
+      });
+      return;
+    }
+
+    if (input.type === "session.close") {
+      if (this.asyncFailRequests.has(input.requestId)) {
+        this.enqueue({
+          sessionId: input.sessionId,
+          kind: "close_failed",
+          afterEventId: null,
+          event: { type: "request.failed", requestId: input.requestId, error: { message: "async inner close failed" } },
+        });
+        return;
+      }
+      const meta = this.registeredGenTags.get(input.sessionId);
+      // SDK 契约（connection.js:266-268 & :124-128）：先发 session.closed，再发 request.completed
+      const evClosed = this.enqueue({
+        sessionId: input.sessionId,
+        kind: "closed_from_close",
+        afterEventId: null,
+        ...(meta ? { openMeta: meta, retireGenTag: meta.genTag } : {}),
+        event: { type: "session.closed", sessionId: input.sessionId },
+      });
+      this.enqueue({
+        sessionId: input.sessionId,
+        kind: "close_completed",
+        afterEventId: evClosed.id,
+        event: { type: "request.completed", requestId: input.requestId },
+      });
+      return;
+    }
+
+    if (input.type === "session.configure") {
+      const failed = this.asyncFailRequests.has(input.requestId);
+      this.enqueue({
+        sessionId: input.sessionId,
+        kind: "cfg_done",
+        afterEventId: null,
+        event: failed
+          ? { type: "request.failed", requestId: input.requestId, error: { message: "async inner configure failed" } }
+          : { type: "request.completed", requestId: input.requestId },
+      });
+      return;
+    }
+
+    if (input.type === "session.prompt") {
+      const failed = this.asyncFailRequests.has(input.prompt.clientMessageId);
+      this.enqueue({
+        sessionId: input.sessionId,
+        kind: "prompt_done",
+        afterEventId: null,
+        event: {
+          type: "session.prompt_result",
+          sessionId: input.sessionId,
+          clientMessageId: input.prompt.clientMessageId,
+          result: failed ? { type: "failed", error: { message: "async inner prompt failed" } } : { type: "completed" },
+        },
+      });
+      return;
+    }
+
+    if (input.type === "session.interrupt") {
+      const failed = this.asyncFailRequests.has(input.requestId);
+      this.enqueue({
+        sessionId: input.sessionId,
+        kind: "int_done",
+        afterEventId: null,
+        event: failed
+          ? { type: "request.failed", requestId: input.requestId, error: { message: "async inner interrupt failed" } }
+          : { type: "request.completed", requestId: input.requestId },
+      });
+      return;
+    }
+
+    if (input.type === "catalog" || input.type === "sessions") {
+      const failed = this.asyncFailRequests.has(input.requestId);
+      this.enqueue({
+        sessionId: null,
+        kind: "transient_done",
+        afterEventId: null,
+        cancelRequestId: input.requestId,
+        event: failed
+          ? { type: "request.failed", requestId: input.requestId, error: { message: `async inner ${input.type} failed` } }
+          : input.type === "catalog"
+            ? { type: "catalog", requestId: input.requestId, catalog: { models: [], modes: [] } }
+            : { type: "sessions", requestId: input.requestId, sessions: [] },
+      });
+    }
   }
 
-  emit(event: ProviderEvent): void {
+  /** 运行时自发退役（connection.js:120-128）：立刻注销 sessions，带 error 的 session.closed 入待发池延迟投递。 */
+  triggerSpontaneousRetirement(sessionId: string): boolean {
+    if (this.closed || !this.registeredSessions.has(sessionId)) return false;
+    const meta = this.registeredGenTags.get(sessionId);
+    if (!meta) return false;
+    this.registeredSessions.delete(sessionId);
+    this.registeredGenTags.delete(sessionId);
+    // 取消该旧代次仍留在池中的正常 completed? 保留真实可能：仅把未发 ready 移除（已在 ready 后不会再有未发 ready）
+    const ev = this.enqueue({
+      sessionId,
+      kind: "closed_spontaneous",
+      afterEventId: null,
+      openMeta: meta,
+      retireGenTag: meta.genTag,
+      event: { type: "session.closed", sessionId, error: { message: "spontaneous runtime exit" } },
+    });
+    const list = this.undeliveredSpontaneous.get(sessionId) ?? [];
+    list.push({ genTag: meta.genTag, eventId: ev.id });
+    this.undeliveredSpontaneous.set(sessionId, list);
+    return true;
+  }
+
+  /** 从待发池随机挑选一个满足前置因果依赖（afterEventId 已发出）的事件并 emit。 */
+  emitRandomFromPool(filter?: (item: PoolEvent) => boolean): PoolEvent | null {
+    if (this.closed) return null;
+    const eligible = this.pendingEvents.filter(
+      (item) =>
+        (item.afterEventId === null || this.emittedEventIds.has(item.afterEventId)) &&
+        (!filter || filter(item)),
+    );
+    if (eligible.length === 0) return null;
+    const picked = eligible[Math.floor(this.rnd() * eligible.length)];
+    const pos = this.pendingEvents.indexOf(picked);
+    if (pos >= 0) this.pendingEvents.splice(pos, 1);
+    this.deliverPoolItem(picked);
+    return picked;
+  }
+
+  /** 按因果顺序排空待发池（用于场景结束前）。 */
+  drainPool(): PoolEvent[] {
+    const out: PoolEvent[] = [];
+    while (!this.closed && this.pendingEvents.length > 0) {
+      const idx = this.pendingEvents.findIndex(
+        (item) => item.afterEventId === null || this.emittedEventIds.has(item.afterEventId),
+      );
+      if (idx < 0) break;
+      const [item] = this.pendingEvents.splice(idx, 1);
+      this.deliverPoolItem(item);
+      out.push(item);
+    }
+    return out;
+  }
+
+  private deliverPoolItem(item: PoolEvent): void {
+    if (this.closed) return;
+    this.emittedEventIds.add(item.id);
+    if (item.kind === "ready" && item.sessionId && item.openMeta) {
+      // connection.js:391-396：发出 session.ready 前一刻才登记 session
+      if (this.registeredSessions.has(item.sessionId)) {
+        // 若并发双 open 到达此步：按底层冲突处理，避免覆盖后隐蔽崩溃
+        this.emitEvent({
+          type: "request.failed",
+          requestId: item.openMeta.openRequestId,
+          error: { message: `Session already exists at ready: ${item.sessionId}` },
+        });
+        return;
+      }
+      this.registeredSessions.add(item.sessionId);
+      this.registeredGenTags.set(item.sessionId, item.openMeta);
+    } else if (item.kind === "closed_from_close" && item.sessionId) {
+      // 正常 close：先删登记，再发 session.closed
+      this.registeredSessions.delete(item.sessionId);
+      this.registeredGenTags.delete(item.sessionId);
+    } else if (item.kind === "closed_spontaneous" && item.sessionId) {
+      // 投递主动退役事件，清除未投递计数标记
+      const list = this.undeliveredSpontaneous.get(item.sessionId);
+      if (list) {
+        const idx = list.findIndex((x) => x.eventId === item.id);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) this.undeliveredSpontaneous.delete(item.sessionId);
+      }
+    }
+    this.onBeforeDeliver?.(item);
+    this.emitEvent(item.event);
+  }
+
+  emitEvent(event: ProviderEvent): void {
+    if (this.closed) return;
     for (const l of Array.from(this.listeners)) l(event);
   }
 
@@ -154,19 +494,31 @@ class FakeInnerConnection implements ProviderConnection {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.closeCount++;
+    this.pendingEvents.length = 0;
+    this.listeners.clear();
   }
 
-  /** 找到某 requestId 最近一次 send 的序号。 */
-  idxOf(requestId: string): number | null {
-    for (let i = this.sent.length - 1; i >= 0; i--) {
-      if ((this.sent[i].input as { requestId?: string }).requestId === requestId) return this.sent[i].idx;
-    }
-    return null;
+  hasPendingEventFor(sessionId: string, kind: PoolEvent["kind"]): boolean {
+    return this.pendingEvents.some((p) => p.sessionId === sessionId && p.kind === kind);
+  }
+
+  isSessionOpenAdmitted(requestId: string): boolean {
+    return this.sent.some((s) => s.input.type === "session.open" && s.input.requestId === requestId);
+  }
+
+  isPromptAdmitted(clientMessageId: string): boolean {
+    return this.sent.some(
+      (s) => s.input.type === "session.prompt" && s.input.prompt.clientMessageId === clientMessageId,
+    );
+  }
+
+  isReqAdmitted(requestId: string): boolean {
+    return this.sent.some((s) => "requestId" in s.input && s.input.requestId === requestId);
   }
 }
 
-/** 追踪路由注册/注销，供 I4 校验无残留代理路由。 */
 class RecordingProxy extends LocalUpstreamProxy {
   readonly activeTokens = new Set<string>();
   override registerSessionRoutes(
@@ -183,9 +535,24 @@ class RecordingProxy extends LocalUpstreamProxy {
   }
 }
 
-/** 可门控 ensureLoaded 的存储：制造慢 open 挂起窗口（M1 热路径并发）。 */
 class GatedStore extends SupplierStore {
   gate: Promise<void> | null = null;
+  releaseGate: (() => void) | null = null;
+
+  pause(): void {
+    if (this.gate) return;
+    let rel!: () => void;
+    this.gate = new Promise<void>((r) => { rel = r; });
+    this.releaseGate = rel;
+  }
+
+  unpause(): void {
+    const rel = this.releaseGate;
+    this.releaseGate = null;
+    this.gate = null;
+    rel?.();
+  }
+
   override async ensureLoaded(): Promise<void> {
     const g = this.gate;
     if (g) await g;
@@ -194,7 +561,7 @@ class GatedStore extends SupplierStore {
 }
 
 // ---------------------------------------------------------------------------
-// 输入构造（干净合规模型 ID，无控制字符/反引号，兼容 4.3 schema）
+// 输入构造（符合 4.3 schema）
 // ---------------------------------------------------------------------------
 const SUPPLIER = "tp-inv";
 const MODEL_A = "qwen4-max";
@@ -212,6 +579,9 @@ function openInput(sessionId: string, requestId: string, cwd: string, model = MO
 }
 function configureInput(sessionId: string, requestId: string, model = MODEL_B): ProviderInput {
   return { type: "session.configure", requestId, sessionId, changes: { model: tuple(model) } };
+}
+function autoAcceptConfigureInput(sessionId: string, requestId: string, allow: boolean): ProviderInput {
+  return { type: "session.configure", requestId, sessionId, changes: { providerOptions: { auto_accept: allow } } };
 }
 function promptInput(sessionId: string, clientMessageId: string): ProviderInput {
   return {
@@ -232,30 +602,39 @@ function interruptInput(sessionId: string, requestId: string): ProviderInput {
 }
 
 // ---------------------------------------------------------------------------
-// 代次 oracle 与不变量校验
+// 代次 oracle 与 I1-I6 校验
 // ---------------------------------------------------------------------------
+type InvariantId = "I1" | "I2" | "I3" | "I4" | "I5" | "I6";
+interface Violation { invariant: InvariantId; tag: string; detail: string }
+
 interface Gen {
   sessionId: string;
   genIndex: number;
   openRequestId: string;
-  openSent: boolean;         // 该代次 open 是否已下发下层
-  openFailed: boolean;       // open 失败（send 抛错或收到 request.failed）
-  autoClosed: boolean;       // 观察到内部 auto-close
-  closedReported: boolean;   // 宿主已收到归属本代次的 session.closed
+  openAdmittedByInner: boolean;
+  innerReadyEmitted: boolean;
+  innerClosedEmitted: boolean;
+  hostCloseRequested: boolean;
+  autoCloseAttempted: boolean;
   hostClosedCount: number;
+  hostReadyOrOpenedCount: number;
+  hostOpenFailedCount: number;
+  sendThrew: boolean;
+  closedAtHost: boolean;
 }
-type InvariantId = "I1" | "I2" | "I3" | "I4" | "I5";
-interface Violation { invariant: InvariantId; detail: string }
 
 interface HostRequest {
   requestId: string;
   kind: "open" | "configure" | "close" | "interrupt" | "catalog" | "sessions";
   sessionId: string | null;
+  targetGenIndex: number | null;
+  isPureAutoAccept?: boolean;
   completed: number;
   failed: number;
   opened: number;
   ready: number;
-  transientResult: number; // catalog/sessions 事件
+  transientResult: number;
+  sendThrew: boolean;
 }
 
 const SEED_COUNT = 500;
@@ -267,156 +646,28 @@ interface ScenarioResult {
   violations: Violation[];
   ops: string[];
   steps: number;
+  unavoidableRetireRejections: number;
 }
 
-async function runScenario(seed: number): Promise<ScenarioResult> {
-  const rnd = mulberry32(seed);
+async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioResult> {
+  const rnd = mulberry32(seed + (useProbes ? 0 : 100_000));
   const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rnd() * arr.length)];
   const chance = (p: number): boolean => rnd() < p;
 
   const ops: string[] = [];
   const violations: Violation[] = [];
-  const flag = (invariant: InvariantId, detail: string): void => {
-    violations.push({ invariant, detail });
-    ops.push(`!! ${invariant}: ${detail}`);
+  const flag = (invariant: InvariantId, tag: string, detail: string): void => {
+    violations.push({ invariant, tag, detail });
+    ops.push(`!! ${invariant}[${tag}]: ${detail}`);
   };
   const log = (s: string): void => { ops.push(s); };
 
-  const dir = await mkdtemp(join(tmpdir(), `dsh-inv-${seed}-`));
+  const dir = await mkdtemp(join(tmpdir(), `dsh-inv-${useProbes ? "p" : "r"}-${seed}-`));
   const patchDir = join(dir, "patches");
   await mkdir(patchDir, { recursive: true });
   const clock = new FakeClock();
   const proxy = new RecordingProxy();
-  const inner = new FakeInnerConnection();
-  const hostLog: ProviderEvent[] = [];
-  const gens = new Map<string, Gen[]>();
-  const hostRequests = new Map<string, HostRequest>();
-  const promptRequests = new Map<string, { sessionId: string; resultCount: number }>();
-  const emittedSettlement = new Set<string>();
-  const emittedPromptSettlement = new Set<string>();
-  let reqCounter = 0;
-  const nextReq = (prefix: string): string => `${prefix}-${seed}-${reqCounter++}`;
-  let steps = 0;
-
-  const currentGen = (sessionId: string): Gen | undefined => {
-    const list = gens.get(sessionId);
-    return list && list.length ? list[list.length - 1] : undefined;
-  };
-
-  // 记录每个 configure/prompt 在「宿主发送时」的目标代次，供 I2 精确归属（避免误用观察时的最新代次）。
-  const requestTargetGen = new Map<string, Gen>();
-
-  // 宿主事件捕获 + I3 计数 + I1 迟到事件检测
-  const onHostEvent = (e: ProviderEvent): void => {
-    hostLog.push(e);
-    if (e.type === "request.completed" || e.type === "request.failed") {
-      const hr = hostRequests.get(e.requestId);
-      if (hr) {
-        if (e.type === "request.completed") {
-          hr.completed++;
-        } else {
-          hr.failed++;
-          if (hr.kind === "open" && hr.sessionId) {
-            const g = gens.get(hr.sessionId)?.find((x) => x.openRequestId === e.requestId);
-            if (g) g.openFailed = true;
-          }
-        }
-      }
-    } else if (e.type === "session.opened" || e.type === "session.ready") {
-      if (e.requestId) {
-        const hr = hostRequests.get(e.requestId);
-        if (hr && hr.kind === "open") {
-          if (e.type === "session.opened") hr.opened++;
-          else hr.ready++;
-        }
-      }
-    } else if (e.type === "catalog" || e.type === "sessions") {
-      const hr = hostRequests.get(e.requestId);
-      if (hr) hr.transientResult++;
-    } else if (e.type === "session.prompt_result") {
-      const pr = promptRequests.get(e.clientMessageId);
-      if (pr) pr.resultCount++;
-    } else if (e.type === "session.closed") {
-      const g = currentGen(e.sessionId);
-      if (g) {
-        g.hostClosedCount++;
-        g.closedReported = true;
-      }
-    }
-  };
-
-  // 记录宿主请求
-  const registerHostInput = (input: ProviderInput): void => {
-    if (input.type === "session.open") {
-      const list = gens.get(input.sessionId) ?? [];
-      const g: Gen = {
-        sessionId: input.sessionId,
-        genIndex: list.length + 1,
-        openRequestId: input.requestId,
-        openSent: false,
-        openFailed: false,
-        autoClosed: false,
-        closedReported: false,
-        hostClosedCount: 0,
-      };
-      list.push(g);
-      gens.set(input.sessionId, list);
-      hostRequests.set(input.requestId, {
-        requestId: input.requestId, kind: "open", sessionId: input.sessionId,
-        completed: 0, failed: 0, opened: 0, ready: 0, transientResult: 0,
-      });
-    } else if (input.type === "session.configure" || input.type === "session.close" || input.type === "session.interrupt") {
-      hostRequests.set(input.requestId, {
-        requestId: input.requestId, kind: input.type === "session.configure" ? "configure" : input.type === "session.close" ? "close" : "interrupt",
-        sessionId: input.sessionId, completed: 0, failed: 0, opened: 0, ready: 0, transientResult: 0,
-      });
-      const tg = currentGen(input.sessionId);
-      if (tg) requestTargetGen.set(input.requestId, tg);
-    } else if (input.type === "catalog" || input.type === "sessions") {
-      hostRequests.set(input.requestId, {
-        requestId: input.requestId, kind: input.type, sessionId: null,
-        completed: 0, failed: 0, opened: 0, ready: 0, transientResult: 0,
-      });
-    } else if (input.type === "session.prompt") {
-      promptRequests.set(input.prompt.clientMessageId, { sessionId: input.sessionId, resultCount: 0 });
-      const tg = currentGen(input.sessionId);
-      if (tg) requestTargetGen.set(input.prompt.clientMessageId, tg);
-    }
-  };
-
-  // 观察 fake.sent：仅处理「新增」的 send（游标推进），在该 send 发生的当下按当前代次判定，
-  // 避免把历史 configure/prompt 误归属到后续新代次而重复/错误触发 I2。
-  let observedCursor = 0;
-  const observeInnerSent = (): void => {
-    for (; observedCursor < inner.sent.length; observedCursor++) {
-      const { input } = inner.sent[observedCursor];
-      if (input.type === "session.open") {
-        const g = gens.get(input.sessionId)?.find((x) => x.openRequestId === input.requestId);
-        if (g) g.openSent = true;
-      } else if (input.type === "session.close" && input.requestId.startsWith("dsh-orch-auto-close-")) {
-        const g = currentGen(input.sessionId);
-        if (g) g.autoClosed = true;
-      } else if (input.type === "session.configure" || input.type === "session.prompt") {
-        const key = input.type === "session.configure" ? input.requestId : input.prompt.clientMessageId;
-        const g = requestTargetGen.get(key) ?? currentGen(input.sessionId);
-        // I2：目标代次 open 尚未下发，configure/prompt 不得先穿透下层（M1 热路径绕过）
-        if (g && !g.openSent) {
-          flag("I2", `M1 热路径抢跑：${input.type}(${input.sessionId}) 先于 session.open 下发下层（gen${g.genIndex} openSent=false）`);
-        }
-      }
-    }
-  };
-
-  // 去重 I2（同一代次只记一次）
-  const dedupeViolations = (): void => {
-    const seen = new Set<string>();
-    for (let i = violations.length - 1; i >= 0; i--) {
-      const key = `${violations[i].invariant}|${violations[i].detail}`;
-      if (seen.has(key)) violations.splice(i, 1);
-      else seen.add(key);
-    }
-  };
-
+  const inner = new FakeAcpInnerConnection(rnd);
   const store = new GatedStore({
     providersFilePath: join(dir, "providers.json"),
     secretsFilePath: join(dir, "secrets.json"),
@@ -437,13 +688,369 @@ async function runScenario(seed: number): Promise<ScenarioResult> {
     apiKey: "sk-invariant-test",
   });
 
-  // 预启动代理（真实时钟），避免场景内假时钟干扰 net listen
   await proxy.ensureStarted();
 
-  let conn: ProviderConnection | null = null;
+  const gens = new Map<string, Gen[]>();
+  const hostRequests = new Map<string, HostRequest>();
+  const promptRequests = new Map<string, { sessionId: string; resultCount: number; sendThrew: boolean }>();
+  const hostLog: ProviderEvent[] = [];
+  const requestTargetGen = new Map<string, Gen>();
+  const pendingSendPromises: Promise<void>[] = [];
+  const gatedSendPromises: Promise<void>[] = [];
+  let reqCounter = 0;
+  let steps = 0;
   let connClosed = false;
+  let conn: ProviderConnection | null = null;
+
+  const nextReq = (prefix: string): string => `${prefix}-${seed}-${reqCounter++}`;
+  const currentGen = (sessionId: string): Gen | undefined => {
+    const list = gens.get(sessionId);
+    return list && list.length ? list[list.length - 1] : undefined;
+  };
+  const findGenForOpenReq = (sessionId: string, reqId?: string): Gen | undefined => {
+    const list = gens.get(sessionId);
+    if (!list || list.length === 0) return undefined;
+    if (reqId) {
+      const byReq = list.find((x) => x.openRequestId === reqId);
+      if (byReq) return byReq;
+    }
+    // 修正 2 单代次模型下无 reqId 时按最近代次归属
+    return list[list.length - 1];
+  };
+
+  let sentCursor = 0;
+  let rejectionCursor = 0;
+  let lastDeliveredPoolItem: PoolEvent | null = null;
+
+  inner.onBeforeDeliver = (item) => {
+    lastDeliveredPoolItem = item;
+    if (item.kind === "ready" && item.sessionId) {
+      const g = findGenForOpenReq(item.sessionId, item.openMeta?.openRequestId);
+      if (g) g.innerReadyEmitted = true;
+    } else if ((item.kind === "closed_from_close" || item.kind === "closed_spontaneous") && item.sessionId) {
+      const list = gens.get(item.sessionId);
+      if (list && list.length > 0) {
+        const target =
+          (item.openMeta?.openRequestId
+            ? list.find((x) => x.openRequestId === item.openMeta!.openRequestId)
+            : undefined) ??
+          [...list].reverse().find((x) => !x.innerClosedEmitted && (x.innerReadyEmitted || x.autoCloseAttempted || x.openAdmittedByInner)) ??
+          list[list.length - 1];
+        target.innerClosedEmitted = true;
+      }
+    }
+  };
+
+  const onHostEvent = (e: ProviderEvent): void => {
+    hostLog.push(e);
+    if (e.type === "request.completed" || e.type === "request.failed") {
+      const hr = hostRequests.get(e.requestId);
+      if (hr) {
+        if (e.type === "request.completed") hr.completed++;
+        else {
+          hr.failed++;
+          if (hr.kind === "open" && hr.sessionId) {
+            const g = findGenForOpenReq(hr.sessionId, e.requestId);
+            if (g) {
+              g.hostOpenFailedCount++;
+              g.closedAtHost = true;
+            }
+          }
+        }
+      }
+    } else if (e.type === "session.opened" || e.type === "session.ready") {
+      const fallbackOpenId =
+        lastDeliveredPoolItem?.sessionId === e.sessionId &&
+        (lastDeliveredPoolItem.kind === "opened" || lastDeliveredPoolItem.kind === "ready")
+          ? lastDeliveredPoolItem.openMeta?.openRequestId
+          : undefined;
+      const g = findGenForOpenReq(e.sessionId, e.requestId ?? fallbackOpenId);
+      const targetReqId = e.requestId ?? g?.openRequestId;
+      if (targetReqId) {
+        const hr = hostRequests.get(targetReqId);
+        if (hr && hr.kind === "open") {
+          if (e.type === "session.opened") hr.opened++;
+          else hr.ready++;
+        }
+      }
+      if (g) {
+        g.hostReadyOrOpenedCount++;
+        // I1(M2)：若该代次已向宿主报告关闭或已完成 auto-close，仍透传 opened/ready -> I1 + M2
+        if (g.autoCloseAttempted || g.closedAtHost) {
+          flag("I1", "M2:late_ready_after_auto_close", `已关闭/自动关闭代次仍收到 ${e.type}(${e.sessionId} gen${g.genIndex})`);
+        }
+      } else {
+        flag("I1", "orphan_ready_without_gen", `无活跃代次却收到 ${e.type}(${e.sessionId})`);
+      }
+    } else if (e.type === "catalog" || e.type === "sessions") {
+      const hr = hostRequests.get(e.requestId);
+      if (hr) hr.transientResult++;
+    } else if (e.type === "session.prompt_result") {
+      const pr = promptRequests.get(e.clientMessageId);
+      if (pr) pr.resultCount++;
+    } else if (e.type === "session.closed") {
+      const list = gens.get(e.sessionId) ?? [];
+      const deliveredOpenReqId =
+        lastDeliveredPoolItem?.sessionId === e.sessionId &&
+        (lastDeliveredPoolItem.kind === "closed_from_close" || lastDeliveredPoolItem.kind === "closed_spontaneous")
+          ? lastDeliveredPoolItem.openMeta?.openRequestId
+          : undefined;
+      const g =
+        (deliveredOpenReqId ? list.find((x) => x.openRequestId === deliveredOpenReqId) : undefined) ??
+        list.find((x) => x.openAdmittedByInner && !x.closedAtHost) ??
+        currentGen(e.sessionId);
+      if (g) {
+        g.hostClosedCount++;
+        g.closedAtHost = true;
+        if (g.hostClosedCount > 1) {
+          flag("I1", "duplicate_session_closed", `同一代次向宿主转发了多次 session.closed(${e.sessionId} gen${g.genIndex})`);
+        }
+        // 若旧代次已被新代次替代、且新代次已经在下层 ready，旧代次迟到 closed 未被吞而误关当前活跃代次 -> I5
+        const latest = currentGen(e.sessionId);
+        if (latest && latest.genIndex > g.genIndex && latest.innerReadyEmitted && !latest.hostCloseRequested && !latest.closedAtHost) {
+          flag("I5", "stale_closed_killed_new_gen", `旧代次 gen${g.genIndex} session.closed 漏吞误杀新代次 gen${latest.genIndex}(${e.sessionId})`);
+        }
+      }
+    } else if (e.type === "session.runtime_failed") {
+      const g = currentGen(e.sessionId);
+      if (g) g.closedAtHost = true;
+    } else if (e.type === "session.config" || e.type === "session.permission" || e.type === "timeline.item" || e.type === "session.turn") {
+      const g = currentGen(e.sessionId);
+      if (g && (g.autoCloseAttempted || (g.closedAtHost && !g.hostCloseRequested && g.hostClosedCount > 0))) {
+        flag("I1", "late_content_after_close", `已关闭代次收到内容事件 ${e.type}(${e.sessionId} gen${g.genIndex})`);
+      }
+    }
+  };
+
+  const observeInnerActivity = (): void => {
+    for (; sentCursor < inner.sent.length; sentCursor++) {
+      const { input } = inner.sent[sentCursor];
+      if (input.type === "session.open") {
+        const g = gens.get(input.sessionId)?.find((x) => x.openRequestId === input.requestId);
+        if (g) g.openAdmittedByInner = true;
+        // 检查修正 2 / I5：若此前同 id 还有尚未收到 session.closed 的上一代次（且未被 open 失败结算），则是并发重开碰撞
+        const list = gens.get(input.sessionId) ?? [];
+        const prev = list.length >= 2 ? list[list.length - 2] : undefined;
+        if (prev && prev.openAdmittedByInner && !prev.innerClosedEmitted && prev.hostOpenFailedCount === 0) {
+          flag(
+            "I5",
+            "reopen_before_prev_closed",
+            `上一代次尚未收到 session.closed 即向下层重开 ${input.sessionId}（prev=gen${prev.genIndex}, curr=${input.requestId}）`,
+          );
+        }
+      } else if (input.type === "session.close" && input.requestId.startsWith("dsh-orch-auto-close-")) {
+        const g = currentGen(input.sessionId);
+        if (g) g.autoCloseAttempted = true;
+      } else if (input.type === "session.configure" || input.type === "session.prompt" || input.type === "session.permission") {
+        const key =
+          input.type === "session.configure"
+            ? input.requestId
+            : input.type === "session.prompt"
+              ? input.prompt.clientMessageId
+              : "";
+        const g = (key ? requestTargetGen.get(key) : undefined) ?? currentGen(input.sessionId);
+        if (g && !g.innerReadyEmitted) {
+          const tag = g.openAdmittedByInner ? "M1:before_ready" : "M1:before_open_sent";
+          flag(
+            "I2",
+            tag,
+            `修正1违规：${input.type}(${input.sessionId}) 在代次 gen${g.genIndex} 发出 session.ready 前转发到下层（openAdmitted=${g.openAdmittedByInner}）`,
+          );
+        }
+      }
+    }
+
+    for (; rejectionCursor < inner.admissionRejections.length; rejectionCursor++) {
+      const rej = inner.admissionRejections[rejectionCursor];
+      if (rej.isInternalAutoClose) {
+        // 内部 auto-close 重试探测按测试 21 语义处理，但若抛出 Session already exists 仍非法
+        if (rej.kind === "session_already_exists") {
+          flag("I6", "internal_session_already_exists", `内部请求竟触发 Session already exists (${rej.sessionId})`);
+        }
+        continue;
+      }
+      if (rej.kind === "unknown_session" && rej.hadUndeliveredSpontaneousRetirement) {
+        // 主控澄清：下层主动退役且 closed 事件尚在待发池未投递给包装层，属于不可避免竞态，不计入 I6
+        unavoidableRetireRejections++;
+        continue;
+      }
+      // 其余全部属于包装层完全可控却把关失败 -> 严格计入 I6
+      flag(
+        "I6",
+        rej.kind,
+        `包装层未能把门，下层同步抛出 ${rej.kind}: ${rej.input.type}(${rej.sessionId})`,
+      );
+    }
+  };
+
+  let unavoidableRetireRejections = 0;
+
+  const startSend = (input: ProviderInput): Promise<void> => {
+    // 登记宿主请求（重复 open 且当前活跃未关闭时仅记录本次请求以便 I3 检查它是否收到 fail）
+    if (input.type === "session.open") {
+      const list = gens.get(input.sessionId) ?? [];
+      const top = list[list.length - 1];
+      const isDuplicateWhileOpen =
+        top !== undefined &&
+        !top.closedAtHost &&
+        !top.hostCloseRequested &&
+        !top.autoCloseAttempted &&
+        !top.sendThrew &&
+        !top.innerClosedEmitted;
+      if (!isDuplicateWhileOpen) {
+        const g: Gen = {
+          sessionId: input.sessionId,
+          genIndex: list.length + 1,
+          openRequestId: input.requestId,
+          openAdmittedByInner: false,
+          innerReadyEmitted: false,
+          innerClosedEmitted: false,
+          hostCloseRequested: false,
+          autoCloseAttempted: false,
+          hostClosedCount: 0,
+          hostReadyOrOpenedCount: 0,
+          hostOpenFailedCount: 0,
+          sendThrew: false,
+          closedAtHost: false,
+        };
+        list.push(g);
+        gens.set(input.sessionId, list);
+      }
+      hostRequests.set(input.requestId, {
+        requestId: input.requestId,
+        kind: "open",
+        sessionId: input.sessionId,
+        targetGenIndex: list[list.length - 1]?.genIndex ?? null,
+        completed: 0,
+        failed: 0,
+        opened: 0,
+        ready: 0,
+        transientResult: 0,
+        sendThrew: false,
+      });
+    } else if (
+      input.type === "session.configure" ||
+      input.type === "session.close" ||
+      input.type === "session.interrupt"
+    ) {
+      const tg = currentGen(input.sessionId);
+      if (input.type === "session.close" && tg) tg.hostCloseRequested = true;
+      hostRequests.set(input.requestId, {
+        requestId: input.requestId,
+        kind: input.type === "session.configure" ? "configure" : input.type === "session.close" ? "close" : "interrupt",
+        sessionId: input.sessionId,
+        targetGenIndex: tg?.genIndex ?? null,
+        isPureAutoAccept:
+          input.type === "session.configure" &&
+          input.changes.model === undefined &&
+          input.changes.mode === undefined &&
+          input.changes.thinkingOption === undefined &&
+          input.changes.settings === undefined,
+        completed: 0,
+        failed: 0,
+        opened: 0,
+        ready: 0,
+        transientResult: 0,
+        sendThrew: false,
+      });
+      if (tg) requestTargetGen.set(input.requestId, tg);
+    } else if (input.type === "catalog" || input.type === "sessions") {
+      hostRequests.set(input.requestId, {
+        requestId: input.requestId,
+        kind: input.type,
+        sessionId: null,
+        targetGenIndex: null,
+        completed: 0,
+        failed: 0,
+        opened: 0,
+        ready: 0,
+        transientResult: 0,
+        sendThrew: false,
+      });
+    } else if (input.type === "session.prompt") {
+      promptRequests.set(input.prompt.clientMessageId, {
+        sessionId: input.sessionId,
+        resultCount: 0,
+        sendThrew: false,
+      });
+      const tg = currentGen(input.sessionId);
+      if (tg) requestTargetGen.set(input.prompt.clientMessageId, tg);
+    }
+
+    log(`host ${input.type}${"requestId" in input ? ` ${input.requestId}` : ""}${"sessionId" in input ? ` ${input.sessionId}` : ""}`);
+    steps++;
+
+    const p = (async () => {
+      try {
+        await conn!.send(input);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`host-send-threw ${input.type}${"requestId" in input ? ` ${input.requestId}` : ""}: ${msg}`);
+        if ("requestId" in input) {
+          const hr = hostRequests.get(input.requestId);
+          if (hr) hr.sendThrew = true;
+        } else if (input.type === "session.prompt") {
+          const pr = promptRequests.get(input.prompt.clientMessageId);
+          if (pr) pr.sendThrew = true;
+        }
+        if (input.type === "session.open") {
+          const g = findGenForOpenReq(input.sessionId, input.requestId);
+          if (g && g.openRequestId === input.requestId) {
+            g.sendThrew = true;
+            g.closedAtHost = true;
+          }
+        }
+      }
+    })();
+    pendingSendPromises.push(p);
+    return p;
+  };
+
+  const sendHost = async (input: ProviderInput): Promise<void> => {
+    await startSend(input);
+    await drain();
+    observeInnerActivity();
+  };
+
+  const unpauseAndFlush = async (): Promise<void> => {
+    store.unpause();
+    const pending = gatedSendPromises.splice(0);
+    if (pending.length > 0) await Promise.allSettled(pending);
+    await drain();
+    observeInnerActivity();
+  };
+
+  const popEvents = (maxCount: number, filter?: (item: PoolEvent) => boolean): number => {
+    let popped = 0;
+    for (let i = 0; i < maxCount; i++) {
+      const ev = inner.emitRandomFromPool(filter);
+      if (!ev) break;
+      popped++;
+      steps++;
+      log(`pool -> ${ev.kind}${ev.sessionId ? ` ${ev.sessionId}` : ""}`);
+    }
+    return popped;
+  };
+
+  const waitFor = async (cond: () => boolean, maxRounds = 400): Promise<void> => {
+    for (let i = 0; i < maxRounds && !cond(); i++) await drain(4);
+  };
+
+  const freeSession = (): string | null => {
+    for (const s of SESSION_POOL) {
+      const g = currentGen(s);
+      if (
+        !g ||
+        (g.closedAtHost && !inner.registeredSessions.has(s) && !inner.hasPendingEventFor(s, "ready"))
+      ) {
+        return s;
+      }
+    }
+    return null;
+  };
+
   const activePatchFiles = new Set<string>();
-  const provider2 = createManagedDshProvider({
+  const provider = createManagedDshProvider({
     proxy,
     supplierStore: store,
     patchDir,
@@ -457,7 +1064,7 @@ async function runScenario(seed: number): Promise<ScenarioResult> {
   });
 
   try {
-    conn = await provider2.connect({
+    conn = await provider.connect({
       launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
       versions: [1],
       capabilities: ["prompt.message", "session.configure", "permission"],
@@ -465,91 +1072,44 @@ async function runScenario(seed: number): Promise<ScenarioResult> {
     conn.onEvent(onHostEvent);
     clock.install();
 
-    const sendHost = async (input: ProviderInput): Promise<void> => {
-      registerHostInput(input);
-      log(`host ${input.type}${"requestId" in input ? ` ${input.requestId}` : ""}${"sessionId" in input ? ` ${input.sessionId}` : ""}`);
-      steps++;
-      try {
-        await conn!.send(input);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log(`host-send-threw ${input.type}${"requestId" in input ? ` ${input.requestId}` : ""}: ${msg}`);
-        if (input.type === "session.open") {
-          const g = gens.get(input.sessionId)?.find((x) => x.openRequestId === input.requestId);
-          if (g) g.openFailed = true;
-        }
-      }
-      await drain();
-      observeInnerSent();
-    };
-    const emitInner = (e: ProviderEvent, label: string): void => {
-      log(`inner ${label}`);
-      steps++;
-      inner.emit(e);
-    };
-    const openedEvent = (sessionId: string, requestId: string): ProviderEvent => ({
-      type: "session.opened", requestId, sessionId, capabilities: ["prompt.message"], restoration: "core", cwd: dir,
-    });
-    const readyEvent = (sessionId: string, requestId: string): ProviderEvent => ({ type: "session.ready", requestId, sessionId });
-    const closedEvent = (sessionId: string): ProviderEvent => ({ type: "session.closed", sessionId });
-
-    const freeSession = (): string | null => {
-      for (const s of SESSION_POOL) {
-        const g = currentGen(s);
-        if (!g || g.autoClosed || g.closedReported || g.openFailed) return s;
-      }
-      return null;
-    };
-
-    // ---- 锚点会话：建立 activeInner 并排空队列（使后续 send 命中热路径）----
-    // 确定性等待：循环排空直到条件成立（真实 fs I/O 终会完成），消除负载相关的时序漂移。
-    const waitFor = async (cond: () => boolean, maxRounds = 400): Promise<void> => {
-      for (let i = 0; i < maxRounds && !cond(); i++) await drain(4);
-    };
-
+    // 锚点会话：按真实 SDK 顺序完成 anchor open + opened + ready，建立 activeInner 与空队列
     {
       const s = "anchor";
       const rid = nextReq("open");
       await sendHost(openInput(s, rid, dir));
-      // 锚点走队列路径，conn.send 入队即返回；必须等 open 真正下发下层（activeInner 建立、队列排空），
-      // 后续探针才能稳定命中热路径。用 waitFor 保证确定性。
-      await waitFor(() => inner.sent.some((x) => x.input.type === "session.open" && (x.input as { requestId?: string }).requestId === rid));
-      emitInner(openedEvent(s, rid), `opened ${s}`);
-      emitInner(readyEvent(s, rid), `ready ${s}`);
+      await waitFor(() => inner.isSessionOpenAdmitted(rid));
+      popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
+      popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
       await drain();
-      observeInnerSent();
+      observeInnerActivity();
     }
 
-    // ---- 定向探针 ----
+    // ---- 定向探针（仅当 useProbes=true 时启用）----
     const probeM1 = async (): Promise<boolean> => {
       const s = freeSession();
       if (!s) return false;
+      if (store.gate) await unpauseAndFlush();
       const rid = nextReq("open");
       const cfg = nextReq("cfg");
-      let release!: () => void;
-      const gate = new Promise<void>((r) => { release = r; });
-      store.gate = gate;
+      store.pause();
       log(`probeM1 begin ${s}`);
-      const openP = sendHost(openInput(s, rid, dir)); // 不 await：慢 open 挂起于 ensureLoaded
-      await drain(); // open 到达门控挂起；activeInner 已建立、queuedCount=0
-      // 并发 configure（也不立即阻塞等待）：v0.3.8 热路径绕过→抢跑穿透（I2/M1）；重设计后在会话队列等待 open。
-      const cfgP = sendHost(configureInput(s, cfg));
+      const openP = startSend(openInput(s, rid, dir));
       await drain();
-      observeInnerSent();
-      release();
-      store.gate = null;
+      const cfgP = startSend(configureInput(s, cfg));
+      await drain();
+      observeInnerActivity();
+      store.unpause();
       await openP;
       await cfgP;
       await drain();
-      emitInner(openedEvent(s, rid), `opened ${s}`);
-      emitInner(readyEvent(s, rid), `ready ${s}`);
+      observeInnerActivity();
+      popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
+      popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
       await drain();
-      if (inner.idxOf(cfg) !== null) {
-        inner.emit({ type: "request.completed", requestId: cfg });
-        emittedSettlement.add(cfg);
-      }
+      observeInnerActivity();
+      popEvents(4, (e) => e.sessionId === s);
       await drain();
-      observeInnerSent();
+      observeInnerActivity();
       log(`probeM1 end ${s}`);
       return true;
     };
@@ -557,22 +1117,27 @@ async function runScenario(seed: number): Promise<ScenarioResult> {
     const probeM2 = async (): Promise<boolean> => {
       const s = freeSession();
       if (!s) return false;
+      if (store.gate) await unpauseAndFlush();
       const rid = nextReq("open");
       const closeReq = nextReq("close");
       log(`probeM2 begin ${s}`);
       await sendHost(openInput(s, rid, dir));
-      await sendHost(closeInput(s, closeReq)); // opening 期间挂起 close
-      emitInner(readyEvent(s, rid), `ready ${s} (触发 auto-close)`);
+      await sendHost(closeInput(s, closeReq));
+      // 先只放出 opened、触发 50ms fallbackCloseTimer 后再放出 ready（模拟延迟 ready）
+      popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
       await drain();
-      observeInnerSent(); // 标记 autoClosed
-      // 迟到 ready：v0.3.8 透传宿主（I1/M2）
-      const before = hostLog.length;
-      emitInner(readyEvent(s, rid), `LATE ready ${s}`);
+      clock.advance(60);
       await drain();
-      const leaked = hostLog.slice(before).some(
-        (e) => (e.type === "session.ready" || e.type === "session.opened") && e.sessionId === s,
-      );
-      if (leaked) flag("I1", `M2 自动关闭后迟到 session.ready 透传宿主（${s} gen${currentGen(s)?.genIndex}）`);
+      observeInnerActivity();
+      popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
+      await drain();
+      observeInnerActivity();
+      // 若触发了 autoClose，推进并排空关闭事件
+      clock.advance(120);
+      await drain();
+      popEvents(4, (e) => e.sessionId === s);
+      await drain();
+      observeInnerActivity();
       log(`probeM2 end ${s}`);
       return true;
     };
@@ -580,276 +1145,399 @@ async function runScenario(seed: number): Promise<ScenarioResult> {
     const probeI5 = async (): Promise<boolean> => {
       const s = freeSession();
       if (!s) return false;
+      if (store.gate) await unpauseAndFlush();
       const rid1 = nextReq("open");
       const closeReq = nextReq("close");
+      const rid2 = nextReq("open");
       log(`probeI5 begin ${s}`);
       await sendHost(openInput(s, rid1, dir));
       await sendHost(closeInput(s, closeReq));
-      emitInner(readyEvent(s, rid1), `ready ${s} gen1 auto-close`);
+      popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
+      popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
       await drain();
-      observeInnerSent();
-      // 同 id 重开 gen2
-      const rid2 = nextReq("open");
-      await sendHost(openInput(s, rid2, dir));
-      emitInner(openedEvent(s, rid2), `opened ${s} gen2`);
-      emitInner(readyEvent(s, rid2), `ready ${s} gen2`);
+      observeInnerActivity();
+      // 此时 gen1 正在 autoClose（尚未收到 session.closed），尝试同 id 重开 gen2
+      const gen2OpenP = startSend(openInput(s, rid2, dir));
       await drain();
-      observeInnerSent();
+      observeInnerActivity();
+      // 推进时钟让 autoClose 送达假下层（含可能的重试）并排出 closed
+      clock.advance(200);
+      await drain();
+      popEvents(1, (e) => e.sessionId === s && e.kind === "closed_from_close");
+      await drain();
+      observeInnerActivity();
+      await gen2OpenP;
+      await drain();
+      observeInnerActivity();
+      popEvents(4, (e) => e.sessionId === s);
+      await drain();
+      observeInnerActivity();
+      // 检查 gen2 若正常完成打开，是否被 gen1 迟到 closed 误杀
       const g2 = currentGen(s);
-      // 旧代次迟到 ready / closed：不得污染或误关 gen2
-      const before = hostLog.length;
-      emitInner(readyEvent(s, rid1), `LATE gen1 ready ${s}`);
-      emitInner(closedEvent(s), `LATE gen1 closed ${s}`);
-      await drain();
-      observeInnerSent();
-      const newHost = hostLog.slice(before);
-      const polluted = newHost.some(
-        (e) => (e.type === "session.closed" || e.type === "session.ready" || e.type === "session.opened") && e.sessionId === s,
-      );
-      const g2Now = currentGen(s);
-      if (polluted || (g2 && g2Now && g2Now.autoClosed)) {
-        flag("I5", `旧代次迟到事件污染/误关新代次（${s} gen2 open=${rid2}）`);
+      if (g2 && g2.openRequestId === rid2 && g2.closedAtHost && !g2.hostCloseRequested && g2.hostOpenFailedCount === 0) {
+        flag("I5", "stale_closed_killed_new_gen", `gen1 关闭余波误杀同 id 新代次(${s} gen2)`);
       }
       log(`probeI5 end ${s}`);
       return true;
     };
 
-    const randomOp = async (): Promise<void> => {
+    // ---- 纯随机动作（支持带探针混合模式 & 关闭探针纯随机模式）----
+    const randomStep = async (): Promise<void> => {
       const s = pick(SESSION_POOL);
       const g = currentGen(s);
       const roll = rnd();
-      if (roll < 0.2 || !g || g.autoClosed || g.closedReported || g.openFailed) {
-        const free = freeSession();
-        if (free) {
-          const rid = nextReq("open");
-          const injectFail = chance(0.08);
-          if (injectFail) inner.throwOnSend.set(rid, chance(0.5) ? "sync" : "async");
-          await sendHost(openInput(free, rid, dir));
-          if (!injectFail && chance(0.7)) {
-            emitInner(openedEvent(free, rid), `opened ${free}`);
-            emitInner(readyEvent(free, rid), `ready ${free}`);
-            await drain();
-            observeInnerSent();
+
+      // 控制门控节奏：纯随机下也自然产生异步 ensureLoaded 挂起窗口（无探针也能覆盖 M1）
+      if (store.gate && chance(0.45)) {
+        log("gate unpause");
+        await unpauseAndFlush();
+        return;
+      }
+
+      const sendDeterministicOrGated = async (input: ProviderInput): Promise<void> => {
+        if (store.gate) {
+          const p = startSend(input);
+          gatedSendPromises.push(p);
+          await drain();
+          observeInnerActivity();
+        } else {
+          await sendHost(input);
+        }
+      };
+
+      if (roll < 0.22) {
+        // 发起 open：同一时刻至多 1 个 open 滞留于 store.gate，避免释放门控时多路真实 fs I/O 竞争线程池顺序导致统计漂移
+        if (store.gate) await unpauseAndFlush();
+        const target = freeSession() ?? s;
+        const rid = nextReq("open");
+        if (chance(0.18)) inner.omitOptionalReqId.add(rid);
+        if (chance(0.06)) inner.asyncFailRequests.add(rid);
+        else if (chance(0.05)) inner.throwOnSend.set(rid, chance(0.5) ? "sync" : "async");
+
+        const shouldPause = chance(0.3);
+        if (shouldPause) store.pause();
+        if (store.gate) {
+          const p = startSend(openInput(target, rid, dir));
+          gatedSendPromises.push(p);
+          await drain();
+          observeInnerActivity();
+          if (shouldPause && chance(0.35)) {
+            await unpauseAndFlush();
           }
+        } else {
+          await sendHost(openInput(target, rid, dir));
         }
         return;
       }
-      if (roll < 0.35) {
-        const cfgReq = nextReq("cfg");
-        if (chance(0.08)) inner.throwOnSend.set(cfgReq, chance(0.5) ? "sync" : "async");
-        await sendHost(configureInput(s, cfgReq));
-        if (inner.idxOf(cfgReq) !== null && !inner.throwOnSend.has(cfgReq) && chance(0.8)) {
-          inner.emit({ type: "request.completed", requestId: cfgReq });
-          emittedSettlement.add(cfgReq);
-          await drain();
-        }
-      } else if (roll < 0.5) {
+
+      if (roll < 0.42) {
+        const crid = nextReq("cfg");
+        if (chance(0.08)) inner.throwOnSend.set(crid, chance(0.5) ? "sync" : "async");
+        else if (chance(0.08)) inner.asyncFailRequests.add(crid);
+        const input = chance(0.15) ? autoAcceptConfigureInput(s, crid, chance(0.5)) : configureInput(s, crid);
+        await sendDeterministicOrGated(input);
+        return;
+      }
+
+      if (roll < 0.56) {
         const cmid = nextReq("prompt");
-        await sendHost(promptInput(s, cmid));
-        const promptSent = inner.sent.some(
-          (x) => x.input.type === "session.prompt" && x.input.prompt.clientMessageId === cmid,
-        );
-        if (promptSent && chance(0.8)) {
-          inner.emit({ type: "session.prompt_result", sessionId: s, clientMessageId: cmid, result: { type: "turn", turnId: `t-${cmid}` } });
-          emittedPromptSettlement.add(cmid);
-          await drain();
+        if (chance(0.08)) inner.asyncFailRequests.add(cmid);
+        await sendDeterministicOrGated(promptInput(s, cmid));
+        return;
+      }
+
+      if (roll < 0.68) {
+        const isClose = chance(0.65);
+        if (isClose) {
+          const cr = nextReq("close");
+          if (chance(0.05)) inner.throwOnSend.set(cr, chance(0.5) ? "sync" : "async");
+          else if (chance(0.06)) inner.asyncFailRequests.add(cr);
+          await sendDeterministicOrGated(closeInput(s, cr));
+        } else {
+          const ir = nextReq("int");
+          if (chance(0.06)) inner.asyncFailRequests.add(ir);
+          await sendDeterministicOrGated(interruptInput(s, ir));
         }
-      } else if (roll < 0.62) {
-        await sendHost(interruptInput(s, nextReq("int")));
-      } else if (roll < 0.78) {
-        const cr = nextReq("close");
-        if (chance(0.06)) inner.throwOnSend.set(cr, chance(0.5) ? "sync" : "async");
-        await sendHost(closeInput(s, cr));
-        if (inner.idxOf(cr) !== null && !inner.throwOnSend.has(cr) && chance(0.7)) {
-          inner.emit({ type: "request.completed", requestId: cr });
-          emittedSettlement.add(cr);
-          emitInner(closedEvent(s), `closed ${s}`);
-          await drain();
-          observeInnerSent();
+        return;
+      }
+
+      if (roll < 0.88) {
+        // 从待发池跨会话乱序弹出 1~3 个满足因果的事件（可延迟或制造 opened->fallback->ready 竞态）
+        const n = 1 + Math.floor(rnd() * 3);
+        const count = popEvents(n);
+        if (count === 0 && store.gate) {
+          log("gate unpause (empty pool)");
+          await unpauseAndFlush();
+          return;
         }
-      } else if (roll < 0.88) {
-        if (g.openSent && !g.autoClosed && !g.closedReported && !g.openFailed) {
-          emitInner(readyEvent(s, g.openRequestId), `ready ${s}`);
-          await drain();
-          observeInnerSent();
+        await drain();
+        observeInnerActivity();
+        return;
+      }
+
+      if (roll < 0.94) {
+        // 运行时主动退役（无宿主 close，下层自发关闭并延迟投递带 error 的 session.closed）
+        const regIds = [...inner.registeredSessions].filter((id) => id !== "anchor");
+        if (regIds.length > 0) {
+          const target = pick(regIds);
+          if (inner.triggerSpontaneousRetirement(target)) {
+            log(`inner spontaneous retire queued ${target}`);
+            steps++;
+            return;
+          }
         }
-      } else {
+        // 退化为连接级操作（门控暂停时不阻塞调度循环）
+        const connReq: ProviderInput = chance(0.5)
+          ? { type: "catalog", requestId: nextReq("cat") }
+          : { type: "sessions", requestId: nextReq("sess") };
+        await sendDeterministicOrGated(connReq);
+        return;
+      }
+
+      // 推进假时钟或发连接级请求/取消
+      if (chance(0.65)) {
+        log("clock advance 60ms");
+        steps++;
         clock.advance(60);
         await drain();
-      }
-    };
-
-    const connectionOp = async (): Promise<void> => {
-      // managed 模式下 catalog 由 store 即时短路结算（不下发下层）；仅当宿主仍未收到终态时才补发内层事件，
-      // 避免对即时 catalog 重复补发造成 I3 假重复。
-      if (chance(0.5)) {
-        const rid = nextReq("cat");
-        await sendHost({ type: "catalog", requestId: rid });
-        await drain();
-        const hr = hostRequests.get(rid);
-        if (hr && hr.transientResult === 0 && hr.completed === 0 && hr.failed === 0) {
-          inner.emit({ type: "catalog", requestId: rid, catalog: { models: [], modes: [] } });
-          await drain();
-        }
+        observeInnerActivity();
+      } else if (g && chance(0.3) && hostRequests.size > 0) {
+        const reqIds = [...hostRequests.keys()];
+        await sendDeterministicOrGated({ type: "request.cancel", requestId: pick(reqIds) });
       } else {
-        const rid = nextReq("sess");
-        await sendHost({ type: "sessions", requestId: rid });
-        await drain();
-        const hr = hostRequests.get(rid);
-        if (hr && hr.transientResult === 0 && hr.completed === 0 && hr.failed === 0) {
-          inner.emit({ type: "sessions", requestId: rid, sessions: [] });
-          await drain();
-        }
+        await sendDeterministicOrGated({ type: "sessions", requestId: nextReq("sess") });
       }
     };
 
-    // ---- 随机交错主循环（≥30 步）----
-    // 每轮计一步；探针无空闲会话时回退到连接级操作，保证每轮都有真实推进。
-    const LOOP = 32;
+    const LOOP = useProbes ? 32 : 44;
     for (let i = 0; i < LOOP; i++) {
       steps++;
-      const roll = rnd();
-      let did = true;
-      if (roll < 0.22) did = await probeM1();
-      else if (roll < 0.44) did = await probeM2();
-      else if (roll < 0.54) did = await probeI5();
-      else if (roll < 0.64) await connectionOp();
-      else await randomOp();
-      if (!did) await connectionOp();
-      dedupeViolations();
-    }
-
-    // ---- 终态：仅对「已转发但宿主尚未收到任何终态」的请求补一次结算，避免重复结算。
-    // 已用 opened/ready/completed/failed 结算过的 open 不再补 completed（防止 I3 误报重复）。
-    const settledOnce = new Set<string>();
-    for (const { input } of inner.sent) {
-      if (input.type === "session.prompt") {
-        const pr = promptRequests.get(input.prompt.clientMessageId);
-        if (pr && pr.resultCount === 0 && !settledOnce.has(input.prompt.clientMessageId)) {
-          inner.emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId: input.prompt.clientMessageId, result: { type: "completed" } });
-          settledOnce.add(input.prompt.clientMessageId);
-        }
-        continue;
+      if (useProbes) {
+        const roll = rnd();
+        let did = true;
+        if (roll < 0.16) did = await probeM1();
+        else if (roll < 0.34) did = await probeM2();
+        else if (roll < 0.44) did = await probeI5();
+        else await randomStep();
+        if (!did) await randomStep();
+      } else {
+        await randomStep();
       }
-      const rid = (input as { requestId?: string }).requestId;
-      if (!rid || settledOnce.has(rid) || inner.throwOnSend.has(rid)) continue;
-      const hr = hostRequests.get(rid);
-      if (!hr) continue; // 内部 auto-close 等非宿主请求不结算
-      const already =
-        hr.kind === "open"
-          ? hr.opened > 0 || hr.ready > 0 || hr.completed > 0 || hr.failed > 0
-          : hr.completed > 0 || hr.failed > 0 || hr.transientResult > 0;
-      if (already) continue;
-      if (hr.kind === "catalog") inner.emit({ type: "catalog", requestId: rid, catalog: { models: [], modes: [] } });
-      else if (hr.kind === "sessions") inner.emit({ type: "sessions", requestId: rid, sessions: [] });
-      else inner.emit({ type: "request.completed", requestId: rid });
-      settledOnce.add(rid);
     }
-    await drain();
 
-    // 连接 close()（I3 未决结算 / I4 清理）
+    // 场景收尾：先解开任何残余 store 门控，再按一定比例排空待发池与时钟以覆盖「正常排空」和「带在途 close()」两种结尾
+    if (store.gate) store.unpause();
+    await Promise.allSettled(pendingSendPromises);
+    await drain();
+    observeInnerActivity();
+
+    if (chance(0.65)) {
+      for (let round = 0; round < 12; round++) {
+        inner.drainPool();
+        clock.advance(300);
+        await drain();
+        observeInnerActivity();
+        if (inner.pendingEvents.length === 0) break;
+      }
+    }
+
+    // 连接 close()：统一清理并补齐未决请求失败（I3 / I4）
     await conn.close();
     connClosed = true;
-    await drain();
+    await drain(8);
     clock.runAll();
-    await drain();
+    await drain(12);
+    if (activePatchFiles.size !== 0 || (await readdir(patchDir).catch(() => [] as string[])).some((f) => f.endsWith(".yml"))) {
+      await clock.realDelay(25);
+      await drain(8);
+    }
+    observeInnerActivity();
 
-    // ---- I3：每宿主请求恰好一次终态 ----
+    // ---- I3：每宿主请求恰好一种结算方式（主控裁定，HANDOFF-CP2 第 1 步）----
+    // 要么 conn.send 被拒（sendThrew 本身就是合法失败结算：SDK acp-internal/connection.js:137-169
+    // 同步 validateAdmission 被拒直接抛错，不会再经 emitOperationFailure 补发 request.failed；
+    // 宿主 plugin-provider.js 的 complete()/prompt()/openSession() 均把 send 被拒作为请求失败上抛），
+    // 要么收到恰好一个结束事件（completed/failed/对应的结果事件）；两者都有算重复，两者都没有算遗漏。
     for (const hr of hostRequests.values()) {
       if (hr.kind === "open") {
-        const success = hr.opened > 0 || hr.ready > 0 || hr.completed > 0;
+        // open 成功态 = ready 或 completed（对假下层仅发 opened 触发 auto-close 且无失败的场景也视作 opened 覆盖）
+        const success = hr.ready > 0 || hr.completed > 0 || (hr.opened > 0 && hr.failed === 0);
         const failure = hr.failed > 0;
-        if (!success && !failure) flag("I3", `open ${hr.requestId} 无任何终态（丢失）`);
-        if (success && failure) flag("I3", `open ${hr.requestId} 同时成功与失败`);
-        if (hr.completed > 1 || hr.failed > 1) flag("I3", `open ${hr.requestId} 终态重复 completed=${hr.completed} failed=${hr.failed}`);
+        const settledByEvent = success || failure;
+        if (hr.sendThrew) {
+          // send 已被拒即已结算；此后又发任何结束事件属于重复结算
+          if (settledByEvent) {
+            flag("I3", "send_threw_then_terminal", `open ${hr.requestId} send 已被拒却又收到结束事件（重复结算）`);
+          }
+        } else {
+          if (!settledByEvent) {
+            flag("I3", "open_unsettled_missing", `open ${hr.requestId} 无任何终态（丢失）`);
+          }
+          if (success && failure) flag("I3", "open_both_success_and_fail", `open ${hr.requestId} 同时成功与失败`);
+          if (hr.ready > 1 || hr.completed > 1 || hr.failed > 1) {
+            flag("I3", "duplicate_terminal", `open ${hr.requestId} 终态重复 ready=${hr.ready} completed=${hr.completed} failed=${hr.failed}`);
+          }
+        }
       } else {
         const terminals = hr.completed + hr.failed + hr.transientResult;
-        if (terminals === 0) flag("I3", `${hr.kind} ${hr.requestId} 无终态（丢失/连接关闭未结算）`);
-        if (terminals > 1) flag("I3", `${hr.kind} ${hr.requestId} 终态重复=${terminals}`);
+        if (hr.sendThrew) {
+          if (terminals > 0) {
+            flag("I3", "send_threw_then_terminal", `${hr.kind} ${hr.requestId} send 已被拒却又收到结束事件（重复结算）=${terminals}`);
+          }
+        } else {
+          if (terminals === 0) {
+            flag("I3", "conn_close_unsettled", `${hr.kind} ${hr.requestId} 无终态（丢失）`);
+          }
+          if (terminals > 1) {
+            flag("I3", "duplicate_terminal", `${hr.kind} ${hr.requestId} 终态重复=${terminals}`);
+          }
+        }
       }
     }
     for (const [cmid, pr] of promptRequests) {
-      if (pr.resultCount === 0) flag("I3", `prompt ${cmid} 无 prompt_result（丢失）`);
-      if (pr.resultCount > 1) flag("I3", `prompt ${cmid} prompt_result 重复=${pr.resultCount}`);
+      if (pr.sendThrew) {
+        if (pr.resultCount > 0) {
+          flag("I3", "send_threw_then_terminal", `prompt ${cmid} send 已被拒却又收到 prompt_result（重复结算）=${pr.resultCount}`);
+        }
+      } else {
+        if (pr.resultCount === 0) {
+          flag("I3", "prompt_unsettled_missing", `prompt ${cmid} 无 prompt_result（丢失）`);
+        }
+        if (pr.resultCount > 1) {
+          flag("I3", "duplicate_terminal", `prompt ${cmid} prompt_result 重复=${pr.resultCount}`);
+        }
+      }
     }
 
-    // ---- I4：清理完毕、无定时器/路由/补丁残留 ----
-    if (activePatchFiles.size !== 0) flag("I4", `activePatchFiles 残留=${activePatchFiles.size}`);
-    if (proxy.activeTokens.size !== 0) flag("I4", `代理路由残留=${proxy.activeTokens.size}`);
-    if (clock.pending() !== 0) flag("I4", `存活定时器泄漏=${clock.pending()}`);
+    // ---- I4：终态清理完全 ----
+    if (activePatchFiles.size !== 0) flag("I4", "patch_set_leak", `activePatchFiles 残留=${activePatchFiles.size}`);
+    if (proxy.activeTokens.size !== 0) flag("I4", "route_leak", `代理路由残留=${proxy.activeTokens.size}`);
+    if (clock.pending() !== 0) flag("I4", "timer_leak", `存活定时器泄漏=${clock.pending()}`);
     const leftover = await readdir(patchDir).catch(() => [] as string[]);
-    if (leftover.filter((f) => f.endsWith(".yml")).length !== 0) flag("I4", `补丁文件残留=${leftover.filter((f) => f.endsWith(".yml")).length}`);
-
-    dedupeViolations();
-    if (steps < MIN_STEPS) flag("I4", `步数不足 ${steps}<${MIN_STEPS}`);
+    if (leftover.filter((f) => f.endsWith(".yml")).length !== 0) {
+      flag("I4", "patch_file_leak", `补丁文件残留=${leftover.filter((f) => f.endsWith(".yml")).length}`);
+    }
+    if (steps < MIN_STEPS) flag("I4", "insufficient_steps", `步数不足 ${steps}<${MIN_STEPS}`);
   } finally {
+    if (store.gate) store.unpause();
     clock.uninstall();
     if (conn && !connClosed) await conn.close().catch(() => undefined);
     await proxy.close().catch(() => undefined);
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 
-  return { seed, violations, ops, steps };
+  // 去重同 seed 同标签同明细违规
+  const seen = new Set<string>();
+  const deduped: Violation[] = [];
+  for (const v of violations) {
+    const k = `${v.invariant}|${v.tag}|${v.detail}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      deduped.push(v);
+    }
+  }
+  return { seed, violations: deduped, ops, steps, unavoidableRetireRejections };
 }
 
-// ---------------------------------------------------------------------------
-// 主测试：500 固定种子。正确实现应零违规；v0.3.8 应命中 M1(I2)/M2(I1)。
-// ---------------------------------------------------------------------------
+function summarizeSuite(modeLabel: string, results: readonly ScenarioResult[]): { summary: string; failingCount: number } {
+  const failing = results.filter((r) => r.violations.length > 0);
+  const byInvariant = new Map<InvariantId, number[]>();
+  const byTag = new Map<string, Set<number>>();
+  let totalUnavoidableRetires = 0;
+
+  for (const r of results) totalUnavoidableRetires += r.unavoidableRetireRejections;
+
+  for (const r of failing) {
+    const invs = new Set(r.violations.map((v) => v.invariant));
+    for (const id of invs) {
+      const list = byInvariant.get(id) ?? [];
+      list.push(r.seed);
+      byInvariant.set(id, list);
+    }
+    for (const v of r.violations) {
+      const key = `${v.invariant}[${v.tag}]`;
+      let s = byTag.get(key);
+      if (!s) { s = new Set<number>(); byTag.set(key, s); }
+      s.add(r.seed);
+    }
+  }
+
+  const lines: string[] = [];
+  lines.push(`[${modeLabel}] seeds=${SEED_COUNT} failingSeeds=${failing.length} unavoidableSpontaneousRetireRejects=${totalUnavoidableRetires}`);
+  for (const id of ["I1", "I2", "I3", "I4", "I5", "I6"] as const) {
+    const seeds = byInvariant.get(id) ?? [];
+    lines.push(`${id}: ${seeds.length} seeds -> [${seeds.slice(0, 30).join(", ")}${seeds.length > 30 ? ", …" : ""}]`);
+  }
+  const tagSummary = [...byTag.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, s]) => `${k}=${s.size}`)
+    .join(" | ");
+  lines.push(`tags: ${tagSummary || "none"}`);
+
+  const m1Seeds = byInvariant.get("I2") ?? [];
+  const i6Seeds = byInvariant.get("I6") ?? [];
+  const m2Seeds = [...(byTag.get("I1[M2:late_ready_after_auto_close]") ?? new Set<number>())];
+  lines.push(`M1(I2 ready前转发) seeds(${m1Seeds.length}): [${m1Seeds.slice(0, 20).join(", ")}]`);
+  lines.push(`I6(包装层漏门抛Unknown/Exists) seeds(${i6Seeds.length}): [${i6Seeds.slice(0, 20).join(", ")}]`);
+  lines.push(`M2(I1 auto-close后迟到ready) seeds(${m2Seeds.length}): [${m2Seeds.slice(0, 20).join(", ")}]`);
+
+  const showcase = [...new Set([...m1Seeds.slice(0, 1), ...i6Seeds.slice(0, 1), ...m2Seeds.slice(0, 1), ...failing.slice(0, 2).map((x) => x.seed)])].slice(0, 3);
+  for (const seed of showcase) {
+    const r = results.find((x) => x.seed === seed)!;
+    lines.push(`\n===== ${modeLabel} seed ${seed} ops (steps=${r.steps}, unavoidableRetires=${r.unavoidableRetireRejections}) =====`);
+    lines.push(...r.ops);
+  }
+  return { summary: lines.join("\n"), failingCount: failing.length };
+}
+
 test(
-  "managed-provider session lifecycle invariants I1-I5 across 500 seeded random interleavings",
+  "managed-provider session lifecycle invariants I1-I6 across 500 seeded interleavings (probes + random)",
   { timeout: 240_000 },
   async () => {
-    const results: ScenarioResult[] = [];
-    // 抑制每种子重复的 base-connect info 日志，让取证输出聚焦于不变量违规（warn/诊断仍保留）。
     const origInfo = console.info;
+    const origWarn = console.warn;
     console.info = () => undefined;
+    console.warn = () => undefined;
+    const results: ScenarioResult[] = [];
     try {
       for (let seed = 1; seed <= SEED_COUNT; seed++) {
-        results.push(await runScenario(seed));
+        results.push(await runScenario(seed, true));
       }
     } finally {
       console.info = origInfo;
+      console.warn = origWarn;
     }
+    const { summary, failingCount } = summarizeSuite("inv-probes-random", results);
+    console.error(`\n${summary}\n`);
+    if (failingCount > 0) {
+      assert.fail(`不变量违规（探针+随机）：${failingCount}/${SEED_COUNT} 个种子失败。\n${summary}`);
+    }
+    assert.equal(failingCount, 0);
+  },
+);
 
-    const failing = results.filter((r) => r.violations.length > 0);
-    const byInvariant = new Map<InvariantId, number[]>();
-    for (const r of failing) {
-      const ids = new Set(r.violations.map((v) => v.invariant));
-      for (const id of ids) {
-        const list = byInvariant.get(id) ?? [];
-        list.push(r.seed);
-        byInvariant.set(id, list);
+test(
+  "managed-provider session lifecycle invariants I1-I6 across 500 seeded interleavings (pure random, probes OFF)",
+  { timeout: 240_000 },
+  async () => {
+    const origInfo = console.info;
+    const origWarn = console.warn;
+    console.info = () => undefined;
+    console.warn = () => undefined;
+    const results: ScenarioResult[] = [];
+    try {
+      for (let seed = 1; seed <= SEED_COUNT; seed++) {
+        results.push(await runScenario(seed, false));
       }
+    } finally {
+      console.info = origInfo;
+      console.warn = origWarn;
     }
-
-    // 诊断输出：失败种子、触发不变量、完整操作序列
-    const lines: string[] = [];
-    lines.push(`seeds=${SEED_COUNT} failingSeeds=${failing.length}`);
-    for (const [id, seeds] of [...byInvariant.entries()].sort()) {
-      lines.push(`${id}: ${seeds.length} seeds -> [${seeds.slice(0, 40).join(", ")}${seeds.length > 40 ? ", …" : ""}]`);
+    const { summary, failingCount } = summarizeSuite("inv-pure-random", results);
+    console.error(`\n${summary}\n`);
+    if (failingCount > 0) {
+      assert.fail(`不变量违规（纯随机无探针）：${failingCount}/${SEED_COUNT} 个种子失败。\n${summary}`);
     }
-    const m1Seeds = byInvariant.get("I2") ?? [];
-    const m2Seeds = byInvariant.get("I1") ?? [];
-    lines.push(`M1(I2 热路径抢跑) seeds: [${m1Seeds.slice(0, 30).join(", ")}]`);
-    lines.push(`M2(I1 迟到 ready 透传) seeds: [${m2Seeds.slice(0, 30).join(", ")}]`);
-    // 打印前若干 M1/M2 种子的完整操作序列以便复现
-    const showcase = [...new Set([...m1Seeds.slice(0, 2), ...m2Seeds.slice(0, 2)])];
-    for (const seed of showcase) {
-      const r = results.find((x) => x.seed === seed)!;
-      lines.push(`\n===== seed ${seed} ops (steps=${r.steps}) =====`);
-      lines.push(...r.ops);
-    }
-    const summary = lines.join("\n");
-    // 无论成败都输出诊断，便于取证
-    console.error(`\n[inv-baseline]\n${summary}\n`);
-
-    if (failing.length > 0) {
-      assert.fail(
-        `不变量违规：${failing.length}/${SEED_COUNT} 个种子失败。\n` +
-        summary +
-        `\n（v0.3.8 预期失败：M1=I2 热路径绕过队列抢跑；M2=I1 自动关闭后迟到 ready 透传。重设计后应全部通过。）`,
-      );
-    }
-    assert.equal(failing.length, 0);
+    assert.equal(failingCount, 0);
   },
 );
