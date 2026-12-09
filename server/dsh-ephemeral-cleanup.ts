@@ -137,6 +137,14 @@ export interface CleanupEphemeralDshSessionOptions {
   dshHome?: string;
   /** Bounded Windows transient-lock retry backoff (default `50ms, 150ms, 300ms`). */
   retryDelaysMs?: readonly number[];
+  /**
+   * Injection point for tests: overrides the recursive directory removal (default
+   * `fs.rm(target, { recursive: true })`). Real Windows CWD/handle locks are not
+   * deterministic, so retry coverage injects transient EBUSY/EPERM/ENOTEMPTY failures.
+   */
+  removeTree?: (target: string) => Promise<void>;
+  /** Injection point for tests: overrides the file unlink (default `fs.unlink`). */
+  unlinkFile?: (target: string) => Promise<void>;
 }
 
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [50, 150, 300];
@@ -154,10 +162,14 @@ async function sleep(ms: number): Promise<void> {
 }
 
 /** `rm -r` with bounded transient-lock retries; ENOENT (already gone) → false. */
-async function removeTreeWithRetry(target: string, delays: readonly number[]): Promise<boolean> {
+async function removeTreeWithRetry(
+  target: string,
+  delays: readonly number[],
+  remove: (target: string) => Promise<void>,
+): Promise<boolean> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await rm(target, { recursive: true });
+      await remove(target);
       return true;
     } catch (err) {
       const code = errnoCode(err);
@@ -172,10 +184,14 @@ async function removeTreeWithRetry(target: string, delays: readonly number[]): P
 }
 
 /** `unlink` with bounded transient-lock retries; ENOENT (already gone) → false. */
-async function unlinkFileWithRetry(target: string, delays: readonly number[]): Promise<boolean> {
+async function unlinkFileWithRetry(
+  target: string,
+  delays: readonly number[],
+  remove: (target: string) => Promise<void>,
+): Promise<boolean> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await unlink(target);
+      await remove(target);
       return true;
     } catch (err) {
       const code = errnoCode(err);
@@ -203,6 +219,8 @@ export async function cleanupEphemeralDshSession(
   if (!isSafeDshSessionId(nativeSessionId)) return { deleted: false };
   const dshHome = options?.dshHome?.trim() || resolveDshHome();
   const delays = options?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const removeTree = options?.removeTree ?? ((target: string) => rm(target, { recursive: true }));
+  const unlinkFile = options?.unlinkFile ?? ((target: string) => unlink(target));
   // `session-<uuid>` handles may name the on-disk artifacts either with or
   // without the prefix; try both, deduplicated.
   const candidates = [...new Set([nativeSessionId, nativeSessionId.replace(/^session-/, "")])];
@@ -244,7 +262,7 @@ export async function cleanupEphemeralDshSession(
       }
       if (inner.some((e) => e.isSymbolicLink())) continue;
       try {
-        if (await removeTreeWithRetry(victim, delays)) deleted = true;
+        if (await removeTreeWithRetry(victim, delays, removeTree)) deleted = true;
       } catch (err) {
         console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${victim}:`, err);
       }
@@ -265,7 +283,7 @@ export async function cleanupEphemeralDshSession(
         continue;
       }
       try {
-        if (await unlinkFileWithRetry(target, delays)) deleted = true;
+        if (await unlinkFileWithRetry(target, delays, unlinkFile)) deleted = true;
       } catch (err) {
         console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${target}:`, err);
       }

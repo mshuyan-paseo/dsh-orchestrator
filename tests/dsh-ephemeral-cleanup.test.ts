@@ -331,49 +331,97 @@ test("cleanupEphemeralDshSession skips projcache symlinks and never touches work
   }
 });
 
-test(
-  "Windows: cleanup retries transient EBUSY/EPERM/ENOTEMPTY while a child CWD locks the directory, then succeeds after release",
-  { skip: process.platform !== "win32" },
-  async () => {
-    const root = await mkdtemp(join(tmpdir(), "dsh-ephemeral-lock-"));
-    const { spawn } = await import("node:child_process");
-    let locker: ReturnType<typeof spawn> | null = null;
+// Windows transient-lock retry coverage. Real OS locks (child CWD / open handles) are NOT
+// deterministic on modern Windows (libuv shares DELETE; CWD references may not block
+// RemoveDirectory), so the retry/backoff logic is exercised through the injected fs removal
+// hooks with synthetic EBUSY/EPERM/ENOTEMPTY failures — the exact errno codes a locked
+// transcript directory produces on Windows. Real deletion runs in the launcher E2E tests.
+for (const lockCode of ["EBUSY", "EPERM", "ENOTEMPTY"] as const) {
+  test(`cleanup retries transient ${lockCode} with bounded backoff and succeeds once the lock clears`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "dsh-ephemeral-retry-"));
     try {
       const fx = await makeDshHomeFixture(root);
-      const victim = fx.victimDirs[0]!;
-      // A live child process whose CWD is the victim directory blocks RemoveDirectory on
-      // Windows (ERROR_ACCESS_DENIED / sharing violation → EPERM/EBUSY/ENOTEMPTY). libuv's
-      // own fs.open handles share DELETE and would NOT block, so a real CWD lock is used.
-      locker = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
-        cwd: victim,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      await new Promise<void>((resolve, reject) => {
-        locker!.once("spawn", () => resolve());
-        locker!.once("error", reject);
-      });
-      const lockerClosed = new Promise<void>((resolve) => locker!.once("close", () => resolve()));
-      const releaseTimer = setTimeout(() => locker?.kill("SIGKILL"), 120);
-      releaseTimer.unref?.();
+      let attempts = 0;
+      const perTarget = new Map<string, number>();
       const startedAt = Date.now();
-      // Default backoff 50/150/300ms: attempt 0 and the 50ms retry hit the CWD lock; the
-      // ~200ms retry runs after the 120ms kill and must succeed.
-      const result = await cleanupEphemeralDshSession(NATIVE_ID, { dshHome: fx.dshHome });
-      clearTimeout(releaseTimer);
-      locker.kill("SIGKILL");
-      await lockerClosed;
+      const result = await cleanupEphemeralDshSession(NATIVE_ID, {
+        dshHome: fx.dshHome,
+        retryDelaysMs: [20, 40],
+        removeTree: async (target) => {
+          attempts += 1;
+          const n = (perTarget.get(target) ?? 0) + 1;
+          perTarget.set(target, n);
+          // The first victim fails twice with the transient lock, then succeeds; the
+          // second victim succeeds immediately (per-target counters are order-independent).
+          if (target === fx.victimDirs[0] && n <= 2) {
+            const err = new Error(`synthetic ${lockCode}`) as NodeJS.ErrnoException;
+            err.code = lockCode;
+            throw err;
+          }
+          await rm(target, { recursive: true });
+        },
+      });
       assert.deepEqual(result, { deleted: true });
-      assert.equal(existsSync(victim), false);
-      assert.ok(Date.now() - startedAt >= 100, "cleanup must have waited through at least one backoff");
-      // The second slug (no lock) is cleaned in the same pass.
-      assert.equal(existsSync(fx.victimDirs[1]!), false);
+      assert.equal(attempts, 4, "victim1: fail/fail/succeed + victim2: succeed");
+      assert.ok(Date.now() - startedAt >= 55, "both backoff sleeps (20+40ms) must have elapsed");
+      for (const dir of fx.victimDirs) assert.equal(existsSync(dir), false);
+      for (const file of fx.victimProjcache) assert.equal(existsSync(file), false);
+      assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), WORKSPACE_JSON_BYTES), 0);
     } finally {
-      locker?.kill("SIGKILL");
       await rm(root, { recursive: true, force: true });
     }
-  },
-);
+  });
+}
+
+test("cleanup exhausts transient-lock retries fail-closed (warn, keep residue) and still cleans projcache; non-transient errors never retry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-ephemeral-exhaust-"));
+  try {
+    const fx = await makeDshHomeFixture(root);
+    let lockedAttempts = 0;
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    try {
+      const result = await cleanupEphemeralDshSession(NATIVE_ID, {
+        dshHome: fx.dshHome,
+        retryDelaysMs: [1, 1],
+        removeTree: async () => {
+          lockedAttempts += 1;
+          const err = new Error("still locked") as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        },
+      });
+      // 2 victims × (1 initial + 2 retries) = 6 attempts, then fail-closed per directory.
+      assert.equal(lockedAttempts, 6);
+      // projcache was still cleaned → overall deleted:true; transcript residue survives.
+      assert.deepEqual(result, { deleted: true });
+      for (const dir of fx.victimDirs) assert.ok(existsSync(dir), "locked transcript must be left in place");
+      for (const file of fx.victimProjcache) assert.equal(existsSync(file), false);
+      assert.equal(warnings.length, 2, "one warning per failed directory");
+
+      // Non-transient errno (EACCES): exactly one attempt per victim, no retry.
+      let hardAttempts = 0;
+      const result2 = await cleanupEphemeralDshSession(NATIVE_ID, {
+        dshHome: fx.dshHome,
+        retryDelaysMs: [1, 1],
+        removeTree: async () => {
+          hardAttempts += 1;
+          const err = new Error("permission denied") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        },
+      });
+      assert.equal(hardAttempts, 2);
+      assert.deepEqual(result2, { deleted: false });
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(Buffer.compare(await readFile(fx.workspaceJsonPath), WORKSPACE_JSON_BYTES), 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("cleanupEphemeralDshSession respects an explicit DSH_HOME and the process env fallback", async () => {
   const root = await mkdtemp(join(tmpdir(), "dsh-ephemeral-home-"));
