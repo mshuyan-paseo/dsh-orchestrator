@@ -39,16 +39,6 @@ import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-prox
 
 export { DSH_LAUNCHER_SOURCE };
 
-/**
- * The SDK's `ProviderRegistration` plus the newer `catalogRefresh` hint. The
- * installed SDK does not declare `catalogRefresh` yet, so it is carried as an
- * intersection; newer Paseo reads it to disable periodic background catalog
- * polling, older Paseo ignores the extra field.
- */
-export type ManagedDshProviderRegistration = ProviderRegistration & {
-  catalogRefresh?: "background" | "on_demand";
-};
-
 export interface ManagedDshProviderOptions {
   proxy: LocalUpstreamProxy;
   supplierStore?: SupplierStore;
@@ -474,7 +464,7 @@ function defaultEnvSnapshot(): Record<string, string> {
  * 2. Translates `auto_accept` in wrapper code (since `dsh-acp` has no native modes or `auto_accept` config option).
  * 3. Serves as the sole authoritative error boundary: emits deterministic `turnId` (via `runAcpProvider`), canonical `ProviderError.code` + persistent `[HTTP ... retryAfter=Ns]` tags, and converts unrecovered disguised failures into `session.turn (failed)`.
  */
-export function createManagedDshProvider(options: ManagedDshProviderOptions): ManagedDshProviderRegistration {
+export function createManagedDshProvider(options: ManagedDshProviderOptions): ProviderRegistration {
   const resolvedPatchDir = options.patchDir ?? defaultPatchDir();
   const useManagedLauncherFile = !options.launcherPath;
   const launcherPath = options.launcherPath ?? join(resolvedPatchDir, "dsh-launcher.mjs");
@@ -519,6 +509,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Ma
     label: baseProvider.label,
     description: baseProvider.description,
     command: ["dsh", "--profile", "acp"],
+    // 0.20.3 contract: the snapshot flag lets `agent.open.before` hooks wrap this provider's
+    // sessions. The SDK's command-based ACP runtime offers `session.launch_wrap` and spawns
+    // `[...wrap, command, ...args]` around the launcher-wrapped launch (node dsh-launcher.mjs
+    // dsh --profile acp), so a host wrap composes with the plugin's own launcher. Both the
+    // deferred capability set and the immediate inner negotiation carry session.launch_wrap
+    // whenever the host offers it; the daemon's requireLaunchWrap check then passes.
+    launchWrap: true,
     // Align with newer Paseo: discover on demand instead of a 30-minute background
     // poll that would fan out across every workspace.
     catalogRefresh: "on_demand",
