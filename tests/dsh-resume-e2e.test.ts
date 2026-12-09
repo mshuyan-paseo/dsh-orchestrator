@@ -431,7 +431,7 @@ test(
       for (const gen of gens) await stopGeneration(gen);
       mock.closeAllConnections?.();
       await new Promise<void>((resolve) => mock.close(() => resolve()));
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 );
@@ -504,7 +504,7 @@ test(
       for (const gen of gens) await stopGeneration(gen);
       mock.closeAllConnections?.();
       await new Promise<void>((resolve) => mock.close(() => resolve()));
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 );
@@ -609,7 +609,7 @@ test(
       for (const gen of gens) await stopGeneration(gen);
       mock.closeAllConnections?.();
       await new Promise<void>((resolve) => mock.close(() => resolve()));
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 );
