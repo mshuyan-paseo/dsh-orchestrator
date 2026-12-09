@@ -278,7 +278,7 @@ class FakeAcpInnerConnection implements ProviderConnection {
   readonly capabilities: readonly string[] = ["prompt.message", "session.configure", "permission"];
 
   /** 已接纳转发（通过 validateAdmission 且未在 send 前抛错）的输入序列。 */
-  readonly sent: { input: ProviderInput; idx: number }[] = [];
+  readonly sent: { input: ProviderInput; idx: number; registeredOpenRequestId?: string }[] = [];
   /** 同步准入拒绝记录（Unknown session / Session already exists）。 */
   readonly admissionRejections: AdmissionRejection[] = [];
   /** 当前已在下层登记、尚未注销的 sessionId（`connection.js:391` 新增，`:124` 删除）。 */
@@ -365,7 +365,14 @@ class FakeAcpInnerConnection implements ProviderConnection {
     }
 
     const idx = this.step++;
-    this.sent.push({ input, idx });
+    // CHECKPOINT2-REVIEW-2 §2.2：记录发送时刻登记在下层的代次，供 auto-close 精确归属（避免处理滞后误判）。
+    this.sent.push({
+      input,
+      idx,
+      ...(input.type === "session.close"
+        ? { registeredOpenRequestId: this.registeredGenTags.get(input.sessionId)?.openRequestId }
+        : {}),
+    });
 
     const rid = "requestId" in input ? input.requestId : input.type === "session.prompt" ? input.prompt.clientMessageId : undefined;
     const throwMode = rid ? this.throwOnSend.get(rid) : undefined;
@@ -820,6 +827,12 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
     const list = gens.get(sessionId);
     return list && list.length ? list[list.length - 1] : undefined;
   };
+  // CHECKPOINT2-REVIEW-2 §2：下层侧事件归属到“当前登记在下层的代次”（openAdmittedByInner && !innerClosedEmitted，
+  // 按 SDK 契约最多一个），而非宿主侧最新代次 currentGen。
+  const innerRegisteredGen = (sessionId: string): Gen | undefined => {
+    const list = gens.get(sessionId);
+    return list?.find((x) => x.openAdmittedByInner && !x.innerClosedEmitted);
+  };
   const findGenForOpenReq = (sessionId: string, reqId?: string): Gen | undefined => {
     const list = gens.get(sessionId);
     if (!list || list.length === 0) return undefined;
@@ -937,23 +950,45 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
 
   const observeInnerActivity = (): void => {
     for (; sentCursor < inner.sent.length; sentCursor++) {
-      const { input } = inner.sent[sentCursor];
+      const { input, registeredOpenRequestId } = inner.sent[sentCursor];
       if (input.type === "session.open") {
-        const g = gens.get(input.sessionId)?.find((x) => x.openRequestId === input.requestId);
-        if (g) g.openAdmittedByInner = true;
-        // 检查修正 2 / I5：若此前同 id 还有尚未收到 session.closed 的上一代次（且未被 open 失败结算），则是并发重开碰撞
         const list = gens.get(input.sessionId) ?? [];
-        const prev = list.length >= 2 ? list[list.length - 2] : undefined;
-        if (prev && prev.openAdmittedByInner && !prev.innerClosedEmitted && prev.hostOpenFailedCount === 0) {
-          flag(
-            "I5",
-            "reopen_before_prev_closed",
-            `上一代次尚未收到 session.closed 即向下层重开 ${input.sessionId}（prev=gen${prev.genIndex}, curr=${input.requestId}）`,
-          );
+        const g = list.find((x) => x.openRequestId === input.requestId);
+        if (!g) {
+          flag("I5", "open_for_unknown_gen", `下层接收了未知代次的 open ${input.sessionId} ${input.requestId}`);
+        } else {
+          g.openAdmittedByInner = true;
+          // CHECKPOINT2-REVIEW-2 §2.1：prev = g 之前最近一个曾被下层接收过 open 的代次（被宿主拒绝、从未下发的不参与）。
+          const idx = list.indexOf(g);
+          let prev: Gen | undefined;
+          for (let i = idx - 1; i >= 0; i--) {
+            if (list[i].openAdmittedByInner) {
+              prev = list[i];
+              break;
+            }
+          }
+          if (prev && !prev.innerClosedEmitted && prev.hostOpenFailedCount === 0) {
+            flag(
+              "I5",
+              "reopen_before_prev_closed",
+              `上一代次尚未收到 session.closed 即向下层重开 ${input.sessionId}（prev=gen${prev.genIndex}, curr=${input.requestId}）`,
+            );
+          }
         }
       } else if (input.type === "session.close" && input.requestId.startsWith("dsh-orch-auto-close-")) {
-        const g = currentGen(input.sessionId);
-        if (g) g.autoCloseAttempted = true;
+        // CHECKPOINT2-REVIEW-2 §2.2：auto-close 归属到发送时刻登记在下层的代次，并收紧判定。
+        const list = gens.get(input.sessionId) ?? [];
+        const g = registeredOpenRequestId
+          ? list.find((x) => x.openRequestId === registeredOpenRequestId)
+          : undefined;
+        if (!g) {
+          flag("I5", "auto_close_without_registered_gen", `auto-close 时无下层登记代次 ${input.sessionId}`);
+        } else {
+          g.autoCloseAttempted = true;
+          if (!g.hostCloseRequested) {
+            flag("I5", "unexpected_auto_close", `代次 gen${g.genIndex}(${input.sessionId}) 从未收到宿主 close 却被自动关闭`);
+          }
+        }
       } else if (input.type === "session.configure" || input.type === "session.prompt" || input.type === "session.permission") {
         const key =
           input.type === "session.configure"
@@ -961,7 +996,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
             : input.type === "session.prompt"
               ? input.prompt.clientMessageId
               : "";
-        const g = (key ? requestTargetGen.get(key) : undefined) ?? currentGen(input.sessionId);
+        const g = (key ? requestTargetGen.get(key) : undefined) ?? innerRegisteredGen(input.sessionId);
         if (g && !g.innerReadyEmitted) {
           const tag = g.openAdmittedByInner ? "M1:before_ready" : "M1:before_open_sent";
           flag(
@@ -1294,9 +1329,10 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       popEvents(4, (e) => e.sessionId === s);
       await settle();
       observeInnerActivity();
-      // 检查 gen2 若正常完成打开，是否被 gen1 迟到 closed 误杀
+      // 检查 gen2 若正常完成打开，是否被 gen1 迟到 closed 误杀。
+      // CHECKPOINT2-REVIEW-2 §2.1：被宿主拒绝（sendThrew）或从未下发（!openAdmittedByInner）的 open 不参与比较。
       const g2 = currentGen(s);
-      if (g2 && g2.openRequestId === rid2 && g2.closedAtHost && !g2.hostCloseRequested && g2.hostOpenFailedCount === 0) {
+      if (g2 && g2.openRequestId === rid2 && g2.openAdmittedByInner && !g2.sendThrew && g2.closedAtHost && !g2.hostCloseRequested && g2.hostOpenFailedCount === 0) {
         flag("I5", "stale_closed_killed_new_gen", `gen1 关闭余波误杀同 id 新代次(${s} gen2)`);
       }
       log(`probeI5 end ${s}`);
