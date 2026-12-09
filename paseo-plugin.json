@@ -1,7 +1,7 @@
 {
   "id": "dsh-orchestrator",
   "name": "DSH 智能调度",
-  "description": "v0.3.9 · 插件内建托管 DeepSeek 供应商与模型管理，支持从 /models 拉取选型与官方思考等级自定义勾选、dsh-managed 零侵入托管接入、自动规划委派 DSH 子代理、多源熔断切换与手动导出 ~/.dsh。",
+  "description": "v0.4.0 · 插件内建托管 DeepSeek 供应商与模型管理，支持从 /models 拉取选型与官方思考等级自定义勾选、dsh-managed 零侵入托管接入、自动规划委派 DSH 子代理、多源熔断切换与手动导出 ~/.dsh。",
   "requirements": {
     "paseo": ">=0.17.4"
   },
