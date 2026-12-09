@@ -6,6 +6,57 @@ loopback upstream proxy with per-session patch overlays, translates the `auto_ac
 bridges the ACP `session/load` ↔ `session/resume` dialects, and acts as the authoritative error
 boundary that turns upstream failures into deterministic provider errors.
 
+## Provider contract (Paseo 0.20.3+)
+
+The plugin requires Paseo `>=0.20.3` and registers `dsh-managed` against the 0.20.3
+`ProviderRegistration` contract:
+
+- `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
+  command-based ACP runtime offers `session.launch_wrap` and spawns each session as
+  `[...wrap, command, ...args]` around the launcher-wrapped launch, so a host wrap composes with
+  the plugin's own generated launcher. Both the deferred capability set and the immediate inner
+  negotiation carry the capability whenever the host offers it.
+- `catalogRefresh: "on_demand"` (official field): model discovery runs once when uncached or when
+  the launch changes, instead of a background poll fanning out across every workspace.
+- Options use the official `controls` + `providerOptions` config fields. `auto_accept` is a
+  composer toggle translated by the wrapper (dsh-acp has no native modes or auto-accept option);
+  the deprecated `settings` field is still read and forwarded for older hosts.
+- Structured MCP tool identity: the SDK ACP runtime parses `mcp__server__tool` names against the
+  session's configured MCP servers and fills `mcp: { server, tool }` on tool-call timeline items
+  and permission requests. The wrapper forwards both unchanged; it does not re-parse names itself.
+- The managed catalog declares no modes (`modes: []`), so `permissionTier` has no mode to annotate.
+  Unattended behavior is carried by the `auto_accept` option, not by a mode.
+
+## User-facing notifications
+
+Dead-letter and all-suppliers-exhausted events are pushed through the official
+`server.notifications.send` channel so the user learns about them even when no agent turn is
+watching:
+
+- a terminal job notification that exhausted its parent-agent delivery retries (dead letter);
+- a running job whose failover found every supplier of its target model breaker-open
+  (`all_exhausted`).
+
+Each push uses a stable per-job-generation key (Paseo dedups identical keys within 60 seconds) and
+`open` targets the parent agent that owns the task. The parent-agent outbox remains the
+orchestration wake-up path; pushes are additive and fire-and-forget, and a notification failure
+never blocks or rolls back the durable job transition. Ordinary completed or canceled jobs do not
+push.
+
+## In-session provider and model switching
+
+- Switching a session INTO `dsh-managed` opens a fresh managed session: the per-session patch
+  overlay is rebuilt from the current supplier store. The orchestrator prompt is not injected into
+  DSH sessions themselves; they are workers or manual chats, not orchestration roots.
+- Switching OUT: Paseo waits for idle or cuts the running turn before the provider change, so the
+  engine settles the job from the canceled turn event while the provider is still DSH. A later
+  reconcile uses the prompt anchor and the next user message as fences, so the new provider's
+  output is never attributed to the DSH attempt. User switches do not trip supplier breakers —
+  only classified upstream failures do.
+- In-place model switches to a supplier that was not registered when the session opened are
+  rejected with a "new session required" message. The session's tracked supplier/model update on
+  confirmed configure completion, so later failures attribute to the right breaker.
+
 ## Ephemeral probe and session self-cleanup
 
 DSH leaves a header-only transcript shell (`sessions/<project-slug>/<sessionId>/session.v4.jsonl.zstd`)

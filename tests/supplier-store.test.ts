@@ -133,6 +133,9 @@ test("SupplierStore persists providers and isolated secrets atomically with mask
     const catalog = reloaded.buildProviderCatalog();
     assert.equal(catalog.defaultModel, JSON.stringify(["tp1", "deepseek-v4.1-flash-1017"]));
     assert.equal(catalog.models.length, 2);
+    // dsh-acp has no native modes; the managed catalog must not fabricate any. This pins the
+    // contract basis for permissionTier having no mode to annotate (v0.6.0 verification).
+    assert.deepEqual(catalog.modes, []);
     const qwenEntry = catalog.models.find((m) => m.id === JSON.stringify(["tp1", "qwen4-max"]));
     assert.equal(qwenEntry?.defaultThinkingOptionId, "xhigh");
 
