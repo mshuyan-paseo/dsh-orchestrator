@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"tests/*.test.ts\""
+    "test": "node --test --no-warnings --experimental-test-module-mocks \"tests/*.test.ts\""
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.2",

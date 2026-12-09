@@ -16,23 +16,137 @@
  * 2) 关闭探针、纯随机交错（500 种子）
  *
  * 约束：仅使用 Node 内置模块；自写 Mulberry32；不引入任何 npm 依赖；不读取真实凭据。
- * 运行：node --test tests/managed-provider.invariants.test.ts
+ * 运行：node --test --experimental-test-module-mocks tests/managed-provider.invariants.test.ts
  */
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
+import { join, dirname, basename } from "node:path";
+import { mock, test } from "node:test";
 import type {
   ProviderConnection,
   ProviderConnectRequest,
   ProviderEvent,
   ProviderInput,
 } from "@getpaseo/plugin/server/provider";
-import { createManagedDshProvider } from "../server/managed-provider.ts";
-import { SupplierStore } from "../server/supplier-store.ts";
-import { LocalUpstreamProxy, type UpstreamRouteConfig } from "../server/upstream-proxy.ts";
-import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+
+// ---------------------------------------------------------------------------
+// 内存化 fs（CHECKPOINT2-REVIEW-1 §3.4）：消除真实文件读写 / libuv 线程池时序漂移，
+// 保证测试完全确定、可复现（两次全量逐字节一致；孤立种子 == 全量中该种子）。
+// 需以 --experimental-test-module-mocks 运行（已加入 package.json test 脚本）。
+// 仅 mock node:fs/promises；provider/store/dsh-patch 经动态导入在 mock 之后加载，故全部走内存 fs。
+// ---------------------------------------------------------------------------
+const memFiles = new Map<string, string>();
+const memDirs = new Set<string>();
+let mkdtempSeq = 0;
+const enoent = (p: string) => {
+  const e = new Error(`ENOENT: no such file or directory, ${p}`) as NodeJS.ErrnoException;
+  e.code = "ENOENT";
+  return e;
+};
+const norm = (p: unknown) => String(p);
+const memReaddir = (p: string, opts?: { withFileTypes?: boolean }) => {
+  const children = new Map<string, boolean>();
+  for (const k of memFiles.keys()) if (dirname(k) === p) children.set(basename(k), false);
+  for (const k of memDirs.keys()) if (k !== p && dirname(k) === p) children.set(basename(k), true);
+  const names = [...children.keys()].sort();
+  if (opts?.withFileTypes) {
+    return names.map((name) => ({
+      name,
+      isFile: () => children.get(name) === false,
+      isDirectory: () => children.get(name) === true,
+      isSymbolicLink: () => false,
+    }));
+  }
+  return names;
+};
+const memStat = (p: string) => {
+  if (!memFiles.has(p) && !memDirs.has(p)) throw enoent(p);
+  return {
+    isFile: () => memFiles.has(p),
+    isDirectory: () => memDirs.has(p),
+    isSymbolicLink: () => false,
+    mtimeMs: 0,
+    size: memFiles.get(p)?.length ?? 0,
+  };
+};
+mock.module("node:fs/promises", {
+  exports: {
+    readFile: async (p: unknown, enc?: string) => {
+      const k = norm(p);
+      if (!memFiles.has(k)) throw enoent(k);
+      const v = memFiles.get(k)!;
+      return enc ? v : Buffer.from(v);
+    },
+    writeFile: async (p: unknown, data: string | Buffer) => {
+      const k = norm(p);
+      memFiles.set(k, String(data));
+      memDirs.add(dirname(k));
+    },
+    appendFile: async (p: unknown, data: string) => {
+      const k = norm(p);
+      memFiles.set(k, (memFiles.get(k) ?? "") + String(data));
+    },
+    mkdir: async (p: unknown) => {
+      memDirs.add(norm(p));
+    },
+    mkdtemp: async (prefix: string) => {
+      const d = `${prefix}${mkdtempSeq++}`;
+      memDirs.add(d);
+      return d;
+    },
+    readdir: async (p: unknown, opts?: { withFileTypes?: boolean }) => memReaddir(norm(p), opts),
+    rm: async (p: unknown) => {
+      const k = norm(p);
+      for (const f of [...memFiles.keys()]) if (f === k || f.startsWith(k + "\\") || f.startsWith(k + "/")) memFiles.delete(f);
+      for (const d of [...memDirs.keys()]) if (d === k || d.startsWith(k + "\\") || d.startsWith(k + "/")) memDirs.delete(d);
+    },
+    rmdir: async (p: unknown) => {
+      memDirs.delete(norm(p));
+    },
+    rename: async (a: unknown, b: unknown) => {
+      const ka = norm(a);
+      const kb = norm(b);
+      if (!memFiles.has(ka)) throw enoent(ka);
+      memFiles.set(kb, memFiles.get(ka)!);
+      memFiles.delete(ka);
+      memDirs.add(dirname(kb));
+    },
+    unlink: async (p: unknown) => {
+      const k = norm(p);
+      if (!memFiles.has(k)) throw enoent(k);
+      memFiles.delete(k);
+    },
+    stat: async (p: unknown) => memStat(norm(p)),
+    lstat: async (p: unknown) => memStat(norm(p)),
+    access: async (p: unknown) => {
+      const k = norm(p);
+      if (!memFiles.has(k) && !memDirs.has(k)) throw enoent(k);
+    },
+    chmod: async () => {},
+    copyFile: async (a: unknown, b: unknown) => {
+      const ka = norm(a);
+      if (!memFiles.has(ka)) throw enoent(ka);
+      memFiles.set(norm(b), memFiles.get(ka)!);
+    },
+    open: async (p: unknown) => {
+      const k = norm(p);
+      return {
+        writeFile: async (d: string) => {
+          memFiles.set(k, String(d));
+        },
+        sync: async () => {},
+        close: async () => {},
+      };
+    },
+  },
+});
+
+const { mkdtemp, mkdir, readdir, rm } = await import("node:fs/promises");
+const { createManagedDshProvider } = await import("../server/managed-provider.ts");
+const { SupplierStore } = await import("../server/supplier-store.ts");
+const { LocalUpstreamProxy } = await import("../server/upstream-proxy.ts");
+const { compatForPreset, inferModelDefaults } = await import("../shared/suppliers.ts");
+type UpstreamRouteConfig = import("../server/upstream-proxy.ts").UpstreamRouteConfig;
 
 // ---------------------------------------------------------------------------
 // 自写 Mulberry32 带种子伪随机生成器（无外部依赖）
@@ -120,7 +234,7 @@ class FakeClock {
   }
 }
 
-async function drain(rounds = 4): Promise<void> {
+async function drain(rounds = 24): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
@@ -156,7 +270,6 @@ interface AdmissionRejection {
   sessionId: string;
   input: ProviderInput;
   isInternalAutoClose: boolean;
-  hadUndeliveredSpontaneousRetirement: boolean;
   idx: number;
 }
 
@@ -172,8 +285,6 @@ class FakeAcpInnerConnection implements ProviderConnection {
   readonly registeredSessions = new Set<string>();
   /** 当前在下层登记中的代次标记。 */
   readonly registeredGenTags = new Map<string, { genTag: string; openRequestId: string }>();
-  /** 尚在待发池中、未投递给包装层的「主动退役」事件列表。 */
-  readonly undeliveredSpontaneous = new Map<string, Array<{ genTag: string; eventId: number }>>();
   /** 待发事件池（跨会话乱序/延迟取出）。 */
   readonly pendingEvents: PoolEvent[] = [];
   readonly emittedEventIds = new Set<number>();
@@ -212,13 +323,11 @@ class FakeAcpInnerConnection implements ProviderConnection {
     if (input.type === "session.open") {
       if (this.registeredSessions.has(input.sessionId)) {
         const idx = this.step++;
-        const undelivered = (this.undeliveredSpontaneous.get(input.sessionId)?.length ?? 0) > 0;
         this.admissionRejections.push({
           kind: "session_already_exists",
           sessionId: input.sessionId,
           input,
           isInternalAutoClose: false,
-          hadUndeliveredSpontaneousRetirement: undelivered,
           idx,
         });
         throw new Error(`Session already exists: ${input.sessionId}`);
@@ -234,13 +343,11 @@ class FakeAcpInnerConnection implements ProviderConnection {
         const idx = this.step++;
         const isInternalAutoClose =
           input.type === "session.close" && input.requestId.startsWith("dsh-orch-auto-close-");
-        const undelivered = (this.undeliveredSpontaneous.get(input.sessionId)?.length ?? 0) > 0;
         this.admissionRejections.push({
           kind: "unknown_session",
           sessionId: input.sessionId,
           input,
           isInternalAutoClose,
-          hadUndeliveredSpontaneousRetirement: undelivered,
           idx,
         });
         throw new Error(`Unknown session: ${input.sessionId}`);
@@ -397,15 +504,12 @@ class FakeAcpInnerConnection implements ProviderConnection {
     }
   }
 
-  /** 运行时自发退役（connection.js:120-128）：立刻注销 sessions，带 error 的 session.closed 入待发池延迟投递。 */
+  /** 运行时自发退役（connection.js:120-129 原子语义）：仅入池；注销登记 + 发 closed 在投递时原子完成。 */
   triggerSpontaneousRetirement(sessionId: string): boolean {
     if (this.closed || !this.registeredSessions.has(sessionId)) return false;
     const meta = this.registeredGenTags.get(sessionId);
     if (!meta) return false;
-    this.registeredSessions.delete(sessionId);
-    this.registeredGenTags.delete(sessionId);
-    // 取消该旧代次仍留在池中的正常 completed? 保留真实可能：仅把未发 ready 移除（已在 ready 后不会再有未发 ready）
-    const ev = this.enqueue({
+    this.enqueue({
       sessionId,
       kind: "closed_spontaneous",
       afterEventId: null,
@@ -413,9 +517,6 @@ class FakeAcpInnerConnection implements ProviderConnection {
       retireGenTag: meta.genTag,
       event: { type: "session.closed", sessionId, error: { message: "spontaneous runtime exit" } },
     });
-    const list = this.undeliveredSpontaneous.get(sessionId) ?? [];
-    list.push({ genTag: meta.genTag, eventId: ev.id });
-    this.undeliveredSpontaneous.set(sessionId, list);
     return true;
   }
 
@@ -454,7 +555,7 @@ class FakeAcpInnerConnection implements ProviderConnection {
     if (this.closed) return;
     this.emittedEventIds.add(item.id);
     if (item.kind === "ready" && item.sessionId && item.openMeta) {
-      // connection.js:391-396：发出 session.ready 前一刻才登记 session
+      // connection.js:391-396：发出 session.ready 前一刻才登记 session（原子）
       if (this.registeredSessions.has(item.sessionId)) {
         // 若并发双 open 到达此步：按底层冲突处理，避免覆盖后隐蔽崩溃
         this.emitEvent({
@@ -466,18 +567,23 @@ class FakeAcpInnerConnection implements ProviderConnection {
       }
       this.registeredSessions.add(item.sessionId);
       this.registeredGenTags.set(item.sessionId, item.openMeta);
-    } else if (item.kind === "closed_from_close" && item.sessionId) {
-      // 正常 close：先删登记，再发 session.closed
+    } else if (
+      (item.kind === "closed_from_close" || item.kind === "closed_spontaneous") &&
+      item.sessionId
+    ) {
+      // SDK 原子退役（connection.js:120-129）：投递时若该代次仍在登记中，注销 + 发 closed 原子完成；
+      // 每次登记最多一条 closed。登记已不存在（已先退役）或已是不同代次时不发 closed；
+      // closed_from_close 对应的 request.completed 仍经 emittedEventIds 解锁后正常投递。
+      const cur = this.registeredGenTags.get(item.sessionId);
+      const genTag = item.openMeta?.genTag;
+      const matches =
+        this.registeredSessions.has(item.sessionId) &&
+        cur !== undefined &&
+        genTag !== undefined &&
+        cur.genTag === genTag;
+      if (!matches) return;
       this.registeredSessions.delete(item.sessionId);
       this.registeredGenTags.delete(item.sessionId);
-    } else if (item.kind === "closed_spontaneous" && item.sessionId) {
-      // 投递主动退役事件，清除未投递计数标记
-      const list = this.undeliveredSpontaneous.get(item.sessionId);
-      if (list) {
-        const idx = list.findIndex((x) => x.eventId === item.id);
-        if (idx >= 0) list.splice(idx, 1);
-        if (list.length === 0) this.undeliveredSpontaneous.delete(item.sessionId);
-      }
     }
     this.onBeforeDeliver?.(item);
     this.emitEvent(item.event);
@@ -521,6 +627,12 @@ class FakeAcpInnerConnection implements ProviderConnection {
 
 class RecordingProxy extends LocalUpstreamProxy {
   readonly activeTokens = new Set<string>();
+  // 内存化（CHECKPOINT2-REVIEW-1 §3.4）：不启动真实 HTTP 服务器，消除 net/libuv 时序漂移。
+  // 不变量测试不发真实 HTTP 请求，路由/失败缓存仅用内存表。
+  override async ensureStarted(): Promise<{ port: number; baseUrl: string }> {
+    return { port: 0, baseUrl: "http://127.0.0.1:0" };
+  }
+  override async close(): Promise<void> {}
   override registerSessionRoutes(
     routeToken: string,
     sessionId: string,
@@ -638,6 +750,8 @@ interface HostRequest {
 }
 
 const SEED_COUNT = 500;
+// 可选：INV_SEED=<n> 仅运行单个种子（用于验证孤立运行与全量运行结果一致，§3.4）。
+const ONLY_SEED = process.env.INV_SEED ? Number(process.env.INV_SEED) : null;
 const MIN_STEPS = 30;
 const SESSION_POOL = ["s0", "s1", "s2", "s3"];
 
@@ -646,7 +760,6 @@ interface ScenarioResult {
   violations: Violation[];
   ops: string[];
   steps: number;
-  unavoidableRetireRejections: number;
 }
 
 async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioResult> {
@@ -869,11 +982,6 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
         }
         continue;
       }
-      if (rej.kind === "unknown_session" && rej.hadUndeliveredSpontaneousRetirement) {
-        // 主控澄清：下层主动退役且 closed 事件尚在待发池未投递给包装层，属于不可避免竞态，不计入 I6
-        unavoidableRetireRejections++;
-        continue;
-      }
       // 其余全部属于包装层完全可控却把关失败 -> 严格计入 I6
       flag(
         "I6",
@@ -882,8 +990,6 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       );
     }
   };
-
-  let unavoidableRetireRejections = 0;
 
   const startSend = (input: ProviderInput): Promise<void> => {
     // 登记宿主请求（重复 open 且当前活跃未关闭时仅记录本次请求以便 I3 检查它是否收到 fail）
@@ -1008,7 +1114,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
 
   const sendHost = async (input: ProviderInput): Promise<void> => {
     await startSend(input);
-    await drain();
+    await settle();
     observeInnerActivity();
   };
 
@@ -1016,7 +1122,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
     store.unpause();
     const pending = gatedSendPromises.splice(0);
     if (pending.length > 0) await Promise.allSettled(pending);
-    await drain();
+    await settle();
     observeInnerActivity();
   };
 
@@ -1034,6 +1140,22 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
 
   const waitFor = async (cond: () => boolean, maxRounds = 400): Promise<void> => {
     for (let i = 0; i < maxRounds && !cond(); i++) await drain(4);
+  };
+
+  // 排空到稳定状态（CHECKPOINT2-REVIEW-1 §3.4）：仅用 setImmediate 冲刷真实 fs/libuv 与微任务，
+  // 直到可观测状态连续多轮不变；不提前触发假定时器（保留探针/随机步骤的时钟语义）。
+  const settle = async (): Promise<void> => {
+    let prev = "";
+    let stable = 0;
+    for (let i = 0; i < 400 && stable < 3; i++) {
+      await drain(6);
+      const sig = `${inner.sent.length}|${activePatchFiles.size}|${inner.pendingEvents.length}|${proxy.activeTokens.size}`;
+      if (sig === prev) stable++;
+      else {
+        stable = 0;
+        prev = sig;
+      }
+    }
   };
 
   const freeSession = (): string | null => {
@@ -1080,7 +1202,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       await waitFor(() => inner.isSessionOpenAdmitted(rid));
       popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
       popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
-      await drain();
+      await settle();
       observeInnerActivity();
     }
 
@@ -1094,21 +1216,21 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       store.pause();
       log(`probeM1 begin ${s}`);
       const openP = startSend(openInput(s, rid, dir));
-      await drain();
+      await settle();
       const cfgP = startSend(configureInput(s, cfg));
-      await drain();
+      await settle();
       observeInnerActivity();
       store.unpause();
       await openP;
       await cfgP;
-      await drain();
+      await settle();
       observeInnerActivity();
       popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
       popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
-      await drain();
+      await settle();
       observeInnerActivity();
       popEvents(4, (e) => e.sessionId === s);
-      await drain();
+      await settle();
       observeInnerActivity();
       log(`probeM1 end ${s}`);
       return true;
@@ -1125,18 +1247,18 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       await sendHost(closeInput(s, closeReq));
       // 先只放出 opened、触发 50ms fallbackCloseTimer 后再放出 ready（模拟延迟 ready）
       popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
-      await drain();
+      await settle();
       clock.advance(60);
-      await drain();
+      await settle();
       observeInnerActivity();
       popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
-      await drain();
+      await settle();
       observeInnerActivity();
       // 若触发了 autoClose，推进并排空关闭事件
       clock.advance(120);
-      await drain();
+      await settle();
       popEvents(4, (e) => e.sessionId === s);
-      await drain();
+      await settle();
       observeInnerActivity();
       log(`probeM2 end ${s}`);
       return true;
@@ -1154,23 +1276,23 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       await sendHost(closeInput(s, closeReq));
       popEvents(1, (e) => e.sessionId === s && e.kind === "opened");
       popEvents(1, (e) => e.sessionId === s && e.kind === "ready");
-      await drain();
+      await settle();
       observeInnerActivity();
       // 此时 gen1 正在 autoClose（尚未收到 session.closed），尝试同 id 重开 gen2
       const gen2OpenP = startSend(openInput(s, rid2, dir));
-      await drain();
+      await settle();
       observeInnerActivity();
       // 推进时钟让 autoClose 送达假下层（含可能的重试）并排出 closed
       clock.advance(200);
-      await drain();
+      await settle();
       popEvents(1, (e) => e.sessionId === s && e.kind === "closed_from_close");
-      await drain();
+      await settle();
       observeInnerActivity();
       await gen2OpenP;
-      await drain();
+      await settle();
       observeInnerActivity();
       popEvents(4, (e) => e.sessionId === s);
-      await drain();
+      await settle();
       observeInnerActivity();
       // 检查 gen2 若正常完成打开，是否被 gen1 迟到 closed 误杀
       const g2 = currentGen(s);
@@ -1198,7 +1320,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
         if (store.gate) {
           const p = startSend(input);
           gatedSendPromises.push(p);
-          await drain();
+          await settle();
           observeInnerActivity();
         } else {
           await sendHost(input);
@@ -1219,7 +1341,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
         if (store.gate) {
           const p = startSend(openInput(target, rid, dir));
           gatedSendPromises.push(p);
-          await drain();
+          await settle();
           observeInnerActivity();
           if (shouldPause && chance(0.35)) {
             await unpauseAndFlush();
@@ -1270,7 +1392,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
           await unpauseAndFlush();
           return;
         }
-        await drain();
+        await settle();
         observeInnerActivity();
         return;
       }
@@ -1299,7 +1421,7 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
         log("clock advance 60ms");
         steps++;
         clock.advance(60);
-        await drain();
+        await settle();
         observeInnerActivity();
       } else if (g && chance(0.3) && hostRequests.size > 0) {
         const reqIds = [...hostRequests.keys()];
@@ -1328,14 +1450,14 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
     // 场景收尾：先解开任何残余 store 门控，再按一定比例排空待发池与时钟以覆盖「正常排空」和「带在途 close()」两种结尾
     if (store.gate) store.unpause();
     await Promise.allSettled(pendingSendPromises);
-    await drain();
+    await settle();
     observeInnerActivity();
 
     if (chance(0.65)) {
       for (let round = 0; round < 12; round++) {
         inner.drainPool();
         clock.advance(300);
-        await drain();
+        await settle();
         observeInnerActivity();
         if (inner.pendingEvents.length === 0) break;
       }
@@ -1436,17 +1558,13 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
       deduped.push(v);
     }
   }
-  return { seed, violations: deduped, ops, steps, unavoidableRetireRejections };
+  return { seed, violations: deduped, ops, steps };
 }
 
 function summarizeSuite(modeLabel: string, results: readonly ScenarioResult[]): { summary: string; failingCount: number } {
   const failing = results.filter((r) => r.violations.length > 0);
   const byInvariant = new Map<InvariantId, number[]>();
   const byTag = new Map<string, Set<number>>();
-  let totalUnavoidableRetires = 0;
-
-  for (const r of results) totalUnavoidableRetires += r.unavoidableRetireRejections;
-
   for (const r of failing) {
     const invs = new Set(r.violations.map((v) => v.invariant));
     for (const id of invs) {
@@ -1463,7 +1581,7 @@ function summarizeSuite(modeLabel: string, results: readonly ScenarioResult[]): 
   }
 
   const lines: string[] = [];
-  lines.push(`[${modeLabel}] seeds=${SEED_COUNT} failingSeeds=${failing.length} unavoidableSpontaneousRetireRejects=${totalUnavoidableRetires}`);
+  lines.push(`[${modeLabel}] seeds=${SEED_COUNT} failingSeeds=${failing.length}`);
   for (const id of ["I1", "I2", "I3", "I4", "I5", "I6"] as const) {
     const seeds = byInvariant.get(id) ?? [];
     lines.push(`${id}: ${seeds.length} seeds -> [${seeds.slice(0, 30).join(", ")}${seeds.length > 30 ? ", …" : ""}]`);
@@ -1484,7 +1602,7 @@ function summarizeSuite(modeLabel: string, results: readonly ScenarioResult[]): 
   const showcase = [...new Set([...m1Seeds.slice(0, 1), ...i6Seeds.slice(0, 1), ...m2Seeds.slice(0, 1), ...failing.slice(0, 2).map((x) => x.seed)])].slice(0, 3);
   for (const seed of showcase) {
     const r = results.find((x) => x.seed === seed)!;
-    lines.push(`\n===== ${modeLabel} seed ${seed} ops (steps=${r.steps}, unavoidableRetires=${r.unavoidableRetireRejections}) =====`);
+    lines.push(`\n===== ${modeLabel} seed ${seed} ops (steps=${r.steps}) =====`);
     lines.push(...r.ops);
   }
   return { summary: lines.join("\n"), failingCount: failing.length };
@@ -1501,6 +1619,7 @@ test(
     const results: ScenarioResult[] = [];
     try {
       for (let seed = 1; seed <= SEED_COUNT; seed++) {
+        if (ONLY_SEED !== null && seed !== ONLY_SEED) continue;
         results.push(await runScenario(seed, true));
       }
     } finally {
@@ -1527,6 +1646,7 @@ test(
     const results: ScenarioResult[] = [];
     try {
       for (let seed = 1; seed <= SEED_COUNT; seed++) {
+        if (ONLY_SEED !== null && seed !== ONLY_SEED) continue;
         results.push(await runScenario(seed, false));
       }
     } finally {
