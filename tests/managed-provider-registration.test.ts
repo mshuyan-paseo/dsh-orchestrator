@@ -122,7 +122,9 @@ test("session.open forwards a host launch wrap to the inner SDK untouched", asyn
     await conn.close();
   } finally {
     await proxy.close();
-    await rm(dir, { recursive: true, force: true });
+    // Windows: the spawned launcher/agent handles can linger briefly after close under load;
+    // retry like the sibling real-process e2e suites instead of failing on EBUSY.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -399,7 +401,9 @@ test(
     } finally {
       if (conn) await conn.close().catch(() => undefined);
       await proxy.close();
-      await rm(dir, { recursive: true, force: true });
+      // Windows: the spawned launcher/agent handles can linger briefly after close under load;
+      // retry like the sibling real-process e2e suites instead of failing on EBUSY.
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 );
