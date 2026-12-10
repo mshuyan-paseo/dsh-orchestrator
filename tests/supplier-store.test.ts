@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { StateStore } from "../server/state-store.ts";
 import { buildManagedProvidersPatchObject, SupplierStore } from "../server/supplier-store.ts";
+import { SupplierRegistryStateSchema } from "../shared/contracts.ts";
 import {
   clampMaxTokensForContextWindow,
   compatForPreset,
@@ -1380,6 +1381,119 @@ test("SupplierStore.importBundleJson rejects bundles containing prompt-boundary-
     };
 
     await assert.rejects(store.importBundleJson(JSON.stringify(bundle), "merge"), /不能包含换行、控制字符或反引号/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load() reports orphan secrets from a rename crash window as non-fatal warnings", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-orphan-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    // Crash-window residue: #persist writes secrets.json first, so a hard crash between the
+    // two renames of a rename (old-id -> new-id) leaves secrets keyed by new-id while
+    // providers.json still lists old-id. Reproduce that on-disk state directly.
+    const providersDoc = {
+      version: 1,
+      suppliers: [makeSupplier("old-id", ["qwen4-max"])],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    const secretsDoc = { version: 1, secrets: { "new-id": "sk-orphan-secret-value-1234" } };
+    const providersBytes = JSON.stringify(providersDoc, null, 2);
+    const secretsBytes = JSON.stringify(secretsDoc, null, 2);
+    await writeFile(providersFilePath, providersBytes, "utf8");
+    await writeFile(secretsFilePath, secretsBytes, "utf8");
+
+    const logged: string[] = [];
+    t.mock.method(console, "warn", (...args: unknown[]) => { logged.push(args.map(String).join(" ")); });
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load(); // detection must not block or fail the load
+    assert.equal(store.isLoaded, true);
+    assert.equal(store.loadError, null);
+    assert.equal(store.loadWarnings.length, 1);
+    assert.ok(store.loadWarnings[0]!.includes("new-id"), "warning must name the orphan supplier id");
+    assert.equal(store.loadWarnings[0]!.includes("sk-orphan-secret-value-1234"), false, "warning must never contain the secret");
+    assert.equal(logged.length, 1, "the orphan warning must also reach the plugin log");
+    assert.ok(logged[0]!.includes("[dsh-orchestrator]"));
+    assert.equal(logged[0]!.includes("sk-orphan-secret-value-1234"), false);
+
+    // The warning travels through SupplierRegistryState and stays schema-valid.
+    const state = store.getRegistryState();
+    assert.deepEqual(state.loadWarnings, store.loadWarnings);
+    SupplierRegistryStateSchema.parse(state);
+
+    // No auto-delete and no write-path change: both files keep their exact bytes,
+    // the orphan secret stays readable, and the old supplier still loads.
+    assert.equal(await readFile(secretsFilePath, "utf8"), secretsBytes);
+    assert.equal(await readFile(providersFilePath, "utf8"), providersBytes);
+    assert.equal(store.getSecret("new-id"), "sk-orphan-secret-value-1234");
+    assert.equal(store.getSecret("old-id"), undefined);
+    assert.deepEqual(store.getDocument().suppliers.map((s) => s.id), ["old-id"]);
+
+    // Writes still work; rebinding the orphan id resolves the warning without a reload.
+    await store.upsertSupplier({ supplier: makeSupplier("new-id", ["qwen4-max"]) });
+    assert.equal(store.loadError, null);
+    assert.deepEqual(store.loadWarnings, []);
+    assert.equal(store.getSecret("new-id"), "sk-orphan-secret-value-1234");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load() lists every orphan id and never flags keyless suppliers", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-orphan-multi-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const providersDoc = {
+      version: 1,
+      // keyed has a secret; keyless legitimately has none (local/env-bound suppliers are normal).
+      suppliers: [makeSupplier("keyed", ["qwen4-max"]), makeSupplier("keyless", ["glm-5.3"])],
+      routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+    };
+    const secretsDoc = { version: 1, secrets: { keyed: "sk-keyed-value", "ghost-b": "sk-ghost-b", "ghost-a": "sk-ghost-a" } };
+    await writeFile(providersFilePath, JSON.stringify(providersDoc), "utf8");
+    await writeFile(secretsFilePath, JSON.stringify(secretsDoc), "utf8");
+
+    const logged: string[] = [];
+    t.mock.method(console, "warn", (...args: unknown[]) => { logged.push(args.map(String).join(" ")); });
+
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    assert.equal(store.loadError, null);
+    assert.equal(store.loadWarnings.length, 2);
+    const joined = store.loadWarnings.join("\n");
+    assert.ok(joined.includes("ghost-a") && joined.includes("ghost-b"));
+    assert.equal(joined.includes("keyless"), false, "a supplier without a secret is not an orphan");
+    assert.equal(joined.includes("sk-"), false, "no secret material in warnings");
+    assert.equal(logged.length, 2);
+    SupplierRegistryStateSchema.parse(store.getRegistryState());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SupplierStore.load() keeps consistent and empty registries warning-free, and clears warnings on failed loads", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sup-orphan-clean-"));
+  const providersFilePath = join(dir, "providers.json");
+  const secretsFilePath = join(dir, "secrets.json");
+  try {
+    const store = new SupplierStore({ providersFilePath, secretsFilePath });
+    await store.load();
+    assert.deepEqual(store.loadWarnings, [], "empty registry must not warn");
+    assert.deepEqual(store.getRegistryState().loadWarnings, []);
+
+    await store.upsertSupplier({ supplier: makeSupplier("tp1", ["qwen4-max"]), apiKey: "sk-consistent" });
+    assert.deepEqual(store.loadWarnings, [], "consistent write must not warn");
+
+    // A failed reload is fail-closed: loadError dominates and stale warnings are cleared.
+    await writeFile(providersFilePath, "{ not valid json", "utf8");
+    const broken = new SupplierStore({ providersFilePath, secretsFilePath });
+    await assert.rejects(() => broken.load());
+    assert.ok(broken.loadError);
+    assert.deepEqual(broken.loadWarnings, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

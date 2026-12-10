@@ -749,6 +749,27 @@ export function SupplierManagerSection({
             />
           </View>
         ) : null}
+        {(registry?.loadWarnings?.length ?? 0) > 0 ? (
+          <View
+            testID="dsh-registry-load-warnings"
+            style={{
+              borderWidth: 1,
+              borderColor: theme.colors.statusWarning,
+              borderRadius: 6,
+              padding: 10,
+              gap: 8,
+            }}
+          >
+            <Text style={{ color: theme.colors.statusWarning, fontSize: 12, fontWeight: "600" }}>
+              配置一致性提示（非致命，未自动改动任何文件）
+            </Text>
+            {(registry?.loadWarnings ?? []).map((warning, index) => (
+              <Text key={index} style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+                {warning}
+              </Text>
+            ))}
+          </View>
+        ) : null}
         {loading && !registry ? (
           <SettingsRow testID="dsh-supplier-manager-loading" label="正在读取供应商配置…" />
         ) : loadError && !registry ? (

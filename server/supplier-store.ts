@@ -96,6 +96,22 @@ function normalizeSecretsMap(raw: unknown): Record<string, string> {
   return normalized;
 }
 
+/**
+ * Detects orphan secrets: ids present in secrets.json but absent from providers.suppliers.
+ * The two files are written sequentially without a transaction, so a hard crash between the
+ * renames of a rename/delete can leave such residue; loading surfaces it as a non-fatal
+ * warning instead of a silent 401 later. Only the secrets->providers direction is checked:
+ * a supplier that legitimately has no secret (keyless/env-bound) is never flagged.
+ * Warnings name supplier ids only — never secret material.
+ */
+function orphanSecretWarnings(document: SupplierRegistryDocument, secrets: Record<string, string>): string[] {
+  const supplierIds = new Set(document.suppliers.map((supplier) => supplier.id));
+  return Object.keys(secrets)
+    .filter((id) => !supplierIds.has(id))
+    .sort()
+    .map((id) => `供应商 "${id}" 的密钥存在于 secrets.json，但 providers.json 中没有该供应商（孤儿密钥，可能源于改名/删除时两次写入之间进程崩溃）；未自动删除，请重新绑定或清理。`);
+}
+
 async function atomicWriteSecureJson(filePath: string, data: unknown, beforeRename?: () => void): Promise<void> {
   const text = `${JSON.stringify(data, null, 2)}\n`;
   await atomicWriteFileWithRetry(filePath, text, {
@@ -115,6 +131,7 @@ export class SupplierStore {
   #loaded = false;
   #loadPromise: Promise<void> | null = null;
   #loadError: string | null = null;
+  #loadWarnings: string[] = [];
   #disposed = false;
 
   constructor(options?: SupplierStoreOptions) {
@@ -129,6 +146,11 @@ export class SupplierStore {
 
   get loadError(): string | null {
     return this.#loadError;
+  }
+
+  /** Non-fatal consistency warnings (orphan secrets); never blocks loading or writes. */
+  get loadWarnings(): string[] {
+    return [...this.#loadWarnings];
   }
 
   get isDisposed(): boolean {
@@ -177,7 +199,11 @@ export class SupplierStore {
         this.#document = nextDocument;
         this.#secrets = nextSecrets;
         this.#loadError = null;
+        this.#loadWarnings = orphanSecretWarnings(nextDocument, nextSecrets);
         this.#loaded = true;
+        for (const warning of this.#loadWarnings) {
+          console.warn(`[dsh-orchestrator] ${warning}`);
+        }
         // Best-effort crash-residue hygiene: never blocks or fails the load itself.
         void this.#sweepStaleTmpFiles().catch(() => undefined);
       } catch (error) {
@@ -189,6 +215,7 @@ export class SupplierStore {
               ? `文件读取失败（${code.trim()}）`
               : "配置文件结构校验失败或无法读取";
         this.#loadError = `读取供应商配置失败（${safeReason}），已禁止覆盖写入；请先修复或备份清理损坏的 providers.json / secrets.json 后重试`;
+        this.#loadWarnings = [];
         this.#loaded = false;
         throw error;
       }
@@ -281,6 +308,7 @@ export class SupplierStore {
       hasActiveManagedSuppliers: this.hasActiveManagedSuppliers(),
       legacyFallbackActive: !this.hasConfiguredSuppliers(),
       loadError: this.#loadError,
+      loadWarnings: [...this.#loadWarnings],
     };
   }
 
@@ -444,6 +472,9 @@ export class SupplierStore {
     }
     this.#document = validatedDoc;
     this.#secrets = cleanedSecrets;
+    // Keep the non-fatal orphan warnings accurate after a successful mutation (e.g. the user
+    // rebinds the orphan id). Read-only bookkeeping: the write sequence above is unchanged.
+    this.#loadWarnings = orphanSecretWarnings(validatedDoc, cleanedSecrets);
   }
 
   async upsertSupplier(input: UpsertSupplierInput): Promise<SupplierRegistryDocument> {

@@ -135,6 +135,9 @@ export const SupplierRegistryStateSchema = z.object({
   hasActiveManagedSuppliers: z.boolean(),
   legacyFallbackActive: z.boolean(),
   loadError: z.string().nullable().optional(),
+  // 非致命加载告警（如孤儿密钥）：与 loadError 分级，不阻断加载、不触发只读保护。
+  // 可选以兼容不发送该字段的旧服务端。
+  loadWarnings: z.array(z.string()).optional(),
 });
 export type SupplierRegistryState = z.infer<typeof SupplierRegistryStateSchema>;
 

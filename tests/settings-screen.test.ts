@@ -1203,6 +1203,49 @@ test("SupplierManagerSection renders red loadError banner when registry.loadErro
   handle.instance.unmount();
 });
 
+test("SupplierManagerSection renders orphan-secret loadWarnings in warning tone without read-only protection", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+    loadError: null,
+    loadWarnings: ["供应商 \"ghost\" 的密钥存在于 secrets.json，但 providers.json 中没有该供应商（孤儿密钥）；未自动删除，请重新绑定或清理。"],
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+
+  const banner = findByTestId(handle.tree, "dsh-registry-load-warnings");
+  assert.ok(banner, "load warnings banner should be rendered");
+  assert.equal(banner!.props.style.borderColor, fakeTheme.colors.statusWarning, "warnings must use the warning tone, not the error tone");
+  const text = textContent(banner);
+  assert.ok(text.includes("ghost"), "warning text should name the orphan supplier id");
+  assert.equal(findByTestId(handle.tree, "dsh-registry-load-error"), null, "warnings must not render as a load error");
+  const addBtn = findByTestId(handle.tree, "dsh-add-supplier-btn");
+  assert.ok(addBtn, "add button should still render");
+  assert.equal(addBtn!.props.disabled, false, "warnings must not put the registry into read-only protection");
+  handle.instance.unmount();
+});
+
+test("SupplierManagerSection renders no warning banner when loadWarnings is absent or empty", async () => {
+  setupScreen();
+  clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
+    document: { version: 1 as const, routingRoles: { defaultModel: "", fastModel: "", complexModel: "" }, suppliers: [] },
+    suppliers: [],
+    hasActiveManagedSuppliers: false,
+    legacyFallbackActive: true,
+    loadError: null,
+    loadWarnings: [],
+  }));
+  const handle = renderComponent(SupplierManagerSection, { theme: fakeTheme, onRegistryChanged: () => undefined });
+  await flush();
+  handle.tree = handle.rerender();
+  assert.equal(findByTestId(handle.tree, "dsh-registry-load-warnings"), null);
+  handle.instance.unmount();
+});
+
 test("JSON merge import toast includes refill reminder when strippedRedactedHeaderCount is returned", async () => {
   setupScreen();
   clientMocks.rpcImpls.set(getSupplierRegistry.name, async () => ({
