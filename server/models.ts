@@ -369,9 +369,20 @@ export class ModelCatalogCache {
       bucket.lastError = null;
       if (options?.forceRefresh) {
         const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
-        await paseo.providers
-          .refresh?.({ providers: [this.#providerId as never], ...(cwd ? { cwd } : {}) })
-          .catch(() => undefined);
+        // The local snapshot is authoritative; the daemon refresh is best-effort. Bound the
+        // wait with the same caller budget as the remote path so a hung providers.refresh
+        // RPC can never wedge dispatchJob's catalog fetch. Timeout/abort/errors are swallowed
+        // exactly like the refresh rejection itself: the snapshot below is still returned.
+        const refreshBudgetMs = options?.timeoutMs ?? DEFAULT_FORCE_REFRESH_TIMEOUT_MS;
+        await waitForCaller(
+          (async () => {
+            await paseo.providers
+              .refresh?.({ providers: [this.#providerId as never], ...(cwd ? { cwd } : {}) })
+              .catch(() => undefined);
+          })(),
+          options?.signal,
+          refreshBudgetMs,
+        ).catch(() => undefined);
       }
       return { models: [...localSnapshot.models], providerId: this.#providerId, error: null };
     }

@@ -54,6 +54,15 @@ export interface ManagedDshProviderOptions {
    * a tiny positive value (e.g. 40) to exercise the slow-start path deterministically.
    */
   connectGraceMs?: number;
+  /**
+   * ACP initialize budget forwarded to the SDK's `acpOptions.startupTimeoutMs`
+   * (covers the base connect AND every per-session spawn). Production default is
+   * MANAGED_DSH_STARTUP_TIMEOUT_MS and must not be relaxed there: real dsh boots
+   * in ~25s on a warm quiet host. Test harnesses driving the real CLI on a loaded
+   * machine may inject a larger budget (measured cold boots reach 60-80s under
+   * parallel load) without touching the production constant.
+   */
+  startupTimeoutMs?: number;
 }
 
 /**
@@ -474,6 +483,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     typeof options.connectGraceMs === "number" && Number.isFinite(options.connectGraceMs) && options.connectGraceMs > 0
       ? options.connectGraceMs
       : MANAGED_DSH_CONNECT_GRACE_MS;
+  const startupTimeoutMs =
+    typeof options.startupTimeoutMs === "number" && Number.isFinite(options.startupTimeoutMs) && options.startupTimeoutMs > 0
+      ? options.startupTimeoutMs
+      : MANAGED_DSH_STARTUP_TIMEOUT_MS;
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
@@ -499,7 +512,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     command: ["dsh", "--profile", "acp"],
     acpOptions: {
       perModelThinkingOptions: true,
-      startupTimeoutMs: MANAGED_DSH_STARTUP_TIMEOUT_MS,
+      startupTimeoutMs,
     },
     transformers: [dshAcpTransformer],
   });
@@ -2078,9 +2091,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           options.onProcessFinished?.();
         };
         if (activeInner) {
+          // Bounded close (same 2s ceiling as the inFlight path below): a hung
+          // inner.close() must never block plugin unload. closeInnerOnce is
+          // idempotent and swallows errors, so abandoning the race is safe.
+          const settle = closeInnerOnce(activeInner);
+          let closeTimer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<void>((resolve) => {
+            closeTimer = setTimeout(resolve, 2_000);
+            closeTimer.unref?.();
+          });
           try {
-            await closeInnerOnce(activeInner);
+            await Promise.race([settle, timeout]);
           } finally {
+            if (closeTimer) clearTimeout(closeTimer);
             await finishCleanup();
           }
           return;
@@ -2156,7 +2179,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       deferredMode = true;
       advertisedCapabilitiesSet = new Set(deferredCapabilities);
       console.warn(
-        `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${MANAGED_DSH_STARTUP_TIMEOUT_MS}, cmd=${baseCmd})`,
+        `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${startupTimeoutMs}, cmd=${baseCmd})`,
       );
       return {
         version: 1,
