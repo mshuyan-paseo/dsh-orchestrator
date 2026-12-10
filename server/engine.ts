@@ -2425,6 +2425,14 @@ ${reason}
     return this.buildSnapshot(paseo, settings, { model: viewModel });
   }
 
+  /**
+   * Recovery scan for a job's child agent. Every page of a scan is consumed (up to
+   * MAX_LIST_PAGES) and the globally most recently updated match wins: a newer attempt
+   * can sit on a later page than an older duplicate, so returning on the first matching
+   * page would bind the stale child (e.g. canceling would archive the wrong generation).
+   * Abnormal termination (disposed, RPC error/timeout, repeated/empty cursor, page cap)
+   * reports scanComplete:false while still returning the best match found so far.
+   */
   async #findChildAgentByJobId(paseo: PaseoApi, jobId: string, attempt?: number): Promise<{ foundId: string | null; scanComplete: boolean }> {
     if (typeof paseo.agents.list !== "function") return { foundId: null, scanComplete: false };
     const expectedAttempt = attempt !== undefined ? String(attempt) : null;
@@ -2468,15 +2476,14 @@ ${reason}
             bestUpdatedAt = updatedMs;
           }
         }
-        if (bestId !== null) return { foundId: bestId, scanComplete: true };
         const pageInfo = result.pageInfo as { hasMore?: boolean; nextCursor?: string | null } | undefined;
-        if (pageInfo?.hasMore !== true) return { foundId: null, scanComplete: true };
+        if (pageInfo?.hasMore !== true) return { foundId: bestId, scanComplete: true };
         const next = typeof pageInfo.nextCursor === "string" && pageInfo.nextCursor ? pageInfo.nextCursor : null;
-        if (!next || seen.has(next) || next === cursor) return { foundId: null, scanComplete: false };
+        if (!next || seen.has(next) || next === cursor) return { foundId: bestId, scanComplete: false };
         seen.add(next);
         cursor = next;
       }
-      return { foundId: null, scanComplete: false };
+      return { foundId: bestId, scanComplete: false };
     };
 
     if (expectedAttempt !== null) {

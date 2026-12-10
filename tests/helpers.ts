@@ -19,6 +19,8 @@ export interface FakeAgentState {
   metadata: Record<string, unknown>;
   labels: Record<string, string>;
   timeline: TimelineLikeEntry[];
+  /** Background agents are excluded from list unless includeBackground is set (real daemon contract). */
+  background?: boolean;
 }
 
 export interface RecordedSend {
@@ -40,6 +42,17 @@ export class FakePaseo {
   onRefresh?: () => void;
   spawnGate: Promise<void> | null = null;
   spawnError: Error | null = null;
+  /** Every agentsApi.list call's options, in order (pagination contract assertions). */
+  readonly listCalls: Array<Record<string, unknown>> = [];
+  /**
+   * Optional pathological-wire simulator applied AFTER the honest computation:
+   * tests can force hasMore/nextCursor (repeated cursors, endless pages) without
+   * weakening the default contract-faithful behavior.
+   */
+  listInterceptor?: (
+    options: Record<string, unknown>,
+    computed: { entries: Array<{ agent: Record<string, unknown> }>; pageInfo: { hasMore: boolean; nextCursor: string | null; prevCursor: string | null } },
+  ) => { entries: Array<{ agent: Record<string, unknown> }>; pageInfo: { hasMore: boolean; nextCursor: string | null; prevCursor: string | null } };
   private sequence = 0;
 
   addAgent(partial: Partial<FakeAgentState> & { id: string }): FakeAgentState {
@@ -95,19 +108,68 @@ export class FakePaseo {
       this.addAgent({ id, status: "running", metadata: (options.metadata as Record<string, unknown>) ?? {}, labels: (options.labels as Record<string, string>) ?? {} });
       return this.ref(id);
     },
-    list: async (options?: { filter?: { labels?: Record<string, string> } }) => {
+    /**
+     * Contract-faithful fake of PaseoApi.agents.list (0.20.3 wire schema
+     * FetchAgentsRequestMessageSchema / AgentDirectoryFilterSchema / AgentDirectoryPageInfoSchema):
+     * - filter.labels: exact match on every supplied label;
+     * - filter.includeArchived (default false): archived agents are excluded unless true;
+     * - includeBackground (top level or filter, default false): background agents excluded unless true;
+     * - page: { limit (1..200), cursor? } opaque offset cursor over the stable insertion order.
+     *   Omitting page returns the full matched set in one page (legacy single-page behavior).
+     * The real daemon's default sort is status/attention based; this fake keeps insertion
+     * order, which is sufficient (and deterministic) for pagination-mechanics assertions.
+     */
+    list: async (options?: {
+      includeBackground?: boolean;
+      filter?: { labels?: Record<string, string>; includeArchived?: boolean; includeBackground?: boolean };
+      page?: { limit?: number; cursor?: string };
+    }) => {
+      this.listCalls.push((options ?? {}) as Record<string, unknown>);
       const labels = options?.filter?.labels ?? {};
-      const entries = [...this.agents.values()]
+      const includeArchived = options?.filter?.includeArchived === true;
+      const includeBackground = options?.includeBackground === true || options?.filter?.includeBackground === true;
+      const matched = [...this.agents.values()]
         .filter((agent) => Object.entries(labels).every(([key, value]) => agent.labels[key] === value))
-        .map((agent) => ({
-          agent: {
-            id: agent.id,
-            updatedAt: agent.updatedAt,
-            labels: agent.labels,
-            metadata: agent.metadata,
-          },
-        }));
-      return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+        .filter((agent) => includeArchived || agent.archivedAt === null)
+        .filter((agent) => includeBackground || agent.background !== true);
+      const toEntry = (agent: FakeAgentState) => ({
+        agent: {
+          id: agent.id,
+          updatedAt: agent.updatedAt,
+          labels: agent.labels,
+          metadata: agent.metadata,
+        },
+      });
+      let entries: Array<{ agent: Record<string, unknown> }>;
+      let pageInfo: { hasMore: boolean; nextCursor: string | null; prevCursor: string | null };
+      if (!options?.page) {
+        entries = matched.map(toEntry);
+        pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+      } else {
+        const limit = Math.max(1, Math.min(200, Math.trunc(options.page.limit ?? 100)));
+        const rawCursor = options.page.cursor;
+        let offset = 0;
+        if (rawCursor !== undefined) {
+          const match = /^fake-cursor:(\d+)$/.exec(rawCursor);
+          if (!match) {
+            // Unknown cursor: fail closed with an empty terminal page (documented fake behavior).
+            entries = [];
+            pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+            return this.listInterceptor ? this.listInterceptor((options ?? {}) as Record<string, unknown>, { entries, pageInfo }) : { entries, pageInfo };
+          }
+          offset = Number(match[1]);
+        }
+        const slice = matched.slice(offset, offset + limit);
+        const hasMore = offset + slice.length < matched.length;
+        entries = slice.map(toEntry);
+        pageInfo = {
+          hasMore,
+          nextCursor: hasMore ? `fake-cursor:${offset + slice.length}` : null,
+          prevCursor: offset > 0 ? `fake-cursor:${Math.max(0, offset - limit)}` : null,
+        };
+      }
+      const computed = { entries, pageInfo };
+      return this.listInterceptor ? this.listInterceptor((options ?? {}) as Record<string, unknown>, computed) : computed;
     },
   };
 
