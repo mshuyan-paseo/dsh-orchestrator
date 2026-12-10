@@ -2616,7 +2616,14 @@ test("ensureLauncherFile writes atomically: concurrent upgrades never expose a h
     let stopReader = false;
     let successfulReads = 0;
     const reader = (async () => {
-      while (!stopReader) {
+      // S4 返工 2：先读后查 stop——看到 stop 标志的那轮读取已经完成并计数，保证写入
+      // 全部完成后读者至少再完成一次成功读。旧 while(!stopReader) 先查后读：Linux 上
+      // 8 个并发写可能快于读者首次 5ms 轮询，stop 置位后读者一次都没读就退出，
+      // successfulReads 恒 0 偶发失败（v0.6.0 同样 4/8）。ENOENT 轮不可能看到 stop
+      // （stop 仅在全部写完成后置位，而 ENOENT 意味着首个 rename 尚未发生，且读取与
+      // stop 检查在同一同步段内），因此循环必然以一次成功读收尾。
+      // 核心不变量不变：任何成功读到的内容必须等于完整 launcher（绝不读到半写）。
+      for (;;) {
         try {
           const content = await readFile(launcherPath, "utf8");
           assert.equal(content, DSH_LAUNCHER_SOURCE, "reader observed a partial launcher write");
@@ -2624,6 +2631,7 @@ test("ensureLauncherFile writes atomically: concurrent upgrades never expose a h
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
+        if (stopReader) break;
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     })();
