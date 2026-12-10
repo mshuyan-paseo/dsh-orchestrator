@@ -10,11 +10,16 @@
  * therefore bridges the two dialects at the NDJSON byte level:
  *
  * - Client → DSH: a `session/load` request is rewritten to `session/resume` (every other
- *   field — `id`, `jsonrpc`, `params` — is preserved verbatim). All other lines pass
+ *   field — `id`, `jsonrpc`, `params` — is preserved verbatim) ONLY while the peer has not
+ *   advertised native `agentCapabilities.loadSession === true` in its `initialize` response
+ *   (ACP schema: AgentCapabilities.loadSession, "Whether the agent supports session/load").
+ *   A peer that natively supports `session/load` gets byte-for-byte passthrough, so a future
+ *   dsh implementing native load is never broken by the bridge. All other lines pass
  *   through as raw bytes.
  * - DSH → Client: the response to a tracked `initialize` request gains
- *   `agentCapabilities.loadSession = true` when DSH advertised `sessionCapabilities.resume`,
- *   so the SDK negotiates `session.persistence` and enables `canReopen`.
+ *   `agentCapabilities.loadSession = true` when DSH advertised `sessionCapabilities.resume`
+ *   (and only then), so the SDK negotiates `session.persistence` and enables `canReopen`.
+ *   The same response updates the per-connection bridge state used above.
  * - Probe-only image alignment: a capability-probe launch (no `DSH_ORCH_PATCH_FILE`) with
  *   `DSH_ORCH_ALLOW_PROBE_IMAGE=1` additionally gets `promptCapabilities.image = true`
  *   injected, because the probe negotiates against the user's default model while real
@@ -26,13 +31,16 @@
  * mismatch, missing persistence header, subagent origin, ...) is forwarded untouched so
  * the host sees the real error. There is deliberately NO fallback to `session/new`.
  *
- * RETIREMENT CONDITION: remove this bridge once the Paseo SDK natively supports
- * `session/resume` (i.e. `loadSession` negotiation accepts `sessionCapabilities.resume`
- * and the reopen path sends `session/resume`). Until then, keeping
- * `runAcpProvider({ command })` (instead of the parameter-less `AcpConnector`) is
- * required: the connector signature would disable `session.launch_wrap` and lose the
- * per-session `input.config.env` carrying `DSH_ORCH_PATCH_FILE` / `DSH_ORCH_PROXY_KEY` /
- * the `ELECTRON_RUN_AS_NODE` strip flag.
+ * RETIREMENT CONDITION (both directions): remove this bridge once EITHER
+ * (a) the Paseo SDK natively supports `session/resume` (i.e. `loadSession` negotiation
+ * accepts `sessionCapabilities.resume` and the reopen path sends `session/resume`), OR
+ * (b) dsh natively implements `session/load` and advertises `agentCapabilities.loadSession`
+ * — the conditional rewrite already passes native load through, so (b) needs no code
+ * change to keep working; the bridge retires once no supported dsh requires the rename.
+ * Until then, keeping `runAcpProvider({ command })` (instead of the parameter-less
+ * `AcpConnector`) is required: the connector signature would disable `session.launch_wrap`
+ * and lose the per-session `input.config.env` carrying `DSH_ORCH_PATCH_FILE` /
+ * `DSH_ORCH_PROXY_KEY` / the `ELECTRON_RUN_AS_NODE` strip flag.
  *
  * ## Ephemeral probe/session self-cleanup (Layer B)
  *
@@ -263,11 +271,28 @@ export function initializeIdKey(id: unknown): string {
 }
 
 /**
+ * Per-connection bridge state learned from the peer's `initialize` response.
+ * `nativeLoadSupported` mirrors the ACP `agentCapabilities.loadSession` boolean
+ * (schema.json AgentCapabilities.loadSession: "Whether the agent supports session/load").
+ * When the peer natively supports `session/load`, the bridge passes it through untouched;
+ * otherwise it renames it to the dsh extension `session/resume`.
+ */
+export interface DshBridgeState {
+  nativeLoadSupported: boolean;
+}
+
+export function createDshBridgeState(): DshBridgeState {
+  return { nativeLoadSupported: false };
+}
+
+/**
  * Client → DSH line rewrite. Returns the replacement line text (without `\n`), or `null`
  * when the original bytes must pass through untouched. Only lines that may contain
  * `"initialize"` or `"session/load"` are JSON-parsed; parse failures pass through.
+ * `session/load` is rewritten to `session/resume` ONLY while the peer has not advertised
+ * native `loadSession` support (see DshBridgeState); a native-load peer gets passthrough.
  */
-export function rewriteClientLineForDsh(text: string, pendingInitializeIds: Set<string>): string | null {
+export function rewriteClientLineForDsh(text: string, pendingInitializeIds: Set<string>, bridgeState?: DshBridgeState): string | null {
   if (!text.includes("initialize") && !text.includes("session/load")) return null;
   let msg: unknown;
   try {
@@ -281,6 +306,7 @@ export function rewriteClientLineForDsh(text: string, pendingInitializeIds: Set<
     return null;
   }
   if (msg.method === "session/load") {
+    if (bridgeState?.nativeLoadSupported === true) return null;
     return JSON.stringify({ ...msg, method: "session/resume" });
   }
   return null;
@@ -289,13 +315,15 @@ export function rewriteClientLineForDsh(text: string, pendingInitializeIds: Set<
 /**
  * DSH → Client line rewrite. Consumes a tracked initialize id and aligns capabilities:
  * `loadSession = true` when `sessionCapabilities.resume` is advertised; probe-only
- * `promptCapabilities.image = true` when allowed. Returns replacement text or `null`
- * for raw byte passthrough (only actually-changed messages are re-serialized).
+ * `promptCapabilities.image = true` when allowed. When `options.bridgeState` is given,
+ * records whether the peer NATIVELY advertises `agentCapabilities.loadSession === true`
+ * so the client→DSH path can pass native `session/load` through. Returns replacement
+ * text or `null` for raw byte passthrough (only actually-changed messages are re-serialized).
  */
 export function rewriteDshLineForClient(
   text: string,
   pendingInitializeIds: Set<string>,
-  options: { probeLaunch: boolean; allowProbeImage: boolean },
+  options: { probeLaunch: boolean; allowProbeImage: boolean; bridgeState?: DshBridgeState },
 ): string | null {
   if (pendingInitializeIds.size === 0) return null;
   if (!text.includes('"id"')) return null;
@@ -312,6 +340,9 @@ export function rewriteDshLineForClient(
   if (!isPlainObject(msg.result)) return null;
   const caps = msg.result.agentCapabilities;
   if (!isPlainObject(caps)) return null;
+  if (options.bridgeState) {
+    options.bridgeState.nativeLoadSupported = caps.loadSession === true;
+  }
   let changed = false;
   const sessionCaps = caps.sessionCapabilities;
   const resume = isPlainObject(sessionCaps) ? sessionCaps.resume : undefined;
@@ -728,7 +759,7 @@ function trackEphemeralDshLine(text, state) {
   }
 }
 
-function rewriteClientLineForDsh(text, pendingInitializeIds) {
+function rewriteClientLineForDsh(text, pendingInitializeIds, bridgeState) {
   if (!text.includes("initialize") && !text.includes("session/load")) return null;
   let msg;
   try {
@@ -742,12 +773,13 @@ function rewriteClientLineForDsh(text, pendingInitializeIds) {
     return null;
   }
   if (msg.method === "session/load") {
+    if (bridgeState && bridgeState.nativeLoadSupported === true) return null;
     return JSON.stringify({ ...msg, method: "session/resume" });
   }
   return null;
 }
 
-function rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage) {
+function rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage, bridgeState) {
   if (pendingInitializeIds.size === 0) return null;
   if (!text.includes('"id"')) return null;
   let msg;
@@ -763,6 +795,7 @@ function rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowP
   if (!isPlainObject(msg.result)) return null;
   const caps = msg.result.agentCapabilities;
   if (!isPlainObject(caps)) return null;
+  if (bridgeState) bridgeState.nativeLoadSupported = caps.loadSession === true;
   let changed = false;
   const sessionCaps = caps.sessionCapabilities;
   const resume = isPlainObject(sessionCaps) ? sessionCaps.resume : undefined;
@@ -978,6 +1011,7 @@ const LOAD_MARKER = Buffer.from("session/load");
 const NEW_SESSION_MARKER = Buffer.from("session/new");
 const PROMPT_MARKER = Buffer.from("session/prompt");
 const pendingInitializeIds = new Set();
+const bridgeState = { nativeLoadSupported: false };
 const ephemeralTracking = createEphemeralSessionTrackingState();
 const clientSplitter = createNdJsonLineSplitter();
 const dshSplitter = createNdJsonLineSplitter();
@@ -996,7 +1030,7 @@ const clientLineToChunk = (line) => {
   if (!line.includes(INIT_MARKER) && !line.includes(LOAD_MARKER) && !ephemeralTarget) return Buffer.concat([line, LF]);
   const text = line.toString("utf8").replace(/\r$/, "");
   if (cleanupOnExit) trackEphemeralClientLine(text, ephemeralTracking);
-  const rewritten = rewriteClientLineForDsh(text, pendingInitializeIds);
+  const rewritten = rewriteClientLineForDsh(text, pendingInitializeIds, bridgeState);
   return rewritten === null ? Buffer.concat([line, LF]) : Buffer.from(rewritten + "\n", "utf8");
 };
 const dshLineToChunk = (line) => {
@@ -1004,7 +1038,7 @@ const dshLineToChunk = (line) => {
   if (pendingInitializeIds.size === 0 && !ephemeralTarget) return Buffer.concat([line, LF]);
   const text = line.toString("utf8").replace(/\r$/, "");
   if (ephemeralTarget) trackEphemeralDshLine(text, ephemeralTracking);
-  const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage);
+  const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage, bridgeState);
   return rewritten === null ? Buffer.concat([line, LF]) : Buffer.from(rewritten + "\n", "utf8");
 };
 // Unterminated DSH residue keeps its no-\n form; only a tracked initialize may rewrite it.
@@ -1013,7 +1047,7 @@ const dshRestToChunk = (rest) => {
   if (pendingInitializeIds.size === 0 && !ephemeralTarget) return rest;
   const text = rest.toString("utf8").replace(/\r$/, "");
   if (ephemeralTarget) trackEphemeralDshLine(text, ephemeralTracking);
-  const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage);
+  const rewritten = rewriteDshLineForClient(text, pendingInitializeIds, probeLaunch, allowProbeImage, bridgeState);
   return rewritten === null ? rest : Buffer.from(rewritten, "utf8");
 };
 

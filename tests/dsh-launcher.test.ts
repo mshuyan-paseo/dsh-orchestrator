@@ -20,6 +20,7 @@ import { PassThrough, type Writable } from "node:stream";
 import test from "node:test";
 import { waitFor } from "./helpers.ts";
 import {
+  createDshBridgeState,
   createEphemeralSessionTrackingState,
   createLinePipe,
   createNdJsonLineSplitter,
@@ -412,11 +413,13 @@ async function startLauncherHarness(
   extraArgs: string[] = [],
   /** Full env override (no process.env merge) — mirrors runLauncherForArgv's fullEnv contract. */
   fullEnv?: Record<string, string>,
+  /** Agent script override (default: resume-only fake bridge agent). */
+  agentScript: string = FAKE_BRIDGE_AGENT_SCRIPT,
 ): Promise<LauncherHarness> {
   const launcherPath = join(dir, "dsh-launcher.mjs");
   await ensureLauncherFile(launcherPath);
   const agentPath = join(dir, "fake-bridge-agent.mjs");
-  await writeFile(agentPath, FAKE_BRIDGE_AGENT_SCRIPT, "utf8");
+  await writeFile(agentPath, agentScript, "utf8");
   const logPath = join(dir, "agent-lines.log");
   const rawLogPath = join(dir, "agent-raw.log");
   await writeFile(logPath, "", "utf8");
@@ -550,6 +553,128 @@ test("generated launcher bridges initialize capabilities and session/load→sess
     assert.ok(methods.includes("session/resume"));
     assert.equal(methods.includes("session/load"), false, "agent must never see session/load");
     assert.equal(methods.includes("session/new"), false, "no silent session/new fallback");
+  } finally {
+    if (harness) await harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S4 P2-1：session/load 按对端 initialize 能力条件改写（前向兼容加固）
+// ---------------------------------------------------------------------------
+
+test("rewriteClientLineForDsh passes session/load through once the peer advertises native loadSession (S4 P2-1)", () => {
+  const pending = new Set<string>();
+  const bridgeState = createDshBridgeState();
+  const load = JSON.stringify({ jsonrpc: "2.0", id: 42, method: "session/load", params: { sessionId: "native-abc", cwd: "E:\\work", mcpServers: [] } });
+
+  // 未知对端能力（默认 false）：保持既有 resume 改写。
+  const rewritten = rewriteClientLineForDsh(load, pending, bridgeState);
+  assert.ok(rewritten);
+  assert.equal((JSON.parse(rewritten!) as { method: string }).method, "session/resume");
+
+  // 对端 initialize 响应原生广告 loadSession:true → 记录状态。
+  const initResponse = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, list: {} } } },
+  });
+  pending.add("number:1");
+  const aligned = rewriteDshLineForClient(initResponse, pending, { probeLaunch: false, allowProbeImage: false, bridgeState });
+  assert.equal(aligned, null, "native loadSession needs no injection");
+  assert.equal(bridgeState.nativeLoadSupported, true);
+
+  // 此后 session/load 必须原样透传。
+  assert.equal(rewriteClientLineForDsh(load, pending, bridgeState), null);
+
+  // 仅广告 resume（当前 dsh）：状态保持 false，改写继续。
+  const resumeState = createDshBridgeState();
+  const resumeInit = JSON.stringify({ jsonrpc: "2.0", id: 2, result: DSH_INITIALIZE_RESULT });
+  const pending2 = new Set<string>(["number:2"]);
+  rewriteDshLineForClient(resumeInit, pending2, { probeLaunch: false, allowProbeImage: false, bridgeState: resumeState });
+  assert.equal(resumeState.nativeLoadSupported, false);
+  const rewritten2 = rewriteClientLineForDsh(load, pending2, resumeState);
+  assert.ok(rewritten2);
+  assert.equal((JSON.parse(rewritten2!) as { method: string }).method, "session/resume");
+
+  // 不传 bridgeState 的旧调用方式：行为与修复前一致（改写）。
+  const rewritten3 = rewriteClientLineForDsh(load, new Set<string>());
+  assert.ok(rewritten3);
+  assert.equal((JSON.parse(rewritten3!) as { method: string }).method, "session/resume");
+});
+
+const FAKE_NATIVE_LOAD_AGENT_SCRIPT = `
+import { appendFileSync } from "node:fs";
+const logPath = process.argv[2];
+const rawLogPath = process.argv[3];
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+function handleLine(line) {
+  appendFileSync(logPath, line + "\\n");
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { image: false, audio: false, embeddedContext: false },
+        sessionCapabilities: { close: {}, list: {} },
+      },
+    } });
+    return;
+  }
+  if (msg.method === "session/load") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [], loadedSessionId: msg.params.sessionId } });
+    return;
+  }
+  if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "UNEXPECTED session/resume reached a native-load agent" } });
+    return;
+  }
+  if (msg.id !== undefined) send({ jsonrpc: "2.0", id: msg.id, result: { ok: true, method: msg.method } });
+}
+let pending = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  appendFileSync(rawLogPath, chunk);
+  const buf = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+  let start = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0a) {
+      handleLine(buf.subarray(start, i).toString("utf8").replace(/\\r$/, ""));
+      start = i + 1;
+    }
+  }
+  pending = start < buf.length ? buf.subarray(start) : Buffer.alloc(0);
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+test("generated launcher passes session/load through untouched when the peer advertises native loadSession (S4 P2-1 E2E)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-native-load-"));
+  let harness: LauncherHarness | null = null;
+  try {
+    harness = await startLauncherHarness(dir, {}, [], undefined, FAKE_NATIVE_LOAD_AGENT_SCRIPT);
+    harness.sendLine({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    const init = await harness.waitForResponse(1);
+    const caps = (init.result as { agentCapabilities: Record<string, unknown> }).agentCapabilities;
+    assert.equal(caps.loadSession, true, "native capability must survive untouched");
+
+    harness.sendLine({
+      jsonrpc: "2.0",
+      id: "load-2",
+      method: "session/load",
+      params: { sessionId: "native-xyz", cwd: join(dir, "workspace"), mcpServers: [] },
+    });
+    const loaded = await harness.waitForResponse("load-2");
+    assert.deepEqual(loaded.result, { configOptions: [], loadedSessionId: "native-xyz" }, "native session/load must reach the agent and succeed");
+
+    await harness.close();
+    harness = null;
+
+    const agentLines = (await readFile(join(dir, "agent-lines.log"), "utf8")).split("\n").filter(Boolean);
+    const methods = agentLines.map((l) => (JSON.parse(l) as { method?: string }).method);
+    assert.ok(methods.includes("session/load"), "native-load agent must receive session/load");
+    assert.equal(methods.includes("session/resume"), false, "bridge must NOT rename to resume for a native-load peer");
   } finally {
     if (harness) await harness.close();
     await rm(dir, { recursive: true, force: true });
@@ -1610,7 +1735,7 @@ interface BodyTrackingState {
 test("N2 加固: LAUNCHER_BODY Layer B 纯函数与 TS 助手行为级一致（真实加载 body 函数块跑同一向量）", async () => {
   const body = DSH_LAUNCHER_SOURCE;
   const startMarker = "function isPlainObject(value) {";
-  const endMarker = "function rewriteClientLineForDsh(text, pendingInitializeIds) {";
+  const endMarker = "function rewriteClientLineForDsh(text, pendingInitializeIds, bridgeState) {";
   const start = body.indexOf(startMarker);
   const end = body.indexOf(endMarker);
   assert.ok(start >= 0 && end > start, "body pure-function block markers must exist");
