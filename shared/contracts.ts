@@ -121,6 +121,8 @@ export const resetState = defineRpc({
 export const statusUpdates = defineSubscription({
   name: "dsh-orchestrator.updates",
   input: z.object({
+    // 客户端重订阅令牌：useSubscription 按输入浅比较决定是否重订阅，重连靠此字段变化触发，
+    // 服务端不消费、不得删除（S4 返工，主控选项 B；见 reports/S4.md P2-2 停手项实证）。
     reconnectSeq: z.number().int().nonnegative().optional(),
     model: z.string().trim().min(1).optional(),
   }),
