@@ -29,7 +29,7 @@ async function waitForEvent(
 
 test(
   "real dsh --profile acp --patch E2E covers dual-supplier in-place switch across gzip 429, 402, 503 quota prose, and 200 SSE",
-  { timeout: 120_000 },
+  { timeout: 300_000 },
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-real-cli-e2e-"));
     const proxy = new LocalUpstreamProxy();
@@ -155,6 +155,9 @@ test(
         proxy,
         dshHome,
         patchDir,
+        // 测试夹具预算：真 dsh 完整 boot 在负载/冷文件缓存下实测 56-82s（S4 P1-A 探针），
+        // 生产默认 60s 不变，仅测试注入更大 initialize 预算。
+        startupTimeoutMs: 180_000,
       });
 
       const launchEnv: Record<string, string> = {};
@@ -206,7 +209,7 @@ test(
         },
       });
 
-      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-dsh-e2e", 45_000);
+      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-dsh-e2e", 150_000);
 
       // 1. Gzip HTTP 429 on localmock1
       scenario = "gzip-429";
@@ -403,7 +406,7 @@ test(
 
 test(
   "real dsh --profile acp --patch E2E works from SupplierStore even when ~/.dsh acp/cordis.patch.yml has broken deleted-provider and leaks no secret",
-  { timeout: 120_000 },
+  { timeout: 300_000 },
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-managed-e2e-"));
     const proxy = new LocalUpstreamProxy();
@@ -510,6 +513,7 @@ test(
         supplierStore: store,
         dshHome,
         patchDir,
+        startupTimeoutMs: 180_000,
       });
 
       const launchEnv: Record<string, string> = {};
@@ -562,7 +566,7 @@ test(
           persist: true,
         },
       });
-      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-managed-e2e", 45_000);
+      await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-managed-e2e", 150_000);
 
       // Inspect patch file on disk: must use proxy placeholder env and NEVER contain realSecret
       const activePatches = (await readdir(patchDir)).filter((n) => n.endsWith(".yml"));
