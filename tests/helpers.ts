@@ -1,13 +1,41 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
+import { accessSync, constants } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DshOrchestrator } from "../server/engine.ts";
+import { resolveCommandOnWindowsPath } from "../server/dsh-launcher.ts";
 import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type ManagedJob } from "../server/state-store.ts";
 import type { TimelineLikeEntry } from "../server/timeline.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
+
+/**
+ * 真 dsh E2E 守卫（S4 返工 3）：PATH 上找不到 dsh CLI 时立即抛出明确原因，
+ * 测试快速失败而非静默跳过或空等启动预算超时。Windows 复用 launcher 的
+ * PATH/PATHEXT 解析（与真实 spawn 同一套规则）；POSIX 逐目录检查可执行位。
+ */
+export function requireRealDshCli(): string {
+  if (process.platform === "win32") {
+    const hit = resolveCommandOnWindowsPath("dsh", process.env.PATH ?? "", process.env.PATHEXT);
+    if (hit) return hit;
+  } else {
+    for (const dir of (process.env.PATH ?? "").split(":")) {
+      if (!dir) continue;
+      const candidate = join(dir, "dsh");
+      try {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      } catch {
+        // keep scanning
+      }
+    }
+  }
+  throw new Error(
+    "dsh CLI 未安装：PATH 上找不到 dsh（真 dsh E2E 需要全局安装 dsh CLI；本用例快速失败，不静默跳过）",
+  );
+}
 
 export interface FakeAgentState {
   id: string;

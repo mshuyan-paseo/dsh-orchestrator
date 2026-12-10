@@ -28,6 +28,7 @@ import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES } from "../serv
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import { compatForPreset } from "../shared/suppliers.ts";
+import { requireRealDshCli } from "./helpers.ts";
 
 // ---------------------------------------------------------------------------
 // 基础设施：loopback mock OpenAI SSE 上游（捕获完整请求体）
@@ -125,6 +126,15 @@ async function waitForEvent(
   while (Date.now() - startedAt < timeoutMs) {
     const match = events.find(predicate);
     if (match) return match;
+    // S4 返工 3：已出现 predicate 不接受的 request.failed 时，期望事件不可能再到达
+    // （如 dsh spawn 失败），立即失败并带出失败原文，不再空等预算。
+    // 等待 request.failed 本身的用例（E2E 2）predicate 命中该事件，不会自触发。
+    const failed = events.find((e) => e.type === "request.failed" && !predicate(e));
+    if (failed && failed.type === "request.failed") {
+      throw new Error(
+        `request.failed observed while waiting: requestId=${failed.requestId} error=${failed.error?.message}. Seen: ${events.map((e) => e.type).join(", ")}`,
+      );
+    }
     await new Promise((r) => setTimeout(r, 30));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for event. Seen: ${events.map((e) => e.type).join(", ")}`);
@@ -355,6 +365,7 @@ test(
   "6层E2E 1: 真跨重启续聊 — 全新 Proxy2/新端口恢复会话，历史消息真实加载并经 P2 发往上游",
   { timeout: 600_000 },
   async () => {
+    requireRealDshCli();
     const dir = await mkdtemp(join(tmpdir(), "dsh-resume-e2e-cross-"));
     const dshHome = join(dir, ".dsh");
     assert.notEqual(dshHome, join(homedir(), ".dsh"), "isolation invariant: never the real ~/.dsh");
@@ -447,6 +458,7 @@ test(
   "6层E2E 2: 跨重启异 cwd 诚实失败 — request.failed 携带 DSH 原文，无 opened/ready，上游零请求",
   { timeout: 600_000 },
   async () => {
+    requireRealDshCli();
     const dir = await mkdtemp(join(tmpdir(), "dsh-resume-e2e-badcwd-"));
     const dshHome = join(dir, ".dsh");
     assert.notEqual(dshHome, join(homedir(), ".dsh"), "isolation invariant: never the real ~/.dsh");
@@ -520,6 +532,7 @@ test(
   "6层E2E 3: 纯文本启动切多模态附图 — 二层中文预检精准拦截（非 DSH 英文报错），会话保持存活",
   { timeout: 360_000 },
   async () => {
+    requireRealDshCli();
     const dir = await mkdtemp(join(tmpdir(), "dsh-resume-e2e-img-"));
     const dshHome = join(dir, ".dsh");
     assert.notEqual(dshHome, join(homedir(), ".dsh"), "isolation invariant: never the real ~/.dsh");

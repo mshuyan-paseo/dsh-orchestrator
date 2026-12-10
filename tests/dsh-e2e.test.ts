@@ -12,6 +12,7 @@ import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+import { requireRealDshCli } from "./helpers.ts";
 
 async function waitForEvent(
   events: ProviderEvent[],
@@ -22,6 +23,14 @@ async function waitForEvent(
   while (Date.now() - startedAt < timeoutMs) {
     const match = events.find(predicate);
     if (match) return match;
+    // S4 返工 3：已出现 predicate 不接受的 request.failed 时，期望事件不可能再到达
+    // （如 dsh spawn 失败），立即失败并带出失败原文，不再空等预算。
+    const failed = events.find((e) => e.type === "request.failed" && !predicate(e));
+    if (failed && failed.type === "request.failed") {
+      throw new Error(
+        `request.failed observed while waiting: requestId=${failed.requestId} error=${failed.error?.message}. Seen: ${events.map((e) => e.type).join(", ")}`,
+      );
+    }
     await new Promise((r) => setTimeout(r, 30));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for event. Seen: ${events.map((e) => e.type).join(", ")}`);
@@ -31,6 +40,7 @@ test(
   "real dsh --profile acp --patch E2E covers dual-supplier in-place switch across gzip 429, 402, 503 quota prose, and 200 SSE",
   { timeout: 300_000 },
   async () => {
+    requireRealDshCli();
     const dir = await mkdtemp(join(tmpdir(), "dsh-real-cli-e2e-"));
     const proxy = new LocalUpstreamProxy();
 
@@ -408,6 +418,7 @@ test(
   "real dsh --profile acp --patch E2E works from SupplierStore even when ~/.dsh acp/cordis.patch.yml has broken deleted-provider and leaks no secret",
   { timeout: 300_000 },
   async () => {
+    requireRealDshCli();
     const dir = await mkdtemp(join(tmpdir(), "dsh-managed-e2e-"));
     const proxy = new LocalUpstreamProxy();
     const realSecret = "sk-e2e-managed-secret-do-not-write";
