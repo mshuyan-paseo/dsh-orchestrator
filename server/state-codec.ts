@@ -89,13 +89,16 @@ export interface ManagedJob {
   cwd: string;
   /**
    * Model name this job is pinned to. Optional for backward compatibility: state written before
-   * per-job model selection may omit it, and the engine falls back to `settings.targetModel`.
+   * per-job model selection may omit it, and the engine falls back to the live catalog default
+   * (`#resolveDefaultModel` → `resolveDefaultTargetModel`, honoring the managed store's
+   * `routingRoles.defaultModel` preference when active). Settings no longer carry a targetModel.
    */
   targetModel?: string;
   /**
    * Reasoning level requested for this job. Optional for backward compatibility: when omitted the
-   * engine falls back to `settings.thinkingOptionId`. Pinned at dispatch/follow-up so failover and
-   * recovery never drift back to the live global default.
+   * engine falls back to `DEFAULT_THINKING_OPTION` (shared/settings.ts), resolved against the
+   * selected model's advertised levels. Settings no longer carry a thinkingOptionId. Pinned at
+   * dispatch/follow-up so failover and recovery never drift back to the live global default.
    */
   requestedThinkingOptionId?: ThinkingLevel;
   attempts: number;
