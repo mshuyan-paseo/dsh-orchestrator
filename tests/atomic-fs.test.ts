@@ -187,12 +187,18 @@ test("修复4: plain writeFile phase retries transient locks (no writeFileImpl, 
 });
 
 test("修复4: fsync mode retries pair every opened handle with close (no descriptor leak)", async () => {
-  resetFs();
+  // POSIX fsync 在 rename 后额外打开父目录句柄做一次目录 fsync（server/atomic-fs.ts），
+  // Windows 没有这一步。期望句柄数按平台推导；核心不变量——每个成功打开的句柄都被
+  // 恰好关闭一次——在两个平台上都显式断言，不削弱（S4 返工 1）。
+  const dirFsyncHandles = process.platform === "win32" ? 0 : 1;
+
   // First attempt: handle.writeFile fails with EPERM; second attempt succeeds.
+  resetFs();
   inject.writeFailures = 1;
   await atomicWriteFileWithRetry(target, "payload-fsync", { tmpPath, fsync: true, retryDelaysMs: [1, 1] });
-  assert.equal(counters.open, 2);
-  assert.equal(counters.close, 2, "each retried attempt must close its own handle");
+  assert.equal(counters.open, 2 + dirFsyncHandles);
+  assert.equal(counters.close, 2 + dirFsyncHandles, "each retried attempt must close its own handle");
+  assert.equal(counters.close, counters.open, "no descriptor leak: every successful open is closed");
   assert.equal(counters.write, 2);
   assert.equal(memFiles.get(target), "payload-fsync");
 
@@ -200,8 +206,8 @@ test("修复4: fsync mode retries pair every opened handle with close (no descri
   resetFs();
   inject.openFailures = 2;
   await atomicWriteFileWithRetry(target, "payload-open", { tmpPath, fsync: true, retryDelaysMs: [1, 1, 1] });
-  assert.equal(counters.open, 3);
-  assert.equal(counters.close, 1);
+  assert.equal(counters.open, 3 + dirFsyncHandles);
+  assert.equal(counters.close, 1 + dirFsyncHandles, "only successful opens own a close");
   assert.equal(memFiles.get(target), "payload-open");
 });
 

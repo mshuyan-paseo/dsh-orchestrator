@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -426,7 +426,6 @@ test("SupplierStore #persist rolls back secrets when providers write fails", asy
   const dir = await mkdtemp(join(tmpdir(), "dsh-sup-rollback-"));
   const providersFilePath = join(dir, "providers.json");
   const secretsFilePath = join(dir, "secrets.json");
-  const brokenProvidersFilePath = join(dir, "broken-providers", "providers.json");
   try {
     // seed a valid store
     const store = new SupplierStore({ providersFilePath, secretsFilePath });
@@ -436,21 +435,22 @@ test("SupplierStore #persist rolls back secrets when providers write fails", asy
       apiKey: "initial-secret",
     });
 
-    // create a file where providers.json directory should be, forcing mkdir to fail
-    const blockingFile = join(dir, "broken-providers");
-    await writeFile(blockingFile, "", "utf8");
-    const storeBroken = new SupplierStore({
-      providersFilePath: brokenProvidersFilePath,
-      secretsFilePath,
-    });
+    // 跨平台写失败注入（S4 返工 2）：load 完成后把 providers.json 换成同名目录，
+    // 原子写的 rename(tmp, providers.json) 在 Windows 与 Linux 上都必然失败
+    // （EISDIR/ENOTDIR/EPERM/EEXIST 之一）。旧做法「把父目录建成文件」在 Linux 上
+    // 会让 load() 读路径报 ENOTDIR（产品 fail-closed 正确语义：数据路径结构非法
+    // 视同损坏而非缺失），测试不应依赖该平台差异。
+    const storeBroken = new SupplierStore({ providersFilePath, secretsFilePath });
     await storeBroken.load();
+    await rm(providersFilePath, { force: true });
+    await mkdir(providersFilePath);
     await assert.rejects(
       () =>
         storeBroken.upsertSupplier({
           supplier: makeSupplier("beta", ["glm-5.3"]),
           apiKey: "new-secret",
         }),
-      /EISDIR|ENOTDIR|ENOENT|EEXIST/,
+      /EISDIR|ENOTDIR|EPERM|EEXIST|ENOTEMPTY/,
     );
 
     // secrets.json should still contain the last committed secret
@@ -466,28 +466,24 @@ test("SupplierStore first failed persist removes empty secrets.json instead of l
   const dir = await mkdtemp(join(tmpdir(), "dsh-sup-first-fail-"));
   const providersFilePath = join(dir, "providers.json");
   const secretsFilePath = join(dir, "secrets.json");
-  const brokenProvidersFilePath = join(dir, "broken-providers", "providers.json");
   try {
-    // seed a store without secrets on disk
-    const store = new SupplierStore({ providersFilePath, secretsFilePath });
-    await store.load();
+    // load 时两文件均缺失（干净 ENOENT，两平台一致）→ 空状态成功加载。
+    const storeBroken = new SupplierStore({ providersFilePath, secretsFilePath });
+    await storeBroken.load();
     assert.equal(await fileExists(secretsFilePath), false);
 
-    // create a file where providers.json directory should be, forcing mkdir to fail
-    const blockingFile = join(dir, "broken-providers");
-    await writeFile(blockingFile, "", "utf8");
-    const storeBroken = new SupplierStore({
-      providersFilePath: brokenProvidersFilePath,
-      secretsFilePath,
-    });
-    await storeBroken.load();
+    // 跨平台写失败注入（S4 返工 2）：load 成功后把 providers.json 建成目录，
+    // rename 目标为目录在两平台都失败；首次 persist 的 secrets 回滚分支应删除
+    // 刚创建的 secrets.json（hadSecretsFile=false 且旧 #secrets 为空）。
+    // 注入必须在 load 之后：load 失败会走 loadError 禁写分支，回滚路径将被空过。
+    await mkdir(providersFilePath);
     await assert.rejects(
       () =>
         storeBroken.upsertSupplier({
           supplier: makeSupplier("beta", ["glm-5.3"]),
           apiKey: "new-secret",
         }),
-      /EISDIR|ENOTDIR|ENOENT|EEXIST/,
+      /EISDIR|ENOTDIR|EPERM|EEXIST|ENOTEMPTY/,
     );
 
     // secrets.json should not have been left as an new empty file
