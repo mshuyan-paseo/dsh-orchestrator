@@ -138,29 +138,227 @@ test("DSH-L1: edit->save round trip with [REDACTED] placeholders preserves store
   assert.equal(store.getDocument().suppliers[0]!.headers["x-api-key"], undefined);
 });
 
-test("DSH-L1: resolveRedactedRequestHeaders backfills same-origin placeholders and drops unresolvable ones", async (t) => {
+test("P4-10: resolveRedactedHeaders is the single origin-based decision function", async () => {
   const mod = (await import("../shared/suppliers.ts")) as Record<string, unknown>;
-  const resolve = mod.resolveRedactedRequestHeaders as
-    | ((headers: Readonly<Record<string, string>>, stored: Readonly<Record<string, string>> | null) => Record<string, string>)
+  const resolve = mod.resolveRedactedHeaders as
+    | ((
+        previous: { baseURL: string; headers: Readonly<Record<string, string>> } | null,
+        next: { baseURL: string; headers: Readonly<Record<string, string>> },
+      ) => { headers: Record<string, string>; unresolved: string[] })
     | undefined;
-  assert.equal(typeof resolve, "function", "shared/suppliers.ts must export resolveRedactedRequestHeaders");
+  const sameOrigin = mod.sameUrlOrigin as ((a: string, b: string) => boolean) | undefined;
+  assert.equal(typeof resolve, "function", "shared/suppliers.ts must export resolveRedactedHeaders");
+  assert.equal(typeof sameOrigin, "function", "shared/suppliers.ts must export sameUrlOrigin");
 
-  const stored = { "X-Api-Key": "sk-stored-real-value", Authorization: "Bearer stored-auth" };
-  // Case-insensitive backfill; non-secret values pass through.
+  const previous = {
+    baseURL: "https://a.example.com/v1",
+    headers: { "X-Api-Key": "sk-stored-real-value", Authorization: "Bearer stored-auth" },
+  };
+  // Same origin (path edited): case-insensitive backfill; non-secret values pass through.
+  const same = resolve!(previous, {
+    baseURL: "https://a.example.com/v2",
+    headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, authorization: REDACTED_SECRET_PLACEHOLDER, "X-Trace": "t2" },
+  });
+  assert.deepEqual(same.headers, { "x-api-key": "sk-stored-real-value", authorization: "Bearer stored-auth", "X-Trace": "t2" });
+  assert.deepEqual(same.unresolved, []);
+
+  // Cross origin: never backfill; every secret placeholder is reported unresolved by its given name.
+  const cross = resolve!(previous, {
+    baseURL: "https://evil.example.net/v1",
+    headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, Authorization: REDACTED_SECRET_PLACEHOLDER, "X-Trace": "t2" },
+  });
+  assert.deepEqual(cross.headers, { "X-Trace": "t2" });
+  assert.deepEqual(cross.unresolved, ["x-api-key", "Authorization"]);
+
+  // Explicitly typed values are never overwritten, even cross-origin.
   assert.deepEqual(
-    resolve!({ "x-api-key": REDACTED_SECRET_PLACEHOLDER, authorization: REDACTED_SECRET_PLACEHOLDER, "X-Trace": "t2" }, stored),
-    { "x-api-key": "sk-stored-real-value", authorization: "Bearer stored-auth", "X-Trace": "t2" },
-  );
-  // Explicitly typed values are never overwritten.
-  assert.deepEqual(
-    resolve!({ "x-api-key": "sk-typed-new" }, stored),
+    resolve!(previous, { baseURL: "https://evil.example.net/v1", headers: { "x-api-key": "sk-typed-new" } }).headers,
     { "x-api-key": "sk-typed-new" },
   );
-  // No stored supplier (new draft / cross-origin): placeholders are dropped, never sent literally.
-  assert.deepEqual(resolve!({ "x-api-key": REDACTED_SECRET_PLACEHOLDER, "X-Trace": "t2" }, null), { "X-Trace": "t2" });
-  // Stored value missing or itself a placeholder: drop.
-  assert.deepEqual(resolve!({ cookie: REDACTED_SECRET_PLACEHOLDER }, stored), {});
-  assert.deepEqual(resolve!({ "x-api-key": REDACTED_SECRET_PLACEHOLDER }, { "x-api-key": REDACTED_SECRET_PLACEHOLDER }), {});
+  // No previous supplier (new draft): placeholders are unresolved, never kept literally.
+  assert.deepEqual(resolve!(null, { baseURL: "https://a.example.com/v1", headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, "X-Trace": "t2" } }), {
+    headers: { "X-Trace": "t2" },
+    unresolved: ["x-api-key"],
+  });
+  // Same origin but no stored value / stored value itself a placeholder: unresolved.
+  assert.deepEqual(resolve!(previous, { baseURL: "https://a.example.com/v1", headers: { cookie: REDACTED_SECRET_PLACEHOLDER } }).unresolved, ["cookie"]);
+  assert.deepEqual(
+    resolve!({ baseURL: "https://a.example.com/v1", headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER } }, { baseURL: "https://a.example.com/v1", headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER } }).unresolved,
+    ["x-api-key"],
+  );
   // Non-secret header names with a literal [REDACTED] value pass through untouched.
-  assert.deepEqual(resolve!({ "X-Trace": REDACTED_SECRET_PLACEHOLDER }, stored), { "X-Trace": REDACTED_SECRET_PLACEHOLDER });
+  assert.deepEqual(
+    resolve!(previous, { baseURL: "https://a.example.com/v1", headers: { "X-Trace": REDACTED_SECRET_PLACEHOLDER } }).headers,
+    { "X-Trace": REDACTED_SECRET_PLACEHOLDER },
+  );
+
+  // origin = protocol + host + port; path/query are irrelevant; invalid URLs are never "same".
+  assert.equal(sameOrigin!("https://a.example.com/v1", "https://a.example.com/v2"), true);
+  assert.equal(sameOrigin!("https://a.example.com:443/v1", "https://a.example.com/v2"), true);
+  assert.equal(sameOrigin!("http://a.example.com/v1", "https://a.example.com/v1"), false);
+  assert.equal(sameOrigin!("https://a.example.com:8443/v1", "https://a.example.com/v1"), false);
+  assert.equal(sameOrigin!("https://a.example.com/v1", "https://b.example.com/v1"), false);
+  assert.equal(sameOrigin!("not a url", "https://a.example.com/v1"), false);
+});
+
+test("P4-10: cross-origin save with placeholders is rejected, names the headers, and persists nothing", async (t) => {
+  const { dir, store } = await makeStore(t, "dsh-p4-cross-origin-save-");
+  await store.upsertSupplier({
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://a.example.com/v1",
+      headers: { "x-api-key": "sk-stored-secret-123", "x-trace": "visible" },
+    }),
+    apiKey: "sk-main-secret-456",
+  });
+  const providersPath = join(dir, "providers.json");
+  const beforeBytes = await readFile(providersPath, "utf8");
+
+  // The editor only ever sees the placeholder; the user changes ONLY the baseURL to another origin.
+  const view = store.getPublicView().find((s) => s.id === "tp1")!;
+  assert.equal(view.headers["x-api-key"], REDACTED_SECRET_PLACEHOLDER);
+  await assert.rejects(
+    () =>
+      store.upsertSupplier({
+        previousId: "tp1",
+        supplier: makeSupplier("tp1", {
+          baseURL: "https://evil.example.net/v1",
+          headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, "x-trace": "visible" },
+        }),
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /x-api-key/, "rejection must name the header that needs re-entry");
+      assert.doesNotMatch(err.message, /sk-stored-secret-123/, "rejection must never echo the secret value");
+      return true;
+    },
+  );
+  // Nothing persisted: the stored supplier keeps its old origin and real header value.
+  assert.equal(await readFile(providersPath, "utf8"), beforeBytes, "rejected save must not touch providers.json");
+  const stored = store.getDocument().suppliers[0]!;
+  assert.equal(stored.baseURL, "https://a.example.com/v1");
+  assert.equal(stored.headers["x-api-key"], "sk-stored-secret-123");
+  assert.equal(store.getSecret("tp1"), "sk-main-secret-456");
+
+  // Multiple unresolved placeholders are all listed.
+  await assert.rejects(
+    () =>
+      store.upsertSupplier({
+        previousId: "tp1",
+        supplier: makeSupplier("tp1", {
+          baseURL: "https://evil.example.net/v1",
+          headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, Authorization: REDACTED_SECRET_PLACEHOLDER },
+        }),
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /x-api-key/);
+      assert.match(err.message, /Authorization/);
+      return true;
+    },
+  );
+  assert.equal(await readFile(providersPath, "utf8"), beforeBytes);
+});
+
+test("P4-10: same-origin save with a path change still backfills placeholders", async (t) => {
+  const { store } = await makeStore(t, "dsh-p4-same-origin-save-");
+  await store.upsertSupplier({
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://a.example.com/v1",
+      headers: { "x-api-key": "sk-stored-secret-123" },
+    }),
+  });
+  await store.upsertSupplier({
+    previousId: "tp1",
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://a.example.com/v2",
+      headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER },
+    }),
+  });
+  const stored = store.getDocument().suppliers[0]!;
+  assert.equal(stored.baseURL, "https://a.example.com/v2");
+  assert.equal(stored.headers["x-api-key"], "sk-stored-secret-123", "same-origin path edit keeps the stored value");
+});
+
+test("P4-10: cross-origin save without placeholders still saves; API Key keep-on-blank semantics unchanged", async (t) => {
+  const { store } = await makeStore(t, "dsh-p4-cross-origin-clean-");
+  await store.upsertSupplier({
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://a.example.com/v1",
+      headers: { "x-api-key": "sk-old-header" },
+    }),
+    apiKey: "sk-main-secret-456",
+  });
+  // No placeholders in the request: the save proceeds with the explicitly typed header value.
+  await store.upsertSupplier({
+    previousId: "tp1",
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://evil.example.net/v1",
+      headers: { "x-api-key": "sk-typed-for-new-origin" },
+    }),
+  });
+  const stored = store.getDocument().suppliers[0]!;
+  assert.equal(stored.baseURL, "https://evil.example.net/v1");
+  assert.equal(stored.headers["x-api-key"], "sk-typed-for-new-origin");
+  // API Key「留空则沿用」follows the supplier id exactly as before (explicitly unchanged by P4-10).
+  assert.equal(store.getSecret("tp1"), "sk-main-secret-456");
+});
+
+test("P4-10: import uses the same origin decision — same-origin path change backfills, cross-origin drops and counts", async (t) => {
+  const { store } = await makeStore(t, "dsh-p4-import-origin-");
+  await store.upsertSupplier({
+    supplier: makeSupplier("tp1", {
+      baseURL: "https://a.example.com/v1",
+      headers: { "x-api-key": "sk-stored-import-secret" },
+    }),
+  });
+
+  // External import (stripExternalApiKeyEnv) with a same-origin path edit: unified rule backfills.
+  const sameOriginImport = await store.importSuppliers({
+    suppliers: [
+      makeSupplier("tp1", {
+        baseURL: "https://a.example.com/v2",
+        headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER },
+      }),
+    ],
+    mode: "merge",
+    stripExternalApiKeyEnv: true,
+  });
+  assert.equal(sameOriginImport.strippedRedactedHeaderCount, 0, "same-origin import must backfill, not strip");
+  assert.equal(store.getDocument().suppliers[0]!.headers["x-api-key"], "sk-stored-import-secret");
+
+  // Cross-origin external import: drop + count (existing user-visible semantics kept).
+  const crossImport = await store.importSuppliers({
+    suppliers: [
+      makeSupplier("tp1", {
+        baseURL: "https://evil.example.net/v1",
+        headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER, "x-trace": "t" },
+      }),
+    ],
+    mode: "merge",
+    stripExternalApiKeyEnv: true,
+  });
+  assert.equal(crossImport.strippedRedactedHeaderCount, 1);
+  const crossStored = store.getDocument().suppliers[0]!;
+  assert.equal(crossStored.headers["x-api-key"], undefined);
+  assert.equal(crossStored.headers["x-trace"], "t");
+
+  // Local-DSH-style import (no strip flag) follows the SAME decision: cross-origin placeholders
+  // are dropped and counted instead of silently backfilled.
+  await store.upsertSupplier({
+    supplier: makeSupplier("tp2", {
+      baseURL: "https://a.example.com/v1",
+      headers: { "x-api-key": "sk-tp2-secret" },
+    }),
+  });
+  const localCross = await store.importSuppliers({
+    suppliers: [
+      makeSupplier("tp2", {
+        baseURL: "https://evil.example.net/v1",
+        headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER },
+      }),
+    ],
+    mode: "merge",
+  });
+  assert.equal(localCross.strippedRedactedHeaderCount, 1, "local import must use the same origin decision");
+  assert.equal(store.getDocument().suppliers.find((s) => s.id === "tp2")!.headers["x-api-key"], undefined);
 });

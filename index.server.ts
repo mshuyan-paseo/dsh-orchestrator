@@ -33,7 +33,7 @@ import {
   upsertSupplier,
 } from "./shared/contracts.ts";
 import { orchestratorSettings, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
-import { resolveRedactedRequestHeaders } from "./shared/suppliers.ts";
+import { resolveRedactedHeaders, sameUrlOrigin } from "./shared/suppliers.ts";
 
 export interface ServerContributionOptions {
   createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
@@ -289,12 +289,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         const saved = supplierStore.getSecret(input.supplierId);
         if (saved) {
           // 沿用本机已存密钥仅限同 origin：修改服务器地址后旧密钥绝不发往新地址。
-          let sameOrigin = false;
-          try {
-            sameOrigin = Boolean(existing) && new URL(existing!.baseURL).origin === new URL(input.baseURL).origin;
-          } catch {
-            sameOrigin = false;
-          }
+          const sameOrigin = Boolean(existing) && sameUrlOrigin(existing!.baseURL, input.baseURL);
           if (!sameOrigin) {
             throw new Error("修改服务器地址后请重新填写 API Key 再测试");
           }
@@ -305,25 +300,16 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return "";
     };
 
-    // DSH-L1: the client editor only ever sees [REDACTED] placeholders for secret headers. Resolve
-    // them against the stored supplier headers for same-origin requests (mirroring the saved-key
-    // reuse guard); cross-origin/anonymous placeholders are dropped, never sent literally.
+    // DSH-L1/P4-10: the client editor only ever sees [REDACTED] placeholders for secret headers.
+    // The SINGLE origin-based decision (resolveRedactedHeaders) is shared with save and import:
+    // same-origin placeholders backfill from the stored supplier; cross-origin/anonymous
+    // placeholders are dropped, never sent literally.
     const resolveHeadersForRequest = (input: { headers?: Record<string, string>; supplierId?: string; baseURL: string }): Record<string, string> | undefined => {
       if (!input.headers) return input.headers;
-      let storedHeaders: Record<string, string> | null = null;
-      if (input.supplierId) {
-        const existing = supplierStore.getDocument().suppliers.find((s) => s.id === input.supplierId);
-        if (existing) {
-          let sameOrigin = false;
-          try {
-            sameOrigin = new URL(existing.baseURL).origin === new URL(input.baseURL).origin;
-          } catch {
-            sameOrigin = false;
-          }
-          if (sameOrigin) storedHeaders = existing.headers;
-        }
-      }
-      return resolveRedactedRequestHeaders(input.headers, storedHeaders);
+      const existing = input.supplierId
+        ? supplierStore.getDocument().suppliers.find((s) => s.id === input.supplierId) ?? null
+        : null;
+      return resolveRedactedHeaders(existing, { baseURL: input.baseURL, headers: input.headers }).headers;
     };
 
     /** Shared tool gate: initialized, not disposed, settings ready, plugin enabled. */

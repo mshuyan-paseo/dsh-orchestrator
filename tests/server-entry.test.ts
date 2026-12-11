@@ -1545,6 +1545,14 @@ test("testSupplierConnection/fetchSupplierModels backfill [REDACTED] header plac
     assert.equal(cross.ok, true);
     assert.equal(seenB.at(-1)!["x-api-key"], undefined, "cross-origin placeholder must be dropped, not backfilled");
 
+    // fetchSupplierModels 跨 origin 同样丢弃占位符（显式新密钥允许请求本身）。
+    const crossFetch = (await fetchRpc(
+      { baseURL: `http://127.0.0.1:${portB}/v1`, supplierId: "tp-headers", apiKey: "sk-explicit-new-key", headers: { "x-api-key": "[REDACTED]" } },
+      { paseo: api },
+    )) as { models: unknown[] };
+    assert.equal(crossFetch.models.length, 1);
+    assert.equal(seenB.at(-1)!["x-api-key"], undefined, "cross-origin fetch must drop the placeholder, not backfill");
+
     // 无 supplierId（新建草稿）：占位符同样丢弃。
     const anonymous = (await testRpc(
       { baseURL: `http://127.0.0.1:${portB}/v1`, headers: { "x-api-key": "[REDACTED]" } },

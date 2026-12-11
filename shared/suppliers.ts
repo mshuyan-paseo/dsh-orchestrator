@@ -95,31 +95,57 @@ export function redactSecretHeaders(headers: Readonly<Record<string, string>>): 
 }
 
 /**
- * Resolves [REDACTED] placeholders in outgoing fetch/test request headers against the stored
- * supplier headers. The caller passes `storedHeaders = null` whenever backfill is not allowed
- * (no supplierId, unknown supplier, or a cross-origin baseURL) — placeholders are then dropped,
- * mirroring the import path, so the literal placeholder never reaches an upstream and stored
- * secrets never follow a request to a different origin. Explicitly typed values pass through.
+ * Origin equality (protocol + host + port), the single criterion for credential/header reuse
+ * across save, import and fetch/test. Path/query differences do not change the origin; invalid
+ * URLs are never considered equal.
  */
-export function resolveRedactedRequestHeaders(
-  headers: Readonly<Record<string, string>>,
-  storedHeaders: Readonly<Record<string, string>> | null,
-): Record<string, string> {
-  const resolved: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
+export function sameUrlOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+export interface RedactedHeaderResolution {
+  /** Request headers after backfilling every placeholder that is allowed to resolve. */
+  headers: Record<string, string>;
+  /** Secret-bearing placeholder names that could NOT be backfilled (cross-origin, no previous
+   *  supplier, or no real stored value). Callers apply their own policy: save rejects and lists
+   *  them, import drops and counts them, fetch/test drops them. */
+  unresolved: string[];
+}
+
+/**
+ * P4-10: the SINGLE decision function for [REDACTED] placeholder backfill, shared by the save
+ * (upsertSupplier), import (importSuppliers) and fetch/test (resolveHeadersForRequest) entries.
+ * A placeholder is backfilled from the previous supplier's real header value (case-insensitive
+ * name match) ONLY when the previous and next baseURL share the same origin. Explicitly typed
+ * values and non-secret headers always pass through; the literal placeholder is never kept.
+ */
+export function resolveRedactedHeaders(
+  previous: { baseURL: string; headers: Readonly<Record<string, string>> } | null,
+  next: { baseURL: string; headers: Readonly<Record<string, string>> },
+): RedactedHeaderResolution {
+  const backfillAllowed = previous !== null && sameUrlOrigin(previous.baseURL, next.baseURL);
+  const headers: Record<string, string> = {};
+  const unresolved: string[] = [];
+  for (const [key, value] of Object.entries(next.headers)) {
     if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
-      const existingKey = storedHeaders
-        ? Object.keys(storedHeaders).find((k) => k.toLowerCase() === key.toLowerCase())
+      const existingKey = backfillAllowed
+        ? Object.keys(previous!.headers).find((k) => k.toLowerCase() === key.toLowerCase())
         : undefined;
-      const storedValue = existingKey !== undefined ? storedHeaders![existingKey]! : undefined;
+      const storedValue = existingKey !== undefined ? previous!.headers[existingKey]! : undefined;
       if (storedValue && storedValue.trim() && storedValue.trim() !== REDACTED_SECRET_PLACEHOLDER) {
-        resolved[key] = storedValue;
+        headers[key] = storedValue;
+      } else {
+        unresolved.push(key);
       }
       continue;
     }
-    resolved[key] = value;
+    headers[key] = value;
   }
-  return resolved;
+  return { headers, unresolved };
 }
 
 export const COMPAT_PRESETS = ["qwen_compat", "openai_standard", "deepseek_official", "custom"] as const;

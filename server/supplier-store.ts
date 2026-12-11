@@ -6,13 +6,13 @@ import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/pro
 import {
   clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
-  isSecretBearingHeaderName,
   ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
-  REDACTED_SECRET_PLACEHOLDER,
   redactSecretHeaders,
+  resolveRedactedHeaders,
+  sameUrlOrigin,
   SupplierExportBundleSchema,
   SupplierRegistryDocumentSchema,
   type ManagedModelConfig,
@@ -502,22 +502,21 @@ export class SupplierStore {
         throw new Error(`供应商 ID "${normalized.id}" 已存在，请更换其他 ID`);
       }
 
-      const previousHeaders = targetIndex >= 0 ? { ...nextDoc.suppliers[targetIndex]!.headers } : {};
+      // P4-10: the SINGLE origin-based placeholder decision, shared with import and fetch/test.
+      // Same origin → backfill placeholders from the stored real values. Cross origin with
+      // placeholders still in the request → reject the save and name the headers that must be
+      // re-entered; old secret headers are never silently carried to a new origin. The API Key
+      // "留空则沿用" semantics below are deliberately unchanged.
+      const previousSupplier = targetIndex >= 0 ? nextDoc.suppliers[targetIndex]! : null;
+      const resolution = resolveRedactedHeaders(previousSupplier, normalized);
+      if (previousSupplier && resolution.unresolved.length > 0 && !sameUrlOrigin(previousSupplier.baseURL, normalized.baseURL)) {
+        throw new Error(`修改服务器地址后请重新填写以下敏感请求头（或删除对应行）再保存：${resolution.unresolved.join("、")}`);
+      }
+      normalized.headers = resolution.headers;
       if (targetIndex >= 0) {
         nextDoc.suppliers[targetIndex] = normalized;
       } else {
         nextDoc.suppliers.push(normalized);
-      }
-
-      for (const [key, value] of Object.entries(normalized.headers)) {
-        if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
-          const existingKey = Object.keys(previousHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
-          if (existingKey && previousHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
-            normalized.headers[key] = previousHeaders[existingKey]!;
-          } else {
-            delete normalized.headers[key];
-          }
-        }
       }
 
       pruneRoutingRoles(nextDoc);
@@ -657,33 +656,15 @@ export class SupplierStore {
           }
         }
 
+        // P4-10: the SAME single origin-based decision as save/fetch/test. Import keeps its
+        // batch-friendly user-visible semantics: unresolvable placeholders are dropped and
+        // counted instead of failing the whole batch.
+        const resolution = resolveRedactedHeaders(idx >= 0 ? existing : null, supplier);
+        supplier.headers = resolution.headers;
+        strippedRedactedHeaderCount += resolution.unresolved.length;
         if (idx >= 0) {
-          const existingHeaders = existing!.headers;
-          for (const [key, value] of Object.entries(supplier.headers)) {
-            if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
-              if (params.stripExternalApiKeyEnv && !sameBaseUrl) {
-                // 跨地址导入严禁用本机敏感头原值回填占位符。
-                delete supplier.headers[key];
-                strippedRedactedHeaderCount += 1;
-                continue;
-              }
-              const existingKey = Object.keys(existingHeaders).find((k) => k.toLowerCase() === key.toLowerCase());
-              if (existingKey && existingHeaders[existingKey]!.trim() !== REDACTED_SECRET_PLACEHOLDER) {
-                supplier.headers[key] = existingHeaders[existingKey]!;
-              } else {
-                delete supplier.headers[key];
-                strippedRedactedHeaderCount += 1;
-              }
-            }
-          }
           nextDoc.suppliers[idx] = supplier;
         } else {
-          for (const [key, value] of Object.entries(supplier.headers)) {
-            if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
-              delete supplier.headers[key];
-              strippedRedactedHeaderCount += 1;
-            }
-          }
           nextDoc.suppliers.push(supplier);
         }
         if (incomingSecret) {

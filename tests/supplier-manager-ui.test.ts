@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { installClientTestHooks } from "./client-harness/register.ts";
 import {
@@ -18,6 +21,7 @@ import {
   type SupplierRegistryState,
 } from "../shared/contracts.ts";
 import { REDACTED_SECRET_PLACEHOLDER } from "../shared/suppliers.ts";
+import { SupplierStore } from "../server/supplier-store.ts";
 
 /**
  * fix-r6-20261211 UI contract behavior tests (COMMON-R6 §3):
@@ -327,5 +331,139 @@ test("DSH-L1: editor shows [REDACTED] placeholders for secret headers and saves 
   handle.tree = handle.rerender();
   assert.equal(upsertInput?.supplier?.headers?.["x-api-key"], REDACTED_SECRET_PLACEHOLDER, "unchanged placeholder is sent back for server-side backfill");
   assert.equal(upsertInput?.supplier?.headers?.["X-Trace-Id"], "trace-visible-001");
+  handle.instance.unmount();
+});
+
+/* ------------------------------ P4-10 cross-origin save rejection ------------------------------ */
+
+test("P4-10: cross-origin save rejection surfaces the real server error naming the headers and keeps the editor open", async () => {
+  // Produce the authoritative rejection with a real SupplierStore (no mock wording).
+  const dir = await mkdtemp(join(tmpdir(), "dsh-p4-ui-cross-origin-"));
+  let serverError: Error | null = null;
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    const baseSupplier = {
+      id: "tp1",
+      displayName: "TokenPlan",
+      enabled: true,
+      api: "openai-completions" as const,
+      baseURL: "https://a.example.com/v1",
+      compatPreset: "qwen_compat" as const,
+      compat: {},
+      headers: { "x-api-key": "sk-stored-secret-123" },
+      models: [{ id: "qwen4-max", name: "qwen4-max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text", "image"] as ("text" | "image")[], reasoningEfforts: { off: null, high: "high" } }],
+    };
+    await store.upsertSupplier({ supplier: baseSupplier });
+    try {
+      await store.upsertSupplier({
+        previousId: "tp1",
+        supplier: { ...baseSupplier, baseURL: "https://evil.example.net/v1", headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER } },
+      });
+    } catch (err) {
+      serverError = err instanceof Error ? err : new Error(String(err));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  assert.ok(serverError, "the store must reject a cross-origin save that still carries placeholders");
+  assert.match(serverError!.message, /x-api-key/);
+
+  // Drive the UI with that exact server error: the user must see it, and the draft must stay open.
+  setup([makeSupplierView({ headers: { "x-api-key": REDACTED_SECRET_PLACEHOLDER } })]);
+  clientMocks.rpcImpls.set(upsertSupplier.name, async () => {
+    throw serverError;
+  });
+  const handle = await renderManager();
+  press(handle, "dsh-edit-supplier-tp1");
+  changeText(handle, "dsh-editor-base-url", "https://evil.example.net/v1");
+  press(handle, "dsh-editor-save");
+  await flush();
+  handle.tree = handle.rerender();
+  const errorToast = clientMocks.toasts.find((toast) => toast.variant === "error");
+  assert.ok(errorToast, "the rejection must surface as an error toast");
+  assert.ok(errorToast!.message.includes("x-api-key"), "the toast must name the header that needs re-entry");
+  assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"), "a rejected save keeps the editor open for correction");
+  handle.instance.unmount();
+});
+
+/* ------------------------------ P4-11 compat switch behavior ------------------------------ */
+
+function findCompatSwitch(tree: unknown, label: string): TestElement | undefined {
+  return findAllByType(tree, "Switch").find((element) => element.props.accessibilityLabel === label);
+}
+
+test("P4-11: custom preset compat switches write the three compat fields into the save payload", async () => {
+  setup([makeSupplierView()]);
+  let upsertInput: any = null;
+  clientMocks.rpcImpls.set(upsertSupplier.name, async (input: any) => {
+    upsertInput = input;
+    return { registry: makeRegistry([makeSupplierView()]), catalogRefreshed: true, warning: null };
+  });
+  const handle = await renderManager();
+  press(handle, "dsh-edit-supplier-tp1");
+
+  // Select the custom preset through the real select callback.
+  const preset = findByTestId(handle.tree, "dsh-editor-compat-preset");
+  assert.ok(preset, "compat preset select must exist");
+  (preset!.props.onValueChange as (value: string) => void)("custom");
+  handle.tree = handle.rerender();
+
+  const reasoning = findCompatSwitch(handle.tree, "supportsReasoningEffort");
+  const developer = findCompatSwitch(handle.tree, "supportsDeveloperRole");
+  const strict = findCompatSwitch(handle.tree, "supportsStrictMode");
+  assert.ok(reasoning, "supportsReasoningEffort switch must render for custom preset");
+  assert.ok(developer, "supportsDeveloperRole switch must render for custom preset");
+  assert.ok(strict, "supportsStrictMode switch must render for custom preset");
+  assert.equal(reasoning!.props.disabled, false);
+  assert.equal(developer!.props.disabled, false);
+  assert.equal(strict!.props.disabled, false);
+
+  // Flip all three away from the qwen defaults (true/false/true) and verify the value round-trip.
+  (reasoning!.props.onValueChange as (value: boolean) => void)(false);
+  handle.tree = handle.rerender();
+  (findCompatSwitch(handle.tree, "supportsDeveloperRole")!.props.onValueChange as (value: boolean) => void)(true);
+  handle.tree = handle.rerender();
+  (findCompatSwitch(handle.tree, "supportsStrictMode")!.props.onValueChange as (value: boolean) => void)(false);
+  handle.tree = handle.rerender();
+  assert.equal(findCompatSwitch(handle.tree, "supportsReasoningEffort")!.props.value, false);
+  assert.equal(findCompatSwitch(handle.tree, "supportsDeveloperRole")!.props.value, true);
+  assert.equal(findCompatSwitch(handle.tree, "supportsStrictMode")!.props.value, false);
+
+  press(handle, "dsh-editor-save");
+  await flush();
+  handle.tree = handle.rerender();
+  assert.ok(upsertInput, "save must transmit the draft");
+  assert.equal(upsertInput.supplier.compatPreset, "custom");
+  assert.equal(upsertInput.supplier.compat.supportsReasoningEffort, false);
+  assert.equal(upsertInput.supplier.compat.supportsDeveloperRole, true);
+  assert.equal(upsertInput.supplier.compat.supportsStrictMode, false);
+  handle.instance.unmount();
+});
+
+test("P4-11: compat switches are disabled while the editor is locked by an in-flight save", async () => {
+  setup([makeSupplierView()]);
+  let resolveSave!: (value: unknown) => void;
+  clientMocks.rpcImpls.set(upsertSupplier.name, () => new Promise((resolve) => { resolveSave = resolve; }));
+  const handle = await renderManager();
+  press(handle, "dsh-edit-supplier-tp1");
+  (findByTestId(handle.tree, "dsh-editor-compat-preset")!.props.onValueChange as (value: string) => void)("custom");
+  handle.tree = handle.rerender();
+
+  press(handle, "dsh-editor-save");
+  await flush();
+  handle.tree = handle.rerender();
+  for (const label of ["supportsReasoningEffort", "supportsDeveloperRole", "supportsStrictMode"]) {
+    const element = findCompatSwitch(handle.tree, label);
+    assert.ok(element, `${label} switch must stay mounted while locked`);
+    assert.equal(element!.props.disabled, true, `${label} must be disabled while isLocked`);
+  }
+
+  resolveSave({ registry: makeRegistry([makeSupplierView()]), catalogRefreshed: true, warning: null });
+  await flush();
+  handle.tree = handle.rerender();
   handle.instance.unmount();
 });
