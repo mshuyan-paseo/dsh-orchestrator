@@ -548,19 +548,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     },
   };
 
-  // Owned by the wrapper so ensureInner can briefly cap the SDK initialize timeout by the driving
-  // open's remaining end-to-end budget (fix-r4 D1 timer alignment). The SDK reads this value
-  // synchronously inside connect() at each spawn (acp-internal/connection.js AcpRuntime.start),
-  // so set→connect→restore binds the cap to that one base-connect probe without affecting
-  // connection-level probes or per-session spawns.
-  const baseAcpOptions = { perModelThinkingOptions: true, startupTimeoutMs };
   const baseProvider = createBase({
     id: MANAGED_DSH_PROVIDER_ID,
     label: "DeepSeek Harness (Managed)",
     description:
       "Managed DeepSeek Harness over ACP with per-session HTTP telemetry and deterministic turn IDs (dsh-orchestrator)",
     command: ["dsh", "--profile", "acp"],
-    acpOptions: baseAcpOptions,
+    acpOptions: {
+      perModelThinkingOptions: true,
+      startupTimeoutMs,
+    },
     transformers: [dshAcpTransformer],
   });
 
@@ -1117,31 +1114,22 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       };
 
       // ---- inner connection ----
-      // `openRemainingBudgetMs` is supplied only by an open setup driving this base connect: the SDK
-      // initialize timeout is briefly capped to min(startupTimeoutMs, remaining budget) so it cannot
-      // outlive the end-to-end budget (fix-r4 D1 timer alignment). The SDK reads acpOptions.startupTimeoutMs
-      // synchronously inside connect() at spawn, so set→connect→restore binds the cap to this probe only.
-      // Connection-level callers pass nothing and keep the full startupTimeoutMs.
-      const ensureInner = (openRemainingBudgetMs?: number): Promise<ProviderConnection> => {
+      // The base connect is a SINGLE-FLIGHT operation shared by every session on this connection.
+      // It always uses its own SDK initialize timeout (startupTimeoutMs); an individual open's
+      // end-to-end budget must NOT shorten it (fix-r4 rework, C2): a caller's budget only settles
+      // that caller's own wait via settleOpen, while the shared connect keeps running so a late
+      // success is reused by later opens and a late failure resets innerPromise via the path below.
+      const ensureInner = (): Promise<ProviderConnection> => {
         if (activeInner) return Promise.resolve(activeInner);
         if (!innerPromise) {
           const startedAt = Date.now();
           attemptStartedAt = startedAt;
-          const savedStartupTimeoutMs = baseAcpOptions.startupTimeoutMs;
-          if (openRemainingBudgetMs !== undefined) {
-            baseAcpOptions.startupTimeoutMs = Math.max(1, Math.min(startupTimeoutMs, openRemainingBudgetMs));
-          }
-          let connectPromise: Promise<ProviderConnection>;
-          try {
-            connectPromise = baseProvider.connect({
+          innerPromise = baseProvider
+            .connect({
               ...request,
               ...(deferredMode ? { capabilities: deferredCapabilities } : {}),
               launch: wrappedLaunch,
-            });
-          } finally {
-            baseAcpOptions.startupTimeoutMs = savedStartupTimeoutMs;
-          }
-          innerPromise = connectPromise
+            })
             .then(
               (inner) => {
                 const elapsedMs = Date.now() - startedAt;
@@ -1838,10 +1826,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // ---- open setup (runs in the session's serial queue) ----
       const openSetup = async (record: SessionRecord, input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> => {
         // End-to-end open budget (G1-1): armed at setup entry so it covers the previous-close wait,
-        // base connect, proxy/patch activation AND dispatch→ready. This is the SINGLE overall deadline
-        // (fix-r4 D1): internal step timeouts (prev-wait, SDK initialize) are capped by the remaining
-        // budget so they cannot outlive it. The timer lives until a settlement point clears it; it is
-        // unref'd and owned by the record so close() never leaks it.
+        // base connect, proxy/patch activation AND dispatch→ready. It bounds ONLY this open's own
+        // wait: on expiry settleOpen fails this generation, while the shared single-flight base
+        // connect keeps running with its own SDK timeout (fix-r4 rework, C2 — a caller's budget must
+        // not shorten a shared operation). The prev-close wait below is capped by the remaining budget
+        // because it is this open's own wait, not a shared operation. The timer lives until a settlement
+        // point clears it; it is unref'd and owned by the record so close() never leaks it.
         const budgetDeadline = Date.now() + openSetupTimeoutMs;
         const budgetTimer = setTimeout(() => {
           record.ownedTimers.delete(budgetTimer);
@@ -1909,7 +1899,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           let innerConn: ProviderConnection;
           try {
-            innerConn = await ensureInner(budgetDeadline - Date.now());
+            innerConn = await ensureInner();
           } catch (err) {
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
