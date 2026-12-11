@@ -32,6 +32,7 @@ import {
   formatHttpFailureTag,
   type StructuredUpstreamFailure,
 } from "./errors.ts";
+import { redactSecretFromError } from "./model-fetcher.ts";
 import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
 import type { SupplierRegistryDocument } from "../shared/suppliers.ts";
 import type { SupplierStore } from "./supplier-store.ts";
@@ -63,6 +64,22 @@ export interface ManagedDshProviderOptions {
    * parallel load) without touching the production constant.
    */
   startupTimeoutMs?: number;
+  /**
+   * Bounded wait for the PREVIOUS generation's close confirmation before a same-id reopen
+   * dispatches its own open (修正 2 hardening). Without it, a previous generation whose
+   * session.closed never arrives strands the reopen forever. Production default is
+   * CLOSE_WAITER_TIMEOUT_MS; tests inject a tiny positive value to exercise the timeout path.
+   */
+  closeWaiterTimeoutMs?: number;
+  /**
+   * End-to-end budget for ONE session.open setup: previous-close wait → base connect →
+   * proxy/patch activation → dispatch → session.ready. The SDK's `call()` for session/new /
+   * session/load only races transport close (no deadline), so an alive-but-unresponsive child
+   * would otherwise hang the open indefinitely. Defaults to the resolved startupTimeoutMs
+   * (production semantics unchanged); tests inject a tiny positive value. On expiry the open
+   * fails honestly via cleanupOpenFailure (+ startAutoClose when already dispatched).
+   */
+  openSetupTimeoutMs?: number;
 }
 
 /**
@@ -159,6 +176,10 @@ interface SessionRecord {
 
   fallbackCloseTimer: TimerHandle | null;
   ownedTimers: Set<TimerHandle>;
+  /** Wall-clock arrival of the host session.open (record creation); baseline for lifecycle elapsedMs. */
+  openStartedAt: number;
+  /** End-to-end open budget timer (dispatch→ready, incl. pre-dispatch setup); null once settled/cleared. */
+  openBudgetTimer: TimerHandle | null;
   /** Reopen waiters blocked until this generation confirms closed (修正 2). */
   closeWaiters: Array<(ok: boolean, reason?: string) => void>;
 
@@ -222,6 +243,11 @@ const AUTO_ACCEPT_KEY = "auto_accept";
 // Windows `dsh.cmd --profile acp` cold-start handshake (initialize + catalog /
 // session.open) can exceed 10s under load; give it a full 60s buffer.
 export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 60_000;
+
+// Bounded wait for a previous generation's close confirmation before a same-id reopen dispatches.
+// Kept well below the open end-to-end budget so a stuck previous generation fails the reopen
+// honestly instead of hanging it. Tests may inject a tiny value via closeWaiterTimeoutMs.
+export const CLOSE_WAITER_TIMEOUT_MS = 30_000;
 
 // Grace window for the initial base connect. Kept far below Paseo's 30s IPC hard
 // timeout (REQUEST_TIMEOUT_MS) so `connect` always answers before the daemon gives up.
@@ -487,6 +513,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     typeof options.startupTimeoutMs === "number" && Number.isFinite(options.startupTimeoutMs) && options.startupTimeoutMs > 0
       ? options.startupTimeoutMs
       : MANAGED_DSH_STARTUP_TIMEOUT_MS;
+  const closeWaiterTimeoutMs =
+    typeof options.closeWaiterTimeoutMs === "number" && Number.isFinite(options.closeWaiterTimeoutMs) && options.closeWaiterTimeoutMs > 0
+      ? options.closeWaiterTimeoutMs
+      : CLOSE_WAITER_TIMEOUT_MS;
+  // End-to-end open budget defaults to the SAME startupTimeoutMs the SDK uses for initialize, so
+  // production semantics stay aligned; an injected startupTimeoutMs (loaded-machine E2E) scales it.
+  const openSetupTimeoutMs =
+    typeof options.openSetupTimeoutMs === "number" && Number.isFinite(options.openSetupTimeoutMs) && options.openSetupTimeoutMs > 0
+      ? options.openSetupTimeoutMs
+      : startupTimeoutMs;
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
@@ -682,12 +718,56 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           clearTimeout(record.fallbackCloseTimer);
           record.fallbackCloseTimer = null;
         }
+        if (record.openBudgetTimer) {
+          clearTimeout(record.openBudgetTimer);
+          record.openBudgetTimer = null;
+        }
         if (record.autoClose?.retryTimer) {
           clearTimeout(record.autoClose.retryTimer);
           record.autoClose.retryTimer = null;
         }
         for (const timer of record.ownedTimers) clearTimeout(timer);
         record.ownedTimers.clear();
+      };
+
+      // ---- structured, redacted, single-line session lifecycle logs (G1-2) ----
+      // Never log secrets, tokens, prompt text or full message bodies. Ids/model are collapsed to a
+      // single line and length-capped; failure reasons are redacted against the managed store keys
+      // plus Bearer/sk- shapes and truncated to a short summary.
+      const oneLine = (value: unknown, cap = 160): string => {
+        const text = String(value ?? "").replace(/\s+/g, " ").trim();
+        return text.length > cap ? `${text.slice(0, cap)}…` : text;
+      };
+      const sessionLogFields = (record: SessionRecord): string => {
+        const supplier = record.activeSupplier || supplierFromModelId(record.activeModelId);
+        return `sessionId=${oneLine(record.sessionId, 80)} supplier=${oneLine(supplier, 60)} model=${oneLine(record.activeModelId, 120)} generation=${record.generation}`;
+      };
+      const shortFailureReason = (message: string): string => {
+        const secrets = options.supplierStore ? Object.values(options.supplierStore.getSecretsSnapshot()) : [];
+        let clean = redactSecretFromError(message, undefined, secrets);
+        clean = clean.replace(/sk-[A-Za-z0-9_-]{6,}/g, "sk-[REDACTED]");
+        return oneLine(clean, 200);
+      };
+      const logSessionOpenStarted = (record: SessionRecord, model: unknown): void => {
+        const supplier = supplierFromModelId(model);
+        console.info(
+          `[dsh-orchestrator] session open started sessionId=${oneLine(record.sessionId, 80)} supplier=${oneLine(supplier, 60)} model=${oneLine(model, 120)} generation=${record.generation}`,
+        );
+      };
+      const logSessionReady = (record: SessionRecord): void => {
+        console.info(
+          `[dsh-orchestrator] session open ready ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt}`,
+        );
+      };
+      const logSessionOpenFailed = (record: SessionRecord, message: string): void => {
+        console.warn(
+          `[dsh-orchestrator] session open failed ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt} reason=${shortFailureReason(message)}`,
+        );
+      };
+      const logSessionClosed = (record: SessionRecord, cause: string): void => {
+        const line = `[dsh-orchestrator] session closed ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt} cause=${oneLine(cause, 40)}`;
+        if (cause === "runtime_failed") console.warn(line);
+        else console.info(line);
       };
 
       const wakeCloseWaiters = (record: SessionRecord, ok: boolean, reason?: string) => {
@@ -838,11 +918,23 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         deleteRegistryForToken(record.routeToken, true);
         removeRecordMaps(record);
         wakeCloseWaiters(record, true);
+        const cause =
+          forwardEvent?.type === "session.runtime_failed"
+            ? "runtime_failed"
+            : record.suppressClosedEventOnConfirm
+              ? "auto-close"
+              : "closed";
+        logSessionClosed(record, cause);
         if (forwardEvent) emitToAll(forwardEvent);
       };
 
       /** Open failed before/at dispatch: settle parked + pending, release, remove. */
-      const cleanupOpenFailure = (record: SessionRecord, emitFailed: boolean, message: string) => {
+      const cleanupOpenFailure = (
+        record: SessionRecord,
+        emitFailed: boolean,
+        message: string,
+        deferEphemeralCleanup = false,
+      ) => {
         clearRecordTimers(record);
         settleParkedCancelRequests(record);
         settlePendingWhileOpeningFailed(record);
@@ -850,10 +942,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         requestRegistry.delete(record.openRequestId);
         record.openSettled = true;
         releaseRecordResources(record, false);
-        scheduleEphemeralSessionCleanup(record);
+        // When an end-to-end open budget expires AFTER dispatch, the inner child may still be alive;
+        // defer Layer A cleanup to confirmGenerationClosed / close() (child exit confirmed) instead of
+        // deleting native artifacts under a running process. Pre-dispatch failures carry no native id.
+        if (!deferEphemeralCleanup) scheduleEphemeralSessionCleanup(record);
         deleteRegistryForToken(record.routeToken, false);
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, message);
+        logSessionOpenFailed(record, message);
       };
 
       const failManagedOpen = (record: SessionRecord, reason: string, cause?: unknown) => {
@@ -925,6 +1021,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const startAutoClose = (record: SessionRecord) => {
         record.phase = "closing";
         record.openSettled = true;
+        if (record.openBudgetTimer) {
+          clearTimeout(record.openBudgetTimer);
+          record.ownedTimers.delete(record.openBudgetTimer);
+          record.openBudgetTimer = null;
+        }
         record.awaitingInnerClosed = true;
         record.suppressClosedEventOnConfirm = true;
         if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
@@ -1064,14 +1165,21 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           if (record.closeRequested) {
             emitToAll(event);
+            logSessionReady(record);
             startAutoClose(record);
             return;
           }
           record.phase = "open";
           record.openSettled = true;
+          if (record.openBudgetTimer) {
+            clearTimeout(record.openBudgetTimer);
+            record.ownedTimers.delete(record.openBudgetTimer);
+            record.openBudgetTimer = null;
+          }
           requestRegistry.delete(record.openRequestId);
           settleParkedCancelRequests(record);
           emitToAll(event);
+          logSessionReady(record);
           const parked = record.pendingWhileOpening.splice(0);
           for (const input of parked) enqueueSession(record, () => forwardOpenPhaseInput(record, input));
           return;
@@ -1131,12 +1239,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               record.seenReady = true;
               if (record.closeRequested) {
                 emitToAll(event);
+                logSessionReady(record);
                 startAutoClose(record);
                 return;
               }
               record.phase = "open";
+              if (record.openBudgetTimer) {
+                clearTimeout(record.openBudgetTimer);
+                record.ownedTimers.delete(record.openBudgetTimer);
+                record.openBudgetTimer = null;
+              }
               settleParkedCancelRequests(record);
               emitToAll(event);
+              logSessionReady(record);
               const parked = record.pendingWhileOpening.splice(0);
               for (const input of parked) enqueueSession(record, () => forwardOpenPhaseInput(record, input));
               return;
@@ -1185,6 +1300,17 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           if (owner.settled) {
             requestRegistry.delete(event.requestId);
+            // A late inner open FAILURE for a generation we already budget-failed and auto-closed
+            // confirms the SDK tore the runtime down (openSession catch → runtime.close()): no
+            // session.closed will ever arrive. Confirm the generation closed so same-id reopens are
+            // not blocked until connection close. Only while auto-close is still waiting for ready
+            // (the inner session was never registered); other settled terminals stay swallowed (I3).
+            if (owner.kind === "open") {
+              const rec = recordForToken(owner.sessionId, owner.routeToken);
+              if (rec && rec.phase === "closing" && rec.awaitingInnerClosed && rec.autoClose?.waitReady) {
+                confirmGenerationClosed(rec, null);
+              }
+            }
             return; // already settled locally; swallow late inner terminal (I3)
           }
           if (owner.kind === "auto-close") {
@@ -1634,19 +1760,69 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
       // ---- open setup (runs in the session's serial queue) ----
       const openSetup = async (record: SessionRecord, input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> => {
+        // End-to-end open budget (G1-1): armed at setup entry so it covers the previous-close wait,
+        // base connect, proxy/patch activation AND dispatch→ready. The SDK's session/new / session/load
+        // `call()` only races transport close, so without this an alive-but-unresponsive child hangs the
+        // open forever. The timer lives until a settlement point clears it (ready / completed / failure /
+        // auto-close / teardown); it is unref'd and owned by the record so close() never leaks it.
+        const budgetTimer = setTimeout(() => {
+          record.ownedTimers.delete(budgetTimer);
+          record.openBudgetTimer = null;
+          if (closed || record.phase !== "opening") return;
+          const dispatched = record.openDispatched;
+          const reason = `会话打开超时：${openSetupTimeoutMs}ms 端到端预算耗尽仍未就绪（sessionId=${record.sessionId}）`;
+          // Defer Layer A cleanup when dispatched: the inner child may still be alive; auto-close
+          // confirmation (or connection close) schedules it after the process is gone.
+          cleanupOpenFailure(record, true, reason, dispatched);
+          // I3 tombstone: swallow any late inner terminal for the failed open request.
+          requestRegistry.set(record.openRequestId, {
+            sessionId: record.sessionId,
+            routeToken: record.routeToken,
+            kind: "open",
+            settled: true,
+          });
+          if (dispatched) startAutoClose(record);
+        }, openSetupTimeoutMs);
+        budgetTimer.unref?.();
+        record.openBudgetTimer = budgetTimer;
+        record.ownedTimers.add(budgetTimer);
+        logSessionOpenStarted(record, input.config.model);
         try {
           // 修正 2: wait for the previous generation to confirm closed before dispatching a new open.
+          // Bounded (G1-1): if the previous generation's close confirmation never arrives, fail honestly
+          // within closeWaiterTimeoutMs instead of hanging. The wait is self-contained: it always ends via
+          // wake (every previous-generation removal path wakes waiters) or its own timeout, both clearing
+          // the timer and removing the waiter, so it is deliberately NOT in ownedTimers (clearing it without
+          // resolving would strand this suspended setup).
           const prev = awaitingCloseById.get(record.sessionId);
           if (prev && prev !== record) {
-            const ok = await new Promise<boolean>((resolve) => {
-              prev.closeWaiters.push((waiterOk) => resolve(waiterOk));
+            const wait = await new Promise<{ ok: boolean; timedOut: boolean }>((resolve) => {
+              let done = false;
+              const finish = (ok: boolean, timedOut: boolean) => {
+                if (done) return;
+                done = true;
+                clearTimeout(waitTimer);
+                const idx = prev.closeWaiters.indexOf(waiter);
+                if (idx !== -1) prev.closeWaiters.splice(idx, 1);
+                resolve({ ok, timedOut });
+              };
+              const waiter = (waiterOk: boolean) => finish(waiterOk, false);
+              const waitTimer = setTimeout(() => finish(false, true), closeWaiterTimeoutMs);
+              waitTimer.unref?.();
+              prev.closeWaiters.push(waiter);
             });
-            if (closed) {
+            if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
             }
-            if (!ok) {
-              cleanupOpenFailure(record, true, `上一代次关闭失败或连接已关闭，无法重开会话 ${record.sessionId}`);
+            if (!wait.ok) {
+              cleanupOpenFailure(
+                record,
+                true,
+                wait.timedOut
+                  ? `等待上一代次关闭确认超时（${closeWaiterTimeoutMs}ms），无法重开会话 ${record.sessionId}`
+                  : `上一代次关闭失败或连接已关闭，无法重开会话 ${record.sessionId}`,
+              );
               return;
             }
           }
@@ -1686,7 +1862,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               err,
             );
           }
-          if (closed) {
+          if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
           }
@@ -1735,7 +1911,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             activePatchFiles.add(record.reservedPatchKey);
             try {
               if (options.supplierStore) await options.supplierStore.ensureLoaded();
-              if (closed) {
+              if (closed || record.phase !== "opening") {
                 await abortClosedOpen(record);
                 return;
               }
@@ -1749,7 +1925,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
                   patchDir: resolvedPatchDir,
                 });
-                if (closed) {
+                if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
                   return;
                 }
@@ -1774,7 +1950,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   dshHome: effectiveDshHome,
                   patchDir: resolvedPatchDir,
                 });
-                if (closed) {
+                if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
                   return;
                 }
@@ -1800,7 +1976,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             failManagedOpen(record, "本地上游代理不可用");
             return;
           }
-          if (closed) {
+          if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
           }
@@ -1819,10 +1995,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               },
             });
           } catch (err) {
+            if (closed || record.phase !== "opening") {
+              await abortClosedOpen(record);
+              return;
+            }
             cleanupOpenFailure(record, true, errorMessage(err));
           }
         } catch (err) {
-          if (closed) {
+          if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
           }
@@ -1898,6 +2078,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             suppressClosedEventOnConfirm: false,
             fallbackCloseTimer: null,
             ownedTimers: new Set(),
+            openStartedAt: Date.now(),
+            openBudgetTimer: null,
             closeWaiters: [],
             patchFilePath: null,
             reservedPatchPath: null,
@@ -2032,6 +2214,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           failRequest(reqId, msg);
         };
         for (const record of allRecords) {
+          logSessionClosed(record, "connection-close");
           clearRecordTimers(record);
           settleParkedCancelRequests(record);
           settlePendingWhileOpeningFailed(record);

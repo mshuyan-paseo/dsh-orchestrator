@@ -121,3 +121,12 @@ The plugin reads the DSH ACP profile patch to build per-session overlays, writes
 files under the patch directory, and cleans only the ephemeral session artifacts described
 above. Supplier configuration and API keys live in the plugin's own stores; upstream traffic
 flows through the local loopback proxy and credentials are never logged.
+
+The managed provider emits one structured single-line log per session lifecycle terminal
+(`[dsh-orchestrator] session open started / open ready / open failed / closed`) carrying only
+`sessionId`, `supplier`, `model`, `generation`, `elapsedMs` and, for failures, a redacted short
+reason. Success and normal close use `console.info`; failures use `console.warn`. API keys,
+tokens, prompt text and full message bodies are never logged. Each `session.open` is bounded by
+an end-to-end setup budget (default aligned with the ACP initialize budget) and a same-id reopen
+waits for the previous generation's close confirmation only up to a bounded timeout, so an
+unresponsive child fails honestly instead of hanging the open.
