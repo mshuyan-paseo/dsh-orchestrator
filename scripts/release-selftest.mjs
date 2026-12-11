@@ -167,6 +167,35 @@ test('blocks release when test script fails and leaves worktree, HEAD and tags u
   assert.equal(read('package.json').version, '0.2.3');
 });
 
+test('blocks release when build:check fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /build:check failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when typecheck, build:check and test scripts pass', (t) => {
+  const { read, run, git } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
 test('completes release when typecheck and test scripts pass', (t) => {
   const { read, run, git } = fixture(t, {
     scripts: {

@@ -12,7 +12,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Switch, Text, View } from "react-native";
 import {
   deleteSupplier,
   exportSuppliersJson,
@@ -147,6 +147,45 @@ function parseHeadersText(text: string): Record<string, string> {
   return headers;
 }
 
+/**
+ * DSH-L3: normalized request-parameter snapshot taken when a fetch/test request is issued.
+ * Late results are discarded when the current draft no longer matches the snapshot, in addition
+ * to the draft-session generation guard. headersText is normalized line-wise (trim + drop empty
+ * lines) so purely cosmetic whitespace edits do not discard an otherwise matching result.
+ */
+export interface DraftRequestSnapshot {
+  baseURL: string;
+  apiKey: string;
+  headersText: string;
+  clearApiKey: boolean;
+}
+
+type DraftRequestParams = Pick<SupplierDraft, "baseURL" | "apiKey" | "headersText" | "clearApiKey">;
+
+export function snapshotDraftRequestParams(draft: DraftRequestParams): DraftRequestSnapshot {
+  return {
+    baseURL: draft.baseURL.trim(),
+    apiKey: draft.apiKey.trim(),
+    headersText: draft.headersText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join("\n"),
+    clearApiKey: draft.clearApiKey,
+  };
+}
+
+export function draftRequestSnapshotMatches(snapshot: DraftRequestSnapshot, draft: DraftRequestParams | null): boolean {
+  if (!draft) return false;
+  const current = snapshotDraftRequestParams(draft);
+  return (
+    current.baseURL === snapshot.baseURL &&
+    current.apiKey === snapshot.apiKey &&
+    current.headersText === snapshot.headersText &&
+    current.clearApiKey === snapshot.clearApiKey
+  );
+}
+
 function formatContextBadge(model: Pick<ManagedModelConfig, "contextWindow" | "input" | "reasoningEfforts">): string {
   const ctx =
     model.contextWindow >= 1_000_000
@@ -196,6 +235,7 @@ function CompactButton({
         flexDirection: "row",
         alignItems: "center",
         gap: 4,
+        flexShrink: 0,
         paddingHorizontal: 10,
         paddingVertical: 5,
         borderRadius: 6,
@@ -206,6 +246,117 @@ function CompactButton({
       {icon && <Icon name={icon} size={13} color={textColor} />}
       <Text style={{ fontSize: 12, fontWeight: "600", color: textColor }}>{label}</Text>
     </Pressable>
+  );
+}
+
+/**
+ * U2 wrappers: host settings rows are full rows; inside styled custom containers they are only
+ * allowed as a custom component's root return value (COMMON-R6 §3.1). These wrappers keep the
+ * exact same rendered rows while satisfying the layout contract.
+ */
+function CompatPresetSelect({
+  testID = "dsh-editor-compat-preset",
+  value,
+  disabled,
+  onValueChange,
+}: {
+  testID?: string;
+  value: CompatPreset;
+  disabled: boolean;
+  onValueChange: (preset: CompatPreset) => void;
+}) {
+  return (
+    <SettingsSelect
+      testID={testID}
+      label="接口兼容预设"
+      hint="Qwen/百炼/代理默认自动填入 thinkingFormat: qwen 等参数"
+      value={value}
+      options={COMPAT_PRESET_OPTIONS}
+      disabled={disabled}
+      onValueChange={onValueChange}
+    />
+  );
+}
+
+function CustomCompatSwitches({
+  compat,
+  disabled,
+  onChange,
+}: {
+  compat: SupplierCompat;
+  disabled: boolean;
+  onChange: (patch: Partial<SupplierCompat>) => void;
+}) {
+  return (
+    <>
+      <SettingsSwitch
+        label="supportsReasoningEffort"
+        value={Boolean(compat.supportsReasoningEffort)}
+        disabled={disabled}
+        onValueChange={(v) => onChange({ supportsReasoningEffort: v })}
+      />
+      <SettingsSwitch
+        label="supportsDeveloperRole"
+        value={Boolean(compat.supportsDeveloperRole)}
+        disabled={disabled}
+        onValueChange={(v) => onChange({ supportsDeveloperRole: v })}
+      />
+      <SettingsSwitch
+        label="supportsStrictMode"
+        value={Boolean(compat.supportsStrictMode)}
+        disabled={disabled}
+        onValueChange={(v) => onChange({ supportsStrictMode: v })}
+      />
+    </>
+  );
+}
+
+function RoutingRoleSelect({
+  field,
+  testID,
+  label,
+  hint,
+  value,
+  options,
+  disabled,
+  onValueChange,
+}: {
+  field: string;
+  testID?: string;
+  label: string;
+  hint: string;
+  value: string;
+  options: { label: string; value: string }[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+}) {
+  return (
+    <SettingsSelect
+      testID={testID ?? `dsh-role-${field}`}
+      label={label}
+      hint={hint}
+      value={value}
+      options={options}
+      disabled={disabled}
+      onValueChange={onValueChange}
+    />
+  );
+}
+
+function IncludeSecretsExportSwitch({
+  value,
+  onValueChange,
+}: {
+  value: boolean;
+  onValueChange: (value: boolean) => void;
+}) {
+  return (
+    <SettingsSwitch
+      label="导出 JSON 时包含 API Key 密钥"
+      hint="默认关闭（会同时遮罩敏感自定义请求头）；仅在信任的个人设备间复制同步时开启"
+      value={value}
+      onValueChange={onValueChange}
+    />
   );
 }
 
@@ -244,6 +395,10 @@ export function SupplierManagerSection({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState<SupplierDraft | null>(null);
+  // DSH-L3: mirror the latest draft for async callbacks; the render closure captured at request
+  // time goes stale as soon as the user edits a field while the request is in flight.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
   const [modelSearch, setModelSearch] = useState("");
@@ -502,6 +657,7 @@ export function SupplierManagerSection({
       return;
     }
     const sessionToken = draftSessionRef.current;
+    const requestSnapshot = snapshotDraftRequestParams(draft);
     beginOp("fetch");
     setTestOutcome(null);
     try {
@@ -514,11 +670,13 @@ export function SupplierManagerSection({
       });
       if (!mountedRef.current) return;
       if (draftSessionRef.current !== sessionToken) return;
+      if (!draftRequestSnapshotMatches(requestSnapshot, draftRef.current)) return;
       setDiscoveredModels(res.models);
       toast.show(`获取到 ${res.models.length} 个模型（${res.latencyMs}ms）`, { variant: "success" });
     } catch (err) {
       if (!mountedRef.current) return;
       if (draftSessionRef.current !== sessionToken) return;
+      if (!draftRequestSnapshotMatches(requestSnapshot, draftRef.current)) return;
       toast.error(err instanceof Error ? err.message : "获取模型列表失败");
     } finally {
       if (mountedRef.current) endOp("fetch");
@@ -532,6 +690,7 @@ export function SupplierManagerSection({
       return;
     }
     const sessionToken = draftSessionRef.current;
+    const requestSnapshot = snapshotDraftRequestParams(draft);
     beginOp("test");
     setTestOutcome(null);
     try {
@@ -544,6 +703,7 @@ export function SupplierManagerSection({
       });
       if (!mountedRef.current) return;
       if (draftSessionRef.current !== sessionToken) return;
+      if (!draftRequestSnapshotMatches(requestSnapshot, draftRef.current)) return;
       if (res.ok) {
         setTestOutcome({ ok: true, text: `连通正常 · 发现 ${res.modelCount} 个模型（${res.latencyMs}ms）` });
       } else {
@@ -552,6 +712,7 @@ export function SupplierManagerSection({
     } catch (err) {
       if (!mountedRef.current) return;
       if (draftSessionRef.current !== sessionToken) return;
+      if (!draftRequestSnapshotMatches(requestSnapshot, draftRef.current)) return;
       setTestOutcome({ ok: false, text: err instanceof Error ? err.message : "测试连接失败" });
     } finally {
       if (mountedRef.current) endOp("test");
@@ -709,19 +870,21 @@ export function SupplierManagerSection({
       testID="dsh-supplier-manager-section"
       title="供应商与模型管理"
       info={<Text style={{ color: muted }}>{modeSummary}</Text>}
-      trailing={
-        <CompactButton
-          testID="dsh-add-supplier-btn"
-          label="添加供应商"
-          icon="Plus"
-          tone="accent"
-          disabled={isLocked || hasRegistryLoadError}
-          theme={theme}
-          onPress={openAddDraft}
-        />
-      }
     >
       <SettingsCard>
+        {/* U1/UI-2: text actions live in the section body, never in the heading trailing slot
+            (HeadingTrailing renders height:0 and collapses text buttons on narrow screens). */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <CompactButton
+            testID="dsh-add-supplier-btn"
+            label="添加供应商"
+            icon="Plus"
+            tone="accent"
+            disabled={isLocked || hasRegistryLoadError}
+            theme={theme}
+            onPress={openAddDraft}
+          />
+        </View>
         {registry?.loadError ? (
           <View
             testID="dsh-registry-load-error"
@@ -784,22 +947,13 @@ export function SupplierManagerSection({
             disabled={isLocked}
           />
         ) : suppliers.length === 0 && !draft && !hasRegistryLoadError ? (
-          <View style={{ gap: 10 }}>
+          <>
             <SettingsRow
               testID="dsh-supplier-empty"
               label="尚未在插件内配置供应商"
-              hint="可点击右上角「添加供应商」，或从本机已有 DSH 配置一键导入。配置后新建会话和调度工具会直接读取这里的模型，不再依赖 CC Switch。"
+              hint="可点击上方「添加供应商」，或从本机已有 DSH 配置一键导入。配置后新建会话和调度工具会直接读取这里的模型，不再依赖 CC Switch。"
             />
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <CompactButton
-                testID="dsh-empty-add-btn"
-                label="添加供应商"
-                icon="Plus"
-                tone="accent"
-                disabled={isLocked}
-                theme={theme}
-                onPress={openAddDraft}
-              />
               <CompactButton
                 testID="dsh-empty-import-dsh-btn"
                 label="从本机 DSH 导入"
@@ -833,7 +987,7 @@ export function SupplierManagerSection({
                 }}
               />
             </View>
-          </View>
+          </>
         ) : (
           <View style={{ gap: 12 }}>
             {suppliers.map((supplier, idx) => {
@@ -857,7 +1011,10 @@ export function SupplierManagerSection({
                   }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <View style={{ flex: 1, gap: 2 }}>
+                    {/* UI-1: the text column keeps positive width on narrow screens (flex:1 +
+                        minWidth:0); the switch never shrinks. Long names/model lists wrap, the
+                        baseURL stays single-line ellipsis. */}
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text style={{ color, fontWeight: "600", fontSize: 14 }}>
                         {supplier.displayName}
                         <Text style={{ color: muted, fontWeight: "400", fontSize: 12 }}> ({supplier.id})</Text>
@@ -869,11 +1026,12 @@ export function SupplierManagerSection({
                         {keyStatus} · 已选 {supplier.models.length} 个模型：{modelNames}
                       </Text>
                     </View>
-                    <SettingsSwitch
+                    <Switch
                       testID={`dsh-toggle-supplier-${supplier.id}`}
-                      label=""
+                      accessibilityLabel={`启用供应商 ${supplier.displayName}`}
                       value={supplier.enabled}
                       disabled={isLocked || hasRegistryLoadError}
+                      style={{ flexShrink: 0 }}
                       onValueChange={(enabled) => {
                         if (hasRegistryLoadError) return;
                         if (isLockedNow() || isPendingNow("save")) return;
@@ -1089,7 +1247,12 @@ export function SupplierManagerSection({
 
             <View style={{ gap: 6 }}>
               <Text style={{ color: muted, fontSize: 12 }}>
-                API Key{draft.hasStoredKey && !draft.clearApiKey ? `（已保存 ${draft.apiKeyMasked ?? "****"}，留空则沿用）` : ""}
+                API Key
+                {draft.hasStoredKey && !draft.clearApiKey
+                  ? `（已保存 ${draft.apiKeyMasked ?? "****"}，留空则沿用）`
+                  : draft.hasStoredKey && draft.clearApiKey
+                    ? "（保存后将清除已存密钥；输入新密钥可改为替换）"
+                    : ""}
               </Text>
               <TextInput
                 testID="dsh-editor-api-key"
@@ -1103,6 +1266,38 @@ export function SupplierManagerSection({
                 }
                 style={inputStyle}
               />
+              {/* DSH-L2: credential hygiene — clearing a stored key reuses the existing
+                  clearApiKey channel and is mutually exclusive with typing a new key. */}
+              {draft.hasStoredKey && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                  {draft.clearApiKey ? (
+                    <>
+                      <Text
+                        testID="dsh-editor-clear-api-key-pending"
+                        style={{ color: theme.colors.statusWarning, fontSize: 12, flex: 1, minWidth: 0 }}
+                      >
+                        已标记清除已保存密钥，保存后生效
+                      </Text>
+                      <CompactButton
+                        testID="dsh-editor-undo-clear-api-key"
+                        label="撤销清除"
+                        disabled={isLocked}
+                        theme={theme}
+                        onPress={() => setDraft((prev) => (prev ? { ...prev, clearApiKey: false } : prev))}
+                      />
+                    </>
+                  ) : (
+                    <CompactButton
+                      testID="dsh-editor-clear-api-key"
+                      label="清除已保存密钥"
+                      icon="Eraser"
+                      disabled={isLocked}
+                      theme={theme}
+                      onPress={() => setDraft((prev) => (prev ? { ...prev, clearApiKey: true, apiKey: "" } : prev))}
+                    />
+                  )}
+                </View>
+              )}
             </View>
 
             <View style={{ gap: 6 }}>
@@ -1136,12 +1331,9 @@ export function SupplierManagerSection({
               )}
             </View>
 
-            <SettingsSelect
+            <CompatPresetSelect
               testID="dsh-editor-compat-preset"
-              label="接口兼容预设"
-              hint="Qwen/百炼/代理默认自动填入 thinkingFormat: qwen 等参数"
               value={draft.compatPreset}
-              options={COMPAT_PRESET_OPTIONS}
               disabled={isLocked}
               onValueChange={(preset) => {
                 setDraft((prev) =>
@@ -1158,28 +1350,11 @@ export function SupplierManagerSection({
 
             {draft.compatPreset === "custom" && (
               <View style={{ gap: 6, paddingLeft: 6 }}>
-                <SettingsSwitch
-                  label="supportsReasoningEffort"
-                  value={Boolean(draft.compat.supportsReasoningEffort)}
+                <CustomCompatSwitches
+                  compat={draft.compat}
                   disabled={isLocked}
-                  onValueChange={(v) =>
-                    setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsReasoningEffort: v } } : prev))
-                  }
-                />
-                <SettingsSwitch
-                  label="supportsDeveloperRole"
-                  value={Boolean(draft.compat.supportsDeveloperRole)}
-                  disabled={isLocked}
-                  onValueChange={(v) =>
-                    setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsDeveloperRole: v } } : prev))
-                  }
-                />
-                <SettingsSwitch
-                  label="supportsStrictMode"
-                  value={Boolean(draft.compat.supportsStrictMode)}
-                  disabled={isLocked}
-                  onValueChange={(v) =>
-                    setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsStrictMode: v } } : prev))
+                  onChange={(patch) =>
+                    setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, ...patch } } : prev))
                   }
                 />
                 <TextInput
@@ -1641,8 +1816,9 @@ export function SupplierManagerSection({
                 ["complexModel", "复杂高难模型", "主代理遇跨模块架构/深层 Bug 时推荐的模型"],
               ] as const
             ).map(([field, label, hint]) => (
-              <SettingsSelect
+              <RoutingRoleSelect
                 key={field}
+                field={field}
                 testID={`dsh-role-${field}`}
                 label={label}
                 hint={hint}
@@ -1795,9 +1971,7 @@ export function SupplierManagerSection({
 
               {jsonPanelOpen && (
                 <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, gap: 8 }}>
-                  <SettingsSwitch
-                    label="导出 JSON 时包含 API Key 密钥"
-                    hint="默认关闭（会同时遮罩敏感自定义请求头）；仅在信任的个人设备间复制同步时开启"
+                  <IncludeSecretsExportSwitch
                     value={includeSecretsExport}
                     onValueChange={setIncludeSecretsExport}
                   />

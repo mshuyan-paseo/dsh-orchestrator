@@ -54,6 +54,38 @@ function statusPill(label: string, color: string, background: string) {
   );
 }
 
+/**
+ * U2 wrapper: settings recovery actions are full host rows; inside the styled notice container
+ * they are only allowed as a custom component's root return value (COMMON-R6 §3.1).
+ */
+function SettingsRecoveryActions({
+  showReset,
+  onReload,
+  onReset,
+}: {
+  showReset: boolean;
+  onReload: () => void;
+  onReset: () => void;
+}) {
+  return (
+    <>
+      <SettingsAction
+        label="重新读取"
+        actionLabel="重试"
+        onPress={onReload}
+      />
+      {showReset && (
+        <SettingsAction
+          label="恢复默认设置"
+          hint="替换当前无法解析的设置文档"
+          actionLabel="恢复默认"
+          onPress={onReset}
+        />
+      )}
+    </>
+  );
+}
+
 export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const settings = useSettings(orchestratorSettings);
@@ -216,23 +248,15 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     return (
       <View style={{ gap: 16 }}>
         <Text style={{ color }}>暂时无法读取 DSH 智能调度设置，原有配置会保留。</Text>
-        <SettingsAction
-          label="重新读取"
-          actionLabel="重试"
-          onPress={() => {
+        <SettingsRecoveryActions
+          showReset={settings.status === "invalid"}
+          onReload={() => {
             void settings.reload();
           }}
+          onReset={() => {
+            void settings.reset();
+          }}
         />
-        {settings.status === "invalid" && (
-          <SettingsAction
-            label="恢复默认设置"
-            hint="替换当前无法解析的设置文档"
-            actionLabel="恢复默认"
-            onPress={() => {
-              void settings.reset();
-            }}
-          />
-        )}
       </View>
     );
   }
@@ -512,25 +536,27 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           <SettingsSection
             title="供应商状态"
             info={<Text style={{ color: muted }}>{supplierSummary}</Text>}
-            trailing={
-              <Pressable
-                testID="dsh-refresh-models"
-                accessibilityRole="button"
-                accessibilityLabel="刷新 DSH 供应商列表"
-                onPress={() => {
-                  void handleRefreshCatalog();
-                }}
-                disabled={busyAction}
-                style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 4 }}
-              >
-                <Icon name="RefreshCw" size={14} color={muted} />
-                <Text style={{ color: muted, fontSize: 12 }}>刷新</Text>
-              </Pressable>
-            }
           >
             <SettingsCard>
+              {/* U1/UI-2: the refresh action lives in the section body, never in the heading
+                  trailing slot (HeadingTrailing renders height:0 and collapses text buttons). */}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <Pressable
+                  testID="dsh-refresh-models"
+                  accessibilityRole="button"
+                  accessibilityLabel="刷新 DSH 供应商列表"
+                  onPress={() => {
+                    void handleRefreshCatalog();
+                  }}
+                  disabled={busyAction}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 4, flexShrink: 0 }}
+                >
+                  <Icon name="RefreshCw" size={14} color={muted} />
+                  <Text style={{ color: muted, fontSize: 12 }}>刷新</Text>
+                </Pressable>
+              </View>
               {subscriptionDisconnected && (
-                <View>
+                <>
                   <SettingsRow
                     testID="dsh-subscription-disconnected"
                     label="实时状态订阅已断开"
@@ -553,7 +579,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                     }}
                     disabled={busyAction}
                   />
-                </View>
+                </>
               )}
               {snapshot?.discoveryError && (
                 <SettingsRow
@@ -656,7 +682,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   hint={`目标模型：${viewModel}`}
                 />
               ) : snapshotStatus === "error" && !snapshot ? (
-                <View>
+                <>
                   <SettingsRow
                     testID="dsh-suppliers-error"
                     label="供应商熔断状态读取失败"
@@ -671,9 +697,9 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                     }}
                     disabled={busyAction}
                   />
-                </View>
+                </>
               ) : modelSwitchError && !snapshotMatchesView ? (
-                <View>
+                <>
                   <SettingsRow
                     testID="dsh-suppliers-error"
                     label="目标模型熔断状态读取失败"
@@ -688,14 +714,14 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                     }}
                     disabled={busyAction}
                   />
-                </View>
+                </>
               ) : suppliers.length === 0 ? (
                 <SettingsRow
                   label={`未发现匹配模型 ${viewModel} 的供应商`}
                   hint={
                     hasManagedSuppliers
-                      ? "请在上方「供应商与模型管理」为该模型启用至少一个供应商，或点击右上角刷新"
-                      : "请在上方「供应商与模型管理」添加供应商，或点击右上角刷新"
+                      ? "请在上方「供应商与模型管理」为该模型启用至少一个供应商，或点击本节顶部「刷新」"
+                      : "请在上方「供应商与模型管理」添加供应商，或点击本节顶部「刷新」"
                   }
                 />
               ) : (
@@ -764,7 +790,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 hint="正在从插件后台读取调度历史"
               />
             ) : snapshotStatus === "error" && !snapshot ? (
-              <View>
+              <>
                 <SettingsRow
                   testID="dsh-jobs-error"
                   label="最近调度记录加载失败"
@@ -779,7 +805,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   }}
                   disabled={busyAction}
                 />
-              </View>
+              </>
             ) : recentJobs.length === 0 ? (
               <SettingsRow label="暂无调度记录" hint="主代理调用 dsh_dispatch 派发任务后，会在此显示历史状态" />
             ) : (

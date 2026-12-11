@@ -344,15 +344,16 @@ test("legacy persisted model/thinking fields still load cleanly in auto-decision
 
 /* ------------------------------ supplier section ------------------------------ */
 
-test("refresh lives in the section trailing slot as a compact icon button", async () => {
+test("refresh lives in the section body as a compact action row, never in the trailing slot (U1)", async () => {
   setupScreen();
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
 
   const refresh = findByTestId(handle.tree, "dsh-refresh-models");
   assert.ok(refresh);
-  assert.equal(refresh!.type, "Pressable", "refresh must no longer be a full SettingsAction row");
+  assert.equal(refresh!.type, "Pressable", "refresh stays a compact button, not a full SettingsAction row");
   assert.equal(textContent(refresh), "刷新");
+  assert.equal(refresh!.props.style.flexShrink, 0, "refresh button must not shrink in the action row");
   const icons: TestElement[] = [];
   walkElements(refresh, (element) => {
     if (element.type === "Icon") icons.push(element);
@@ -362,8 +363,20 @@ test("refresh lives in the section trailing slot as a compact icon button", asyn
   assert.equal(icons[0]!.props.size, 14);
 
   const section = findSection(handle.tree, "供应商状态")!;
-  assert.ok(section.props.trailing, "refresh button must sit in the trailing slot");
+  assert.equal(section.props.trailing, undefined, "SettingsSection.trailing must not be used (U1)");
   assert.equal(textContent(section.props.info), "1/1 可用 · 每月 1 日 00:00 重置");
+  // The refresh action row is the first direct child of the section's SettingsCard.
+  const card = findAllByType(section, "SettingsCard")[0]!;
+  assert.ok(card, "supplier status section keeps its card");
+  const firstChild = Array.isArray(card.props.children) ? card.props.children[0] : card.props.children;
+  assert.ok(firstChild && typeof firstChild === "object" && "props" in (firstChild as object), "first card child is the action row");
+  assert.equal((firstChild as TestElement).props.style.flexDirection, "row");
+  assert.equal((firstChild as TestElement).props.style.flexWrap, "wrap");
+  let refreshInRow = false;
+  walkElements(firstChild, (element) => {
+    if (element.props.testID === "dsh-refresh-models") refreshInRow = true;
+  });
+  assert.ok(refreshInRow, "refresh must sit inside the body action row");
 
   (refresh!.props.onPress as () => void)();
   await flush();
@@ -914,7 +927,7 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
   assert.ok(findByTestId(handle.tree, "dsh-supplier-empty"));
 
   // Open editor from empty CTA
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"));
 
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("UI Supplier");
@@ -999,7 +1012,7 @@ test("numeric inputs for contextWindow/maxTokens allow free editing and save val
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Num Supplier");
   (findByTestId(handle.tree, "dsh-editor-id")!.props.onChangeText as (t: string) => void)("tp-num");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://num.example.com/v1");
@@ -1055,7 +1068,7 @@ test("JSON replace import requires explicit confirmation before calling import-j
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   press(handle, "dsh-supplier-tools-toggle");
   press(handle, "dsh-tools-json-toggle");
   handle.tree = handle.rerender();
@@ -1087,7 +1100,7 @@ test("saving an enabled supplier with no models is rejected", async () => {
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Empty Supplier");
   (findByTestId(handle.tree, "dsh-editor-id")!.props.onChangeText as (t: string) => void)("tp-empty");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://empty.example.com/v1");
@@ -1264,7 +1277,7 @@ test("JSON merge import toast includes refill reminder when strippedRedactedHead
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   press(handle, "dsh-supplier-tools-toggle");
   press(handle, "dsh-tools-json-toggle");
   handle.tree = handle.rerender();
@@ -1300,7 +1313,7 @@ test("JSON merge import toast shows apiKeyEnv stripping and combined sensitive h
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   press(handle, "dsh-supplier-tools-toggle");
   press(handle, "dsh-tools-json-toggle");
   handle.tree = handle.rerender();
@@ -1368,7 +1381,7 @@ test("SupplierManagerSection resets numeric drafts and stale sessions when openi
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://draft.example.com/v1");
   handle.tree = handle.rerender();
 
@@ -1390,7 +1403,7 @@ test("SupplierManagerSection resets numeric drafts and stale sessions when openi
   // Cancel the draft and reopen add: the numeric draft should be gone.
   press(handle, "dsh-editor-cancel");
   handle.tree = handle.rerender();
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   handle.tree = handle.rerender();
   assert.equal(findByTestId(handle.tree, "dsh-model-context-window-draft-model"), null, "numeric draft should be cleared after cancel");
 
@@ -1450,7 +1463,7 @@ test("SupplierManagerSection disables model controls while locked", async () => 
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Lock Supplier");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://lock.example.com/v1");
   handle.tree = handle.rerender();
@@ -1504,7 +1517,7 @@ test("SupplierManagerSection save debounces a double click so upsertSupplier is 
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Double Click");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://dbl.example.com/v1");
   handle.tree = handle.rerender();
@@ -1593,7 +1606,7 @@ test("SupplierManagerSection does not close a new draft started while a slow sav
   await flush();
   handle.tree = handle.rerender();
 
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   (findByTestId(handle.tree, "dsh-editor-display-name")!.props.onChangeText as (t: string) => void)("Slow Supplier");
   (findByTestId(handle.tree, "dsh-editor-base-url")!.props.onChangeText as (t: string) => void)("https://slow.example.com/v1");
   handle.tree = handle.rerender();
@@ -1612,7 +1625,7 @@ test("SupplierManagerSection does not close a new draft started while a slow sav
   // Cancel and open a new draft while save is still pending
   (findByTestId(handle.tree, "dsh-editor-cancel")!.props.onPress as () => void)();
   handle.tree = handle.rerender();
-  press(handle, "dsh-empty-add-btn");
+  press(handle, "dsh-add-supplier-btn");
   handle.tree = handle.rerender();
   assert.ok(findByTestId(handle.tree, "dsh-supplier-editor"));
 

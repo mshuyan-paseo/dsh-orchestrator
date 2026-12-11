@@ -94,6 +94,34 @@ export function redactSecretHeaders(headers: Readonly<Record<string, string>>): 
   return result;
 }
 
+/**
+ * Resolves [REDACTED] placeholders in outgoing fetch/test request headers against the stored
+ * supplier headers. The caller passes `storedHeaders = null` whenever backfill is not allowed
+ * (no supplierId, unknown supplier, or a cross-origin baseURL) — placeholders are then dropped,
+ * mirroring the import path, so the literal placeholder never reaches an upstream and stored
+ * secrets never follow a request to a different origin. Explicitly typed values pass through.
+ */
+export function resolveRedactedRequestHeaders(
+  headers: Readonly<Record<string, string>>,
+  storedHeaders: Readonly<Record<string, string>> | null,
+): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (value.trim() === REDACTED_SECRET_PLACEHOLDER && isSecretBearingHeaderName(key)) {
+      const existingKey = storedHeaders
+        ? Object.keys(storedHeaders).find((k) => k.toLowerCase() === key.toLowerCase())
+        : undefined;
+      const storedValue = existingKey !== undefined ? storedHeaders![existingKey]! : undefined;
+      if (storedValue && storedValue.trim() && storedValue.trim() !== REDACTED_SECRET_PLACEHOLDER) {
+        resolved[key] = storedValue;
+      }
+      continue;
+    }
+    resolved[key] = value;
+  }
+  return resolved;
+}
+
 export const COMPAT_PRESETS = ["qwen_compat", "openai_standard", "deepseek_official", "custom"] as const;
 export type CompatPreset = (typeof COMPAT_PRESETS)[number];
 

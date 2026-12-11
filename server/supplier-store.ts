@@ -295,6 +295,9 @@ export class SupplierStore {
       const secret = this.getSecret(supplier.id);
       return {
         ...structuredClone(supplier),
+        // DSH-L1: secret-bearing custom headers never leave the store in plaintext; the editor
+        // shows [REDACTED] and the upsert path backfills untouched placeholders from stored values.
+        headers: redactSecretHeaders(supplier.headers),
         hasApiKey: Boolean(secret),
         apiKeyMasked: maskApiKey(secret),
       };
@@ -302,8 +305,14 @@ export class SupplierStore {
   }
 
   getRegistryState() {
+    // RPC-facing state: both the public views and the document copy redact secret headers, so no
+    // plaintext secret header crosses to the client. Server internals keep using getDocument().
+    const document = this.getDocument();
     return {
-      document: this.getDocument(),
+      document: {
+        ...document,
+        suppliers: document.suppliers.map((supplier) => ({ ...supplier, headers: redactSecretHeaders(supplier.headers) })),
+      },
       suppliers: this.getPublicView(),
       hasActiveManagedSuppliers: this.hasActiveManagedSuppliers(),
       legacyFallbackActive: !this.hasConfiguredSuppliers(),

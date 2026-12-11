@@ -33,6 +33,7 @@ import {
   upsertSupplier,
 } from "./shared/contracts.ts";
 import { orchestratorSettings, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
+import { resolveRedactedRequestHeaders } from "./shared/suppliers.ts";
 
 export interface ServerContributionOptions {
   createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
@@ -304,6 +305,27 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return "";
     };
 
+    // DSH-L1: the client editor only ever sees [REDACTED] placeholders for secret headers. Resolve
+    // them against the stored supplier headers for same-origin requests (mirroring the saved-key
+    // reuse guard); cross-origin/anonymous placeholders are dropped, never sent literally.
+    const resolveHeadersForRequest = (input: { headers?: Record<string, string>; supplierId?: string; baseURL: string }): Record<string, string> | undefined => {
+      if (!input.headers) return input.headers;
+      let storedHeaders: Record<string, string> | null = null;
+      if (input.supplierId) {
+        const existing = supplierStore.getDocument().suppliers.find((s) => s.id === input.supplierId);
+        if (existing) {
+          let sameOrigin = false;
+          try {
+            sameOrigin = new URL(existing.baseURL).origin === new URL(input.baseURL).origin;
+          } catch {
+            sameOrigin = false;
+          }
+          if (sameOrigin) storedHeaders = existing.headers;
+        }
+      }
+      return resolveRedactedRequestHeaders(input.headers, storedHeaders);
+    };
+
     /** Shared tool gate: initialized, not disposed, settings ready, plugin enabled. */
     const runGatedTool = async <T>(action: (latest: OrchestratorSettingsValues) => Promise<T>) => {
       await readyPromise;
@@ -523,7 +545,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return fetchUpstreamModels({
         baseURL: input.baseURL,
         apiKey: resolveApiKeyForRequest(input),
-        headers: input.headers,
+        headers: resolveHeadersForRequest(input),
         isDisposed: () => disposed,
       });
     });
@@ -538,7 +560,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         const res = await fetchUpstreamModels({
           baseURL: input.baseURL,
           apiKey: resolveApiKeyForRequest(input),
-          headers: input.headers,
+          headers: resolveHeadersForRequest(input),
           timeoutMs: 10_000,
           isDisposed: () => disposed,
         });

@@ -1465,6 +1465,110 @@ test("testSupplierConnection/fetchSupplierModels enforce same-origin saved-key r
   }
 });
 
+test("testSupplierConnection/fetchSupplierModels backfill [REDACTED] header placeholders same-origin and never send them literally", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-redacted-headers-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { api, fake } = createEntryTestDeps(home);
+
+  type SeenHeaders = Record<string, string | string[] | undefined>;
+  const seenA: SeenHeaders[] = [];
+  const seenB: SeenHeaders[] = [];
+  const makeModelsServer = (seen: SeenHeaders[]) =>
+    createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      seen.push({ ...req.headers });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "model-a" }] }));
+    });
+  const serverA = makeModelsServer(seenA);
+  const serverB = makeModelsServer(seenB);
+  await new Promise<void>((resolve) => serverA.listen(0, "127.0.0.1", () => resolve()));
+  await new Promise<void>((resolve) => serverB.listen(0, "127.0.0.1", () => resolve()));
+  const portA = (serverA.address() as AddressInfo).port;
+  const portB = (serverB.address() as AddressInfo).port;
+
+  const supplierStore = new SupplierStore({
+    providersFilePath: join(home, "providers.json"),
+    secretsFilePath: join(home, "secrets.json"),
+  });
+  await supplierStore.load();
+  await supplierStore.upsertSupplier({
+    supplier: {
+      id: "tp-headers",
+      displayName: "tp-headers",
+      enabled: true,
+      api: "openai-completions" as const,
+      baseURL: `http://127.0.0.1:${portA}/v1`,
+      compatPreset: "qwen_compat" as const,
+      compat: {},
+      headers: { "x-api-key": "sk-header-secret-origin", "X-Trace": "stored-trace" },
+      models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+    },
+    apiKey: "sk-saved-key",
+  });
+
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    createDaemonClient: () => daemon as never,
+    supplierStore,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+
+  try {
+    const testRpc = fake.rpcs.get(testSupplierConnection.name)!;
+    const fetchRpc = fake.rpcs.get(fetchSupplierModels.name)!;
+
+    // 同 origin：占位符回填本机已存敏感头原值；非占位头照常透传。
+    const same = (await testRpc(
+      { baseURL: `http://127.0.0.1:${portA}/v1`, supplierId: "tp-headers", headers: { "x-api-key": "[REDACTED]", "X-Trace": "t1" } },
+      { paseo: api },
+    )) as { ok: boolean; error: string | null };
+    assert.equal(same.ok, true, same.error ?? undefined);
+    assert.equal(seenA.at(-1)!["x-api-key"], "sk-header-secret-origin", "same-origin placeholder must backfill the stored header");
+    assert.equal(seenA.at(-1)!["x-trace"], "t1");
+
+    const fetched = (await fetchRpc(
+      { baseURL: `http://127.0.0.1:${portA}/v1`, supplierId: "tp-headers", headers: { "x-api-key": "[REDACTED]" } },
+      { paseo: api },
+    )) as { models: unknown[] };
+    assert.equal(fetched.models.length, 1);
+    assert.equal(seenA.at(-1)!["x-api-key"], "sk-header-secret-origin");
+
+    // 跨 origin（显式新密钥）：占位符绝不回填本机敏感头，也绝不字面发送。
+    const cross = (await testRpc(
+      { baseURL: `http://127.0.0.1:${portB}/v1`, supplierId: "tp-headers", apiKey: "sk-explicit-new-key", headers: { "x-api-key": "[REDACTED]" } },
+      { paseo: api },
+    )) as { ok: boolean };
+    assert.equal(cross.ok, true);
+    assert.equal(seenB.at(-1)!["x-api-key"], undefined, "cross-origin placeholder must be dropped, not backfilled");
+
+    // 无 supplierId（新建草稿）：占位符同样丢弃。
+    const anonymous = (await testRpc(
+      { baseURL: `http://127.0.0.1:${portB}/v1`, headers: { "x-api-key": "[REDACTED]" } },
+      { paseo: api },
+    )) as { ok: boolean };
+    assert.equal(anonymous.ok, true);
+    assert.equal(seenB.at(-1)!["x-api-key"], undefined);
+
+    for (const headers of [...seenA, ...seenB]) {
+      assert.notEqual(headers["x-api-key"], "[REDACTED]", "the literal placeholder must never reach an upstream");
+    }
+    assert.equal(seenB.some((headers) => headers["x-api-key"] === "sk-header-secret-origin"), false, "stored secret must never reach the cross-origin server");
+  } finally {
+    await cleanup().catch(() => undefined);
+    serverA.closeAllConnections?.();
+    serverB.closeAllConnections?.();
+    await new Promise<void>((resolve) => serverA.close(() => resolve()));
+    await new Promise<void>((resolve) => serverB.close(() => resolve()));
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("entry wires server.notifications into the engine: failover exhaustion pushes the user", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-notify-"));
   const previousHome = process.env.PASEO_HOME;

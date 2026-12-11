@@ -66,6 +66,7 @@ function runWorkspaceChecks() {
   }
   const scripts = pkg.scripts ?? {};
   if (scripts.typecheck) runNpmScript('typecheck');
+  if (scripts['build:check']) runNpmScript('build:check');
   if (scripts.test) runNpmScript('test');
 }
 
