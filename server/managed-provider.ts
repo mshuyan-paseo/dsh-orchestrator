@@ -150,8 +150,10 @@ interface SessionRecord {
    * Single-settlement latch for the open REQUEST (fix-r4 D1, C4). Independent of `phase`
    * (which host close / auto-close advance) and of `openSettled` (which session.opened sets
    * before ready). Allowed transition: pending → {ready|failed|aborted}, exactly once.
-   * `settleOpen` is the only authority that flips it; every open failure/success exit funnels
-   * through there so a late reject/resolve after settlement can never re-settle the host open.
+   * `settleOpen` is the only authority that settles the open TO THE HOST; every open failure/success
+   * exit funnels through there so a late reject/resolve after settlement can never re-settle the host
+   * open. `abortClosedOpen` (→aborted) and close()'s sweep (→failed) also flip the latch silently
+   * (no host terminal of their own) so a setup coroutine resumed after teardown cannot re-settle.
    */
   openOutcome: "pending" | "ready" | "failed" | "aborted";
   seenOpened: boolean;
@@ -1030,10 +1032,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       /**
        * fix-r4 D2 (C4): single finalization for every auto-close exit that removes the record
        * WITHOUT a confirmed child exit (generic transport error / retry exhaustion). The record is
-       * retired out of awaitingCloseById (so a same-id reopen is not blocked) into
-       * pendingTerminalCleanups; Layer A native cleanup is deliberately NOT scheduled here (the child
-       * may still be alive — exactly what defer avoids) and is swept by close()'s finishCleanup after
-       * the bounded inner-close race. Resources are released idempotently and reopen waiters woken.
+       * retired out of awaitingCloseById (so a same-id reopen is not blocked); Layer A native cleanup
+       * is deliberately NOT scheduled here (the child may still be alive — exactly what defer avoids)
+       * and is swept by close()'s finishCleanup after the bounded inner-close race. Resources are
+       * released idempotently and reopen waiters woken.
+       *
+       * fix-r4 review: only retain the record in pendingTerminalCleanups when it still has a deferred
+       * Layer A cleanup to do (ephemeral and not yet cleaned). Non-ephemeral records have no native
+       * cleanup and are fully finalized here, so retaining them would only grow the set pointlessly.
+       * The native id is NOT required at retire time: a late session.opened may still supply it (see
+       * the opened handler), so an ephemeral record with a currently-null id must still be retained.
        */
       const retireUnconfirmedAutoClose = (record: SessionRecord, reason: string) => {
         clearRecordTimers(record);
@@ -1044,7 +1052,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
         if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
         record.phase = "closed";
-        pendingTerminalCleanups.add(record);
+        if (record.ephemeral && !record.ephemeralCleaned) pendingTerminalCleanups.add(record);
         releaseRecordResources(record, false);
         wakeCloseWaiters(record, false, reason);
       };
@@ -1192,12 +1200,32 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           if (event.requestId) {
             const owner = requestRegistry.get(event.requestId);
             if (owner && owner.kind === "open") record = recordForToken(owner.sessionId, owner.routeToken);
+            // fix-r4 review (C3/C4): a late opened may arrive after the generation was retired into
+            // pendingTerminalCleanups (auto-close generic error). recordForToken only scans the live
+            // maps, so also match the retired generation by routeToken to record its native id below.
+            if (!record && event.type === "session.opened" && owner && owner.kind === "open") {
+              for (const retired of pendingTerminalCleanups) {
+                if (retired.routeToken === owner.routeToken) {
+                  record = retired;
+                  break;
+                }
+              }
+            }
           } else {
             const cur = sessionsById.get(event.sessionId);
             if (cur && cur.phase === "opening" && cur.openDispatched) record = cur;
           }
           if (!record) return; // stale / unmatched generation: swallow (M2 root cause eliminated)
           if (record.phase !== "opening") {
+            // fix-r4 review (C3/C4): a late opened for an already-settled generation must still record
+            // the native DSH session id so the deferred Layer A cleanup (confirmGenerationClosed /
+            // close() sweep) has an id to delete. Never forward the late opened to the host.
+            if (event.type === "session.opened") {
+              record.seenOpened = true;
+              if (record.ephemeral && !record.ephemeralNativeSessionId) {
+                record.ephemeralNativeSessionId = extractDshNativeSessionId(event.persistence);
+              }
+            }
             // Late ready for an auto-closed generation that skipped retry before registration:
             // re-dispatch the auto-close now, but never forward the late ready (M2).
             if (event.type === "session.ready" && record.autoClose?.waitReady && record.awaitingInnerClosed) {
