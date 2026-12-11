@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { act, type ReactTestRenderer } from "react-test-renderer";
 import { createElement as h } from "react";
-import { assertCleanStructure, checkStructure, renderStructure } from "../../scripts/ui-structure/structure-check.ts";
+import { assertCleanStructure, checkStructure, renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { OrchestratorSettingsScreen } from "../../client/settings-screen.tsx";
 import { SupplierManagerSection } from "../../client/supplier-manager.tsx";
@@ -103,10 +103,6 @@ function clean(renderer: ReactTestRenderer, scenario: string) {
   return assertCleanStructure(renderer.toJSON());
 }
 
-async function unmount(renderer: ReactTestRenderer) {
-  await act(async () => { renderer.unmount(); });
-}
-
 /* ------------------------------ settings-screen.tsx ------------------------------ */
 
 test("screen: settings loading renders plain text with no cards", async () => {
@@ -116,7 +112,7 @@ test("screen: settings loading renders plain text with no cards", async () => {
   const r = await renderScreen();
   const result = clean(r, "settings-loading");
   assert.equal(result.stats.cards, 0);
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: settings invalid recovery card has two direct action rows", async () => {
@@ -126,7 +122,7 @@ test("screen: settings invalid recovery card has two direct action rows", async 
   const r = await renderScreen();
   const result = clean(r, "settings-invalid");
   assert.equal(result.stats.rows, 2);
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: registry loading then resolved stays structurally clean", async () => {
@@ -140,7 +136,7 @@ test("screen: registry loading then resolved stays structurally clean", async ()
   await act(async () => { resolveRegistry(makeRegistry()); });
   assert.ok(r.root.findByProps({ testID: "dsh-managed-supplier-s1" }));
   clean(r, "registry-resolved");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: empty registry and empty snapshot", async () => {
@@ -152,7 +148,7 @@ test("screen: empty registry and empty snapshot", async () => {
   const r = await renderScreen();
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-empty" }));
   clean(r, "empty");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: full data with advanced options collapsed then expanded", async () => {
@@ -167,7 +163,7 @@ test("screen: full data with advanced options collapsed then expanded", async ()
   clean(r, "full-expanded");
   await press(r, "dsh-advanced-toggle");
   clean(r, "full-recollapsed");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: snapshot RPC failure shows error and retry rows", async () => {
@@ -178,7 +174,7 @@ test("screen: snapshot RPC failure shows error and retry rows", async () => {
   assert.ok(r.root.findByProps({ testID: "dsh-suppliers-error" }));
   assert.ok(r.root.findByProps({ testID: "dsh-retry-snapshot" }));
   clean(r, "snapshot-error");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: registry loadError read-only protection block", async () => {
@@ -187,7 +183,7 @@ test("screen: registry loadError read-only protection block", async () => {
   const r = await renderScreen();
   assert.ok(r.root.findByProps({ testID: "dsh-registry-load-error" }));
   clean(r, "registry-load-error");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: registry RPC failure shows retry action row", async () => {
@@ -197,7 +193,7 @@ test("screen: registry RPC failure shows retry action row", async () => {
   const r = await renderScreen();
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-manager-error" }));
   clean(r, "registry-rpc-error");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: subscription disconnected warning and reconnect rows", async () => {
@@ -208,7 +204,7 @@ test("screen: subscription disconnected warning and reconnect rows", async () =>
   assert.ok(r.root.findByProps({ testID: "dsh-subscription-disconnected" }));
   assert.ok(r.root.findByProps({ testID: "dsh-reconnect-subscription" }));
   clean(r, "subscription-closed");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: compact ios layout with full data, advanced expanded", async () => {
@@ -219,20 +215,20 @@ test("screen: compact ios layout with full data, advanced expanded", async () =>
   clean(r, "compact-ios");
   await press(r, "dsh-advanced-toggle");
   clean(r, "compact-ios-expanded");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: disabled orchestration shows paused notice", async () => {
   resetHarness();
   harness.settingsOverride = {
     status: "ready", values: { ...DEFAULT_SETTINGS, enabled: false }, saving: false,
-    saveError: null, revision: 1, save: async () => true, reload: async () => {}, reset: async () => true,
+    saveError: null, revision: "1", save: async () => true, reload: async () => {}, reset: async () => true,
   };
   stubLoads();
   const r = await renderScreen();
   assert.ok(r.root.findByProps({ testID: "dsh-paused-notice" }));
   clean(r, "disabled");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("screen: persistence degraded warning and reset confirmation block", async () => {
@@ -244,7 +240,7 @@ test("screen: persistence degraded warning and reset confirmation block", async 
   await press(r, "dsh-reset-state-btn");
   assert.ok(r.root.findByProps({ testID: "dsh-reset-state-confirm" }));
   clean(r, "persistence-confirm");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 /* ------------------------------ supplier-manager.tsx (direct) ------------------------------ */
@@ -255,7 +251,7 @@ test("manager: full list with tools panel collapsed", async () => {
   const r = await renderManager();
   assert.ok(r.root.findByProps({ testID: "dsh-managed-supplier-s1" }));
   clean(r, "manager-full-collapsed");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: tools panel expanded then collapsed (JSON closed)", async () => {
@@ -267,7 +263,7 @@ test("manager: tools panel expanded then collapsed (JSON closed)", async () => {
   clean(r, "manager-tools-expanded");
   await press(r, "dsh-supplier-tools-toggle");
   clean(r, "manager-tools-collapsed");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: tools and JSON panel expanded", async () => {
@@ -278,7 +274,7 @@ test("manager: tools and JSON panel expanded", async () => {
   await press(r, "dsh-tools-json-toggle");
   assert.ok(r.root.findByProps({ testID: "dsh-json-textarea" }));
   clean(r, "manager-json-expanded");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: add draft editor open on empty registry", async () => {
@@ -288,7 +284,7 @@ test("manager: add draft editor open on empty registry", async () => {
   await press(r, "dsh-add-supplier-btn");
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-editor" }));
   clean(r, "manager-add-draft");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: edit draft editor open on full registry", async () => {
@@ -298,7 +294,7 @@ test("manager: edit draft editor open on full registry", async () => {
   await press(r, "dsh-edit-supplier-s1");
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-editor" }));
   clean(r, "manager-edit-draft");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: edit draft with custom preset compat switches expanded", async () => {
@@ -309,7 +305,7 @@ test("manager: edit draft with custom preset compat switches expanded", async ()
   await selectValue(r, "dsh-editor-compat-preset", "custom");
   assert.ok(r.root.findByProps({ accessibilityLabel: "supportsReasoningEffort" }));
   clean(r, "manager-custom-preset");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: per-model configuration expanded", async () => {
@@ -320,7 +316,7 @@ test("manager: per-model configuration expanded", async () => {
   await press(r, "dsh-model-config-toggle-qwen4-max");
   assert.ok(r.root.findByProps({ testID: "dsh-model-context-window-qwen4-max" }));
   clean(r, "manager-model-config");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: delete confirmation block", async () => {
@@ -330,7 +326,7 @@ test("manager: delete confirmation block", async () => {
   await press(r, "dsh-delete-supplier-s1");
   assert.ok(r.root.findByProps({ testID: "dsh-confirm-delete-s1" }));
   clean(r, "manager-delete-confirm");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: export-to-dsh confirmation block", async () => {
@@ -341,7 +337,7 @@ test("manager: export-to-dsh confirmation block", async () => {
   await press(r, "dsh-tools-export-dsh");
   assert.ok(r.root.findByProps({ testID: "dsh-export-dsh-confirm" }));
   clean(r, "manager-export-confirm");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: JSON replace confirmation block", async () => {
@@ -354,7 +350,7 @@ test("manager: JSON replace confirmation block", async () => {
   await press(r, "dsh-json-import-replace-btn");
   assert.ok(r.root.findByProps({ testID: "dsh-json-replace-confirm" }));
   clean(r, "manager-json-replace-confirm");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: locked while a save is in flight (editor open)", async () => {
@@ -366,7 +362,7 @@ test("manager: locked while a save is in flight (editor open)", async () => {
   await press(r, "dsh-editor-save");
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-editor" }));
   clean(r, "manager-locked");
-  await unmount(r);
+  await unmountStructure(r);
 });
 
 test("manager: editor cancel returns to the list", async () => {
@@ -377,5 +373,5 @@ test("manager: editor cancel returns to the list", async () => {
   await press(r, "dsh-editor-cancel");
   assert.equal(r.root.findAllByProps({ testID: "dsh-supplier-editor" }).length, 0);
   clean(r, "manager-editor-cancel");
-  await unmount(r);
+  await unmountStructure(r);
 });
