@@ -6,7 +6,6 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
-  SettingsSwitch,
   TextInput,
   copyText,
   useToast,
@@ -305,23 +304,6 @@ function RoutingRoleSelect({
       value={value}
       options={options}
       disabled={disabled}
-      onValueChange={onValueChange}
-    />
-  );
-}
-
-function IncludeSecretsExportSwitch({
-  value,
-  onValueChange,
-}: {
-  value: boolean;
-  onValueChange: (value: boolean) => void;
-}) {
-  return (
-    <SettingsSwitch
-      label="导出 JSON 时包含 API Key 密钥"
-      hint="默认关闭（会同时遮罩敏感自定义请求头）；仅在信任的个人设备间复制同步时开启"
-      value={value}
       onValueChange={onValueChange}
     />
   );
@@ -1148,8 +1130,9 @@ export function SupplierManagerSection({
           </View>
         )}
 
-        {draft && (
+        {draft && [
           <View
+            key="editor-fields"
             testID="dsh-supplier-editor"
             style={{
               marginTop: 12,
@@ -1301,24 +1284,38 @@ export function SupplierManagerSection({
                 </Text>
               )}
             </View>
-
-            <CompatPresetSelect
-              testID="dsh-editor-compat-preset"
-              value={draft.compatPreset}
-              disabled={isLocked}
-              onValueChange={(preset) => {
-                setDraft((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        compatPreset: preset,
-                        compat: preset === "custom" ? prev.compat : compatForPreset(preset),
-                      }
-                    : prev,
-                );
-              }}
-            />
-
+          </View>,
+          /* U2 (§10.7): the compat preset select is a full host row; it moves OUT of the editor
+             View to become a direct SettingsCard child (keyed array, like the routing-role block).
+             testID, preset switching and isLocked semantics are preserved. */
+          <CompatPresetSelect
+            key="editor-compat-preset"
+            testID="dsh-editor-compat-preset"
+            value={draft.compatPreset}
+            disabled={isLocked}
+            onValueChange={(preset) => {
+              setDraft((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      compatPreset: preset,
+                      compat: preset === "custom" ? prev.compat : compatForPreset(preset),
+                    }
+                  : prev,
+              );
+            }}
+          />,
+          <View
+            key="editor-models"
+            style={{
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              borderRadius: 8,
+              padding: 12,
+              gap: 10,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
             {draft.compatPreset === "custom" && (
               <View style={{ gap: 6, paddingLeft: 6 }}>
                 {/* U5/U2: these toggles live inside the plugin-owned editor box, not in a host
@@ -1807,13 +1804,12 @@ export function SupplierManagerSection({
                 onPress={() => void handleSaveDraft()}
               />
             </View>
-          </View>
-        )}
+          </View>,
+        ]}
 
-        {enabledModelOptions.length > 1 && registry && (
-          <View style={{ marginTop: 12, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, gap: 6 }}>
-            <Text style={{ color, fontWeight: "600", fontSize: 13 }}>调度模型角色（用于新会话默认及主代理智能委派）</Text>
-            {(
+        {enabledModelOptions.length > 1 && registry && [
+          <Text key="roles-heading" style={{ color, fontWeight: "600", fontSize: 13 }}>调度模型角色（用于新会话默认及主代理智能委派）</Text>,
+          ...(
               [
                 ["defaultModel", "默认主力模型", "未指定模型时优先使用的通用模型"],
                 ["fastModel", "轻量快速模型", "主代理做只读检索、快速修改时推荐使用的模型"],
@@ -1851,9 +1847,8 @@ export function SupplierManagerSection({
                     });
                 }}
               />
-            ))}
-          </View>
-        )}
+            )),
+        ]}
 
         <View style={{ marginTop: 12, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, gap: 8 }}>
           <Pressable
@@ -1975,10 +1970,21 @@ export function SupplierManagerSection({
 
               {jsonPanelOpen && (
                 <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, gap: 8 }}>
-                  <IncludeSecretsExportSwitch
-                    value={includeSecretsExport}
-                    onValueChange={setIncludeSecretsExport}
-                  />
+                  {/* U2 (§10.7): inline switch inside the plugin-owned JSON panel renders as a
+                      label + react-native Switch row (accessibilityLabel kept, value/onValueChange
+                      semantics unchanged), not a host SettingsSwitch embedded in a View. */}
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ color, fontSize: 13 }}>导出 JSON 时包含 API Key 密钥</Text>
+                      <Text style={{ color: muted, fontSize: 11 }}>默认关闭（会同时遮罩敏感自定义请求头）；仅在信任的个人设备间复制同步时开启</Text>
+                    </View>
+                    <Switch
+                      accessibilityLabel="导出 JSON 时包含 API Key 密钥"
+                      value={includeSecretsExport}
+                      onValueChange={setIncludeSecretsExport}
+                      style={{ flexShrink: 0 }}
+                    />
+                  </View>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                     <CompactButton
                       testID="dsh-json-export-btn"
