@@ -54,38 +54,6 @@ function statusPill(label: string, color: string, background: string) {
   );
 }
 
-/**
- * U2 wrapper: settings recovery actions are full host rows; inside the styled notice container
- * they are only allowed as a custom component's root return value (COMMON-R6 §3.1).
- */
-function SettingsRecoveryActions({
-  showReset,
-  onReload,
-  onReset,
-}: {
-  showReset: boolean;
-  onReload: () => void;
-  onReset: () => void;
-}) {
-  return (
-    <>
-      <SettingsAction
-        label="重新读取"
-        actionLabel="重试"
-        onPress={onReload}
-      />
-      {showReset && (
-        <SettingsAction
-          label="恢复默认设置"
-          hint="替换当前无法解析的设置文档"
-          actionLabel="恢复默认"
-          onPress={onReset}
-        />
-      )}
-    </>
-  );
-}
-
 export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const settings = useSettings(orchestratorSettings);
@@ -248,15 +216,27 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
     return (
       <View style={{ gap: 16 }}>
         <Text style={{ color }}>暂时无法读取 DSH 智能调度设置，原有配置会保留。</Text>
-        <SettingsRecoveryActions
-          showReset={settings.status === "invalid"}
-          onReload={() => {
-            void settings.reload();
-          }}
-          onReset={() => {
-            void settings.reset();
-          }}
-        />
+        {/* U5: each recovery action is its own direct card child so the host draws dividers
+            between them; a multi-row Fragment/component would render inside ONE container. */}
+        <SettingsCard>
+          <SettingsAction
+            label="重新读取"
+            actionLabel="重试"
+            onPress={() => {
+              void settings.reload();
+            }}
+          />
+          {settings.status === "invalid" && (
+            <SettingsAction
+              label="恢复默认设置"
+              hint="替换当前无法解析的设置文档"
+              actionLabel="恢复默认"
+              onPress={() => {
+                void settings.reset();
+              }}
+            />
+          )}
+        </SettingsCard>
       </View>
     );
   }
@@ -555,31 +535,33 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   <Text style={{ color: muted, fontSize: 12 }}>刷新</Text>
                 </Pressable>
               </View>
+              {/* U5: one conditional per row — each becomes a direct card child with its own
+                  divider container instead of sharing one Fragment container. */}
               {subscriptionDisconnected && (
-                <>
-                  <SettingsRow
-                    testID="dsh-subscription-disconnected"
-                    label="实时状态订阅已断开"
-                    hint={
-                      subscription.status === "error"
-                        ? `实时推送连接异常：${subscription.error.message}，当前列表可能滞后`
-                        : "实时状态推送流已关闭，当前列表可能滞后，请点击重新连接或刷新"
-                    }
-                  >
-                    <Text style={{ color: theme.colors.statusWarning }}>已断开</Text>
-                  </SettingsRow>
-                  <SettingsAction
-                    testID="dsh-reconnect-subscription"
-                    label="重新建立实时订阅"
-                    hint="重新订阅服务端实时推送并同步最新熔断快照"
-                    actionLabel="重新连接"
-                    onPress={() => {
-                      triggerSubscriptionReconnect();
-                      void handleRefreshCatalog({ silent: true });
-                    }}
-                    disabled={busyAction}
-                  />
-                </>
+                <SettingsRow
+                  testID="dsh-subscription-disconnected"
+                  label="实时状态订阅已断开"
+                  hint={
+                    subscription.status === "error"
+                      ? `实时推送连接异常：${subscription.error.message}，当前列表可能滞后`
+                      : "实时状态推送流已关闭，当前列表可能滞后，请点击重新连接或刷新"
+                  }
+                >
+                  <Text style={{ color: theme.colors.statusWarning }}>已断开</Text>
+                </SettingsRow>
+              )}
+              {subscriptionDisconnected && (
+                <SettingsAction
+                  testID="dsh-reconnect-subscription"
+                  label="重新建立实时订阅"
+                  hint="重新订阅服务端实时推送并同步最新熔断快照"
+                  actionLabel="重新连接"
+                  onPress={() => {
+                    triggerSubscriptionReconnect();
+                    void handleRefreshCatalog({ silent: true });
+                  }}
+                  disabled={busyAction}
+                />
               )}
               {snapshot?.discoveryError && (
                 <SettingsRow
@@ -682,13 +664,17 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                   hint={`目标模型：${viewModel}`}
                 />
               ) : snapshotStatus === "error" && !snapshot ? (
-                <>
+                /* U5: keyed array — Children.toArray flattens it, so each row gets its own
+                   divider container (a Fragment here would share ONE container). */
+                [
                   <SettingsRow
+                    key="error"
                     testID="dsh-suppliers-error"
                     label="供应商熔断状态读取失败"
                     error={snapshotError ?? "无法获取实时供应商状态"}
-                  />
+                  />,
                   <SettingsAction
+                    key="retry"
                     testID="dsh-retry-snapshot"
                     label="重新读取实时状态"
                     actionLabel="重试"
@@ -696,16 +682,18 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                       void handleRefreshCatalog();
                     }}
                     disabled={busyAction}
-                  />
-                </>
+                  />,
+                ]
               ) : modelSwitchError && !snapshotMatchesView ? (
-                <>
+                [
                   <SettingsRow
+                    key="error"
                     testID="dsh-suppliers-error"
                     label="目标模型熔断状态读取失败"
                     error={modelSwitchError.message}
-                  />
+                  />,
                   <SettingsAction
+                    key="retry"
                     testID="dsh-retry-snapshot"
                     label="重新读取实时状态"
                     actionLabel="重试"
@@ -713,8 +701,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                       void handleRefreshCatalog();
                     }}
                     disabled={busyAction}
-                  />
-                </>
+                  />,
+                ]
               ) : suppliers.length === 0 ? (
                 <SettingsRow
                   label={`未发现匹配模型 ${viewModel} 的供应商`}
@@ -790,13 +778,15 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 hint="正在从插件后台读取调度历史"
               />
             ) : snapshotStatus === "error" && !snapshot ? (
-              <>
+              [
                 <SettingsRow
+                  key="error"
                   testID="dsh-jobs-error"
                   label="最近调度记录加载失败"
                   error={snapshotError ?? "无法获取调度记录"}
-                />
+                />,
                 <SettingsAction
+                  key="retry"
                   testID="dsh-retry-jobs-snapshot"
                   label="重新读取调度记录"
                   actionLabel="重试"
@@ -804,8 +794,8 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                     void handleRefreshCatalog();
                   }}
                   disabled={busyAction}
-                />
-              </>
+                />,
+              ]
             ) : recentJobs.length === 0 ? (
               <SettingsRow label="暂无调度记录" hint="主代理调用 dsh_dispatch 派发任务后，会在此显示历史状态" />
             ) : (
@@ -843,59 +833,63 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
             </View>
             <Icon name={advancedOpen ? "ChevronUp" : "ChevronDown"} size={16} color={muted} />
           </Pressable>
+          {/* U5: one conditional per row — each advanced row is a direct card child with its own
+              divider container, instead of one Fragment container without inner dividers. */}
           {advancedOpen && (
-            <>
-              <SettingsSwitch
-                testID="dsh-enforce-manual"
-                label="手动新建 DSH 会话未指定推理档时自动使用最高档"
-                hint="手动在界面新建 DSH 会话时，保留显式选择的推理档；未指定时自动锁定该模型支持的最高推理档"
-                value={values.enforceManualDeepSeekHigh}
-                onValueChange={async (enforceManualDeepSeekHigh) => {
-                  if (savingSettingsRef.current) return;
-                  savingSettingsRef.current = true;
-                  try {
-                    await settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
-                  } catch {
-                    // saveError is surfaced by useSettings
-                  } finally {
-                    savingSettingsRef.current = false;
-                  }
-                }}
-                disabled={disabled}
-              />
-              <SettingsInput
-                ref={priorityInputRef}
-                testID="dsh-supplier-priority-input"
-                label="供应商优先级"
-                hint="英文逗号分隔供应商名，例如 supplier-a,supplier-b；留空则按 DSH 默认顺序"
-                initialValue={values.supplierPriority}
-                onChangeText={setDraftPriority}
-                placeholder="supplier-a, supplier-b"
-                disabled={disabled}
-              />
-              {priorityDirty && (
-                <SettingsAction
-                  testID="dsh-save-priority"
-                  label="保存供应商优先级"
-                  hint={values.supplierPriority ? `当前排序：${values.supplierPriority}` : "当前按 DSH 列表顺序"}
-                  actionLabel="保存"
-                  onPress={() => {
-                    void handleSavePriority();
-                  }}
-                  disabled={disabled}
-                />
-              )}
-              <SettingsAction
-                testID="dsh-reset-defaults"
-                label="恢复默认设置"
-                hint="委派策略、权限开关、手动会话锁定与供应商优先级全部恢复为默认值"
-                actionLabel="恢复默认"
-                onPress={() => {
-                  void handleResetDefaults();
-                }}
-                disabled={settings.saving}
-              />
-            </>
+            <SettingsSwitch
+              testID="dsh-enforce-manual"
+              label="手动新建 DSH 会话未指定推理档时自动使用最高档"
+              hint="手动在界面新建 DSH 会话时，保留显式选择的推理档；未指定时自动锁定该模型支持的最高推理档"
+              value={values.enforceManualDeepSeekHigh}
+              onValueChange={async (enforceManualDeepSeekHigh) => {
+                if (savingSettingsRef.current) return;
+                savingSettingsRef.current = true;
+                try {
+                  await settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
+                } catch {
+                  // saveError is surfaced by useSettings
+                } finally {
+                  savingSettingsRef.current = false;
+                }
+              }}
+              disabled={disabled}
+            />
+          )}
+          {advancedOpen && (
+            <SettingsInput
+              ref={priorityInputRef}
+              testID="dsh-supplier-priority-input"
+              label="供应商优先级"
+              hint="英文逗号分隔供应商名，例如 supplier-a,supplier-b；留空则按 DSH 默认顺序"
+              initialValue={values.supplierPriority}
+              onChangeText={setDraftPriority}
+              placeholder="supplier-a, supplier-b"
+              disabled={disabled}
+            />
+          )}
+          {advancedOpen && priorityDirty && (
+            <SettingsAction
+              testID="dsh-save-priority"
+              label="保存供应商优先级"
+              hint={values.supplierPriority ? `当前排序：${values.supplierPriority}` : "当前按 DSH 列表顺序"}
+              actionLabel="保存"
+              onPress={() => {
+                void handleSavePriority();
+              }}
+              disabled={disabled}
+            />
+          )}
+          {advancedOpen && (
+            <SettingsAction
+              testID="dsh-reset-defaults"
+              label="恢复默认设置"
+              hint="委派策略、权限开关、手动会话锁定与供应商优先级全部恢复为默认值"
+              actionLabel="恢复默认"
+              onPress={() => {
+                void handleResetDefaults();
+              }}
+              disabled={settings.saving}
+            />
           )}
         </SettingsCard>
       )}

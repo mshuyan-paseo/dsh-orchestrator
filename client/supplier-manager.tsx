@@ -278,39 +278,6 @@ function CompatPresetSelect({
   );
 }
 
-function CustomCompatSwitches({
-  compat,
-  disabled,
-  onChange,
-}: {
-  compat: SupplierCompat;
-  disabled: boolean;
-  onChange: (patch: Partial<SupplierCompat>) => void;
-}) {
-  return (
-    <>
-      <SettingsSwitch
-        label="supportsReasoningEffort"
-        value={Boolean(compat.supportsReasoningEffort)}
-        disabled={disabled}
-        onValueChange={(v) => onChange({ supportsReasoningEffort: v })}
-      />
-      <SettingsSwitch
-        label="supportsDeveloperRole"
-        value={Boolean(compat.supportsDeveloperRole)}
-        disabled={disabled}
-        onValueChange={(v) => onChange({ supportsDeveloperRole: v })}
-      />
-      <SettingsSwitch
-        label="supportsStrictMode"
-        value={Boolean(compat.supportsStrictMode)}
-        disabled={disabled}
-        onValueChange={(v) => onChange({ supportsStrictMode: v })}
-      />
-    </>
-  );
-}
-
 function RoutingRoleSelect({
   field,
   testID,
@@ -947,13 +914,17 @@ export function SupplierManagerSection({
             disabled={isLocked}
           />
         ) : suppliers.length === 0 && !draft && !hasRegistryLoadError ? (
-          <>
+          /* U5: keyed array — Children.toArray flattens it, so the hint row and the import action
+             row each become direct card children with their own divider container. The import
+             action View stands as its own row, consistent with the add action row at the top. */
+          [
             <SettingsRow
+              key="empty"
               testID="dsh-supplier-empty"
               label="尚未在插件内配置供应商"
               hint="可点击上方「添加供应商」，或从本机已有 DSH 配置一键导入。配置后新建会话和调度工具会直接读取这里的模型，不再依赖 CC Switch。"
-            />
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            />,
+            <View key="import" style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               <CompactButton
                 testID="dsh-empty-import-dsh-btn"
                 label="从本机 DSH 导入"
@@ -986,8 +957,8 @@ export function SupplierManagerSection({
                     });
                 }}
               />
-            </View>
-          </>
+            </View>,
+          ]
         ) : (
           <View style={{ gap: 12 }}>
             {suppliers.map((supplier, idx) => {
@@ -1350,13 +1321,46 @@ export function SupplierManagerSection({
 
             {draft.compatPreset === "custom" && (
               <View style={{ gap: 6, paddingLeft: 6 }}>
-                <CustomCompatSwitches
-                  compat={draft.compat}
-                  disabled={isLocked}
-                  onChange={(patch) =>
-                    setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, ...patch } } : prev))
-                  }
-                />
+                {/* U5/U2: these toggles live inside the plugin-owned editor box, not in a host
+                    card row slot. Render them as label + react-native Switch rows (accessibilityLabel
+                    kept, value/disabled/onValueChange semantics unchanged) instead of a multi-row
+                    Fragment component that would render without dividers inside one card child. */}
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ color, fontSize: 13, flex: 1, minWidth: 0 }}>supportsReasoningEffort</Text>
+                  <Switch
+                    accessibilityLabel="supportsReasoningEffort"
+                    value={Boolean(draft.compat.supportsReasoningEffort)}
+                    disabled={isLocked}
+                    style={{ flexShrink: 0 }}
+                    onValueChange={(v) =>
+                      setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsReasoningEffort: v } } : prev))
+                    }
+                  />
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ color, fontSize: 13, flex: 1, minWidth: 0 }}>supportsDeveloperRole</Text>
+                  <Switch
+                    accessibilityLabel="supportsDeveloperRole"
+                    value={Boolean(draft.compat.supportsDeveloperRole)}
+                    disabled={isLocked}
+                    style={{ flexShrink: 0 }}
+                    onValueChange={(v) =>
+                      setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsDeveloperRole: v } } : prev))
+                    }
+                  />
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ color, fontSize: 13, flex: 1, minWidth: 0 }}>supportsStrictMode</Text>
+                  <Switch
+                    accessibilityLabel="supportsStrictMode"
+                    value={Boolean(draft.compat.supportsStrictMode)}
+                    disabled={isLocked}
+                    style={{ flexShrink: 0 }}
+                    onValueChange={(v) =>
+                      setDraft((prev) => (prev ? { ...prev, compat: { ...prev.compat, supportsStrictMode: v } } : prev))
+                    }
+                  />
+                </View>
                 <TextInput
                   value={draft.compat.thinkingFormat ?? ""}
                   placeholder="thinkingFormat（如 qwen / openai，可留空）"
