@@ -45,7 +45,7 @@ test("ui-contract: ① real dsh-orchestrator client source is clean (v3 fast hin
   assert.ok(result.scanned.some((file) => file.endsWith("settings-screen.tsx")));
 });
 
-test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line", async (t) => {
+test("ui-contract: ② U1 — SettingsSection.trailing is caught (v3-r3: slot + literal row inside)", async (t) => {
   const source = [
     'import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";',
     "export default function Fixture() {",
@@ -59,11 +59,31 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   ].join("\n");
   const dir = await makeFixture(t, { "index.client.tsx": source });
   const result = checkUiContract(dir);
+  // v3-r3 broadened U1: the trailing attribute itself AND the literal SettingsRow inside it.
+  assert.equal(result.violations.length, 2);
+  assert.ok(result.violations.every((v) => v.rule === "U1"));
+  assert.ok(result.violations.every((v) => v.line === lineOf(source, "trailing=")));
+  assert.ok(result.violations[0]!.file.endsWith("index.client.tsx"));
+});
+
+test("ui-contract: ② U1 — literal SettingsCard inside info slot is caught (v3-r3 B1)", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture() {",
+    "  return (",
+    '    <SettingsSection title="t" info={<SettingsCard><SettingsRow label="x" /></SettingsCard>}>',
+    '      <SettingsCard><SettingsRow label="body" /></SettingsCard>',
+    "    </SettingsSection>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
   assert.equal(result.violations.length, 1);
-  const violation = result.violations[0]!;
-  assert.equal(violation.rule, "U1");
-  assert.equal(violation.line, lineOf(source, "trailing="));
-  assert.ok(violation.file.endsWith("index.client.tsx"));
+  assert.equal(result.violations[0]!.rule, "U1");
+  assert.equal(result.violations[0]!.line, lineOf(source, "info="));
+  assert.match(result.violations[0]!.message, /info/);
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", async (t) => {

@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { act, type ReactTestRenderer } from "react-test-renderer";
 import { createElement as h } from "react";
-import { assertCleanStructure, checkStructure, renderStructure, unmountStructure } from "../../scripts/ui-structure/structure-check.ts";
+import { assertCleanStructure, checkStructure, renderStructure, unmountStructure, ROW_TYPES } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { OrchestratorSettingsScreen } from "../../client/settings-screen.tsx";
 import { SupplierManagerSection } from "../../client/supplier-manager.tsx";
@@ -101,6 +101,25 @@ function clean(renderer: ReactTestRenderer, scenario: string) {
   const result = checkStructure(renderer.toJSON());
   console.log(`[dsh:${scenario}] cards=${result.stats.cards} slots=${result.stats.slots} rows=${result.stats.rows} sections=${result.stats.sections} zeroRowSlots=${result.stats.zeroRowSlots.length} violations=${result.violations.length}`);
   return assertCleanStructure(renderer.toJSON());
+}
+
+/** Nearest enclosing SettingsCard direct-child slot (host divider container) of an instance. */
+function nearestCardSlot(instance: any): any | null {
+  let cur = instance.parent;
+  while (cur) {
+    if (cur.props?.["data-spike"] === "card-slot") return cur;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/** Count host Settings* row nodes in an instance subtree. */
+function countHostRows(instance: any): number {
+  let n = ROW_TYPES.has(instance.type) ? 1 : 0;
+  for (const child of instance.children ?? []) {
+    if (child && typeof child === "object") n += countHostRows(child);
+  }
+  return n;
 }
 
 /* ------------------------------ settings-screen.tsx ------------------------------ */
@@ -254,6 +273,33 @@ test("manager: full list with tools panel collapsed", async () => {
   await unmountStructure(r);
 });
 
+test("manager: routing-role selects each occupy a divided card slot in full data (R4 S3)", async () => {
+  resetHarness();
+  stubLoads();
+  const r = await renderManager();
+  // Full data has two enabled models => the routing-role block renders all three role selects.
+  // Target the host row nodes (type "SettingsSelect"), not the composite wrappers that share testID.
+  const fields = ["defaultModel", "fastModel", "complexModel"];
+  const roleSelects = r.root.findAll(
+    (n) => String(n.type) === "SettingsSelect" && typeof n.props.testID === "string" && (n.props.testID as string).startsWith("dsh-role-"),
+  );
+  assert.equal(roleSelects.length, fields.length, "all three routing-role selects render in full data");
+  const byTestID = new Map(roleSelects.map((n) => [n.props.testID as string, n]));
+  const slots: any[] = [];
+  for (const field of fields) {
+    const node = byTestID.get(`dsh-role-${field}`);
+    assert.ok(node, `dsh-role-${field} must render exactly once in full data`);
+    const slot = nearestCardSlot(node);
+    assert.ok(slot, `dsh-role-${field} must sit in a SettingsCard direct-child slot`);
+    assert.equal(slot.props.style?.borderTopWidth, 1, `dsh-role-${field} slot must carry a divider (rowBorder)`);
+    assert.equal(countHostRows(slot), 1, `dsh-role-${field} slot must hold exactly one host row`);
+    slots.push(slot);
+  }
+  assert.equal(new Set(slots).size, fields.length, "each role select occupies a DISTINCT card slot (not shared)");
+  clean(r, "manager-routing-roles");
+  await unmountStructure(r);
+});
+
 test("manager: tools panel expanded then collapsed (JSON closed)", async () => {
   resetHarness();
   stubLoads();
@@ -293,6 +339,8 @@ test("manager: edit draft editor open on full registry", async () => {
   const r = await renderManager();
   await press(r, "dsh-edit-supplier-s1");
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-editor" }));
+  // R4 S3: the routing-role block must be present (regression guard for the P5 keyed-array fix).
+  assert.ok(r.root.findAllByProps({ testID: "dsh-role-defaultModel" }).length > 0, "routing-role select must render in the editor scenario");
   clean(r, "manager-edit-draft");
   await unmountStructure(r);
 });
