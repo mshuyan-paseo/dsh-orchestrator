@@ -848,6 +848,29 @@ test("supplier priority save button only appears with unsaved changes", async ()
   handle.instance.unmount();
 });
 
+test("collapsing and re-expanding advanced options keeps the unsaved supplier priority draft (v0.7.3)", async () => {
+  setupScreen({ supplierPriority: "tp1" });
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  press(handle, "dsh-advanced-toggle"); // expand
+
+  const input = findByTestId(handle.tree, "dsh-supplier-priority-input")!;
+  assert.equal(input.props.initialValue, "tp1", "first expand shows the saved value");
+  (input.props.onChangeText as (text: string) => void)("tp2,tp1");
+  handle.tree = handle.rerender();
+  assert.ok(findByTestId(handle.tree, "dsh-save-priority"), "the draft is dirty");
+
+  press(handle, "dsh-advanced-toggle"); // collapse unmounts the input
+  assert.equal(findByTestId(handle.tree, "dsh-supplier-priority-input"), null);
+  press(handle, "dsh-advanced-toggle"); // re-expand remounts it
+
+  const reopened = findByTestId(handle.tree, "dsh-supplier-priority-input")!;
+  assert.equal(reopened.props.initialValue, "tp2,tp1",
+    "the remounted input must show the real unsaved draft, not the stale saved value");
+  assert.ok(findByTestId(handle.tree, "dsh-save-priority"), "the dirty draft still offers saving");
+  handle.instance.unmount();
+});
+
 test("reset defaults clears unsaved supplier priority draft and refreshes the viewed snapshot", async () => {
   const { settingsState } = setupScreen({ supplierPriority: "tp9" });
   mockSnapshotRpc(makeSnapshot());

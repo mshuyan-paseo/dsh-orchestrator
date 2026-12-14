@@ -379,6 +379,21 @@ function stripOptionalRecordKey<T extends Readonly<Record<string, unknown>>>(
   return stripped as T;
 }
 
+/**
+ * v0.7.3 optional cleanup (PR #13199 shape): the host may send a providerOptions patch whose
+ * remaining keys (after auto_accept is stripped) are ALL null cleanup markers. Forwarding those
+ * nulls to the inner ACP only produces noise logs; drop them so a pure auto_accept toggle settles
+ * locally. A mixed patch (any non-null value) passes through untouched.
+ */
+function stripAllNullCleanupValues(
+  record: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!record) return undefined;
+  const values = Object.values(record);
+  if (values.length === 0) return undefined;
+  return values.every((value) => value === null) ? undefined : record;
+}
+
 function extractAutoAcceptValue(
   providerOptions: Readonly<Record<string, unknown>> | undefined,
   settings: Readonly<Record<string, unknown>> | undefined,
@@ -1688,7 +1703,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // ---- configure helpers ----
       const prepareConfigure = (input: Extract<ProviderInput, { type: "session.configure" }>) => {
         const nextAutoAccept = extractAutoAcceptValue(input.changes.providerOptions, input.changes.settings);
-        const strippedProviderOptions = stripOptionalRecordKey(input.changes.providerOptions, AUTO_ACCEPT_KEY);
+        const strippedProviderOptions = stripAllNullCleanupValues(
+          stripOptionalRecordKey(input.changes.providerOptions, AUTO_ACCEPT_KEY),
+        );
         const strippedSettings = stripOptionalRecordKey(input.changes.settings, AUTO_ACCEPT_KEY);
         const normalizedThinkingOption =
           input.changes.thinkingOption === "" ? null : input.changes.thinkingOption;
@@ -1717,7 +1734,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         record: SessionRecord | undefined,
         nextAutoAccept: boolean | undefined,
       ) => {
-        if (record && nextAutoAccept !== undefined) {
+        // v0.7.3: a configure for a closed/unknown session must fail honestly, not report success
+        // for a session that no longer exists (empty-session false completion).
+        if (!record) {
+          failRequest(input.requestId, `会话 ${input.sessionId} 不存在或已关闭，无法应用 auto_accept 设置`);
+          return;
+        }
+        if (nextAutoAccept !== undefined) {
           record.autoAccept = nextAutoAccept;
           if (record.lastConfig) {
             record.lastConfig = enrichConfigState(record.lastConfig, record.autoAccept);
@@ -2026,10 +2049,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             return;
           }
 
-          const autoAccept = extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false;
           const strippedSettings = (stripKey(input.config.settings, AUTO_ACCEPT_KEY) ?? {}) as typeof input.config.settings;
           const strippedProviderOptions = stripOptionalRecordKey(input.config.providerOptions, AUTO_ACCEPT_KEY);
-          record.autoAccept = autoAccept;
+          // v0.7.3: record.autoAccept was initialized from input.config at record creation and may
+          // already carry a confirmed opening-phase toggle — do NOT re-derive it here.
           record.activeSupplier = supplierFromModelId(input.config.model);
 
           let useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
@@ -2285,7 +2308,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             activeModelId: typeof input.config.model === "string" ? input.config.model : "",
             launchImageCapable: null,
             innerOpenedCapabilities: null,
-            autoAccept: false,
+            // v0.7.3 race fix: initialize autoAccept from the open config AT RECORD CREATION.
+            // openSetup resumes asynchronously after ensureInner(); a pure auto_accept configure
+            // confirmed during `opening` (applyLocalAutoAccept) must not be overwritten when the
+            // setup later re-reads the original input.config.
+            autoAccept: extractAutoAcceptValue(input.config.providerOptions, input.config.settings) ?? false,
             autoApprovedPermissionIds: new Set(),
             hasExplicitToolPolicy: input.config.toolPolicy !== undefined,
             lastConfig: null,

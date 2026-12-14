@@ -906,7 +906,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               testID="dsh-supplier-priority-input"
               label="供应商优先级"
               hint="英文逗号分隔供应商名，例如 supplier-a,supplier-b；留空则按 DSH 默认顺序"
-              initialValue={values.supplierPriority}
+              initialValue={draftPriority ?? values.supplierPriority}
               onChangeText={setDraftPriority}
               placeholder="supplier-a, supplier-b"
               disabled={disabled}
