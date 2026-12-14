@@ -250,6 +250,20 @@ test("screen: disabled orchestration shows paused notice", async () => {
   await unmountStructure(r);
 });
 
+test("screen: delegation independently disabled shows its notice and stays structurally clean (v0.7.2)", async () => {
+  resetHarness();
+  harness.settingsOverride = {
+    status: "ready", values: { ...DEFAULT_SETTINGS, delegationEnabled: false }, saving: false,
+    saveError: null, revision: "1", save: async () => true, reload: async () => {}, reset: async () => true,
+  };
+  stubLoads();
+  const r = await renderScreen();
+  assert.ok(r.root.findByProps({ testID: "dsh-delegation-paused-notice" }));
+  assert.ok(r.root.findByProps({ testID: "dsh-delegation-enabled" }));
+  clean(r, "delegation-disabled");
+  await unmountStructure(r);
+});
+
 test("screen: persistence degraded warning and reset confirmation block", async () => {
   resetHarness();
   stubLoads(makeRegistry(), makeSnapshot({ persistenceError: "disk full" }));

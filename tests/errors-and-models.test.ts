@@ -204,7 +204,7 @@ test("timeline summary keeps the earlier head without a cut marker", () => {
 });
 
 test("prompt injection is limited to root interactive non-DSH sessions", () => {
-  const settings = { enabled: true };
+  const settings = { enabled: true, delegationEnabled: true };
   assert.equal(shouldInjectOrchestrator({ provider: "claude", background: false, purpose: "interactive", labels: {} }, settings), true);
   assert.equal(shouldInjectOrchestrator({ provider: "dsh-managed/model", background: false, purpose: "interactive", labels: {} }, settings), false);
   assert.equal(shouldInjectOrchestrator({ provider: "claude", background: true, purpose: "interactive", labels: {} }, settings), false);
@@ -224,7 +224,7 @@ test("orchestrator prompt describes native subagent tools for the opening provid
     `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${description}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`;
   const cases = [
     {
-      provider: "antigravity-forms",
+      provider: "antigravity",
       description: "当前端内置的 `invoke_subagent`（`research`/`self`）等消耗主会话额度的原生子代理工具",
     },
     {

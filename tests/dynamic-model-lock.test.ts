@@ -64,6 +64,8 @@ test("orchestratorSettingsSchema accepts and strips legacy manual model/thinking
   });
   assert.deepEqual(parsed, {
     enabled: true,
+    delegationEnabled: true,
+    createGuardEnabled: true,
     delegationMode: "balanced",
     autoAccept: false,
     enforceManualDeepSeekHigh: false,
@@ -72,6 +74,23 @@ test("orchestratorSettingsSchema accepts and strips legacy manual model/thinking
   assert.equal("targetModel" in parsed, false);
   assert.equal("thinkingOptionId" in parsed, false);
   assert.equal("allowDynamicModelSelection" in parsed, false);
+});
+
+test("legacy settings documents keep the enabled semantics with the v0.7.2 sub-switches", () => {
+  // Old persisted documents never set delegationEnabled / createGuardEnabled: both default to
+  // true, so the master switch alone reproduces the historical behavior in both directions.
+  const legacyOff = orchestratorSettingsSchema.parse({ enabled: false });
+  assert.equal(legacyOff.delegationEnabled, true);
+  assert.equal(legacyOff.createGuardEnabled, true);
+  assert.equal(legacyOff.enabled && legacyOff.delegationEnabled, false);
+  assert.equal(legacyOff.enabled && legacyOff.createGuardEnabled, false);
+  const legacyOn = orchestratorSettingsSchema.parse({ enabled: true });
+  assert.equal(legacyOn.enabled && legacyOn.delegationEnabled, true);
+  assert.equal(legacyOn.enabled && legacyOn.createGuardEnabled, true);
+  // The new sub-switches can independently disable their gate while the master stays on.
+  const slave = orchestratorSettingsSchema.parse({ enabled: true, delegationEnabled: false });
+  assert.equal(slave.enabled && slave.delegationEnabled, false);
+  assert.equal(slave.enabled && slave.createGuardEnabled, true);
 });
 
 test("dispatchJob always honors per-task model and thinkingOptionId", async () => {
@@ -246,6 +265,82 @@ test("handleBeforeAgentCreate fails over manual sessions per opened model and re
     );
     assert.equal(auto?.config.model, glm2);
     assert.equal(auto?.config.thinkingOptionId, "max");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("createGuardEnabled=false skips the manual-session guard but keeps managed-child execution intact (v0.7.2)", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+    ],
+  });
+  try {
+    const glm1 = JSON.stringify(["tp1", "glm-5.3"]);
+    const glm2 = JSON.stringify(["tp2", "glm-5.3"]);
+    const now = Date.now();
+    harness.store.current.breakers[glm1] = {
+      modelId: glm1,
+      supplier: "tp1",
+      modelName: "glm-5.3",
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 1_000,
+      resetAt: now + 120_000,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+    const guardOff = { ...harness.settings, createGuardEnabled: false, delegationEnabled: false };
+
+    // Manual session on a breaker-open model: no failover rewrite and no thinking auto-fill.
+    const manual = await harness.engine.handleBeforeAgentCreate(
+      { config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1 }, metadata: {} } as never,
+      harness.api,
+      guardOff,
+    );
+    assert.equal(manual, undefined);
+
+    // An explicit unsupported manual level also passes through untouched while the guard is off.
+    const explicitUnsupported = await harness.engine.handleBeforeAgentCreate(
+      { config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1, thinkingOptionId: "xhigh" }, metadata: {} } as never,
+      harness.api,
+      guardOff,
+    );
+    assert.equal(explicitUnsupported, undefined);
+
+    // Managed children (the execution base of dispatched jobs) keep job-pinned thinking and
+    // auto_accept injection even with BOTH sub-switches off.
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "guard-off", prompt: "p", model: "glm-5.3", thinkingOptionId: "high" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const managed = await harness.engine.handleBeforeAgentCreate(
+      {
+        config: { provider: "dsh-managed", cwd: process.cwd(), model: glm2, thinkingOptionId: "high" },
+        metadata: { "dsh-orchestrator.managed": true, "dsh-orchestrator.jobId": dispatched.jobId },
+      } as never,
+      harness.api,
+      guardOff,
+    );
+    assert.equal(managed?.config.thinkingOptionId, "high");
+    assert.equal((managed?.config.providerOptions as { auto_accept?: boolean } | undefined)?.auto_accept, true);
+
+    // With the guard back on, the same manual request fails over and locks the highest level.
+    const guardOn = await harness.engine.handleBeforeAgentCreate(
+      { config: { provider: "dsh-managed", cwd: process.cwd(), model: glm1 }, metadata: {} } as never,
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(guardOn?.config.model, glm2);
+    assert.equal(guardOn?.config.thinkingOptionId, "max");
   } finally {
     await harness.cleanup();
   }

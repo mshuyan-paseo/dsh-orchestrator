@@ -329,7 +329,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         };
         return { text: JSON.stringify(invalid), structuredContent: invalid };
       }
-      if (!latestState.values.enabled) return { text: JSON.stringify({ status: "disabled", message: "DSH 智能调度已在设置中暂停，请由你直接处理当前任务。" }) };
+      if (!latestState.values.enabled || !latestState.values.delegationEnabled) return { text: JSON.stringify({ status: "disabled", message: "DSH 智能调度已在设置中暂停，请由你直接处理当前任务。" }) };
       const result = await action(latestState.values);
       return { text: JSON.stringify(result), structuredContent: result };
     };

@@ -196,7 +196,7 @@ test("top description is a single sentence and the master switch keeps its contr
 
   const toggle = findByTestId(handle.tree, "dsh-orchestrator-enabled")!;
   assert.equal(toggle.props.label, "启用 DSH 自动调度");
-  assert.equal(toggle.props.hint, "开启后主会话自动挂载 DSH 调度工具");
+  assert.equal(toggle.props.hint, "总开关：开启后主会话自动挂载 DSH 调度工具；关闭仅暂停编排与守护，dsh-managed 执行基座不受影响");
   assert.equal(toggle.props.value, true);
   handle.instance.unmount();
 });
@@ -275,7 +275,7 @@ test("strategy section renders auto-decision policy row and hides all manual mod
   const handle = await renderReady();
   const section = findSection(handle.tree, "调度策略");
   assert.ok(section, "strategy section must exist");
-  assert.deepEqual(collectTestIds(section).sort(), ["dsh-auto-accept", "dsh-auto-model-policy", "dsh-delegation-mode"]);
+  assert.deepEqual(collectTestIds(section).sort(), ["dsh-auto-accept", "dsh-auto-model-policy", "dsh-delegation-enabled", "dsh-delegation-mode"]);
 
   for (const testID of REMOVED_MANUAL_TEST_IDS) {
     assert.equal(findByTestId(handle.tree, testID), null, `${testID} must never render`);
@@ -735,19 +735,21 @@ test("advanced options are collapsed by default and toggle with a chevron", asyn
   };
   assert.equal(chevron()!.props.name, "ChevronDown");
 
-  for (const testID of ["dsh-enforce-manual", "dsh-supplier-priority-input", "dsh-save-priority", "dsh-reset-defaults", ...REMOVED_MANUAL_TEST_IDS]) {
+  for (const testID of ["dsh-enforce-manual", "dsh-create-guard-enabled", "dsh-supplier-priority-input", "dsh-save-priority", "dsh-reset-defaults", ...REMOVED_MANUAL_TEST_IDS]) {
     assert.equal(findByTestId(handle.tree, testID), null, `${testID} must stay hidden while collapsed`);
   }
 
   press(handle, "dsh-advanced-toggle");
   assert.equal(chevron()!.props.name, "ChevronUp");
   assert.ok(findByTestId(handle.tree, "dsh-enforce-manual"));
+  assert.ok(findByTestId(handle.tree, "dsh-create-guard-enabled"));
   assert.ok(findByTestId(handle.tree, "dsh-supplier-priority-input"));
   assert.ok(findByTestId(handle.tree, "dsh-reset-defaults"));
 
   press(handle, "dsh-advanced-toggle");
   assert.equal(chevron()!.props.name, "ChevronDown");
   assert.equal(findByTestId(handle.tree, "dsh-enforce-manual"), null);
+  assert.equal(findByTestId(handle.tree, "dsh-create-guard-enabled"), null);
   handle.instance.unmount();
 });
 
@@ -767,9 +769,55 @@ test("advanced section only exposes manual session enforcement, supplier priorit
   assert.ok(findByTestId(handle.tree, "dsh-supplier-priority-input"));
   assert.ok(findByTestId(handle.tree, "dsh-reset-defaults"));
 
+  const createGuard = findByTestId(handle.tree, "dsh-create-guard-enabled");
+  assert.ok(createGuard);
+  assert.equal(createGuard!.props.label, "新建 DSH 会话守护（熔断切换与推理档守护）");
+  assert.equal(createGuard!.props.value, true);
+
   for (const testID of REMOVED_MANUAL_TEST_IDS) {
     assert.equal(findByTestId(handle.tree, testID), null, `${testID} must not render in expanded advanced section`);
   }
+  handle.instance.unmount();
+});
+
+test("delegation sub-switch saves independently and shows a pause notice while off (v0.7.2)", async () => {
+  const { settingsState, saves } = setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+
+  const delegation = findByTestId(handle.tree, "dsh-delegation-enabled")!;
+  assert.equal(delegation.props.label, "本机自动委派编排");
+  assert.equal(delegation.props.value, true);
+  assert.equal(findByTestId(handle.tree, "dsh-delegation-paused-notice"), null);
+
+  (delegation.props.onValueChange as (value: boolean) => void)(false);
+  await flush();
+  assert.equal(saves.at(-1)!.values.delegationEnabled, false);
+  assert.equal(saves.at(-1)!.values.enabled, true, "the master switch stays untouched");
+
+  settingsState.values = { ...settingsState.values, delegationEnabled: false };
+  handle.tree = handle.rerender();
+  const notice = findByTestId(handle.tree, "dsh-delegation-paused-notice");
+  assert.ok(notice, "a dedicated notice explains the independently paused delegation");
+  assert.equal(notice!.props.label, "本机委派编排已单独关闭");
+  // The rest of the strategy section stays configurable while only delegation is off.
+  assert.ok(findByTestId(handle.tree, "dsh-delegation-mode"));
+  assert.ok(findByTestId(handle.tree, "dsh-auto-accept"));
+  handle.instance.unmount();
+});
+
+test("create-guard sub-switch saves independently from the advanced section (v0.7.2)", async () => {
+  const { saves } = setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  press(handle, "dsh-advanced-toggle");
+
+  const createGuard = findByTestId(handle.tree, "dsh-create-guard-enabled")!;
+  (createGuard.props.onValueChange as (value: boolean) => void)(false);
+  await flush();
+  assert.equal(saves.at(-1)!.values.createGuardEnabled, false);
+  assert.equal(saves.at(-1)!.values.enabled, true);
+  assert.equal(saves.at(-1)!.values.delegationEnabled, true);
   handle.instance.unmount();
 });
 

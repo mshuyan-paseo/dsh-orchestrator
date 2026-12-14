@@ -749,6 +749,59 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
   }
 });
 
+test("delegationEnabled=false blocks prompt/tool injection and gates already-attached tools without touching the provider (v0.7.2)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-delegation-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer({ ...DEFAULT_SETTINGS, delegationEnabled: false });
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  try {
+    // The execution base stays registered regardless of the delegation sub-switch.
+    assert.ok(fake.getProvider(), "dsh-managed provider registration is not gated by delegationEnabled");
+
+    // 1. No prompt injection and no dsh_* tools while delegation is independently disabled.
+    const disabledOpen = await fake.hooks.get("agent.open.before")!({ request: openRequest("claude") });
+    assert.equal(disabledOpen, undefined);
+
+    // 2. Re-enabling delegation restores the full injection (refresh the settings gate through
+    //    an RPC first, exactly like the Layer 1 test does).
+    fake.setReady({ delegationEnabled: true });
+    await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+    const enabledOpen = (await fake.hooks.get("agent.open.before")!({ request: openRequest("claude") })) as {
+      tools: Array<{ name: string; execute: Handler }>;
+      appendSystemPrompt?: string[];
+    };
+    assert.deepEqual(enabledOpen.tools.map((tool) => tool.name), ["dsh_dispatch", "dsh_followup", "dsh_pool_status"]);
+    assert.ok((enabledOpen.appendSystemPrompt ?? []).length > 0);
+
+    // 3. Tools attached to an already-open session are gated at call time when the user turns
+    //    delegation off mid-session: the dispatch tool answers "disabled" instead of dispatching.
+    fake.setReady({ delegationEnabled: false });
+    const dispatchTool = enabledOpen.tools.find((tool) => tool.name === "dsh_dispatch")!;
+    const result = (await dispatchTool.execute(
+      { title: " gated", prompt: "p" },
+      { agent: parentAgent, paseo: api, signal: new AbortController().signal },
+    )) as { text: string };
+    assert.equal((JSON.parse(result.text) as { status: string }).status, "disabled");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("resetState RPC archives corrupt state, clears degradation and returns a healthy snapshot", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-reset-"));
   const previousHome = process.env.PASEO_HOME;

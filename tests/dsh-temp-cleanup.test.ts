@@ -7,6 +7,8 @@ import {
   cleanupOrphanDshAclSkillDirs,
   createDshAclSkillCleanupScheduler,
   isVerifiedDshAclSkillDir,
+  parseLiveDshProbeOutput,
+  probeLiveDshWindows,
   type LiveDshProbeResult,
 } from "../server/dsh-temp-cleanup.ts";
 
@@ -486,6 +488,29 @@ test("an explicit maxAgeMs cleans older residue under a long-lived process while
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("parseLiveDshProbeOutput accepts valid JSON and fails closed on empty/malformed output", () => {
+  assert.deepEqual(parseLiveDshProbeOutput('{"earliestStartMs":1765000000000}'), { ok: true, earliestStartMs: 1765000000000 });
+  assert.deepEqual(parseLiveDshProbeOutput('  {"earliestStartMs":null}  '), { ok: true, earliestStartMs: null });
+  assert.deepEqual(parseLiveDshProbeOutput(""), { ok: false });
+  assert.deepEqual(parseLiveDshProbeOutput("   "), { ok: false });
+  assert.deepEqual(parseLiveDshProbeOutput("not json"), { ok: false });
+  assert.deepEqual(parseLiveDshProbeOutput('{"earliestStartMs":"1765"}'), { ok: false });
+  assert.deepEqual(parseLiveDshProbeOutput('{"earliestStartMs":Infinity}'), { ok: false });
+  assert.deepEqual(parseLiveDshProbeOutput("[1,2,3]"), { ok: false });
+});
+
+test("probeLiveDshWindows fails closed when the SDK execCommand timeout kills the probe", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("powershell.exe probe is Windows-only");
+    return;
+  }
+  // A 1ms budget can never complete a real powershell.exe CIM query: execCommand rejects on
+  // timeout and the probe must translate that into { ok: false } (delete nothing), exactly the
+  // historical execFile error semantics.
+  const result = await probeLiveDshWindows(1);
+  assert.deepEqual(result, { ok: false });
 });
 
 test("a maxAgeMs smaller than the safety window never tightens the cutoff below the safety window", async () => {

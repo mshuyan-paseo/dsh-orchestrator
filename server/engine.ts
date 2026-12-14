@@ -2029,6 +2029,11 @@ export class DshOrchestrator {
     if (this.#disposed || !settings.enabled) return undefined;
     const providerSpec = dshProviderSpec(request.config.provider);
     if (!providerSpec) return undefined;
+    // v0.7.2 settings decomposition: `createGuardEnabled` gates ONLY the manual-session guard
+    // (breaker failover below + thinking-level auto-fill/validation). Managed children are the
+    // execution base of dispatched jobs — their job-pinned thinking resolution and auto_accept
+    // injection must keep working even when the create guard (or local delegation) is disabled,
+    // e.g. on a cross-host-orchestrator slave that only executes dispatched dsh-managed tasks.
     const isManaged = request.metadata?.["dsh-orchestrator.managed"] === true;
     const hasInlineModel = providerSpec.inlineModel !== null;
     const rawModel = request.config.model ?? providerSpec.inlineModel ?? "";
@@ -2048,7 +2053,7 @@ export class DshOrchestrator {
       : this.#resolveDefaultModel(catalogModels);
     const candidates = filterMatchingCandidates(catalogModels, effectiveModelName, this.#effectiveSupplierPriority(settings));
 
-    if (!isManaged && effectiveModel) {
+    if (!isManaged && settings.createGuardEnabled && effectiveModel) {
       const now = this.#now();
       if (candidates.some((candidate) => candidate.modelId === effectiveModel) && this.#store.effectiveState(effectiveModel, now) === "open") {
         const alternative = this.#store.selectCandidate(candidates, new Set([effectiveModel]), now, { allowHalfOpen: false });
@@ -2073,7 +2078,7 @@ export class DshOrchestrator {
       && request.config.thinkingOptionId.trim() !== "auto"
       ? request.config.thinkingOptionId.trim()
       : null;
-    if (isManaged || explicitManualThinking !== null || settings.enforceManualDeepSeekHigh) {
+    if (isManaged || (settings.createGuardEnabled && (explicitManualThinking !== null || settings.enforceManualDeepSeekHigh))) {
       const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
       const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
       // Managed children retain their job-pinned selection; manual DSH sessions default to "auto"

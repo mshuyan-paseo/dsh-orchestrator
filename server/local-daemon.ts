@@ -13,6 +13,16 @@ export interface LocalDaemonClientOptions {
   home?: string;
 }
 
+/**
+ * Expands a leading `~` in PASEO_HOME (v0.7.2): bare `~` maps to homedir(), `~/…` and `~\…`
+ * map under homedir(). Anything else is returned unchanged.
+ */
+export function expandPaseoHomePrefix(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
+  return value;
+}
+
 function normalizeLoopbackListen(raw: unknown): string {
   const value = typeof raw === "string" && raw.trim() ? raw.trim() : "127.0.0.1:6767";
   const mapped = value
@@ -42,7 +52,7 @@ export class LocalDaemonClient {
   #disposed = false;
 
   constructor(options?: LocalDaemonClientOptions) {
-    this.home = options?.home ?? (process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"));
+    this.home = options?.home ?? expandPaseoHomePrefix(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"));
     this.#createClient = options?.createClient ?? createHostClient;
     this.#createApi = options?.createApi ?? createPaseoApi;
   }

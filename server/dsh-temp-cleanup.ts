@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execCommand } from "@getpaseo/plugin/server";
 import type { Dirent } from "node:fs";
 import { lstat, readdir, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -147,7 +147,8 @@ foreach ($p in $matched) {
 @{ earliestStartMs = $earliest } | ConvertTo-Json -Compress
 `;
 
-function parseLiveDshProbeOutput(stdout: string): LiveDshProbeResult {
+/** Exported for unit tests: malformed / empty output must fail closed. */
+export function parseLiveDshProbeOutput(stdout: string): LiveDshProbeResult {
   try {
     const trimmed = stdout.trim();
     if (!trimmed) return { ok: false };
@@ -167,25 +168,20 @@ function parseLiveDshProbeOutput(stdout: string): LiveDshProbeResult {
  * (Unix ms) among them, or null when none match. Any error, timeout, or malformed
  * output yields `{ ok: false }` so the caller fails closed and deletes nothing.
  */
-export function probeLiveDshWindows(timeoutMs = 5_000): Promise<LiveDshProbeResult> {
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", LIVE_DSH_PROBE_SCRIPT],
-        { windowsHide: true, timeout: timeoutMs },
-        (error, stdout) => {
-          if (error) {
-            resolve({ ok: false });
-            return;
-          }
-          resolve(parseLiveDshProbeOutput(stdout));
-        },
-      );
-    } catch {
-      resolve({ ok: false });
-    }
-  });
+export async function probeLiveDshWindows(timeoutMs = 5_000): Promise<LiveDshProbeResult> {
+  // SDK execCommand keeps the historical semantics: windowsHide is applied internally, the
+  // timeout kills the child and rejects, and any non-zero exit / spawn failure rejects — every
+  // such error fails closed ({ ok: false }) so the caller deletes nothing.
+  try {
+    const { stdout } = await execCommand(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", LIVE_DSH_PROBE_SCRIPT],
+      { timeout: timeoutMs },
+    );
+    return parseLiveDshProbeOutput(stdout);
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**

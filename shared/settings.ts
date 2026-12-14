@@ -14,8 +14,22 @@ export const DEFAULT_TARGET_MODEL = "qwen4-max";
 export const DEFAULT_THINKING_OPTION: ThinkingLevel = "auto";
 export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 
+/**
+ * Settings decomposition (v0.7.2): `enabled` stays the master switch with its historical
+ * semantics; the two sub-switches default to true so an old persisted document that never
+ * set them behaves exactly like before (enabled=true → everything on, enabled=false → all
+ * orchestration off). Effective gates:
+ * - delegation (agent.open.before prompt injection + dsh_* tools): enabled && delegationEnabled
+ * - create guard (manual-session breaker failover + thinking-level guard in
+ *   agent.create.before): enabled && createGuardEnabled
+ * The dsh-managed provider registration and managed-child execution base are NOT gated by
+ * these switches, so a cross-host-orchestrator slave can disable local delegation injection
+ * without paralyzing the execution base.
+ */
 export const orchestratorSettingsSchema = z.object({
   enabled: z.boolean().default(true),
+  delegationEnabled: z.boolean().default(true),
+  createGuardEnabled: z.boolean().default(true),
   delegationMode: z.enum(DELEGATION_MODES).default(DEFAULT_DELEGATION_MODE),
   autoAccept: z.boolean().default(true),
   enforceManualDeepSeekHigh: z.boolean().default(true),

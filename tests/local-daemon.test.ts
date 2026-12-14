@@ -1,11 +1,35 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { LocalDaemonClient } from "../server/local-daemon.ts";
+import { expandPaseoHomePrefix, LocalDaemonClient } from "../server/local-daemon.ts";
 import { waitFor } from "./helpers.ts";
+
+test("PASEO_HOME with a leading ~ expands to homedir (v0.7.2)", () => {
+  assert.equal(expandPaseoHomePrefix("~"), homedir());
+  assert.equal(expandPaseoHomePrefix("~/custom-paseo"), join(homedir(), "custom-paseo"));
+  assert.equal(expandPaseoHomePrefix("~\\custom-paseo"), join(homedir(), "custom-paseo"));
+  assert.equal(expandPaseoHomePrefix("/abs/path"), "/abs/path");
+  assert.equal(expandPaseoHomePrefix("C:\\paseo-home"), "C:\\paseo-home");
+  assert.equal(expandPaseoHomePrefix("~user/relative"), "~user/relative");
+
+  const prev = process.env.PASEO_HOME;
+  try {
+    process.env.PASEO_HOME = "~/dsh-orch-test-home";
+    assert.equal(new LocalDaemonClient().home, join(homedir(), "dsh-orch-test-home"));
+    process.env.PASEO_HOME = "~\\dsh-orch-test-home";
+    assert.equal(new LocalDaemonClient().home, join(homedir(), "dsh-orch-test-home"));
+    process.env.PASEO_HOME = "~";
+    assert.equal(new LocalDaemonClient().home, homedir());
+    // Explicit home injection keeps priority over the environment variable.
+    assert.equal(new LocalDaemonClient({ home: "/explicit" }).home, "/explicit");
+  } finally {
+    if (prev === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prev;
+  }
+});
 
 test("LocalDaemonClient enforces switchAgentModelInPlace timeout and rejects calls after dispose", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-timeout-"));

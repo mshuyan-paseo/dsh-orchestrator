@@ -522,8 +522,20 @@ export function openProxiedHttpRequest(params: {
   let tunnelSocket: Socket | null = null;
   let tlsTunnelSocket: TLSSocket | null = null;
   let upstreamReq: ClientRequest | null = null;
+  // v0.7.2 tunnel-reset fix: a CONNECT tunnel reset during/before the TLS handshake must surface
+  // as an upstream error immediately. On Node 24 the httpsRequest built with `createConnection`
+  // does NOT reliably emit 'error' when its TLS socket dies pre-response, so the socket failure
+  // is forwarded here exactly once (the old code swallowed it and the request hung to its timeout).
+  let errorSettled = false;
+  let responseReceived = false;
+  const failOnce = (err: Error) => {
+    if (errorSettled) return;
+    errorSettled = true;
+    onError(err);
+  };
 
   const handleResponse = (res: IncomingMessage) => {
+    responseReceived = true;
     if (clearTimeoutOnResponse && upstreamReq && !upstreamReq.destroyed) {
       upstreamReq.setTimeout(0);
       // With the idle timeout disabled for long-thinking SSE, enable TCP keep-alive probes so a
@@ -547,7 +559,7 @@ export function openProxiedHttpRequest(params: {
     clientReq.on("timeout", () => {
       clientReq.destroy(new Error(`Upstream proxy request timed out after ${timeoutMs}ms`));
     });
-    clientReq.on("error", onError);
+    clientReq.on("error", failOnce);
     if (closed) {
       clientReq.destroy();
       return;
@@ -618,7 +630,7 @@ export function openProxiedHttpRequest(params: {
   cReq.on("timeout", () => {
     cReq.destroy(new Error(`Outbound proxy CONNECT timed out after ${timeoutMs}ms`));
   });
-  cReq.on("error", onError);
+  cReq.on("error", failOnce);
   cReq.on("connect", (connectRes, socket, head) => {
     tunnelSocket = socket;
     if (head.length > 0) {
@@ -639,8 +651,15 @@ export function openProxiedHttpRequest(params: {
       servername: resolveTlsServerName(targetUrl.hostname),
     });
     tlsTunnelSocket = tlsSock;
-    tlsSock.on("error", () => {
-      // Error propagates via httpsRequest "error" listener when attached.
+    tlsSock.on("error", (err) => {
+      failOnce(err instanceof Error ? err : new Error(String(err)));
+    });
+    tlsSock.on("close", () => {
+      // A clean FIN before any response is a hang-up too; after the response (or an explicit
+      // cancel via cleanup) this is normal teardown and must not synthesize an error.
+      if (!responseReceived && !closed) {
+        failOnce(new Error("Upstream tunnel socket closed before response (socket hang up)."));
+      }
     });
 
     attachReq(

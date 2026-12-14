@@ -34,6 +34,7 @@ import {
 } from "./errors.ts";
 import { redactSecretFromError } from "./model-fetcher.ts";
 import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
+import { sanitizePromptConfigText } from "./prompt.ts";
 import type { SupplierRegistryDocument } from "../shared/suppliers.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
@@ -211,6 +212,18 @@ interface SessionRecord {
   /** Inner session.opened capabilities BEFORE deferred clipping; null until opened arrives. */
   innerOpenedCapabilities: ReadonlySet<string> | null;
   autoAccept: boolean;
+  /**
+   * permissionIds the wrapper auto-approved internally (v0.7.2 ghost-event fix). The paired
+   * inner `session.permission_resolved` for each of these must be swallowed so Paseo never
+   * sees a resolution without its originating `session.permission`. Cleared when this
+   * generation's resources are released (close / abnormal termination / auto-close).
+   */
+  autoApprovedPermissionIds: Set<string>;
+  /**
+   * Whether session.open carried an explicit `config.toolPolicy` (v0.7.2 boundary alignment).
+   * See the permission handler for the full contract boundary note.
+   */
+  hasExplicitToolPolicy: boolean;
   lastConfig: ProviderConfigState | null;
   activeTurnId: string | null;
   lastTurnErrorText: string;
@@ -546,6 +559,47 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         await context.apply({ target: "thinking", value: "" });
         return "handled";
       }
+      if (change.target === "setting") {
+        // v0.7.2 whitelist gate: the SDK passes `change.id` VERBATIM as the ACP configId to
+        // setSessionConfigOption (acp-internal/connection.js configIdFor → applyNativeConfigChange),
+        // so an undeclared or malformed key (e.g. `auto_accept"`) reaches dsh-acp and fails with
+        // `-32602 Invalid params`. auto_accept is plugin-managed (translated by the wrapper's
+        // session.configure path, never an ACP setting); block it and every quote/whitespace/
+        // control-character variant, plus any key the session has not declared in its
+        // configOptions (context.config.read() returns exactly the declared id→value map).
+        // Legitimate declared dsh-acp boolean/select settings still pass through untouched.
+        const rawId = change.id;
+        const normalizedId = rawId.replace(/[\s"']/g, "");
+        const malformed = /[\s"'\\\u0000-\u001F\u007F-\u009F]/.test(rawId);
+        const warnIgnored = (reason: string) => {
+          // Sanitized for logs: flatten control/whitespace AND strip quote characters so a
+          // malformed key can never break out of the quoted log field.
+          const safeKey = sanitizePromptConfigText(rawId).replace(/["']/g, "").slice(0, 64);
+          console.warn(
+            `[dsh-orchestrator] dsh-managed ignored an invalid session setting change (${reason}); key=${safeKey} was not forwarded to dsh-acp.`,
+          );
+        };
+        if (normalizedId === AUTO_ACCEPT_KEY) {
+          warnIgnored("plugin-managed auto_accept key");
+          return "handled";
+        }
+        if (malformed || rawId.length === 0) {
+          warnIgnored("malformed setting key");
+          return "handled";
+        }
+        let declaredKeys: Readonly<Record<string, unknown>>;
+        try {
+          declaredKeys = await context.config.read();
+        } catch {
+          warnIgnored("declared config options unreadable");
+          return "handled";
+        }
+        if (!Object.hasOwn(declaredKeys, rawId)) {
+          warnIgnored("undeclared setting key");
+          return "handled";
+        }
+        return "pass";
+      }
       return "pass";
     },
   };
@@ -815,6 +869,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const releaseRecordResources = (record: SessionRecord, silent: boolean): Promise<void> => {
         if (record.resourcesReleased) return Promise.resolve();
         record.resourcesReleased = true;
+        // Ghost-event bookkeeping dies with the generation: a late permission_resolved from a
+        // closed/torn-down session must never be matched against a stale auto-approval set.
+        record.autoApprovedPermissionIds.clear();
         options.proxy.unregisterSessionRoutes(record.routeToken);
         options.proxy.clearSessionFailures(record.sessionId);
         if (record.reservedPatchKey !== null) {
@@ -1503,12 +1560,27 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           return;
         }
         if (event.type === "session.permission") {
-          if (record?.autoAccept) {
+          // toolPolicy / restricted-mode boundary (v0.7.2, verified against @getpaseo/plugin
+          // 0.21.3): the ONLY policy vehicle in ProviderSessionConfig is `toolPolicy`, whose
+          // current shape is just `preapproved` (an additive MCP allow-list) and which requires
+          // the `permission.tool_policy` capability — this provider does not advertise that
+          // capability, so Paseo cannot deliver a toolPolicy through session.open today.
+          // `disabledTools` / mode ceilings live at the agent.open.before hook layer and never
+          // reach the provider open input. Normal `settings.features: { auto_accept: true }`
+          // full-auto runs therefore stay fully automatic. Defensive alignment: if an explicit
+          // toolPolicy ever arrives (future contract / capability negotiation), the wrapper
+          // does NOT swallow permissions internally — the request goes back to the Daemon so
+          // its toolPolicy decision path stays authoritative.
+          if (record?.autoAccept && !record.hasExplicitToolPolicy) {
             const actions = event.request.actions ?? [];
             const allowAction =
               actions.find((action) => action.id === "allow-once" && action.behavior === "allow") ??
               actions.find((action) => action.behavior === "allow");
             if (allowAction) {
+              // Track BEFORE the async send: the inner permission_resolved can only arrive
+              // after the approval send, and the catch below untracks on failure so the
+              // fallback host prompt keeps its honest pairing.
+              record.autoApprovedPermissionIds.add(event.request.id);
               const inner = activeInner;
               void Promise.resolve()
                 .then(() =>
@@ -1520,6 +1592,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   }),
                 )
                 .catch((err) => {
+                  record.autoApprovedPermissionIds.delete(event.request.id);
                   console.warn(
                     "[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt:",
                     err,
@@ -1528,6 +1601,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 });
               return;
             }
+          }
+          if (record) emitToAll(event);
+          return;
+        }
+        if (event.type === "session.permission_resolved") {
+          // Ghost-event fix (v0.7.2): a resolution whose permission was auto-approved and
+          // swallowed internally has no host-visible session.permission to pair with — drop it
+          // instead of broadcasting an unpaired ghost to the Paseo Daemon. Resolutions for
+          // host-visible permissions (forwarded above) pass through unchanged.
+          if (record?.autoApprovedPermissionIds.has(event.permissionId)) {
+            record.autoApprovedPermissionIds.delete(event.permissionId);
+            return;
           }
           if (record) emitToAll(event);
           return;
@@ -2090,7 +2175,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
           record.openDispatched = true;
           try {
-            const { thinkingOption, ...restConfig } = input.config;
+            // v0.7.2 leak fix: providerOptions MUST be destructured out as well. When the host
+            // sends only `{ auto_accept: true }`, strippedProviderOptions is undefined and the
+            // conditional spread below adds nothing — leaving the ORIGINAL providerOptions in
+            // restConfig would leak auto_accept (and any other host option) into the inner ACP.
+            const { thinkingOption, providerOptions: _ignoredProviderOptions, ...restConfig } = input.config;
             await innerConn.send({
               ...input,
               config: {
@@ -2197,6 +2286,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             launchImageCapable: null,
             innerOpenedCapabilities: null,
             autoAccept: false,
+            autoApprovedPermissionIds: new Set(),
+            hasExplicitToolPolicy: input.config.toolPolicy !== undefined,
             lastConfig: null,
             activeTurnId: null,
             lastTurnErrorText: "",

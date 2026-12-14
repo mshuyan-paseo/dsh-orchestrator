@@ -38,9 +38,11 @@ export interface AgentOpenFilterInput {
  */
 export function shouldInjectOrchestrator(
   request: AgentOpenFilterInput,
-  settings: Pick<OrchestratorSettingsValues, "enabled">,
+  settings: Pick<OrchestratorSettingsValues, "enabled" | "delegationEnabled">,
 ): boolean {
-  if (!settings.enabled) return false;
+  // Master switch plus the independent delegation sub-switch (v0.7.2): a cross-host slave can
+  // turn off local prompt/tool injection while the dsh-managed execution base stays alive.
+  if (!settings.enabled || !settings.delegationEnabled) return false;
   if (isDshProvider(request.provider)) return false;
   if (request.background || request.purpose !== "interactive") return false;
   if (request.labels?.["dsh-orchestrator.role"] === "worker") return false;

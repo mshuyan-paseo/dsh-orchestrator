@@ -6,10 +6,10 @@ loopback upstream proxy with per-session patch overlays, translates the `auto_ac
 bridges the ACP `session/load` ↔ `session/resume` dialects, and acts as the authoritative error
 boundary that turns upstream failures into deterministic provider errors.
 
-## Provider contract (Paseo 0.20.3+)
+## Provider contract (Paseo 0.21.2+)
 
-The plugin requires Paseo `>=0.20.3` and registers `dsh-managed` against the 0.20.3
-`ProviderRegistration` contract:
+The plugin requires Paseo `>=0.21.2` (Paseo 0.21.2 or later) and registers `dsh-managed`
+against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
   command-based ACP runtime offers `session.launch_wrap` and spawns each session as

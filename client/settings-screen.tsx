@@ -429,7 +429,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsSwitch
           testID="dsh-orchestrator-enabled"
           label="启用 DSH 自动调度"
-          hint="开启后主会话自动挂载 DSH 调度工具"
+          hint="总开关：开启后主会话自动挂载 DSH 调度工具；关闭仅暂停编排与守护，dsh-managed 执行基座不受影响"
           value={values.enabled}
           onValueChange={async (enabled) => {
             if (savingSettingsRef.current) return;
@@ -510,6 +510,31 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 }}
                 disabled={disabled}
               />
+              <SettingsSwitch
+                testID="dsh-delegation-enabled"
+                label="本机自动委派编排"
+                hint="控制开场提示词注入与 dsh_dispatch / dsh_followup / dsh_pool_status 工具。作为 cross-host-orchestrator 从机时可单独关闭本机编排注入，dsh-managed 执行基座与按需熔断保护保持可用。新会话即时采用；已挂载工具的会话调用时按最新设置拦截。"
+                value={values.delegationEnabled}
+                onValueChange={async (delegationEnabled) => {
+                  if (savingSettingsRef.current) return;
+                  savingSettingsRef.current = true;
+                  try {
+                    await settings.save({ ...values, delegationEnabled }, settings.revision);
+                  } catch {
+                    // saveError is surfaced by useSettings
+                  } finally {
+                    savingSettingsRef.current = false;
+                  }
+                }}
+                disabled={disabled}
+              />
+              {!values.delegationEnabled && (
+                <SettingsRow
+                  testID="dsh-delegation-paused-notice"
+                  label="本机委派编排已单独关闭"
+                  hint="新会话不再注入编排提示词与 dsh_* 工具；dsh-managed 执行基座与跨主机派发接收不受影响"
+                />
+              )}
             </SettingsCard>
           </SettingsSection>
 
@@ -829,7 +854,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
           >
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ color, fontWeight: "600" }}>高级选项</Text>
-              <Text style={{ color: muted, fontSize: 12 }}>手动会话推理锁定与供应商优先级</Text>
+              <Text style={{ color: muted, fontSize: 12 }}>会话创建守护、手动会话推理锁定与供应商优先级</Text>
             </View>
             <Icon name={advancedOpen ? "ChevronUp" : "ChevronDown"} size={16} color={muted} />
           </Pressable>
@@ -846,6 +871,26 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                 savingSettingsRef.current = true;
                 try {
                   await settings.save({ ...values, enforceManualDeepSeekHigh }, settings.revision);
+                } catch {
+                  // saveError is surfaced by useSettings
+                } finally {
+                  savingSettingsRef.current = false;
+                }
+              }}
+              disabled={disabled}
+            />
+          )}
+          {advancedOpen && (
+            <SettingsSwitch
+              testID="dsh-create-guard-enabled"
+              label="新建 DSH 会话守护（熔断切换与推理档守护）"
+              hint="手动新建 DSH 会话时按熔断状态自动切换可用供应商，并守护推理档选择。关闭后手动会话按原样创建；插件派发的托管子代理不受此开关影响。"
+              value={values.createGuardEnabled}
+              onValueChange={async (createGuardEnabled) => {
+                if (savingSettingsRef.current) return;
+                savingSettingsRef.current = true;
+                try {
+                  await settings.save({ ...values, createGuardEnabled }, settings.revision);
                 } catch {
                   // saveError is surfaced by useSettings
                 } finally {

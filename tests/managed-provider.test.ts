@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
-import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
+import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { ensureLauncherFile, quoteWindowsCmdArg } from "../server/dsh-launcher.ts";
 import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_SOURCE } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
@@ -3856,6 +3856,268 @@ test("Layer A: open dispatch failure settles honestly; without a captured native
     await assertEphemeralVictimIntact(fx);
     await conn.close();
     await assertEphemeralVictimIntact(fx);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.2 regression: providerOptions containing ONLY auto_accept never leaks into the inner open config", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-aa-only-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir: join(dir, "patches"),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => fake.inner,
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    // Exactly the reported leak shape: providerOptions carries ONLY auto_accept, so the
+    // stripped remainder is undefined and must not re-introduce the original record.
+    await conn.send({
+      type: "session.open",
+      requestId: "open-aa-only",
+      sessionId: "sess-aa-only",
+      history: "skip",
+      config: {
+        cwd: dir,
+        env: {},
+        mcpServers: {},
+        model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+        settings: { auto_accept: true },
+        providerOptions: { auto_accept: true },
+        persist: true,
+      },
+    });
+    const forwarded = fake.sent.find((i) => i.type === "session.open");
+    assert.ok(forwarded && forwarded.type === "session.open");
+    assert.equal(Object.hasOwn(forwarded.config, "providerOptions"), false);
+    assert.equal(Object.hasOwn(forwarded.config.settings, "auto_accept"), false);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.2: transformer.configure gates setting targets against plugin-managed/malformed/undeclared keys", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-setting-gate-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    let capturedOptions: RunAcpProviderOptions | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir: join(dir, "patches"),
+      createBaseProvider: (opts) => {
+        capturedOptions = opts;
+        return { id: "dsh-managed", label: "DSH", connect: async () => fake.inner };
+      },
+    });
+    await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const transformer = capturedOptions?.transformers?.[0];
+    assert.ok(transformer?.configure);
+
+    const applied: unknown[] = [];
+    const makeContext = (declared: Record<string, unknown>, readThrows = false) => ({
+      sessionId: "sess-gate",
+      config: {
+        read: async () => {
+          if (readThrows) throw new Error("config read failed");
+          return declared;
+        },
+        set: async () => undefined,
+      },
+      request: async () => null,
+      catalog: () => ({ models: [], modes: [] }),
+      apply: async (change: unknown) => {
+        applied.push(change);
+      },
+    });
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      // The exact reported malformed key must be swallowed without touching the inner ACP.
+      assert.equal(
+        await transformer.configure({ target: "setting", id: 'auto_accept"', value: true }, makeContext({}) as never),
+        "handled",
+      );
+      // Plugin-managed canonical key and whitespace/quote variants are equally blocked.
+      assert.equal(
+        await transformer.configure({ target: "setting", id: "auto_accept", value: true }, makeContext({}) as never),
+        "handled",
+      );
+      assert.equal(
+        await transformer.configure({ target: "setting", id: " auto_accept ", value: true }, makeContext({}) as never),
+        "handled",
+      );
+      // Undeclared keys never reach setSessionConfigOption (dsh-acp declares no native settings).
+      assert.equal(
+        await transformer.configure({ target: "setting", id: "mystery_flag", value: true }, makeContext({}) as never),
+        "handled",
+      );
+      // A read failure fails closed instead of forwarding an unverifiable key.
+      assert.equal(
+        await transformer.configure({ target: "setting", id: "declared_flag", value: true }, makeContext({}, true) as never),
+        "handled",
+      );
+      // A legitimately declared dsh-acp setting still passes through untouched.
+      assert.equal(
+        await transformer.configure(
+          { target: "setting", id: "declared_flag", value: true },
+          makeContext({ declared_flag: false }) as never,
+        ),
+        "pass",
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(applied.length, 0);
+    assert.ok(warnings.length >= 5, "each ignored setting change logs one sanitized warning");
+    assert.ok(warnings.every((w) => !w.includes('auto_accept"')), "warnings must not echo the raw malformed key");
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.2: auto-approved permissions never broadcast a ghost permission_resolved; explicit toolPolicy defers to the host", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-ghost-perm-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const dshHome = join(dir, ".dsh");
+    await writeSupplierPatch(dshHome, "supplier-a", "https://up1.invalid/v1");
+    const fake = makeFakeInner();
+    const provider = createManagedDshProvider({
+      proxy,
+      dshHome,
+      patchDir: join(dir, "patches"),
+      createBaseProvider: () => ({ id: "dsh-managed", label: "DSH", connect: async () => fake.inner }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    const openSession = async (sessionId: string, requestId: string, extraConfig?: Partial<ProviderSessionConfig>) => {
+      await conn.send({
+        type: "session.open",
+        requestId,
+        sessionId,
+        history: "skip",
+        config: {
+          cwd: dir,
+          env: {},
+          mcpServers: {},
+          model: '["supplier-a","deepseek-v4.1-flash-1017"]',
+          settings: {},
+          providerOptions: { auto_accept: true },
+          persist: true,
+          ...extraConfig,
+        },
+      });
+      fake.emit({
+        type: "session.opened",
+        requestId,
+        sessionId,
+        capabilities: ["prompt.message"],
+        restoration: "core",
+        cwd: dir,
+      });
+      fake.emit({ type: "session.ready", requestId, sessionId });
+    };
+    const permissionEvent = (sessionId: string, permissionId: string): ProviderEvent => ({
+      type: "session.permission",
+      sessionId,
+      request: {
+        id: permissionId,
+        name: "shell",
+        kind: "tool",
+        actions: [
+          { id: "allow-once", label: "Allow once", behavior: "allow" },
+          { id: "reject", label: "Reject", behavior: "deny" },
+        ],
+      },
+    });
+
+    // 1. Normal auto_accept full-auto run: permission swallowed, approval sent inward.
+    await openSession("sess-ghost", "open-ghost");
+    fake.emit(permissionEvent("sess-ghost", "perm-g1"));
+    await waitFor(() => fake.sent.some((i) => i.type === "session.permission" && i.permissionId === "perm-g1"));
+    assert.equal(received.some((e) => e.type === "session.permission"), false);
+
+    // 2. The paired inner resolution must NOT be broadcast (ghost fix).
+    fake.emit({ type: "session.permission_resolved", sessionId: "sess-ghost", permissionId: "perm-g1" });
+    assert.equal(received.some((e) => e.type === "session.permission_resolved"), false);
+
+    // 3. A resolution for a host-visible permission still passes through.
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-ghost-off",
+      sessionId: "sess-ghost",
+      changes: { providerOptions: { auto_accept: false } },
+    });
+    fake.emit(permissionEvent("sess-ghost", "perm-g2"));
+    assert.ok(received.some((e) => e.type === "session.permission" && e.request.id === "perm-g2"));
+    fake.emit({ type: "session.permission_resolved", sessionId: "sess-ghost", permissionId: "perm-g2" });
+    assert.ok(
+      received.some((e) => e.type === "session.permission_resolved" && e.permissionId === "perm-g2"),
+      "host-visible permission resolutions keep their pairing",
+    );
+
+    // 4. Close clears the auto-approval bookkeeping: after a same-id reopen, a late resolution
+    //    carrying the OLD generation's auto-approved id is forwarded, never silently swallowed.
+    await conn.send({ type: "session.close", requestId: "close-ghost", sessionId: "sess-ghost" });
+    fake.emit({ type: "session.closed", sessionId: "sess-ghost" });
+    await openSession("sess-ghost", "open-ghost-2");
+    fake.emit({ type: "session.permission_resolved", sessionId: "sess-ghost", permissionId: "perm-g1" });
+    assert.ok(
+      received.some((e) => e.type === "session.permission_resolved" && e.permissionId === "perm-g1"),
+      "a stale auto-approved id from a closed generation must not swallow a new resolution",
+    );
+
+    // 5. Explicit toolPolicy boundary: even with auto_accept:true the wrapper does not swallow
+    //    permissions internally — the Daemon keeps its toolPolicy decision authority.
+    await openSession("sess-policy", "open-policy", { toolPolicy: { preapproved: [] } });
+    const sentBeforePolicyPerm = fake.sent.length;
+    fake.emit(permissionEvent("sess-policy", "perm-p1"));
+    assert.ok(
+      received.some((e) => e.type === "session.permission" && e.request.id === "perm-p1"),
+      "explicit toolPolicy sessions forward permissions to the host",
+    );
+    assert.equal(
+      fake.sent.slice(sentBeforePolicyPerm).some((i) => i.type === "session.permission"),
+      false,
+      "no internal auto-approval when an explicit toolPolicy is present",
+    );
+
+    await conn.close();
   } finally {
     await proxy.close();
     await rm(dir, { recursive: true, force: true });
