@@ -9,7 +9,7 @@ import { LocalDaemonClient } from "./server/local-daemon.ts";
 import { createManagedDshProvider } from "./server/managed-provider.ts";
 import { fetchUpstreamModels } from "./server/model-fetcher.ts";
 import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache, summarizeAvailableModels } from "./server/models.ts";
-import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, shouldInjectOrchestrator, type DynamicPromptContext } from "./server/prompt.ts";
+import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, ORCHESTRATOR_TOOL_NAMES, selectOrchestratorTools, shouldInjectOrchestrator, type DynamicPromptContext, type OrchestratorToolName } from "./server/prompt.ts";
 import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
@@ -334,17 +334,18 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return { text: JSON.stringify(result), structuredContent: result };
     };
 
-    const dispatchTool = (settings: OrchestratorSettingsValues, promptCtx?: DynamicPromptContext) =>
+    const dispatchTool = (settings: OrchestratorSettingsValues, promptCtx?: DynamicPromptContext, allowedToolNames: readonly OrchestratorToolName[] = ORCHESTRATOR_TOOL_NAMES) =>
       defineAgentTool({
         name: "dsh_dispatch",
         title: "委托任务给 DSH 子代理",
-        description: buildDispatchToolDescription(settings, promptCtx),
+        description: buildDispatchToolDescription(settings, promptCtx, allowedToolNames),
         input: z.object({
           title: z.string().trim().min(1).max(120).describe("简短任务标题（4~20字）"),
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
           cwd: z.string().trim().min(1).optional().describe("可选工作子目录，省略则继承当前会话目录；传入工作区子目录时会自动向子代理声明目标绝对路径"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
-          model: z.string().trim().min(1).optional().describe("可选目标模型名（从 dsh_pool_status 的 availableModels 中按质量优先、速度其次自主选择，如 qwen4-max / kimi-k2.7-code / glm-5.4 / deepseek-v4.1-flash-1017），省略则由插件自动选择默认模型"),
+          // The model list lives in dsh_pool_status; only point there when the session can call it.
+          model: z.string().trim().min(1).optional().describe("可选目标模型名（" + (allowedToolNames.includes("dsh_pool_status") ? "从 dsh_pool_status 的 availableModels 中" : "") + "按质量优先、速度其次自主选择，如 qwen4-max / kimi-k2.7-code / glm-5.4 / deepseek-v4.1-flash-1017），省略则由插件自动选择默认模型"),
           thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max）；优先保证质量、其次保证速度，编码实现与复杂问题建议直接选高/最高档，省略则自动使用所选模型的最高推理等级"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
@@ -386,11 +387,22 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed || !settingsGate.isReady()) return;
       const settings = settingsGate.values;
       if (!shouldInjectOrchestrator(request, settings)) return;
+      // Honour the open's capabilities: a blocked tool is neither attached nor described.
+      const allowedToolNames = selectOrchestratorTools(request.capabilities);
+      if (allowedToolNames.length === 0) return undefined;
+      const allowed = new Set<string>(allowedToolNames);
       const promptCtx = currentPromptContext();
+      const tools = [
+        ...(allowed.has("dsh_dispatch") ? [dispatchTool(settings, promptCtx, allowedToolNames)] : []),
+        ...(allowed.has("dsh_followup") ? [followupTool(settings)] : []),
+        ...(allowed.has("dsh_pool_status") ? [statusTool()] : []),
+      ];
       return {
         ...request,
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings, request.provider, promptCtx)],
-        tools: [...request.tools, dispatchTool(settings, promptCtx), followupTool(settings), statusTool()],
+        appendSystemPrompt: request.capabilities.appendSystemPrompt
+          ? [...(request.appendSystemPrompt ?? []), buildOrchestratorPrompt(settings, request.provider, promptCtx, allowedToolNames)]
+          : request.appendSystemPrompt,
+        tools: [...request.tools, ...tools],
       };
     });
 

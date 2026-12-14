@@ -19,6 +19,11 @@
  *    row-control marker View. SettingsGroup is the host's deprecated alias of
  *    SettingsSection with identical slot semantics (host module 1565).
  *
+ * 0.21.3 export-surface re-check (W6, 2026-12-14): value exports re-verified against the
+ * installed @getpaseo/plugin 0.21.3 dist/client/ui.d.ts. Only delta vs 0.20.3: the new
+ * value export `ProjectIcon: ComponentType<ProjectIconProps>`, added below as an opaque
+ * host-node double in the Icon/ProviderIcon style. No other export was added/removed.
+ *
  * Markers (data-spike) let structure-check.ts identify cards/slots/sections/heading slots
  * in the rendered host tree. Row doubles render opaque host nodes named after the
  * component, carrying their props (label/hint/error/testID...) for U3 and row counting.
@@ -131,6 +136,7 @@ export const SettingsAction = makeRowDouble("SettingsAction");
 
 export const Icon = "Icon";
 export const ProviderIcon = "ProviderIcon";
+export const ProjectIcon = "ProjectIcon";
 export const Loading = "Loading";
 export const Markdown = "Markdown";
 export const ScrollView = "ScrollView";

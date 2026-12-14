@@ -8,6 +8,7 @@ import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
+import { buildOrchestratorPrompt } from "../server/prompt.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
 import { compatForPreset, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
@@ -105,6 +106,7 @@ function openRequest(provider = "claude") {
     background: false,
     labels: {},
     metadata: {},
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false },
     tools: [],
     env: {},
     mcpServers: {},
@@ -298,6 +300,83 @@ test("agent.open.before injects provider-specific native subagent guidance", asy
       claude.appendSystemPrompt.at(-1) ?? "",
       /当前端内置的 `Agent` \/ `Task` 等消耗主会话额度的 Claude 原生子代理工具/,
     );
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("agent.open.before attaches only capability-allowed tools and describes only those", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-capabilities-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  try {
+    type Opened = { tools: Array<{ name: string; description: string }>; appendSystemPrompt?: string[] };
+    const open = async (capabilities: Record<string, unknown>, base: Record<string, unknown> = openRequest()) =>
+      (await fake.hooks.get("agent.open.before")!(
+        { request: { ...base, capabilities } },
+        { paseo: api, signal: new AbortController().signal },
+      )) as Opened | undefined;
+    const names = (opened: Opened | undefined) => opened?.tools.map((tool) => tool.name);
+    const lastPrompt = (opened: Opened | undefined) => opened?.appendSystemPrompt?.at(-1) ?? "";
+    const full = { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false };
+    const all = ["dsh_dispatch", "dsh_followup", "dsh_pool_status"];
+
+    const everything = await open(full);
+    assert.deepEqual(names(everything), all);
+    assert.equal(lastPrompt(everything), buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude"));
+
+    // tools: false, or every orchestrator tool blocked, leaves the open untouched.
+    assert.equal(await open({ ...full, tools: false }), undefined);
+    assert.equal(await open({ ...full, disabledTools: all }), undefined);
+
+    // Partially blocked opens keep only the allowed tools; neither the prompt nor a tool
+    // description may name a tool the session cannot call.
+    const noPool = await open({ ...full, disabledTools: ["dsh_pool_status"] });
+    assert.deepEqual(names(noPool), ["dsh_dispatch", "dsh_followup"]);
+    assert.doesNotMatch(lastPrompt(noPool), /dsh_pool_status/);
+    assert.match(lastPrompt(noPool), /dsh_dispatch/);
+    assert.match(lastPrompt(noPool), /dsh_followup/);
+    assert.doesNotMatch(noPool!.tools[0]!.description, /dsh_pool_status/);
+    const noFollowup = await open({ ...full, disabledTools: ["dsh_followup"] });
+    assert.deepEqual(names(noFollowup), ["dsh_dispatch", "dsh_pool_status"]);
+    assert.doesNotMatch(lastPrompt(noFollowup), /dsh_followup/);
+    assert.match(lastPrompt(noFollowup), /dsh_pool_status/);
+    // Without the delegation tool the remaining tools are still attached, but the prompt must
+    // tell the model to work directly instead of delegating.
+    const noDispatch = await open({ ...full, disabledTools: ["dsh_dispatch"] });
+    assert.deepEqual(names(noDispatch), ["dsh_followup", "dsh_pool_status"]);
+    assert.doesNotMatch(lastPrompt(noDispatch), /dsh_dispatch/);
+    assert.match(lastPrompt(noDispatch), /无法委派新的 DSH 子任务/);
+    assert.match(lastPrompt(noDispatch), /dsh_followup/);
+    assert.match(lastPrompt(noDispatch), /dsh_pool_status/);
+
+    // appendSystemPrompt: false keeps the tools but never adds a prompt.
+    const noPrompt = await open({ ...full, appendSystemPrompt: false });
+    assert.deepEqual(names(noPrompt), all);
+    assert.equal(noPrompt?.appendSystemPrompt, undefined);
+    const noPromptExisting = await open({ ...full, appendSystemPrompt: false }, { ...openRequest(), appendSystemPrompt: ["existing"] });
+    assert.deepEqual(noPromptExisting?.appendSystemPrompt, ["existing"]);
+
+    // Tools already on the request stay ahead of the orchestrator ones.
+    const existing = { name: "other_plugin_tool", description: "kept", input: {}, execute: () => undefined };
+    const withExisting = await open(full, { ...openRequest(), tools: [existing] });
+    assert.deepEqual(names(withExisting), ["other_plugin_tool", ...all]);
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;

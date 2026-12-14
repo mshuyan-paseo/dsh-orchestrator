@@ -17,6 +17,8 @@ import {
   buildDispatchToolDescription,
   buildFollowupToolDescription,
   buildOrchestratorPrompt,
+  ORCHESTRATOR_TOOL_NAMES,
+  selectOrchestratorTools,
   shouldInjectOrchestrator,
 } from "../server/prompt.ts";
 import { SettingsGate } from "../server/settings-gate.ts";
@@ -304,6 +306,54 @@ test("prompt and tool descriptions guide complexity-based model/thinking selecti
   assert.match(followup, /thinkingOptionId/);
   assert.match(followup, /沿用原任务选型/);
   assert.match(followup, /真实生效/);
+});
+
+test("selectOrchestratorTools honours tools: false and disabledTools", () => {
+  const caps = (patch: Partial<{ tools: boolean; disabledTools: readonly string[] }>) => ({ tools: true, disabledTools: [], ...patch });
+  assert.deepEqual(selectOrchestratorTools(caps({})), [...ORCHESTRATOR_TOOL_NAMES]);
+  assert.deepEqual(selectOrchestratorTools(caps({ tools: false })), []);
+  assert.deepEqual(selectOrchestratorTools(caps({ disabledTools: ["dsh_followup"] })), ["dsh_dispatch", "dsh_pool_status"]);
+  assert.deepEqual(selectOrchestratorTools(caps({ disabledTools: [...ORCHESTRATOR_TOOL_NAMES] })), []);
+  // Unknown blocked names never remove an orchestrator tool.
+  assert.deepEqual(selectOrchestratorTools(caps({ disabledTools: ["other_plugin_tool"] })), [...ORCHESTRATOR_TOOL_NAMES]);
+});
+
+test("prompt and dispatch description only describe the tools an open keeps", () => {
+  const all = [...ORCHESTRATOR_TOOL_NAMES];
+  // Default allowed set: byte-identical to the historical prompt and description.
+  assert.equal(buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", undefined, all), buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude"));
+  assert.equal(buildDispatchToolDescription(DEFAULT_SETTINGS, undefined, all), buildDispatchToolDescription(DEFAULT_SETTINGS));
+  const fullPrompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude");
+  // Plain backticks around tool names: an escaped `\\`` leaking into the prompt would corrupt the Markdown.
+  assert.doesNotMatch(fullPrompt, /\\`/);
+  assert.match(fullPrompt, /调用 `dsh_followup`（实际工具名如 `mcp_paseo_dsh_followup`，传入 `jobId`）复用原上下文返工/);
+  assert.match(fullPrompt, /请先调用 `dsh_pool_status\(\)` 检查 `canDispatch`：`true` 则正常派发，`false` 则主会话直接处理。/);
+
+  const noPool = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", undefined, ["dsh_dispatch", "dsh_followup"]);
+  assert.doesNotMatch(noPool, /dsh_pool_status/);
+  assert.match(noPool, /调用 `dsh_followup`/);
+  assert.match(noPool, /派发结果|`dsh_dispatch` 的返回/);
+  assert.match(noPool, /自主决策 `model` 与 `thinkingOptionId`/);
+  const dispatchNoPool = buildDispatchToolDescription(DEFAULT_SETTINGS, undefined, ["dsh_dispatch", "dsh_followup"]);
+  assert.doesNotMatch(dispatchNoPool, /dsh_pool_status/);
+  assert.match(dispatchNoPool, /all_exhausted/);
+
+  const noFollowup = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", undefined, ["dsh_dispatch", "dsh_pool_status"]);
+  assert.doesNotMatch(noFollowup, /dsh_followup/);
+  assert.match(noFollowup, /dsh_pool_status/);
+  assert.match(noFollowup, /由主会话直接接手修正/);
+  assert.match(noFollowup, /必须通过 `dsh_dispatch`，/);
+
+  // Without the delegation tool the prompt stops delegating and only names what remains.
+  const noDispatch = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", undefined, ["dsh_followup", "dsh_pool_status"]);
+  assert.doesNotMatch(noDispatch, /dsh_dispatch/);
+  assert.match(noDispatch, /无法委派新的 DSH 子任务/);
+  assert.match(noDispatch, /`dsh_followup`/);
+  assert.match(noDispatch, /`dsh_pool_status`/);
+  assert.doesNotMatch(noDispatch, /默认优先委托/);
+  const onlyStatus = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude", undefined, ["dsh_pool_status"]);
+  assert.doesNotMatch(onlyStatus, /dsh_followup|dsh_dispatch/);
+  assert.match(onlyStatus, /`dsh_pool_status`/);
 });
 
 test("highest thinking option and automatic catalog default follow DSH model metadata", () => {
