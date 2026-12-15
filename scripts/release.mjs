@@ -253,9 +253,19 @@ function release(input, { skipChecks } = {}) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
-  if (!skipChecks) runWorkspaceChecks();
+  if (skipChecks) {
+    // v0.7.5 gate hygiene (D1-5): the emergency bypass must be loud and auditable.
+    // ANSI red + bold built from char codes (no escape-sequence ambiguity in this file).
+    const ESC = String.fromCharCode(27);
+    const RED_BOLD = ESC + '[31m' + ESC + '[1m';
+    const RESET = ESC + '[0m';
+    console.error(RED_BOLD + 'WARNING: --skip-checks BYPASSES THE typecheck / build:check / test RELEASE GATES!' + RESET);
+    console.error(RED_BOLD + 'THE AUDIT MARKER [skip-checks] WILL BE RECORDED IN THE RELEASE COMMIT AND ANNOTATED TAG.' + RESET);
+  } else {
+    runWorkspaceChecks();
+  }
   const tree = createTree(base, edits);
-  const message = 'Release ' + tag;
+  const message = 'Release ' + tag + (skipChecks ? ' [skip-checks]' : '');
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
   git(['diff', '--check', base, commit]);
   const tagger = git(['var', 'GIT_COMMITTER_IDENT']);

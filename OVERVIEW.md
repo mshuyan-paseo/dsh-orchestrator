@@ -6,9 +6,9 @@ loopback upstream proxy with per-session patch overlays, translates the `auto_ac
 bridges the ACP `session/load` ↔ `session/resume` dialects, and acts as the authoritative error
 boundary that turns upstream failures into deterministic provider errors.
 
-## Provider contract (Paseo 0.21.2+)
+## Provider contract (Paseo 0.21.4+)
 
-The plugin requires Paseo `>=0.21.2` (Paseo 0.21.2 or later) and registers `dsh-managed`
+The plugin requires Paseo `>=0.21.4` (Paseo 0.21.4 or later) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
@@ -130,3 +130,52 @@ tokens, prompt text and full message bodies are never logged. Each `session.open
 an end-to-end setup budget (default aligned with the ACP initialize budget) and a same-id reopen
 waits for the previous generation's close confirmation only up to a bounded timeout, so an
 unresponsive child fails honestly instead of hanging the open.
+
+## v0.7.5 — local private IPC (#13415) and release-gate hygiene
+
+Background daemon connections (in-place model switching, recovery, notification redelivery,
+close reconciliation) now resolve the local endpoint through the unified dual-track contract:
+
+- `<PASEO_HOME>/paseo.pid` `ownerEndpoint` is preferred when it is a valid local IPC endpoint
+  (Windows `\\.\pipe\<name>` named pipe or an absolute POSIX Unix socket path). The owner
+  track never reads `local-credential` and never sends a `localCredential` hello field — the
+  daemon pre-admits owner sockets.
+- Without a valid `ownerEndpoint`, resolution falls back through `paseo.pid.listen` →
+  `config.json daemon.listen` → `127.0.0.1:6767`, each validated as loopback TCP (wildcard
+  `0.0.0.0`/`[::]` mapping kept). Remote IPs, remote UNC hosts and traversal injections are
+  rejected exactly as before.
+- The fallback credential read is wrapped in try/catch: a missing (`ENOENT`), empty or
+  unreadable `local-credential` file yields no credential instead of throwing, so hello simply
+  omits `auth` on credential-less old daemons.
+- When `paseo.pid` carries both `ownerEndpoint` and a loopback `listen`, an owner connection
+  that fails with `ENOENT`/`ECONNREFUSED` downgrades to the loopback fallback exactly once
+  inside the same open. Every open re-reads `paseo.pid`, so a daemon restart that publishes a
+  new random Windows pipe name is picked up on the next connection instead of looping on the
+  dead endpoint.
+- IPC dialing uses the upstream 21b2705 shape through the SDK's public `transportFactory`:
+  `new WebSocket("ws://localhost/ws", protocols, { headers, createConnection: () =>
+  net.connect(socketPath), maxPayload: 100 MiB })`. Real named-pipe probing on this host showed
+  the ws `socketPath` option alone is unstable on Windows pipes, while `createConnection`
+  handshakes reliably; loopback TCP keeps the SDK default transport. Transport failures are
+  unwrapped from the WHATWG `ErrorEvent` so the errno survives for the fallback decision.
+- New real OS-level IPC integration tests (`tests/local-daemon-ipc.test.ts`, serial group)
+  listen on real named pipes / Unix sockets with `http` + `ws` and cover: credential-less
+  owner handshake, credential-less loopback without `ENOENT`, stale-endpoint fallback with
+  file-token auth, restart-with-new-pipe re-resolution, and the non-local rejection boundary.
+  A forward-contract test locks the single guarded credential read and the owner-skip rule.
+
+Release-gate hygiene: `scripts/release.mjs --skip-checks` remains an emergency bypass only.
+Using it prints a loud red uppercase warning and forces the `[skip-checks]` audit marker into
+both the release commit message and the annotated tag message; `scripts/release-selftest.mjs`
+asserts the warning, the markers, and that normal releases carry neither.
+
+`#10868` `loadReplayEndsAtResponse` evaluation (measured, not blind): a real-chain probe
+(managed provider → SDK → launcher → NDJSON recorder → real dsh 0.2.2-rc.5 → loopback proxy →
+mock upstream, isolated `DSH_HOME`, one-turn and two-turn histories) observed that
+`session/resume` emits **zero** `session/update` history-replay notifications — none before
+the response (71–77 ms after the request) and none after it anywhere in the captured stream —
+while the resumed session's next upstream request carries the full prior transcript. Because
+no pre-response replay was observed, the dispatch precondition for enabling
+`loadReplayEndsAtResponse: () => true` is not met; `acpOptions` stays unchanged
+(`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
+version starts emitting replay notifications, and re-measure the ordering first.

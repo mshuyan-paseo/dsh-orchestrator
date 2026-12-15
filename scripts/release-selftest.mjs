@@ -229,6 +229,46 @@ test('re-releasing an already released version skips workspace checks', (t) => {
   assert.equal(git('status', '--porcelain'), '');
 });
 
+test('--skip-checks prints a loud warning and records [skip-checks] in the commit AND tag messages', (t) => {
+  const { run, git } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      'build:check': 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch', ['--skip-checks']);
+  assert.equal(result.status, 0, result.stderr);
+  // Loud, uppercase, red-colored warning naming the bypass and the audit marker.
+  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
+  assert.match(result.stderr, /\[skip-checks\] WILL BE RECORDED/);
+  assert.ok(result.stderr.includes(String.fromCharCode(27) + '[31m'), 'warning must be ANSI red');
+  // The audit marker is mandatory in both the release commit and the annotated tag.
+  const commitMsg = git('log', '-1', '--format=%B');
+  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
+  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+});
+
+test('a normal release carries no [skip-checks] marker and runs the gates', (t) => {
+  const { run, git } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr.includes('[skip-checks]'), false);
+  assert.equal(result.stderr.includes('WARNING: --skip-checks'), false);
+  const commitMsg = git('log', '-1', '--format=%B');
+  assert.equal(commitMsg.includes('[skip-checks]'), false);
+  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
+  assert.equal(tagMsg.includes('[skip-checks]'), false);
+});
+
 test('npm run scripts do not emit DEP0190 warnings', (t) => {
   const { run } = fixture(t, {
     scripts: {

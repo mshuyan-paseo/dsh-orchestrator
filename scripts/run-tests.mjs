@@ -29,6 +29,9 @@ const SERIAL_GROUP = new Set([
   "dsh-e2e.test.ts",
   "dsh-resume-e2e.test.ts",
   "local-daemon.test.ts",
+  // v0.7.5: real named-pipe/Unix-socket IPC integration with reconnect-backoff timing;
+  // keep it out of the parallel load like the other daemon-connection timing tests.
+  "local-daemon-ipc.test.ts",
 ]);
 
 const all = (await readdir(testsDir)).filter((name) => name.endsWith(".test.ts")).sort();
