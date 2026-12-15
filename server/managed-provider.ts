@@ -22,6 +22,7 @@ import {
   buildSessionPatchOverlay,
   cleanupPatchFile,
   defaultPatchDir,
+  checkManagedModelSelection,
   findEnabledManagedModel,
   normalizePatchPathKey,
   resolveEffectiveManagedModel,
@@ -2033,6 +2034,49 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               return;
             }
           }
+          // v0.7.4: validate an explicit model against the managed suppliers BEFORE the (possibly
+          // tens of seconds long) inner connect. A stale id (renamed/disabled supplier) is remapped
+          // to the same model under an enabled supplier; with no such model the open fails at once
+          // with an actionable reason instead of dsh's late `unknown model option`.
+          if (options.supplierStore) {
+            // Reserve the patch path before the first await so close() during a suspended
+            // ensureLoaded() can release exactly the same key; a successful overlay reuses it.
+            record.reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, record.routeToken);
+            record.reservedPatchKey = normalizePatchPathKey(record.reservedPatchPath);
+            activePatchFiles.add(record.reservedPatchKey);
+            try {
+              await options.supplierStore.ensureLoaded();
+            } catch (err) {
+              if (closed || record.phase !== "opening") {
+                await abortClosedOpen(record);
+                return;
+              }
+              failManagedOpen(record, "托管供应商配置加载失败", err);
+              return;
+            }
+            if (closed || record.phase !== "opening") {
+              await abortClosedOpen(record);
+              return;
+            }
+            if (options.supplierStore.hasActiveManagedSuppliers()) {
+              const requested = typeof input.config.model === "string" ? input.config.model : undefined;
+              const selection = checkManagedModelSelection(options.supplierStore.getDocument(), requested);
+              if (selection.kind === "missing") {
+                failManagedOpen(
+                  record,
+                  `所选模型 ${oneLine(requested, 120)} 已不在任何启用的托管供应商中（供应商可能已改名、停用或移除该模型），请在会话中重新选择模型`,
+                );
+                return;
+              }
+              if (selection.kind === "remapped") {
+                console.info(
+                  `[dsh-orchestrator] session ${oneLine(record.sessionId, 80)} model ${oneLine(requested, 120)} is no longer offered; using ${oneLine(selection.modelId, 120)} (same model).`,
+                );
+                input = { ...input, config: { ...input.config, model: selection.modelId } };
+              }
+            }
+          }
+
           let innerConn: ProviderConnection;
           try {
             innerConn = await ensureInner();
@@ -2117,16 +2161,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
 
           if (proxyBaseUrl !== null) {
-            record.reservedPatchPath = resolveSessionPatchFilePath(resolvedPatchDir, record.routeToken);
-            record.reservedPatchKey = normalizePatchPathKey(record.reservedPatchPath);
-            activePatchFiles.add(record.reservedPatchKey);
+            useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
             try {
-              if (options.supplierStore) await options.supplierStore.ensureLoaded();
-              if (closed || record.phase !== "opening") {
-                await abortClosedOpen(record);
-                return;
-              }
-              useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
               if (useManagedStore && options.supplierStore) {
                 const overlay = await buildManagedSessionPatchOverlay({
                   routeToken: record.routeToken,
@@ -2185,6 +2221,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 err,
               );
             }
+          } else if (record.reservedPatchKey !== null) {
+            // Non-managed direct fallback: no patch file will be created, so release the
+            // pre-reserved key instead of leaking it into activePatchFiles.
+            activePatchFiles.delete(record.reservedPatchKey);
+            record.reservedPatchKey = null;
+            record.reservedPatchPath = null;
           }
 
           if (useManagedStore && proxyBaseUrl === null) {

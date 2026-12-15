@@ -2052,21 +2052,33 @@ export class DshOrchestrator {
       ? parseDshModelEntry({ id: effectiveModel }).modelName
       : this.#resolveDefaultModel(catalogModels);
     const candidates = filterMatchingCandidates(catalogModels, effectiveModelName, this.#effectiveSupplierPriority(settings));
+    const useModel = (modelId: string) => {
+      effectiveModel = modelId;
+      if (hasInlineModel) {
+        nextConfig.provider = `${providerSpec.providerId}/${modelId}`;
+        if (request.config.model !== undefined) nextConfig.model = modelId;
+      } else {
+        nextConfig.model = modelId;
+      }
+      changed = true;
+    };
+
+    // v0.7.4: a model id that is no longer in the catalog (its supplier was renamed, disabled or
+    // dropped the model) always fails inside dsh with `unknown model option`. When the same model
+    // name is still offered by another enabled supplier, switch to it instead of failing.
+    if (effectiveModel && catalogModels.length > 0 && !catalogModels.some((model) => model.id === effectiveModel) && candidates.length > 0) {
+      const replacement = this.#store.selectCandidate(candidates, new Set(), this.#now(), { allowHalfOpen: false })?.candidate ?? candidates[0]!;
+      console.info(
+        `[dsh-orchestrator] model ${sanitizePromptConfigText(effectiveModel).slice(0, 120)} is no longer in the catalog; using ${sanitizePromptConfigText(replacement.modelId).slice(0, 120)} (same model, supplier ${sanitizePromptConfigText(replacement.supplier).slice(0, 60)}).`,
+      );
+      useModel(replacement.modelId);
+    }
 
     if (!isManaged && settings.createGuardEnabled && effectiveModel) {
       const now = this.#now();
       if (candidates.some((candidate) => candidate.modelId === effectiveModel) && this.#store.effectiveState(effectiveModel, now) === "open") {
         const alternative = this.#store.selectCandidate(candidates, new Set([effectiveModel]), now, { allowHalfOpen: false });
-        if (alternative) {
-          effectiveModel = alternative.candidate.modelId;
-          if (hasInlineModel) {
-            nextConfig.provider = `${providerSpec.providerId}/${alternative.candidate.modelId}`;
-            if (request.config.model !== undefined) nextConfig.model = alternative.candidate.modelId;
-          } else {
-            nextConfig.model = alternative.candidate.modelId;
-          }
-          changed = true;
-        }
+        if (alternative) useModel(alternative.candidate.modelId);
       }
     }
     // A manual session's explicit concrete level (non-empty, not "auto") is the user's deliberate

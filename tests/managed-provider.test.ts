@@ -4151,3 +4151,57 @@ test("Layer A: an unsafe native id in session.opened persistence disables cleanu
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("managed open remaps a stale supplier id to the same model and fails fast for a model no supplier offers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-stale-model-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    let connects = 0;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles: new Set<string>(),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => {
+          connects += 1;
+          return fake.inner;
+        },
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // A model nobody offers: fails with an actionable reason before any inner connect/open.
+    const gone = managedOpenInput("open-gone", "sess-gone", dir);
+    await conn.send({ ...gone, config: { ...(gone as Extract<ProviderInput, { type: "session.open" }>).config, model: '["ali1","no-such-model"]' } } as ProviderInput);
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-gone"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "open-gone");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /已不在任何启用的托管供应商中/);
+    assert.equal(fake.sent.filter((input) => input.type === "session.open").length, 0);
+    assert.equal(connects, 0);
+
+    // A renamed supplier: the open reaches dsh with the same model under the enabled supplier.
+    const stale = managedOpenInput("open-stale", "sess-stale", dir);
+    await conn.send({ ...stale, config: { ...(stale as Extract<ProviderInput, { type: "session.open" }>).config, model: '["ali1","deepseek-v4.1-flash-1017"]' } } as ProviderInput);
+    await waitFor(() => fake.sent.some((input) => input.type === "session.open"));
+    const opened = fake.sent.find((input) => input.type === "session.open");
+    assert.ok(opened && opened.type === "session.open");
+    assert.equal(opened.config.model, '["tp-ff","deepseek-v4.1-flash-1017"]');
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

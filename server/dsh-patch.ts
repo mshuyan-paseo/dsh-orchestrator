@@ -263,6 +263,53 @@ export function findEnabledManagedModel(
   return null;
 }
 
+export type ManagedModelSelection =
+  | { kind: "ok" }
+  | { kind: "remapped"; modelId: string }
+  | { kind: "missing"; modelName: string };
+
+/**
+ * Checks an explicit model selection against the enabled managed suppliers before a session opens.
+ * Only a `["supplier","model"]` string tuple is treated as a managed selection. A tuple that no
+ * longer resolves (the supplier was renamed/disabled or the model removed) would be rejected by dsh
+ * with `unknown model option`; when the same model id is still offered by an enabled supplier (first
+ * in supplier order), the tuple is remapped to that supplier. A plain model id that matches no
+ * managed record is "ok" and must pass through to the inner dsh, whose opened capabilities drive
+ * the image preflight. An empty selection is also "ok": the default-model fallback applies.
+ */
+export function checkManagedModelSelection(
+  document: Pick<SupplierRegistryDocument, "suppliers">,
+  modelId: string | null | undefined,
+): ManagedModelSelection {
+  if (typeof modelId !== "string" || !modelId.trim()) return { kind: "ok" };
+  // No enabled supplier at all is reported by the overlay builder (no_active_managed_suppliers).
+  if (!document.suppliers.some((s) => s.enabled && s.models.length > 0)) return { kind: "ok" };
+  if (findEnabledManagedModel(document, modelId)) return { kind: "ok" };
+  let modelName: string;
+  try {
+    const parsed: unknown = JSON.parse(modelId.trim());
+    if (
+      !Array.isArray(parsed) ||
+      parsed.length < 2 ||
+      typeof parsed[0] !== "string" ||
+      typeof parsed[1] !== "string"
+    ) {
+      // Plain model ids are not managed tuples: let the inner dsh resolve them.
+      return { kind: "ok" };
+    }
+    modelName = parsed[1].trim();
+  } catch {
+    // Plain model id that is not JSON: let the inner dsh resolve it.
+    return { kind: "ok" };
+  }
+  for (const supplier of document.suppliers) {
+    if (!supplier.enabled) continue;
+    const hit = supplier.models.find((model) => model.id === modelName);
+    if (hit) return { kind: "remapped", modelId: JSON.stringify([supplier.id, hit.id]) };
+  }
+  return { kind: "missing", modelName };
+}
+
 /**
  * Single authoritative effective-model resolution shared by the patch overlay and the
  * per-request image preflight: explicit selection first (`findEnabledManagedModel`), then

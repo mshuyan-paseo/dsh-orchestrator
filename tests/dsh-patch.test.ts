@@ -7,6 +7,7 @@ import { parse as parseYaml } from "yaml";
 import {
   buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
+  checkManagedModelSelection,
   cleanupPatchFile,
   cleanupStalePatchFiles,
   normalizePatchPathKey,
@@ -184,4 +185,31 @@ test("buildSessionPatchOverlay clones complete llm-pi-ai config, respects home p
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("checkManagedModelSelection keeps valid ids, remaps a renamed supplier's model and reports a vanished model", () => {
+  const model = (id: string) => ({ id }) as never;
+  const document = {
+    suppliers: [
+      { id: "off", enabled: false, models: [model("glm-5.4")] },
+      { id: "ali2", enabled: true, models: [model("qwen4-max"), model("deepseek-v4.1-flash-1017")] },
+      { id: "tokenplan", enabled: true, models: [model("qwen4-max")] },
+    ],
+  } as never;
+  assert.deepEqual(checkManagedModelSelection(document, undefined), { kind: "ok" });
+  assert.deepEqual(checkManagedModelSelection(document, "  "), { kind: "ok" });
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan","qwen4-max"]'), { kind: "ok" });
+  assert.deepEqual(checkManagedModelSelection(document, "qwen4-max"), { kind: "ok" });
+  // ali1 was renamed to ali2: the first enabled supplier offering the same model wins.
+  assert.deepEqual(checkManagedModelSelection(document, '["ali1","qwen4-max"]'), { kind: "remapped", modelId: '["ali2","qwen4-max"]' });
+  assert.deepEqual(
+    checkManagedModelSelection(document, '["ali1","deepseek-v4.1-flash-1017"]'),
+    { kind: "remapped", modelId: '["ali2","deepseek-v4.1-flash-1017"]' },
+  );
+  assert.deepEqual(checkManagedModelSelection({ suppliers: [{ id: "x", enabled: false, models: [model("m")] }] } as never, "m"), { kind: "ok" });
+  // Only offered by a disabled supplier, or a managed tuple whose model is gone.
+  assert.deepEqual(checkManagedModelSelection(document, '["ali1","glm-5.4"]'), { kind: "missing", modelName: "glm-5.4" });
+  assert.deepEqual(checkManagedModelSelection(document, '["ali1","gone-model"]'), { kind: "missing", modelName: "gone-model" });
+  // A plain, unmatched model id is not a managed tuple: pass it through to the inner dsh.
+  assert.deepEqual(checkManagedModelSelection(document, "gone-model"), { kind: "ok" });
 });

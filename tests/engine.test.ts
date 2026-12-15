@@ -3547,3 +3547,40 @@ test("修复5: onAdmitted failure releases the admission slot — MAX_INFLIGHT n
     await harness.cleanup();
   }
 });
+
+test("handleBeforeAgentCreate remaps a model whose supplier left the catalog to the same model of another supplier", async () => {
+  const harness = await createEngineHarness({
+    models: [
+      thinkingModelEntry("ali2", "qwen4-max", ["low", "high"]),
+      thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+    ],
+  });
+  const request = (provider: string, model?: string) =>
+    ({ config: { provider, cwd: process.cwd(), ...(model !== undefined ? { model } : {}) }, metadata: {} }) as never;
+  try {
+    const stale = await harness.engine.handleBeforeAgentCreate(request("dsh-managed", '["ali1","qwen4-max"]'), harness.api, harness.settings);
+    assert.equal(stale?.config.model, '["ali2","qwen4-max"]');
+    assert.equal(stale?.config.thinkingOptionId, "high");
+
+    const inline = await harness.engine.handleBeforeAgentCreate(request('dsh-managed/["ali1","qwen4-max"]'), harness.api, harness.settings);
+    assert.equal(inline?.config.provider, 'dsh-managed/["ali2","qwen4-max"]');
+
+    // The remap is a correctness fix, independent of the manual create guard.
+    const unguarded = await harness.engine.handleBeforeAgentCreate(
+      request("dsh-managed", '["ali1","qwen4-max"]'),
+      harness.api,
+      { ...harness.settings, createGuardEnabled: false },
+    );
+    assert.equal(unguarded?.config.model, '["ali2","qwen4-max"]');
+
+    // A model no supplier offers any more is left for the provider's fail-fast check.
+    const gone = await harness.engine.handleBeforeAgentCreate(
+      request("dsh-managed", '["ali1","gone-model"]'),
+      harness.api,
+      { ...harness.settings, enforceManualDeepSeekHigh: false },
+    );
+    assert.equal(gone, undefined);
+  } finally {
+    await harness.cleanup();
+  }
+});
