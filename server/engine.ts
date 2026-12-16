@@ -2093,20 +2093,29 @@ export class DshOrchestrator {
     if (isManaged || (settings.createGuardEnabled && (explicitManualThinking !== null || settings.enforceManualDeepSeekHigh))) {
       const rawEntry = effectiveModel ? catalogModels.find((model) => model.id === effectiveModel) : undefined;
       const matched = (effectiveModel ? candidates.find((candidate) => candidate.modelId === effectiveModel) : undefined) ?? (rawEntry ? parseDshModelEntry(rawEntry) : undefined);
-      // Managed children retain their job-pinned selection; manual DSH sessions default to "auto"
-      // so they automatically lock to the selected model's highest reasoning level.
-      let requestedThinking: string = DEFAULT_THINKING_OPTION;
-      if (isManaged) {
-        const metaJobId = request.metadata?.["dsh-orchestrator.jobId"];
-        const managedJob = typeof metaJobId === "string" ? this.#store.getJob(metaJobId) : undefined;
-        requestedThinking = managedJob?.requestedThinkingOptionId ?? DEFAULT_THINKING_OPTION;
-      } else if (explicitManualThinking !== null) {
-        requestedThinking = explicitManualThinking;
-      }
-      const resolvedThinking = resolveThinkingOptionForCandidate(requestedThinking, matched);
-      if (nextConfig.thinkingOptionId !== resolvedThinking) {
-        nextConfig.thinkingOptionId = resolvedThinking;
-        changed = true;
+      // B-P2-3: when the model catalog probe failed / is unavailable (empty catalog) a manual
+      // session has no confirmed model capabilities (matched === undefined). Never blind-inject
+      // "max" into a possibly non-thinking model — leave thinkingOptionId untouched (omitted or
+      // the user's explicit choice) and let the inner dsh apply its own default. Managed children
+      // keep their job-pinned resolution regardless (their supplier catalog is authoritative).
+      if (!isManaged && matched === undefined && catalogModels.length === 0) {
+        // Catalog unavailable: no thinking auto-fill for manual sessions.
+      } else {
+        // Managed children retain their job-pinned selection; manual DSH sessions default to "auto"
+        // so they automatically lock to the selected model's highest reasoning level.
+        let requestedThinking: string = DEFAULT_THINKING_OPTION;
+        if (isManaged) {
+          const metaJobId = request.metadata?.["dsh-orchestrator.jobId"];
+          const managedJob = typeof metaJobId === "string" ? this.#store.getJob(metaJobId) : undefined;
+          requestedThinking = managedJob?.requestedThinkingOptionId ?? DEFAULT_THINKING_OPTION;
+        } else if (explicitManualThinking !== null) {
+          requestedThinking = explicitManualThinking;
+        }
+        const resolvedThinking = resolveThinkingOptionForCandidate(requestedThinking, matched);
+        if (nextConfig.thinkingOptionId !== resolvedThinking) {
+          nextConfig.thinkingOptionId = resolvedThinking;
+          changed = true;
+        }
       }
     }
     if (isManaged && settings.autoAccept) {

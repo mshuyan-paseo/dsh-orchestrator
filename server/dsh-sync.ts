@@ -354,6 +354,9 @@ let exportQueue: Promise<unknown> = Promise.resolve();
  * are left as they are — a row overrides a dictionary entry of the same route. Unrelated blocks
  * and `!!js` tags survive byte-for-byte; stale `- id: acp` defaults are repaired; `DSH_ORCH_*`
  * secrets are merged into `.credentials.yaml`.
+ * B-P2-2: the write phase lands `.credentials.yaml` FIRST (credential refs exist before any patch
+ * row references them), then the home patch, then the acp repair; a mid-write exception or dispose
+ * rolls the already-written files back in reverse order from their pre-write snapshots.
  */
 export function exportSuppliersToLocalDsh(options: ExportToLocalDshOptions): Promise<LocalDshExportResult> {
   const run = exportQueue.then(
@@ -428,72 +431,116 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
     throw new Error("dsh-orchestrator has been disposed.");
   }
 
-  {
-    const existingRaw = (await readOptionalFile(homePatchPath)) ?? "";
-    const { header, entries } = splitTopLevelPatchEntries(existingRaw);
-    const kept = entries.filter((slice) => !isManagedRowSlice(slice.rawText));
-    await writePatchSlices(homePatchPath, header, [...kept, { id: null, rawText: rowsSliceText }]);
-  }
-
-  {
-    const existingRaw = (await readOptionalFile(acpPatchPath)) ?? "";
-    const { header, entries } = splitTopLevelPatchEntries(existingRaw);
-    const nextSlices = entries.map((slice) => ({ ...slice }));
-    const acpIdx = nextSlices.findIndex((slice) => slice.id === "acp");
-    if (acpIdx >= 0) {
-      const parsedAcp = parseSliceObject(nextSlices[acpIdx]!.rawText);
-      const cfg = parsedAcp && isPlainRecord(parsedAcp.config) ? parsedAcp.config : null;
-      const currentProvider = typeof cfg?.provider === "string" ? cfg.provider.trim() : "";
-      const currentModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
-      if (!currentProvider || !activeSupplierIds.has(currentProvider) || !currentModel) {
-        const updatedCfg = {
-          ...(cfg ?? {}),
-          provider: defaultAcp.provider,
-          model: defaultAcp.model,
-        };
-        nextSlices[acpIdx] = {
-          id: "acp",
-          rawText: stringifyYaml([{ id: "acp", config: updatedCfg }], { lineWidth: 0 }).trimEnd(),
-        };
-        await writePatchSlices(acpPatchPath, header, nextSlices);
+  // B-P2-2: write order is credentials FIRST (DSH_ORCH_* refs land before any patch row can
+  // reference them), then the home patch, then the acp repair. Any mid-write exception or dispose
+  // restores the already-written files in reverse order from their pre-write snapshots (the same
+  // bytes as the verified backups above; null = file absent), so a failed export can never leave
+  // patch rows referencing unmerged credential refs (dangling ref) nor a half-merged state.
+  const snapshots = new Map<string, string | null>([[credsPath, existingCredsRaw]]);
+  const writtenPaths: string[] = [];
+  const rollbackWrites = async (): Promise<string[]> => {
+    const failures: string[] = [];
+    for (const filePath of [...writtenPaths].reverse()) {
+      const snapshot = snapshots.get(filePath) ?? null;
+      try {
+        if (snapshot === null) await rm(filePath, { force: true });
+        else await atomicWriteFile(filePath, snapshot, 0o600);
+      } catch (err) {
+        failures.push(`${filePath}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } else {
-      nextSlices.push({
-        id: "acp",
-        rawText: stringifyYaml([{ id: "acp", config: defaultAcp }], { lineWidth: 0 }).trimEnd(),
-      });
-      await writePatchSlices(acpPatchPath, header, nextSlices);
     }
-  }
+    return failures;
+  };
 
-  let credsDoc: Record<string, unknown> = { version: 1, records: {}, refs: {} };
-  if (existingCredsRaw && existingCredsRaw.trim()) {
-    const parsedCreds = parseYaml(existingCredsRaw) as unknown;
-    if (isPlainRecord(parsedCreds)) {
-      credsDoc = { ...parsedCreds };
+  try {
+    // 1) .credentials.yaml — merge active DSH_ORCH_* refs and prune stale ones first.
+    let credsDoc: Record<string, unknown> = { version: 1, records: {}, refs: {} };
+    if (existingCredsRaw && existingCredsRaw.trim()) {
+      const parsedCreds = parseYaml(existingCredsRaw) as unknown;
+      if (isPlainRecord(parsedCreds)) {
+        credsDoc = { ...parsedCreds };
+      }
     }
-  }
-  const existingRefs = isPlainRecord(credsDoc.refs) ? { ...credsDoc.refs } : {};
-  const activeRefNames = new Set<string>();
-  for (const supplier of activeSuppliers) {
-    const secret = options.secrets[supplier.id]?.trim();
-    if (!secret) continue;
-    const refName = credentialRefs.get(supplier.id)!;
-    activeRefNames.add(refName);
-    existingRefs[refName] = secret;
-  }
-  // 清理不再对应当前活动供应商的陈旧 DSH_ORCH_* refs，严格保留用户自定义 refs
-  for (const key of Object.keys(existingRefs)) {
-    if (key.startsWith("DSH_ORCH_") && !activeRefNames.has(key)) {
-      delete existingRefs[key];
+    const existingRefs = isPlainRecord(credsDoc.refs) ? { ...credsDoc.refs } : {};
+    const activeRefNames = new Set<string>();
+    for (const supplier of activeSuppliers) {
+      const secret = options.secrets[supplier.id]?.trim();
+      if (!secret) continue;
+      const refName = credentialRefs.get(supplier.id)!;
+      activeRefNames.add(refName);
+      existingRefs[refName] = secret;
     }
+    // 清理不再对应当前活动供应商的陈旧 DSH_ORCH_* refs，严格保留用户自定义 refs
+    for (const key of Object.keys(existingRefs)) {
+      if (key.startsWith("DSH_ORCH_") && !activeRefNames.has(key)) {
+        delete existingRefs[key];
+      }
+    }
+    credsDoc.version = credsDoc.version ?? 1;
+    credsDoc.refs = existingRefs;
+    if (options.isDisposed?.()) {
+      throw new Error("dsh-orchestrator has been disposed.");
+    }
+    await atomicWriteFile(credsPath, stringifyYaml(credsDoc, { lineWidth: 0 }), 0o600);
+    writtenPaths.push(credsPath);
+
+    // 2) home patch — the plugin-owned insert of provider rows referencing the landed refs.
+    if (options.isDisposed?.()) {
+      throw new Error("dsh-orchestrator has been disposed.");
+    }
+    {
+      const existingRaw = await readOptionalFile(homePatchPath);
+      snapshots.set(homePatchPath, existingRaw);
+      const { header, entries } = splitTopLevelPatchEntries(existingRaw ?? "");
+      const kept = entries.filter((slice) => !isManagedRowSlice(slice.rawText));
+      await writePatchSlices(homePatchPath, header, [...kept, { id: null, rawText: rowsSliceText }]);
+      writtenPaths.push(homePatchPath);
+    }
+
+    // 3) acp patch — repair stale `- id: acp` defaults only when needed.
+    if (options.isDisposed?.()) {
+      throw new Error("dsh-orchestrator has been disposed.");
+    }
+    {
+      const existingRaw = await readOptionalFile(acpPatchPath);
+      snapshots.set(acpPatchPath, existingRaw);
+      const { header, entries } = splitTopLevelPatchEntries(existingRaw ?? "");
+      const nextSlices = entries.map((slice) => ({ ...slice }));
+      const acpIdx = nextSlices.findIndex((slice) => slice.id === "acp");
+      if (acpIdx >= 0) {
+        const parsedAcp = parseSliceObject(nextSlices[acpIdx]!.rawText);
+        const cfg = parsedAcp && isPlainRecord(parsedAcp.config) ? parsedAcp.config : null;
+        const currentProvider = typeof cfg?.provider === "string" ? cfg.provider.trim() : "";
+        const currentModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
+        if (!currentProvider || !activeSupplierIds.has(currentProvider) || !currentModel) {
+          const updatedCfg = {
+            ...(cfg ?? {}),
+            provider: defaultAcp.provider,
+            model: defaultAcp.model,
+          };
+          nextSlices[acpIdx] = {
+            id: "acp",
+            rawText: stringifyYaml([{ id: "acp", config: updatedCfg }], { lineWidth: 0 }).trimEnd(),
+          };
+          await writePatchSlices(acpPatchPath, header, nextSlices);
+          writtenPaths.push(acpPatchPath);
+        }
+      } else {
+        nextSlices.push({
+          id: "acp",
+          rawText: stringifyYaml([{ id: "acp", config: defaultAcp }], { lineWidth: 0 }).trimEnd(),
+        });
+        await writePatchSlices(acpPatchPath, header, nextSlices);
+        writtenPaths.push(acpPatchPath);
+      }
+    }
+  } catch (err) {
+    const failures = await rollbackWrites();
+    if (failures.length > 0) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}（导出回滚失败: ${failures.join("; ")}）`);
+    }
+    throw err;
   }
-  credsDoc.version = credsDoc.version ?? 1;
-  credsDoc.refs = existingRefs;
-  if (options.isDisposed?.()) {
-    throw new Error("dsh-orchestrator has been disposed.");
-  }
-  await atomicWriteFile(credsPath, stringifyYaml(credsDoc, { lineWidth: 0 }), 0o600);
 
   await rotateExportBackups(join(dshHome, "backups"));
 

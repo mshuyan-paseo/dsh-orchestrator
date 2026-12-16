@@ -333,6 +333,44 @@ test("scenario D: resolveLocalDaemonEndpoint keeps the loopback-only boundary an
   assert.equal(owner.fallbackListen, "127.0.0.1:6767");
 });
 
+test("scenario D2 (B-P2-4): corrupt config.json never blocks a valid owner IPC or the loopback fallback", { timeout: 30_000 }, async (t) => {
+  const home = await makeHome(t);
+
+  // Malformed JSON + valid ownerEndpoint: owner IPC still resolves (previously the parse threw).
+  await writeFile(join(home, "config.json"), "{ this is not valid JSON", "utf8");
+  await writeFile(
+    join(home, "paseo.pid"),
+    JSON.stringify({ ownerEndpoint: pipePath("owner-corrupt"), listen: "127.0.0.1:6767" }),
+    "utf8",
+  );
+  const owner = await resolveLocalDaemonEndpoint(home);
+  assert.equal(owner.isOwnerIpc, true);
+  assert.equal(owner.endpoint, pipePath("owner-corrupt"));
+  assert.equal(owner.fallbackListen, "127.0.0.1:6767");
+
+  // Malformed JSON + pid.listen: the pid fallback track still works.
+  await writeFile(join(home, "paseo.pid"), JSON.stringify({ listen: "localhost:7777" }), "utf8");
+  const pidWins = await resolveLocalDaemonEndpoint(home);
+  assert.equal(pidWins.isOwnerIpc, false);
+  assert.equal(pidWins.endpoint, "localhost:7777");
+
+  // Malformed JSON + no pid: the documented default loopback fallback.
+  await rm(join(home, "paseo.pid"));
+  const fallback = await resolveLocalDaemonEndpoint(home);
+  assert.equal(fallback.isOwnerIpc, false);
+  assert.equal(fallback.endpoint, "127.0.0.1:6767");
+
+  // Non-object JSON shapes are equally fail-safe (aligned with antigravity readJsonFileSafe).
+  await writeFile(join(home, "config.json"), "[]", "utf8");
+  assert.equal((await resolveLocalDaemonEndpoint(home)).endpoint, "127.0.0.1:6767");
+  await writeFile(join(home, "config.json"), "null", "utf8");
+  assert.equal((await resolveLocalDaemonEndpoint(home)).endpoint, "127.0.0.1:6767");
+
+  // Security boundary intact: a VALID config with a remote listen still fails closed.
+  await writeFile(join(home, "config.json"), JSON.stringify({ daemon: { listen: "192.0.2.10:6767" } }), "utf8");
+  await assert.rejects(() => resolveLocalDaemonEndpoint(home), /Only loopback/);
+});
+
 test("readLocalCredentialSafe tolerates ENOENT, empty and whitespace-only files", { timeout: 30_000 }, async (t) => {
   const home = await makeHome(t);
   assert.equal(await readLocalCredentialSafe(home), undefined);

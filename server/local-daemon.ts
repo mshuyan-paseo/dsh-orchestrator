@@ -140,26 +140,15 @@ export async function readLocalCredentialSafe(home: string): Promise<string | un
  *    (no local-credential read, no localCredential hello);
  * 2. otherwise `paseo.pid.listen` → `config.json daemon.listen` → `127.0.0.1:6767`, each
  *    validated by normalizeLoopbackListen (wildcard mapping kept; non-loopback throws).
- * config.json keeps its legacy error semantics: ENOENT is tolerated, other read errors and
- * malformed JSON propagate. A valid ownerEndpoint also exposes the validated loopback
- * fallback (when present) so a stale pipe/socket can downgrade once.
+ * B-P2-4: config.json is read fail-safe (missing, unreadable, malformed JSON or a non-object
+ * shape all fall back to null, aligned with antigravity-accounts readJsonFileSafe) so a corrupt
+ * config.json can never block a valid owner IPC track or the default loopback fallback.
+ * A valid ownerEndpoint also exposes the validated loopback fallback (when present) so a stale
+ * pipe/socket can downgrade once. Non-loopback listen values still fail the security boundary.
  */
 export async function resolveLocalDaemonEndpoint(home: string): Promise<ResolvedLocalDaemonEndpoint> {
   const pid = await readPidFileSafe(home);
-  let rawConfig: string | null = null;
-  try {
-    rawConfig = await readFile(join(home, "config.json"), "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-      throw err;
-    }
-  }
-  let cfgListen: unknown;
-  if (rawConfig) {
-    const text = rawConfig.charCodeAt(0) === 0xfeff ? rawConfig.slice(1) : rawConfig;
-    const cfg = JSON.parse(text) as { daemon?: { listen?: unknown } };
-    cfgListen = cfg.daemon?.listen;
-  }
+  const cfgListen = await readConfigListenSafe(home);
   const owner = normalizeLocalIpcEndpoint(pid?.ownerEndpoint);
   const candidate = typeof pid?.listen === "string" && pid.listen.trim() ? pid.listen : cfgListen;
   let fallbackListen: string | undefined;
@@ -179,6 +168,24 @@ export async function resolveLocalDaemonEndpoint(home: string): Promise<Resolved
   }
   if (fallbackError) throw fallbackError;
   return { endpoint: fallbackListen!, isOwnerIpc: false };
+}
+
+/**
+ * B-P2-4: config.json daemon.listen read that never throws: missing (ENOENT), unreadable,
+ * malformed JSON or a non-object shape all become undefined so endpoint resolution continues
+ * with paseo.pid and the default loopback fallback (aligned with antigravity-accounts
+ * readJsonFileSafe). BOM-prefixed files are tolerated like readPidFileSafe.
+ */
+async function readConfigListenSafe(home: string): Promise<unknown> {
+  try {
+    const raw = await readFile(join(home, "config.json"), "utf8");
+    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return (parsed as { daemon?: { listen?: unknown } }).daemon?.listen;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

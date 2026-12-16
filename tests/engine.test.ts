@@ -1789,6 +1789,60 @@ test("handleBeforeAgentCreate locks the highest level for any manually created D
   }
 });
 
+test("B-P2-3: handleBeforeAgentCreate never injects max into manual dsh sessions when the catalog is unavailable", async () => {
+  const harness = await createEngineHarness({ models: [] });
+  const request = (config: Record<string, unknown>, metadata: Record<string, unknown> = {}) =>
+    ({ config: { provider: "dsh", cwd: process.cwd(), ...config }, metadata }) as never;
+  try {
+    // Omitted thinking + empty catalog: leave thinkingOptionId to the inner dsh default (no "max").
+    const omitted = await harness.engine.handleBeforeAgentCreate(
+      request({ model: "deepseek-v4.1-flash-1017" }),
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(omitted, undefined);
+
+    // Explicit "auto" is likewise not resolved to a concrete level without a confirmed catalog.
+    const auto = await harness.engine.handleBeforeAgentCreate(
+      request({ model: "deepseek-v4.1-flash-1017", thinkingOptionId: "auto" }),
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(auto, undefined);
+
+    // A user's explicit concrete level survives untouched (no validation possible, no override).
+    const explicit = await harness.engine.handleBeforeAgentCreate(
+      request({ model: "deepseek-v4.1-flash-1017", thinkingOptionId: "high" }),
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(explicit, undefined);
+
+    // Probe failure (listModels throws) is the same unavailable-catalog boundary.
+    harness.paseo.providersApi.listModels = async () => {
+      throw new Error("probe failed");
+    };
+    harness.catalog.invalidate();
+    const probeFailed = await harness.engine.handleBeforeAgentCreate(
+      request({ model: "deepseek-v4.1-flash-1017" }),
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(probeFailed, undefined);
+
+    // Managed children keep their job-pinned/default resolution even with an empty catalog
+    // (the guard is manual-session-only; managed supplier catalogs are authoritative elsewhere).
+    const managed = await harness.engine.handleBeforeAgentCreate(
+      request({ model: "deepseek-v4.1-flash-1017" }, { "dsh-orchestrator.managed": true }),
+      harness.api,
+      harness.settings,
+    );
+    assert.equal(managed?.config.thinkingOptionId, "max");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 const FLASH_MODEL = "deepseek-v4.1-flash-1017";
 const flashId = (supplier: string) => JSON.stringify([supplier, FLASH_MODEL]);
 

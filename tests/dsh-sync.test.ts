@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -566,6 +567,90 @@ test("exportSuppliersToLocalDsh backups keep byte integrity and restrict permiss
       assert.equal((await stat(join(res.backupDir, ".credentials.yaml"))).mode & 0o777, 0o600);
       assert.equal((await stat(join(res.backupDir, "profiles", "acp", "cordis.patch.yml"))).mode & 0o777, 0o600);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("B-P2-2: export lands .credentials.yaml before the patches and rolls back written files on mid-write dispose", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-rollback-"));
+  try {
+    const originalHome = "- id: llm-pi-ai\n  config:\n    providers: {}\n";
+    const originalAcp = "- id: acp\n  config:\n    provider: stale\n    model: stale-model\n";
+    const originalCreds = "version: 1\nrecords: {}\nrefs:\n  MY_CUSTOM: keep-me\n";
+    await mkdir(join(dir, "profiles", "acp"), { recursive: true });
+    await writeFile(join(dir, "cordis.patch.yml"), originalHome, "utf8");
+    await writeFile(join(dir, "profiles", "acp", "cordis.patch.yml"), originalAcp, "utf8");
+    await writeFile(join(dir, ".credentials.yaml"), originalCreds, "utf8");
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("rollback-sup")];
+
+    // Dispose right before the acp write (5th check): credentials + home patch already written.
+    // The 4th check (before the home write) doubles as the ordering probe: the new DSH_ORCH_* ref
+    // must already be on disk while the home patch is still byte-identical to its pre-export self.
+    let checks = 0;
+    let credsFirstObserved = false;
+    await assert.rejects(
+      exportSuppliersToLocalDsh({
+        document: doc,
+        secrets: { "rollback-sup": "sk-rollback" },
+        dshHome: dir,
+        isDisposed: () => {
+          checks += 1;
+          if (checks === 4) {
+            credsFirstObserved =
+              readFileSync(join(dir, ".credentials.yaml"), "utf8").includes("DSH_ORCH_") &&
+              readFileSync(join(dir, "cordis.patch.yml"), "utf8") === originalHome;
+          }
+          return checks > 4;
+        },
+      }),
+      /disposed/,
+    );
+    assert.equal(credsFirstObserved, true, "credential refs must land before any patch row references them");
+    // Reverse-order rollback restored every written file byte-for-byte; acp was never touched.
+    assert.equal(await readFile(join(dir, ".credentials.yaml"), "utf8"), originalCreds);
+    assert.equal(await readFile(join(dir, "cordis.patch.yml"), "utf8"), originalHome);
+    assert.equal(await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8"), originalAcp);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("B-P2-2: a mid-write filesystem exception rolls back the already-written credentials (no dangling refs)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-sync-rollback-err-"));
+  try {
+    const originalHome = "- id: llm-pi-ai\n  config:\n    providers: {}\n";
+    const originalCreds = "version: 1\nrecords: {}\nrefs:\n  MY_CUSTOM: keep-me\n";
+    await mkdir(join(dir, "profiles", "acp"), { recursive: true });
+    await writeFile(join(dir, "cordis.patch.yml"), originalHome, "utf8");
+    await writeFile(join(dir, ".credentials.yaml"), originalCreds, "utf8");
+    const doc = emptySupplierRegistryDocument();
+    doc.suppliers = [makeMinimalSupplier("err-sup")];
+
+    // Fault injection at the pre-home-write boundary: the home patch path becomes a directory,
+    // so the home read throws EISDIR after credentials landed (simulates an external filesystem
+    // change mid-export; deterministic on Windows and POSIX alike).
+    let checks = 0;
+    await assert.rejects(
+      exportSuppliersToLocalDsh({
+        document: doc,
+        secrets: { "err-sup": "sk-err" },
+        dshHome: dir,
+        isDisposed: () => {
+          checks += 1;
+          if (checks === 4) {
+            rmSync(join(dir, "cordis.patch.yml"), { force: true });
+            mkdirSync(join(dir, "cordis.patch.yml"));
+          }
+          return false;
+        },
+      }),
+      /EISDIR/,
+    );
+    // Credentials rolled back byte-for-byte; the acp patch was never reached.
+    assert.equal(await readFile(join(dir, ".credentials.yaml"), "utf8"), originalCreds);
+    assert.equal(existsSync(join(dir, "profiles", "acp", "cordis.patch.yml")), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
