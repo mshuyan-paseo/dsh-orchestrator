@@ -61,20 +61,28 @@ function fixture(t, options = {}) {
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
+  if (options.mainBranch) {
+    git('branch', 'main');
+  }
   const run = (argument, extraArgs = []) => spawnSync(process.execPath, [script, ...extraArgs, argument], { cwd, env, encoding: 'utf8' });
   const unchanged = (tags = '') => {
     assert.equal(git('rev-parse', 'HEAD'), before);
     assert.equal(git('tag', '--list'), tags);
     assert.equal(git('status', '--porcelain'), '');
+    if (options.mainBranch) {
+      assert.equal(git('rev-parse', 'refs/heads/main'), before, 'main must not move on a refused release');
+    }
   };
-  return { cwd, git, read, readText, run, unchanged };
+  return { cwd, git, read, readText, run, unchanged, before };
 }
 
-test('releases metadata and an annotated tag, and repeating an explicit version is a no-op', (t) => {
-  const { git, read, run } = fixture(t);
+test('releases metadata and an annotated tag, atomically advances dev AND main, and repeating an explicit version is a no-op', (t) => {
+  const { git, read, run, before } = fixture(t, { mainBranch: true });
   const first = run('v0.2.4');
   assert.equal(first.status, 0, first.stderr);
   const commit = git('rev-parse', 'HEAD');
+  assert.notEqual(commit, before);
+  assert.equal(git('rev-parse', 'refs/heads/main'), commit, 'main fast-forwards to the release commit in the same transaction');
   assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
   assert.equal(git('rev-parse', 'v0.2.4^{}'), commit);
   assert.equal(git('status', '--porcelain'), '');
@@ -94,15 +102,28 @@ test('releases metadata and an annotated tag, and repeating an explicit version 
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.stdout, /already released/);
   assert.equal(git('rev-parse', 'HEAD'), commit);
+  assert.equal(git('rev-parse', 'refs/heads/main'), commit);
   assert.equal(git('rev-parse', 'v0.2.4'), tag);
 });
 
+test('creates main at the release commit when main does not exist yet', (t) => {
+  const { git, run } = fixture(t);
+  assert.equal(git('for-each-ref', '--format=%(refname)', 'refs/heads/main'), '');
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  const commit = git('rev-parse', 'HEAD');
+  assert.equal(git('rev-parse', 'refs/heads/main'), commit, 'main is created inside the same atomic transaction');
+  assert.equal(git('rev-parse', 'refs/heads/dev'), commit);
+  assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+});
+
 test('relative versions reset the appropriate components', (t) => {
-  const { read, run } = fixture(t);
+  const { read, run, git } = fixture(t, { mainBranch: true });
   for (const [bump, expected] of [['patch', '0.2.4'], ['minor', '0.3.0'], ['major', '1.0.0']]) {
     const result = run(bump);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(read('package.json').version, expected);
+    assert.equal(git('rev-parse', 'refs/heads/main'), git('rev-parse', 'HEAD'), 'main follows every release');
   }
 });
 
@@ -125,7 +146,7 @@ test('rejects an invalid version and an unrelated pre-existing tag before making
 
 test('refuses a wrong branch, dirty tree, or missing description', (t) => {
   const { cwd, git, run, unchanged } = fixture(t, { description: '' });
-  git('switch', '-qc', 'main');
+  git('switch', '-qc', 'other');
   assert.match(run('patch').stderr, /\bdev\b/);
   unchanged();
   git('switch', '-q', 'dev');
@@ -142,8 +163,27 @@ test('refuses a wrong branch, dirty tree, or missing description', (t) => {
   assert.equal(git('status', '--porcelain'), '');
 });
 
-test('rolls back metadata and leaves both refs unchanged if Git rejects publishing refs', (t) => {
-  const { cwd, read, run, unchanged } = fixture(t);
+test('refuses to release when main has diverged from dev and moves no ref at all', (t) => {
+  const { cwd, git, read, run, before } = fixture(t, { mainBranch: true });
+  git('switch', '-q', 'main');
+  writeFileSync(join(cwd, 'main-only.txt'), 'divergence');
+  git('add', 'main-only.txt');
+  git('commit', '-qm', 'Main-only commit');
+  const divergedMain = git('rev-parse', 'refs/heads/main');
+  git('switch', '-q', 'dev');
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /main.*diverged/i);
+  assert.equal(git('rev-parse', 'HEAD'), before, 'dev did not move');
+  assert.equal(git('rev-parse', 'refs/heads/main'), divergedMain, 'main did not move');
+  assert.equal(git('tag', '--list'), '', 'no tag was created');
+  assert.equal(git('status', '--porcelain'), '', 'no half-applied worktree changes');
+  assert.equal(read('package.json').version, '0.2.3');
+  assert.equal(read('package-lock.json').packages[''].version, '0.2.3');
+});
+
+test('rolls back metadata and leaves dev, main and tag unchanged if Git rejects publishing refs', (t) => {
+  const { cwd, read, run, unchanged } = fixture(t, { mainBranch: true });
   const hookDir = join(cwd, '.git', 'hooks');
   mkdirSync(hookDir, { recursive: true });
   const hook = join(hookDir, 'reference-transaction');
@@ -311,4 +351,51 @@ test('rejects malformed shared/version.ts and leaves worktree, HEAD and tags unt
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /PLUGIN_VERSION/);
   unchanged();
+});
+
+// --- Standalone UI gates (G2) ------------------------------------------------
+// Each gate appends one byte to .git/gate-runs (inside .git, so the worktree
+// stays clean), proving exactly which gates ran and how often.
+const markU = 'node -e "require(\'fs\').appendFileSync(\'.git/gate-runs\',\'U\')"';
+const markV = 'node -e "require(\'fs\').appendFileSync(\'.git/gate-runs\',\'V\')"';
+const markT = 'node -e "require(\'fs\').appendFileSync(\'.git/gate-runs\',\'T\')"';
+
+test('runs standalone test:ui-structure and verify:ui when the test script does not include them', (t) => {
+  const { cwd, run } = fixture(t, {
+    scripts: {
+      test: 'node -e "process.exit(0)"',
+      'test:ui-structure': markU,
+      'verify:ui': markV,
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(cwd, '.git', 'gate-runs'), 'utf8'), 'UV', 'both standalone UI gates ran exactly once, in order');
+});
+
+test('does not rerun UI gates that the test script already invokes', (t) => {
+  const { cwd, run } = fixture(t, {
+    scripts: {
+      test: markT + ' && npm run test:ui-structure && npm run verify:ui',
+      'test:ui-structure': markU,
+      'verify:ui': markV,
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(cwd, '.git', 'gate-runs'), 'utf8'), 'TUV', 'each gate ran exactly once via the test chain');
+});
+
+test('blocks release when a standalone verify:ui gate fails and leaves refs untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: {
+      test: 'node -e "process.exit(0)"',
+      'verify:ui': 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /verify:ui failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
 });

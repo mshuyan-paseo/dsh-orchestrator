@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const DEV = 'refs/heads/dev';
+const MAIN = 'refs/heads/main';
 const PACKAGE = 'package.json';
 const MANIFEST = 'paseo-plugin.json';
 const LOCK = 'package-lock.json';
@@ -17,7 +18,7 @@ function git(args, { input, env = process.env, trim = true } = {}) {
   const result = spawnSync('git', args, { cwd, env, input, encoding: 'utf8', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) {
-    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal).trim());
+    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal || 'exit ' + result.status).trim());
   }
   return trim ? result.stdout.trimEnd() : result.stdout;
 }
@@ -68,6 +69,10 @@ function runWorkspaceChecks() {
   if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
   if (scripts.test) runNpmScript('test');
+  // Standalone UI gates run only when `test` does not already invoke them, so a
+  // repository whose test chain includes the UI gate never runs it twice.
+  if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure');
+  if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui');
 }
 
 function requireObject(value, label) {
@@ -205,13 +210,28 @@ function requireCleanDev() {
 }
 
 function publishLocalRefs(base, commit, tagRef, tagObject) {
-  // Apply only the checked fast-forward. The branch and tag then move in one ref transaction.
+  // Apply only the checked fast-forward. dev, main and the tag then move in ONE
+  // atomic ref transaction, so main can never lag behind a published release.
   requireCleanDev();
   if (git(['rev-parse', 'HEAD']) !== base) throw new Error('dev moved while preparing the release');
+  // main must be absent (created at the release commit) or fast-forwardable from
+  // base. A diverged main aborts BEFORE any worktree or ref change.
+  const oldMain = git(['for-each-ref', '--format=%(objectname)', MAIN]);
+  if (oldMain) {
+    try {
+      git(['merge-base', '--is-ancestor', MAIN, base]);
+    } catch {
+      throw new Error('refs/heads/main has diverged from dev; release refused (main only fast-forwards, no ref was moved)');
+    }
+  }
+  const mainUpdate = oldMain
+    ? 'update ' + MAIN + ' ' + commit + ' ' + oldMain
+    : 'create ' + MAIN + ' ' + commit;
   git(['read-tree', '-m', '-u', base, commit]);
   try {
     git(['update-ref', '--stdin'], {
       input: ['start', 'update ' + DEV + ' ' + commit + ' ' + base,
+        mainUpdate,
         'create ' + tagRef + ' ' + tagObject, 'prepare', 'commit', ''].join('\n'),
     });
   } catch (error) {
@@ -267,7 +287,7 @@ function release(input, { skipChecks } = {}) {
   const tree = createTree(base, edits);
   const message = 'Release ' + tag + (skipChecks ? ' [skip-checks]' : '');
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
-  git(['diff', '--check', base, commit]);
+  git(['-c', 'core.whitespace=cr-at-eol', 'diff', '--check', base, commit]);
   const tagger = git(['var', 'GIT_COMMITTER_IDENT']);
   const tagObject = git(['mktag'], {
     input: ['object ' + commit, 'type commit', 'tag ' + tag, 'tagger ' + tagger, '', message, ''].join('\n'),
