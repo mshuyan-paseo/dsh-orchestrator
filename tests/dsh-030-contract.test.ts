@@ -24,10 +24,12 @@ import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import { compatForPreset, type ReasoningEffortsValue } from "../shared/suppliers.ts";
 
 /**
- * dsh 0.3.0 adaptation contract (v0.8.0):
+ * dsh 0.3.0 adaptation contract (v0.8.1):
  * - version gate: provider rows need dsh >= MIN_DSH_VERSION; status() reports older CLIs honestly;
- * - thinking defaults: dsh 0.3.0 opens `off`-declaring models at `off` and rejects the empty
- *   "provider default" value for them, so managed opens/resets apply the catalog default;
+ * - thinking defaults: thinking models get the catalog's advertised default (highest declared
+ *   level) on a managed open without a level and on a "default" reset; non-thinking models
+ *   (`reasoningEfforts: false`) expose no `thought_level` at all, so the managed boundary omits
+ *   thinkingOption at open and treats a thinking reset as a local no-op (D1);
  * - session picker: rows coexist with the user's routes, so managed state lists managed suppliers only.
  */
 
@@ -251,6 +253,91 @@ test("managed session.open applies the catalog thinking default when the host na
       { target: "thinking", value: "xhigh" },
       { target: "thinking", value: "" },
     ]);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("non-thinking managed models expose no thinking tier and never forward/apply a thinking option (D1)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-030-nonthinking-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = await makeStore(dir);
+    // 1. Catalog: a non-thinking model (reasoningEfforts:false) advertises no thinking options
+    //    and no default; a thinking model still advertises its levels and highest default.
+    const catalog = store.buildProviderCatalog();
+    const plain = catalog.models.find((m) => m.id === '["tp1","plain"]');
+    assert.ok(plain);
+    assert.equal(plain.thinkingOptions, undefined);
+    assert.equal(plain.defaultThinkingOptionId, undefined);
+    assert.equal(store.isNonThinkingManagedModel('["tp1","plain"]'), true);
+    assert.equal(store.isNonThinkingManagedModel('["tp1","thinker"]'), false);
+    const thinker = catalog.models.find((m) => m.id === '["tp1","thinker"]');
+    assert.equal(thinker?.defaultThinkingOptionId, "xhigh");
+    assert.ok(thinker?.thinkingOptions && thinker.thinkingOptions.length > 0);
+
+    const fake = makeFakeInner();
+    let captured: RunAcpProviderOptions | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      createBaseProvider: (opts) => {
+        captured = opts;
+        return { id: MANAGED_DSH_PROVIDER_ID, label: "DSH", connect: async () => fake.inner };
+      },
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const open = (sessionId: string, extra: Record<string, unknown>) =>
+      conn.send({
+        type: "session.open",
+        requestId: `req-${sessionId}`,
+        sessionId,
+        history: "skip",
+        config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true, ...extra },
+      } as ProviderInput);
+    const forwarded = async (sessionId: string) => {
+      await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === sessionId));
+      const hit = fake.sent.find((i) => i.type === "session.open" && i.sessionId === sessionId);
+      assert.ok(hit && hit.type === "session.open");
+      return hit.config;
+    };
+
+    // 2. An explicit legacy "off", the engine's "max" auto-fallback, and "" on a non-thinking
+    //    managed model are never forwarded to the inner connection.
+    await open("s-off", { model: '["tp1","plain"]', thinkingOption: "off" });
+    assert.equal(Object.hasOwn(await forwarded("s-off"), "thinkingOption"), false);
+    await open("s-max", { model: '["tp1","plain"]', thinkingOption: "max" });
+    assert.equal(Object.hasOwn(await forwarded("s-max"), "thinkingOption"), false);
+    await open("s-empty", { model: '["tp1","plain"]', thinkingOption: "" });
+    assert.equal(Object.hasOwn(await forwarded("s-empty"), "thinkingOption"), false);
+
+    // 3. A thinking reset ("off"/""/null) on a non-thinking managed model is a local no-op:
+    //    transformer.configure returns "handled" without calling the inner context.apply.
+    const transformer = captured?.transformers?.[0];
+    assert.ok(transformer?.configure);
+    const applied: unknown[] = [];
+    const context = (model: string) =>
+      ({
+        config: { read: async () => ({ model }), set: async () => undefined },
+        apply: async (change: unknown) => {
+          applied.push(change);
+        },
+      }) as never;
+    assert.equal(await transformer.configure({ target: "thinking", value: "" }, context('["tp1","plain"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: null }, context('["tp1","plain"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: "off" }, context('["tp1","plain"]')), "handled");
+    assert.deepEqual(applied, []);
+    // A thinking model still resolves the empty reset to its catalog default (regression guard).
+    assert.equal(await transformer.configure({ target: "thinking", value: "" }, context('["tp1","thinker"]')), "handled");
+    assert.deepEqual(applied, [{ target: "thinking", value: "xhigh" }]);
     await conn.close();
   } finally {
     await proxy.close();

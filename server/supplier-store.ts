@@ -299,12 +299,30 @@ export class SupplierStore {
    * The thinking level the managed catalog advertises as default for a model selection
    * (`["supplier","model"]` tuple or plain id), i.e. the highest declared level; `null` when the
    * selection is not a managed model or the model declares no selectable reasoning
-   * (`reasoningEfforts: false` — dsh then exposes no `reasoning_effort` option at all).
-   * dsh >= 0.3.0 defaults an `off`-declaring model to `off` when a request names no effort, so the
-   * provider applies this value explicitly to keep the catalog default authoritative.
+   * (`reasoningEfforts: false` — dsh 0.3.0 then exposes no `thought_level` option at all, so the
+   * managed open/reset boundary omits thinking entirely instead of applying an `off` tier).
    */
   defaultThinkingOptionFor(modelId: string | null | undefined): string | null {
-    if (typeof modelId !== "string" || !modelId.trim()) return null;
+    const hit = this.#findEnabledManagedModel(modelId);
+    if (!hit || normalizeReasoningEffortsForDsh(hit.reasoningEfforts) === false) return null;
+    const ids = modelThinkingOptions(hit).map((item) => item.id);
+    return resolveHighestThinkingOption({ thinkingOptionIds: ids, defaultThinkingOptionId: undefined });
+  }
+
+  /**
+   * True when the selection resolves to an enabled managed model that declares no selectable
+   * reasoning (`reasoningEfforts: false`). dsh 0.3.0 exposes no `thought_level` for such models,
+   * so the managed provider must neither forward a `thinkingOption` at open nor apply a thinking
+   * reset to the inner connection. Non-managed selections return false.
+   */
+  isNonThinkingManagedModel(modelId: string | null | undefined): boolean {
+    const hit = this.#findEnabledManagedModel(modelId);
+    return Boolean(hit) && normalizeReasoningEffortsForDsh(hit!.reasoningEfforts) === false;
+  }
+
+  /** Shared managed-model resolution: explicit `["supplier","model"]` tuple first, then plain id. */
+  #findEnabledManagedModel(modelId: string | null | undefined): ManagedModelConfig | undefined {
+    if (typeof modelId !== "string" || !modelId.trim()) return undefined;
     const enabled = this.#document.suppliers.filter((s) => s.enabled && s.models.length > 0);
     let hit: ManagedModelConfig | undefined;
     try {
@@ -316,9 +334,7 @@ export class SupplierStore {
       // Plain model id: first enabled supplier offering it, like the overlay's resolution.
     }
     hit ??= enabled.flatMap((s) => s.models).find((m) => m.id === modelId.trim());
-    if (!hit || normalizeReasoningEffortsForDsh(hit.reasoningEfforts) === false) return null;
-    const ids = modelThinkingOptions(hit).map((item) => item.id);
-    return resolveHighestThinkingOption({ thinkingOptionIds: ids, defaultThinkingOptionId: undefined });
+    return hit;
   }
 
   getPublicView(): SupplierPublicView[] {

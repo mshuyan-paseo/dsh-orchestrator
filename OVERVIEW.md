@@ -115,7 +115,7 @@ Safety boundaries:
   takes hundreds of milliseconds of setup); it is accepted rather than guarded, and the
   periodic archived-session-cleanup health pass remains the backstop for any residue.
 
-## dsh 0.3.0 composition (v0.8.0)
+## dsh 0.3.0 composition (v0.8.1)
 
 The plugin requires the dsh CLI `>= 0.3.0-rc.2` (`npm i -g @deepseek-ai/dsh@latest`; dsh 0.3.0
 itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed session with dsh
@@ -135,10 +135,11 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
 - Session picker: because rows coexist with the user's own routes, a managed session's model list
   is restricted to enabled managed suppliers (the set the overlay registers); the current
   selection is always kept.
-- Thinking default: dsh 0.3.0 opens an `off`-declaring model at `off` when no effort is named and
-  rejects the empty "provider default" value for it (0.2.x left the gateway default). A managed
-  open without a thinking level, and a "default" reset, apply the catalog's advertised default
-  (highest declared level); models with `reasoningEfforts: false` get none.
+- Thinking default: dsh 0.3.0 exposes no `thought_level` for non-thinking models
+  (`reasoningEfforts: false`), so the managed catalog advertises no thinking tier for them and the
+  open/reset boundary never forwards or applies a thinking option (not even a legacy `off`). A
+  thinking managed model opened without a level, and a "default" reset, apply the catalog's
+  advertised default (highest declared level).
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
   registered for provider`) gets the same hint appended.

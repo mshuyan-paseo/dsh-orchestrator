@@ -300,7 +300,8 @@ test("official thinking profiles, DSH reasoningEfforts normalization, and non-re
 
   const deepseekChat = inferModelDefaults("deepseek-chat");
   assert.equal(deepseekChat.reasoningEfforts, false);
-  assert.deepEqual(modelThinkingOptions(deepseekChat), [{ id: "off", label: "关闭 (off)" }]);
+  // D1 (v0.8.1): non-thinking models expose no thinking tier (dsh 0.3.0 has no thought_level).
+  assert.deepEqual(modelThinkingOptions(deepseekChat), []);
 
   const imgModel = inferModelDefaults("qwen-image-3.0-pro");
   assert.equal(imgModel.reasoningEfforts, false);

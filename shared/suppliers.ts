@@ -699,8 +699,10 @@ export function inferModelDefaults(modelId: string, remoteMeta?: Record<string, 
 }
 
 export function modelThinkingOptions(model: Pick<ManagedModelConfig, "reasoningEfforts">): { id: string; label: string }[] {
+  // dsh 0.3.0 exposes no `thought_level` for non-thinking models (`reasoningEfforts: false`),
+  // so the managed catalog advertises no thinking options for them (not even an `off` tier).
   if (model.reasoningEfforts === false) {
-    return [{ id: "off", label: THINKING_LABELS.off ?? "off" }];
+    return [];
   }
   const keys = Object.keys(model.reasoningEfforts ?? {});
   const ordered = [...keys].sort((left, right) => {

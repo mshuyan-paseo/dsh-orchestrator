@@ -599,22 +599,36 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       return restrictToManagedSuppliers(sanitizeConfigState(state), options.supplierStore);
     },
     async configure(change, context) {
-      if (change.target === "thinking" && (change.value === null || change.value === "")) {
-        // dsh >= 0.3.0 accepts the empty "provider default" reasoning value only for models that
-        // declare no default effort; an `off`-declaring managed model reports `off` as its
-        // default and rejects "". Managed sessions therefore resolve "default" to the catalog's
-        // advertised default (highest declared level); other sessions keep the empty value.
-        let managedDefault: string | null = null;
+      if (change.target === "thinking") {
+        // Resolve the session's current managed model once for any thinking change.
+        let currentModel: string | null = null;
+        let nonThinkingManaged = false;
         if (options.supplierStore?.hasActiveManagedSuppliers()) {
           try {
             const current = (await context.config.read()).model;
-            managedDefault = options.supplierStore.defaultThinkingOptionFor(typeof current === "string" ? current : null);
+            currentModel = typeof current === "string" ? current : null;
+            nonThinkingManaged = currentModel !== null && options.supplierStore.isNonThinkingManagedModel(currentModel);
           } catch {
-            managedDefault = null;
+            currentModel = null;
+            nonThinkingManaged = false;
           }
         }
-        await context.apply({ target: "thinking", value: managedDefault ?? "" });
-        return "handled";
+        // dsh 0.3.0 exposes no `thought_level` for non-thinking managed models
+        // (`reasoningEfforts: false`). A thinking reset — legacy "off"/""/null or any stale
+        // value — is a local no-op: never forward it to the inner connection's context.apply.
+        if (nonThinkingManaged) {
+          return "handled";
+        }
+        if (change.value === null || change.value === "") {
+          // Thinking managed models resolve the empty "provider default" to the catalog's
+          // advertised default (highest declared level); non-managed sessions keep "".
+          const managedDefault = currentModel !== null && options.supplierStore
+            ? options.supplierStore.defaultThinkingOptionFor(currentModel)
+            : null;
+          await context.apply({ target: "thinking", value: managedDefault ?? "" });
+          return "handled";
+        }
+        // Concrete levels (and "off" on a thinking model) pass through to the inner connection.
       }
       if (change.target === "setting") {
         // v0.7.2 whitelist gate: the SDK passes `change.id` VERBATIM as the ACP configId to
@@ -2287,17 +2301,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             // conditional spread below adds nothing — leaving the ORIGINAL providerOptions in
             // restConfig would leak auto_accept (and any other host option) into the inner ACP.
             const { thinkingOption: requestedThinking, providerOptions: _ignoredProviderOptions, ...restConfig } = input.config;
-            // dsh >= 0.3.0 opens an `off`-declaring model at `off` when no effort is named (0.2.x
-            // left the gateway default). A managed open without an explicit thinking level gets
-            // the catalog's advertised default so the session runs with what the picker shows.
-            const thinkingOption =
-              typeof requestedThinking === "string" && requestedThinking.length > 0
+            const managedModelId = useManagedStore && options.supplierStore
+              ? effectiveManagedModelId(
+                  options.supplierStore.getDocument(),
+                  typeof input.config.model === "string" ? input.config.model : undefined,
+                )
+              : null;
+            // dsh 0.3.0 exposes no `thought_level` for non-thinking managed models
+            // (`reasoningEfforts: false`). Omit thinkingOption entirely for them — never forward
+            // the legacy "off"/""/null nor an engine-resolved concrete level (e.g. the "max"
+            // fallback) — so the inner session runs without a reasoning option. Thinking managed
+            // models without an explicit level still get the catalog's advertised default.
+            const nonThinkingManaged = managedModelId !== null && options.supplierStore!.isNonThinkingManagedModel(managedModelId);
+            const thinkingOption = nonThinkingManaged
+              ? undefined
+              : typeof requestedThinking === "string" && requestedThinking.length > 0
                 ? requestedThinking
-                : useManagedStore && options.supplierStore
-                  ? (options.supplierStore.defaultThinkingOptionFor(effectiveManagedModelId(
-                      options.supplierStore.getDocument(),
-                      typeof input.config.model === "string" ? input.config.model : undefined,
-                    )) ?? undefined)
+                : managedModelId !== null && options.supplierStore
+                  ? (options.supplierStore.defaultThinkingOptionFor(managedModelId) ?? undefined)
                   : undefined;
             await innerConn.send({
               ...input,
