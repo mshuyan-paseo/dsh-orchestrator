@@ -24,8 +24,8 @@ function findPatchFile(argv) {
 
 const patchPath = findPatchFile(process.argv.slice(2));
 const patchDocs = patchPath ? JSON.parse(readFileSync(patchPath, "utf8")) : [];
-const llmDoc = Array.isArray(patchDocs) ? patchDocs.find((d) => d && d.id === "llm-pi-ai") : null;
-const tp1BaseUrl = llmDoc?.config?.providers?.tp1?.baseURL ?? "";
+const providerRows = Array.isArray(patchDocs) ? patchDocs.flatMap((d) => (d && Array.isArray(d.insert) ? d.insert : [])) : [];
+const tp1BaseUrl = providerRows.find((row) => row?.config?.provider === "tp1")?.config?.baseURL ?? "";
 
 let currentModel = '["tp1","m1"]';
 let currentReasoning = "high";

@@ -290,6 +290,37 @@ export class SupplierStore {
     return this.#document.suppliers.some((s) => s.enabled && s.models.length > 0);
   }
 
+  /** Ids of enabled suppliers that carry at least one model (the routes a managed overlay registers). */
+  activeSupplierIds(): Set<string> {
+    return new Set(this.orderedEnabledSupplierIds());
+  }
+
+  /**
+   * The thinking level the managed catalog advertises as default for a model selection
+   * (`["supplier","model"]` tuple or plain id), i.e. the highest declared level; `null` when the
+   * selection is not a managed model or the model declares no selectable reasoning
+   * (`reasoningEfforts: false` — dsh then exposes no `reasoning_effort` option at all).
+   * dsh >= 0.3.0 defaults an `off`-declaring model to `off` when a request names no effort, so the
+   * provider applies this value explicitly to keep the catalog default authoritative.
+   */
+  defaultThinkingOptionFor(modelId: string | null | undefined): string | null {
+    if (typeof modelId !== "string" || !modelId.trim()) return null;
+    const enabled = this.#document.suppliers.filter((s) => s.enabled && s.models.length > 0);
+    let hit: ManagedModelConfig | undefined;
+    try {
+      const parsed: unknown = JSON.parse(modelId.trim());
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+        hit = enabled.find((s) => s.id === parsed[0].trim())?.models.find((m) => m.id === parsed[1].trim());
+      }
+    } catch {
+      // Plain model id: first enabled supplier offering it, like the overlay's resolution.
+    }
+    hit ??= enabled.flatMap((s) => s.models).find((m) => m.id === modelId.trim());
+    if (!hit || normalizeReasoningEffortsForDsh(hit.reasoningEfforts) === false) return null;
+    const ids = modelThinkingOptions(hit).map((item) => item.id);
+    return resolveHighestThinkingOption({ thinkingOptionIds: ids, defaultThinkingOptionId: undefined });
+  }
+
   getPublicView(): SupplierPublicView[] {
     return this.#document.suppliers.map((supplier) => {
       const secret = this.getSecret(supplier.id);

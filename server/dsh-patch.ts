@@ -8,7 +8,13 @@ import type {
   SupplierRegistryDocument,
 } from "../shared/suppliers.ts";
 import { defaultStateFilePath } from "./state-store.ts";
-import { buildManagedProvidersPatchObject } from "./supplier-store.ts";
+import {
+  buildManagedProviderRows,
+  PROXIED_PROVIDER_ROW_PREFIX,
+  resolveEffectiveRoutes,
+  toProviderRow,
+  type ProviderRow,
+} from "./dsh-provider-rows.ts";
 import type { UpstreamRouteConfig } from "./upstream-proxy.ts";
 
 export interface SessionPatchOverlayOptions {
@@ -65,48 +71,9 @@ export function normalizePatchPathKey(filePath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function effectiveHttpPort(url: URL): string {
   if (url.port) return url.port;
   return url.protocol === "https:" ? "443" : "80";
-}
-
-function mergePatchEntryIntoRow(
-  current: Record<string, unknown> | null,
-  patch: Record<string, unknown>,
-): Record<string, unknown> {
-  const next: Record<string, unknown> = current ? { ...current } : {};
-  for (const [key, value] of Object.entries(patch)) {
-    if (key === "id" || key === "insert" || key === "name") continue;
-    next[key] = value;
-  }
-  return next;
-}
-
-function applyLayerPatchesToLlmPiAi(
-  current: Record<string, unknown> | null,
-  entries: readonly unknown[],
-): Record<string, unknown> | null {
-  let effective = current;
-  for (const raw of entries) {
-    if (!isPlainRecord(raw)) continue;
-    if (Array.isArray(raw.insert)) {
-      for (const inserted of raw.insert) {
-        if (!isPlainRecord(inserted)) continue;
-        if (inserted.id === "llm-pi-ai") {
-          effective = mergePatchEntryIntoRow(null, inserted);
-        }
-      }
-      continue;
-    }
-    if (raw.id === "llm-pi-ai") {
-      effective = mergePatchEntryIntoRow(effective, raw);
-    }
-  }
-  return effective;
 }
 
 async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; entries: unknown[] } | { ok: false }> {
@@ -141,9 +108,11 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
 }
 
 /**
- * Builds an isolated per-session `--patch` overlay for `dsh --profile acp`.
- * Clones the entire `llm-pi-ai` `config` block because `dsh-app-boot` shallow-replaces `target.config`,
- * then rewrites only `providers.<supplier>.baseURL` to route through the local loopback proxy.
+ * Builds an isolated per-session `--patch` overlay for `dsh --profile acp` when no managed
+ * supplier is active (the user's own `~/.dsh` routes, proxied for error classification).
+ * dsh >= 0.3.0: resolves the effective routes of the profile and home patches (dictionary first,
+ * provider rows on top) and inserts one proxied provider row per rewritable route. The adapter
+ * row's own config (retry policy, image budgets, ...) is left untouched; only `baseURL` differs.
  */
 export async function buildSessionPatchOverlay(
   options: SessionPatchOverlayOptions,
@@ -169,24 +138,16 @@ export async function buildSessionPatchOverlay(
     return { patchFilePath: null, routes, skippedReason: "home_patch_unreadable" };
   }
 
-  let effectiveRow = applyLayerPatchesToLlmPiAi(null, profileParsed.entries);
-  effectiveRow = applyLayerPatchesToLlmPiAi(effectiveRow, homeParsed.entries);
-
-  const effectiveConfig = effectiveRow?.config;
-  if (!isPlainRecord(effectiveConfig) || !isPlainRecord(effectiveConfig.providers)) {
+  const effective = resolveEffectiveRoutes([profileParsed.entries, homeParsed.entries]);
+  if (effective.routes.size === 0) {
     return { patchFilePath: null, routes, skippedReason: "no_llm_pi_ai_providers" };
   }
 
-  const clonedConfig = structuredClone(effectiveConfig) as Record<string, unknown> & {
-    providers: Record<string, unknown>;
-  };
   const baseNormalized = options.proxyBaseUrl.replace(/\/+$/, "");
-
-  for (const [supplierId, providerEntry] of Object.entries(clonedConfig.providers)) {
-    if (!isPlainRecord(providerEntry) || typeof providerEntry.baseURL !== "string") {
-      continue;
-    }
-    const rawBaseUrl = providerEntry.baseURL.trim();
+  const rows: ProviderRow[] = [];
+  for (const [supplierId, profile] of effective.routes) {
+    if (typeof profile.baseURL !== "string") continue;
+    const rawBaseUrl = profile.baseURL.trim();
     if (!rawBaseUrl) continue;
 
     let parsedTarget: URL;
@@ -206,7 +167,12 @@ export async function buildSessionPatchOverlay(
     }
 
     routes.set(supplierId, rawBaseUrl);
-    providerEntry.baseURL = `${baseNormalized}/s/${encodeURIComponent(options.routeToken)}/${encodeURIComponent(supplierId)}`;
+    rows.push(
+      toProviderRow(PROXIED_PROVIDER_ROW_PREFIX, supplierId, {
+        ...profile,
+        baseURL: `${baseNormalized}/s/${encodeURIComponent(options.routeToken)}/${encodeURIComponent(supplierId)}`,
+      }),
+    );
   }
 
   if (routes.size === 0) {
@@ -215,7 +181,7 @@ export async function buildSessionPatchOverlay(
 
   const patchDir = options.patchDir ?? defaultPatchDir();
   const patchFilePath = resolveSessionPatchFilePath(patchDir, options.routeToken);
-  const overlayContent = JSON.stringify([{ id: "llm-pi-ai", config: clonedConfig }], null, 2);
+  const overlayContent = JSON.stringify([{ insert: rows }], null, 2);
 
   await mkdir(patchDir, { recursive: true, mode: 0o700 });
   await writeFile(patchFilePath, overlayContent, { encoding: "utf8", mode: 0o600 });
@@ -337,7 +303,8 @@ export function resolveEffectiveManagedModel(
 
 /**
  * Builds an isolated per-session `--patch` overlay directly from plugin-owned `SupplierStore`
- * without reading `~/.dsh/profiles/*` or leaking any real API keys onto disk or child env.
+ * without reading `~/.dsh/profiles/*` or leaking any real API keys onto disk or child env:
+ * one `@deepseek-ai/dsh-llm-pi-ai/provider` row per enabled supplier plus the `acp` default.
  */
 export async function buildManagedSessionPatchOverlay(
   options: ManagedSessionPatchOverlayOptions,
@@ -383,7 +350,7 @@ export async function buildManagedSessionPatchOverlay(
     extraEnv.DSH_ORCH_PROXY_KEY = "proxy-managed";
   }
 
-  const providers = buildManagedProvidersPatchObject(
+  const rows = buildManagedProviderRows(
     options.document,
     options.secrets,
     (supplier) => `${baseNormalized}/s/${encodeURIComponent(options.routeToken)}/${encodeURIComponent(supplier.id)}`,
@@ -391,8 +358,11 @@ export async function buildManagedSessionPatchOverlay(
     { stripHeaders: true },
   );
 
+  // dsh >= 0.3.0: inserted provider rows come last in the composed entry list, so they win over
+  // the user's dictionary entries AND any user provider row of the same route key; the user's
+  // `llm-pi-ai` adapter config itself is left untouched.
   const patchEntries = [
-    { id: "llm-pi-ai", config: { providers } },
+    { insert: rows },
     { id: "acp", config: { provider: acpDefault.provider, model: acpDefault.model } },
   ];
 

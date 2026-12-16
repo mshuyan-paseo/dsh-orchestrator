@@ -5,7 +5,7 @@
  *   createManagedDshProvider（deferred 模式）
  *   → @getpaseo/plugin runAcpProvider（真实 SDK，每会话 spawn）
  *   → 本仓库新生成的 dsh-launcher.mjs（session/load↔session/resume 桥接）
- *   → 真实 dsh.CMD（0.2.2-rc.5，全局安装）
+ *   → 真实 dsh.CMD（>= 0.3.0-rc.2，全局安装；托管 overlay 为 provider row）
  *   → LocalUpstreamProxy（每代独立端口）
  *   → loopback mock OpenAI SSE 上游（127.0.0.1，零外网）。
  *

@@ -11,6 +11,23 @@ import {
 } from "../server/dsh-sync.ts";
 import { emptySupplierRegistryDocument, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
 
+/** dsh >= 0.3.0 export target: plugin-owned provider rows in the home patch, keyed by route. */
+async function readHomeRows(dshHome: string): Promise<Map<string, Record<string, unknown>>> {
+  const parsed = parseYaml(await readFile(join(dshHome, "cordis.patch.yml"), "utf8")) as Array<{
+    insert?: Array<{ id?: string; name?: string; config?: Record<string, unknown> & { provider?: string } }>;
+  }>;
+  const rows = new Map<string, Record<string, unknown>>();
+  for (const entry of parsed) {
+    for (const row of entry.insert ?? []) {
+      if (row.name === "@deepseek-ai/dsh-llm-pi-ai/provider" && typeof row.config?.provider === "string") {
+        assert.ok(row.id?.startsWith("dsh-orch-provider-"), `managed row id must carry the plugin prefix: ${row.id}`);
+        rows.set(row.config.provider, row.config);
+      }
+    }
+  }
+  return rows;
+}
+
 test("importSuppliersFromLocalDsh reads web/acp profile without mutating disk and resolves .credentials.yaml refs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-sync-import-"));
   try {
@@ -130,8 +147,11 @@ test("exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, 
     ].join("\n");
 
     await writeFile(join(dir, "profiles", "acp", "cordis.patch.yml"), acpInitial, "utf8");
-    await writeFile(join(dir, "profiles", "web", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
-    await writeFile(join(dir, "profiles", "desktop", "cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n", "utf8");
+    const webInitial = "- id: llm-pi-ai\n  config:\n    providers: {}\n";
+    await writeFile(join(dir, "profiles", "web", "cordis.patch.yml"), webInitial, "utf8");
+    await writeFile(join(dir, "profiles", "desktop", "cordis.patch.yml"), webInitial, "utf8");
+    const homeInitial = ["# home patch header", "- id: hmr", "  disabled: true", ""].join("\n");
+    await writeFile(join(dir, "cordis.patch.yml"), homeInitial, "utf8");
     await writeFile(
       join(dir, ".credentials.yaml"),
       "version: 1\nrecords:\n  existing: keep\nrefs:\n  LEGACY_REF: legacy-val\n",
@@ -173,19 +193,44 @@ test("exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, 
 
     assert.equal(exportRes.exportedSuppliers, 1);
     assert.equal(exportRes.exportedModels, 1);
-    assert.deepEqual(exportRes.updatedProfiles.sort(), ["acp", "desktop", "web"]);
+    assert.deepEqual(exportRes.updatedProfiles.sort(), ["acp", "home"]);
 
     // Backup preserved exact original files
     assert.equal(
       await readFile(join(exportRes.backupDir, "profiles", "acp", "cordis.patch.yml"), "utf8"),
       acpInitial,
     );
+    assert.equal(await readFile(join(exportRes.backupDir, "cordis.patch.yml"), "utf8"), homeInitial);
+
+    // dsh >= 0.3.0: managed suppliers become provider rows in the home patch; the profile
+    // dictionaries written by the Web Models page stay byte-for-byte untouched.
+    assert.equal(await readFile(join(dir, "profiles", "web", "cordis.patch.yml"), "utf8"), webInitial);
+    assert.equal(await readFile(join(dir, "profiles", "desktop", "cordis.patch.yml"), "utf8"), webInitial);
+    const homeUpdated = await readFile(join(dir, "cordis.patch.yml"), "utf8");
+    assert.ok(homeUpdated.startsWith("# home patch header\n- id: hmr\n  disabled: true\n"), "unrelated home blocks survive");
+    const homeRows = await readHomeRows(dir);
+    assert.deepEqual([...homeRows.keys()], ["new-prov"]);
+    assert.equal(homeRows.get("new-prov")?.baseURL, "https://api.new.example/v1");
+    assert.equal(homeRows.get("new-prov")?.apiKeyEnv, "DSH_ORCH_NEW_PROV");
+    assert.equal(homeRows.get("new-prov")?.api, "openai-completions");
+
+    // Re-export replaces the plugin-owned slice instead of appending a second one.
+    const second = await exportSuppliersToLocalDsh({
+      document: doc,
+      secrets: { "new-prov": "sk-new-secret-value" },
+      dshHome: dir,
+      now: new Date(2026, 11, 8, 15, 30, 46),
+    });
+    const homeAgain = await readFile(join(dir, "cordis.patch.yml"), "utf8");
+    assert.equal(homeAgain, homeUpdated, "re-export must be idempotent");
+    assert.equal(await readFile(join(second.backupDir, "cordis.patch.yml"), "utf8"), homeUpdated);
     assert.ok((await readFile(join(exportRes.backupDir, ".credentials.yaml"), "utf8")).includes("LEGACY_REF"));
 
     // Updated acp patch preserves !!js block byte-for-byte and repairs - id: acp
     const acpUpdated = await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8");
     assert.ok(acpUpdated.startsWith("# Leading comment preserved\n"));
     assert.ok(acpUpdated.includes(jsExprBlock), "!!js custom expression block must remain untouched");
+    assert.ok(acpUpdated.includes("old-deleted-provider:"), "the acp profile dictionary is no longer rewritten");
     const split = splitTopLevelPatchEntries(acpUpdated);
     const acpSlice = split.entries.find((e) => e.id === "acp");
     assert.ok(acpSlice);
@@ -243,12 +288,13 @@ test("dsh-sync preserves reasoningEfforts: false across import and export for no
       dshHome: dir,
       now: new Date(2026, 11, 8, 16, 0, 0),
     });
-    const acpParsed = parseYaml(await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8")) as Array<{
-      id: string;
-      config?: { providers?: { localplain?: { models?: Array<{ reasoningEfforts: unknown }> } } };
-    }>;
-    const llm = acpParsed.find((e) => e.id === "llm-pi-ai");
-    assert.equal(llm?.config?.providers?.localplain?.models?.[0]?.reasoningEfforts, false);
+    const rows = await readHomeRows(dir);
+    const models = rows.get("localplain")?.models as Array<{ reasoningEfforts: unknown }> | undefined;
+    assert.equal(models?.[0]?.reasoningEfforts, false);
+
+    // The exported rows round-trip through import (rows override the profile dictionary).
+    const reimported = await importSuppliersFromLocalDsh({ dshHome: dir });
+    assert.equal(reimported.suppliers.find((s) => s.id === "localplain")?.models[0]?.reasoningEfforts, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -310,9 +356,9 @@ test("exportSuppliersToLocalDsh resolves my-provider vs my.provider collision an
     assert.equal(updatedCreds.refs?.CUSTOM_USER_REF, "keep-me");
     assert.equal(updatedCreds.refs?.DSH_ORCH_MY_PROVIDER, undefined, "old unhashed ref should be removed");
 
-    // providers patch should use the same unique ref names
-    const webYaml = await readFile(join(dir, "profiles", "web", "cordis.patch.yml"), "utf8");
-    const match = /apiKeyEnv: (\S+)/.exec(webYaml);
+    // provider rows should use the same unique ref names
+    const homeYaml = await readFile(join(dir, "cordis.patch.yml"), "utf8");
+    const match = /apiKeyEnv: (\S+)/.exec(homeYaml);
     assert.ok(match);
     const usedRef = match[1];
     assert.ok(usedRef.startsWith("DSH_ORCH_MY_PROVIDER_"));
@@ -343,14 +389,8 @@ test("exportSuppliersToLocalDsh omits dangling apiKeyEnv for keyless suppliers a
       now: new Date(2026, 11, 8, 19, 0, 0),
     });
 
-    const acpYaml = await readFile(join(dir, "profiles", "acp", "cordis.patch.yml"), "utf8");
-    const acpParsed = parseYaml(acpYaml) as Array<{
-      id: string;
-      config?: { providers?: Record<string, { apiKeyEnv?: string }> };
-    }>;
-    const llmEntry = acpParsed.find((e) => e.id === "llm-pi-ai");
-    assert.ok(llmEntry);
-    const providers = llmEntry?.config?.providers ?? {};
+    const rows = await readHomeRows(dir);
+    const providers = Object.fromEntries(rows) as Record<string, { apiKeyEnv?: string }>;
 
     assert.equal(providers.keyed?.apiKeyEnv, "DSH_ORCH_KEYED");
     assert.equal(providers.nokey?.apiKeyEnv, undefined, "keyless supplier should not have dangling apiKeyEnv");

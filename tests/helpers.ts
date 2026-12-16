@@ -12,6 +12,26 @@ import type { TimelineLikeEntry } from "../server/timeline.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
 /**
+ * Reads one route's profile from a dsh >= 0.3.0 per-session overlay: the plugin inserts one
+ * `@deepseek-ai/dsh-llm-pi-ai/provider` row per route (`[{ insert: rows }, ...]`).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function patchRouteProfile(patchDocs: unknown, routeKey: string): Record<string, any> | undefined {
+  if (!Array.isArray(patchDocs)) return undefined;
+  for (const doc of patchDocs) {
+    const rows = (doc as { insert?: unknown } | null)?.insert;
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const config = (row as { name?: unknown; config?: { provider?: unknown } } | null)?.config;
+      if ((row as { name?: unknown }).name === "@deepseek-ai/dsh-llm-pi-ai/provider" && config?.provider === routeKey) {
+        return config as Record<string, unknown>;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
  * 真 dsh E2E 守卫（S4 返工 3）：PATH 上找不到 dsh CLI 时立即抛出明确原因，
  * 测试快速失败而非静默跳过或空等启动预算超时。Windows 复用 launcher 的
  * PATH/PATHEXT 解析（与真实 spawn 同一套规则）；POSIX 逐目录检查可执行位。

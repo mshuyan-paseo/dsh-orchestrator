@@ -115,9 +115,45 @@ Safety boundaries:
   takes hundreds of milliseconds of setup); it is accepted rather than guarded, and the
   periodic archived-session-cleanup health pass remains the backstop for any residue.
 
+## dsh 0.3.0 composition (v0.8.0)
+
+The plugin requires the dsh CLI `>= 0.3.0-rc.2` (`npm i -g @deepseek-ai/dsh@latest`; dsh 0.3.0
+itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed session with dsh
+0.3.0's native provider rows (`@deepseek-ai/dsh-llm-pi-ai/provider`) instead of replacing the
+`llm-pi-ai` adapter dictionary:
+
+- Why rows: in dsh 0.3.0 the last declaration of a route in the composed entry list wins, and the
+  adapter dictionary sits at the adapter row's position in `dsh-base`. A dictionary entry written
+  by a `--patch` overlay therefore loses to ANY user provider row of the same route key in the
+  profile or home patch — measured on 0.3.0-rc.2, such a row sent managed traffic straight to its
+  own endpoint, bypassing the proxy, breakers and secret injection. The per-session overlay is now
+  `[{ insert: [dsh-orch-provider-<supplier> rows] }, { id: acp, config }]`; inserted rows are last
+  and authoritative, and the user's adapter config (retry policy, image budgets) stays untouched.
+- Non-managed sessions resolve the user's effective routes the dsh 0.3.0 way (last dictionary,
+  then provider rows on top, across the acp profile patch and the home patch) and insert one
+  proxied copy (`dsh-orch-proxy-<route>`) per rewritable route.
+- Session picker: because rows coexist with the user's own routes, a managed session's model list
+  is restricted to enabled managed suppliers (the set the overlay registers); the current
+  selection is always kept.
+- Thinking default: dsh 0.3.0 opens an `off`-declaring model at `off` when no effort is named and
+  rejects the empty "provider default" value for it (0.2.x left the gateway default). A managed
+  open without a thinking level, and a "default" reset, apply the catalog's advertised default
+  (highest declared level); models with `reasoningEfforts: false` get none.
+- Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
+  unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
+  registered for provider`) gets the same hint appended.
+- Manual export to `~/.dsh` writes one plugin-owned `insert` of provider rows into the home patch
+  `~/.dsh/cordis.patch.yml` (shared by every profile), repairs a stale `acp` default and merges
+  `DSH_ORCH_*` credential refs; profile dictionaries written by the Web Models page are no longer
+  rewritten. Re-export replaces only the plugin-owned slice; import reads dictionaries and rows.
+- Unchanged and re-verified on 0.3.0-rc.2: dsh ACP still advertises only
+  `sessionCapabilities.resume` (no `session/load`), so the launcher bridge stays; `session/new`
+  still materializes a header-only transcript, so Layer A/B ephemeral cleanup stays; the ACP wire
+  surface (`dsh-acp`) is unchanged apart from recording the canonical workspace path.
+
 ## Data access
 
-The plugin reads the DSH ACP profile patch to build per-session overlays, writes its own patch
+The plugin reads the DSH ACP profile patch and the home patch to build per-session overlays, writes its own patch
 files under the patch directory, and cleans only the ephemeral session artifacts described
 above. Supplier configuration and API keys live in the plugin's own stores; upstream traffic
 flows through the local loopback proxy and credentials are never logged.

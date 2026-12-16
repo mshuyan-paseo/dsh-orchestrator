@@ -3,7 +3,8 @@
  *
  * ## ACP `session/load` ↔ `session/resume` bridge (design purpose & retirement condition)
  *
- * DSH ACP (0.2.2-rc.5) implements and advertises ONLY `sessionCapabilities.resume`
+ * DSH ACP (0.2.2-rc.5, re-verified on 0.3.0-rc.2: `initialize` advertises `sessionCapabilities`
+ * `{ close, list, resume }` and no `loadSession`) implements and advertises ONLY `sessionCapabilities.resume`
  * (wire method `session/resume`); it does not implement `session/load`. The Paseo SDK
  * (0.20.2, `acp-internal/connection.js`) only understands `agentCapabilities.loadSession`
  * and always sends `session/load` when reopening a persisted session. This launcher

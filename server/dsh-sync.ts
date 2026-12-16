@@ -18,7 +18,13 @@ import {
 } from "../shared/suppliers.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import { defaultDshHome } from "./dsh-patch.ts";
-import { buildManagedProvidersPatchObject } from "./supplier-store.ts";
+import {
+  buildManagedProviderRows,
+  isProviderRow,
+  MANAGED_PROVIDER_ROW_PREFIX,
+  resolveEffectiveRoutes,
+  type ProviderRow,
+} from "./dsh-provider-rows.ts";
 
 export interface LocalDshImportResult {
   suppliers: ManagedSupplierConfig[];
@@ -84,6 +90,27 @@ function parseSliceObject(rawSlice: string): Record<string, unknown> | null {
     // Custom YAML tags in unrelated blocks are handled cleanly by skipping non-target slices.
   }
   return null;
+}
+
+/**
+ * Parses a whole patch file into entries for route resolution. Custom tags (`!!js`) in unrelated
+ * blocks would fail a whole-document parse, so each top-level slice is parsed on its own and
+ * unparseable slices are skipped.
+ */
+function parsePatchEntries(rawText: string | null): unknown[] {
+  if (!rawText || !rawText.trim()) return [];
+  return splitTopLevelPatchEntries(rawText)
+    .entries.map((slice) => parseSliceObject(slice.rawText))
+    .filter((entry): entry is Record<string, unknown> => entry !== null);
+}
+
+/** True for a top-level slice the plugin owns: an `insert` of managed provider rows only. */
+function isManagedRowSlice(rawSlice: string): boolean {
+  const parsed = parseSliceObject(rawSlice);
+  if (!parsed || !Array.isArray(parsed.insert) || parsed.insert.length === 0) return false;
+  return parsed.insert.every(
+    (row) => isProviderRow(row) && typeof row.id === "string" && row.id.startsWith(MANAGED_PROVIDER_ROW_PREFIX),
+  );
 }
 
 function formatTimestampForDir(date: Date): string {
@@ -169,23 +196,28 @@ function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {
 export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }): Promise<LocalDshImportResult> {
   const dshHome = options?.dshHome?.trim() || defaultDshHome();
   const candidateProfiles = ["web", "acp", "desktop", "headless"];
+  const homeEntries = parsePatchEntries(await readOptionalFile(join(dshHome, "cordis.patch.yml")));
   let sourceProfile: string | null = null;
   let providersRecord: Record<string, unknown> | null = null;
 
+  // dsh >= 0.3.0 composes each profile as: profile patch, then home patch; dictionary entries
+  // first, provider rows (`@deepseek-ai/dsh-llm-pi-ai/provider`) on top. The first profile whose
+  // effective route set is non-empty is the import source.
   for (const profile of candidateProfiles) {
-    const filePath = join(dshHome, "profiles", profile, "cordis.patch.yml");
-    const raw = await readOptionalFile(filePath);
-    if (!raw || !raw.trim()) continue;
-    const { entries } = splitTopLevelPatchEntries(raw);
-    const llmSlice = entries.find((entry) => entry.id === "llm-pi-ai");
-    if (!llmSlice) continue;
-    const parsedSlice = parseSliceObject(llmSlice.rawText);
-    const config = parsedSlice && isPlainRecord(parsedSlice.config) ? parsedSlice.config : null;
-    const providers = config && isPlainRecord(config.providers) ? config.providers : null;
-    if (providers && Object.keys(providers).length > 0) {
+    const raw = await readOptionalFile(join(dshHome, "profiles", profile, "cordis.patch.yml"));
+    if (raw === null) continue;
+    const { routes } = resolveEffectiveRoutes([parsePatchEntries(raw), homeEntries]);
+    if (routes.size > 0) {
       sourceProfile = profile;
-      providersRecord = providers;
+      providersRecord = Object.fromEntries(routes);
       break;
+    }
+  }
+  if (!providersRecord) {
+    const { routes } = resolveEffectiveRoutes([homeEntries]);
+    if (routes.size > 0) {
+      sourceProfile = "home";
+      providersRecord = Object.fromEntries(routes);
     }
   }
 
@@ -283,11 +315,8 @@ export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }
   return { suppliers, secrets, missingKeySuppliers, sourceProfile };
 }
 
-function buildLlmPiAiSliceText(providers: Record<string, unknown>): string {
-  const serialized = stringifyYaml([{ id: "llm-pi-ai", config: { providers } }], {
-    lineWidth: 0,
-  });
-  return serialized.trimEnd();
+function buildManagedRowsSliceText(rows: readonly ProviderRow[]): string {
+  return stringifyYaml([{ insert: rows }], { lineWidth: 0 }).trimEnd();
 }
 
 function resolveDefaultAcpSelection(document: SupplierRegistryDocument): { provider: string; model: string } | null {
@@ -318,9 +347,13 @@ export interface ExportToLocalDshOptions {
 let exportQueue: Promise<unknown> = Promise.resolve();
 
 /**
- * Explicit manual export: backs up existing `~/.dsh` profile patches & `.credentials.yaml`, writes
- * `llm-pi-ai` blocks across synced DSH profiles (preserving non-provider blocks and `!!js` tags),
- * repairs stale `- id: acp` provider refs, and merges `DSH_ORCH_*` secrets into `.credentials.yaml`.
+ * Explicit manual export (dsh >= 0.3.0): backs up the home patch, the `acp` profile patch and
+ * `.credentials.yaml`, then writes one plugin-owned `insert` of provider rows
+ * (`dsh-orch-provider-*`) into the home patch `~/.dsh/cordis.patch.yml`, which every profile
+ * composes after its own patch. Profile `llm-pi-ai` dictionaries (written by the Web Models page)
+ * are left as they are — a row overrides a dictionary entry of the same route. Unrelated blocks
+ * and `!!js` tags survive byte-for-byte; stale `- id: acp` defaults are repaired; `DSH_ORCH_*`
+ * secrets are merged into `.credentials.yaml`.
  */
 export function exportSuppliersToLocalDsh(options: ExportToLocalDshOptions): Promise<LocalDshExportResult> {
   const run = exportQueue.then(
@@ -343,13 +376,13 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
 
   const exportedModels = activeSuppliers.reduce((sum, s) => sum + s.models.length, 0);
   const credentialRefs = resolveSupplierCredentialRefs(activeSuppliers);
-  const providers = buildManagedProvidersPatchObject(
+  const rows = buildManagedProviderRows(
     options.document,
     options.secrets,
     (supplier) => supplier.baseURL,
     (supplier, hasSecret) => (hasSecret ? credentialRefs.get(supplier.id) : supplier.apiKeyEnv?.trim() || undefined),
   );
-  const llmSliceText = buildLlmPiAiSliceText(providers);
+  const rowsSliceText = buildManagedRowsSliceText(rows);
   const defaultAcp = resolveDefaultAcpSelection(options.document)!;
   const activeSupplierIds = new Set(activeSuppliers.map((s) => s.id));
 
@@ -361,24 +394,20 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
   );
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
 
-  const profilesToTouch = ["web", "desktop", "acp"];
-  const headlessPath = join(dshHome, "profiles", "headless", "cordis.patch.yml");
-  if ((await readOptionalFile(headlessPath)) !== null) {
-    profilesToTouch.push("headless");
-  }
-
-  for (const profile of profilesToTouch) {
-    const src = join(dshHome, "profiles", profile, "cordis.patch.yml");
-    const exists = await readOptionalFile(src);
-    if (exists !== null) {
-      const dst = join(backupDir, "profiles", profile, "cordis.patch.yml");
-      await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
-      await copyFile(src, dst);
-      await chmod(dst, 0o600).catch(() => undefined);
-      const [srcStat, dstStat] = await Promise.all([stat(src), stat(dst)]);
-      if (srcStat.size !== dstStat.size) {
-        throw new Error(`备份 ${profile}/cordis.patch.yml 字节校验失败`);
-      }
+  const homePatchPath = join(dshHome, "cordis.patch.yml");
+  const acpPatchPath = join(dshHome, "profiles", "acp", "cordis.patch.yml");
+  for (const [src, rel] of [
+    [homePatchPath, "cordis.patch.yml"],
+    [acpPatchPath, join("profiles", "acp", "cordis.patch.yml")],
+  ] as const) {
+    if ((await readOptionalFile(src)) === null) continue;
+    const dst = join(backupDir, rel);
+    await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
+    await copyFile(src, dst);
+    await chmod(dst, 0o600).catch(() => undefined);
+    const [srcStat, dstStat] = await Promise.all([stat(src), stat(dst)]);
+    if (srcStat.size !== dstStat.size) {
+      throw new Error(`备份 ${rel.replace(/\\/g, "/")} 字节校验失败`);
     }
   }
 
@@ -399,49 +428,42 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
     throw new Error("dsh-orchestrator has been disposed.");
   }
 
-  for (const profile of profilesToTouch) {
-    const filePath = join(dshHome, "profiles", profile, "cordis.patch.yml");
-    const existingRaw = (await readOptionalFile(filePath)) ?? "";
+  {
+    const existingRaw = (await readOptionalFile(homePatchPath)) ?? "";
+    const { header, entries } = splitTopLevelPatchEntries(existingRaw);
+    const kept = entries.filter((slice) => !isManagedRowSlice(slice.rawText));
+    await writePatchSlices(homePatchPath, header, [...kept, { id: null, rawText: rowsSliceText }]);
+  }
+
+  {
+    const existingRaw = (await readOptionalFile(acpPatchPath)) ?? "";
     const { header, entries } = splitTopLevelPatchEntries(existingRaw);
     const nextSlices = entries.map((slice) => ({ ...slice }));
-
-    const llmIdx = nextSlices.findIndex((slice) => slice.id === "llm-pi-ai");
-    if (llmIdx >= 0) {
-      nextSlices[llmIdx] = { id: "llm-pi-ai", rawText: llmSliceText };
-    } else {
-      nextSlices.unshift({ id: "llm-pi-ai", rawText: llmSliceText });
-    }
-
-    if (profile === "acp") {
-      const acpIdx = nextSlices.findIndex((slice) => slice.id === "acp");
-      if (acpIdx >= 0) {
-        const parsedAcp = parseSliceObject(nextSlices[acpIdx]!.rawText);
-        const cfg = parsedAcp && isPlainRecord(parsedAcp.config) ? parsedAcp.config : null;
-        const currentProvider = typeof cfg?.provider === "string" ? cfg.provider.trim() : "";
-        const currentModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
-        if (!currentProvider || !activeSupplierIds.has(currentProvider) || !currentModel) {
-          const updatedCfg = {
-            ...(cfg ?? {}),
-            provider: defaultAcp.provider,
-            model: defaultAcp.model,
-          };
-          nextSlices[acpIdx] = {
-            id: "acp",
-            rawText: stringifyYaml([{ id: "acp", config: updatedCfg }], { lineWidth: 0 }).trimEnd(),
-          };
-        }
-      } else {
-        nextSlices.push({
+    const acpIdx = nextSlices.findIndex((slice) => slice.id === "acp");
+    if (acpIdx >= 0) {
+      const parsedAcp = parseSliceObject(nextSlices[acpIdx]!.rawText);
+      const cfg = parsedAcp && isPlainRecord(parsedAcp.config) ? parsedAcp.config : null;
+      const currentProvider = typeof cfg?.provider === "string" ? cfg.provider.trim() : "";
+      const currentModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
+      if (!currentProvider || !activeSupplierIds.has(currentProvider) || !currentModel) {
+        const updatedCfg = {
+          ...(cfg ?? {}),
+          provider: defaultAcp.provider,
+          model: defaultAcp.model,
+        };
+        nextSlices[acpIdx] = {
           id: "acp",
-          rawText: stringifyYaml([{ id: "acp", config: defaultAcp }], { lineWidth: 0 }).trimEnd(),
-        });
+          rawText: stringifyYaml([{ id: "acp", config: updatedCfg }], { lineWidth: 0 }).trimEnd(),
+        };
+        await writePatchSlices(acpPatchPath, header, nextSlices);
       }
+    } else {
+      nextSlices.push({
+        id: "acp",
+        rawText: stringifyYaml([{ id: "acp", config: defaultAcp }], { lineWidth: 0 }).trimEnd(),
+      });
+      await writePatchSlices(acpPatchPath, header, nextSlices);
     }
-
-    const headerTrimmed = header.trimEnd();
-    const body = nextSlices.map((s) => s.rawText.trimEnd()).join("\n");
-    const nextContent = headerTrimmed ? `${headerTrimmed}\n${body}\n` : `${body}\n`;
-    await atomicWriteFile(filePath, nextContent, 0o600);
   }
 
   let credsDoc: Record<string, unknown> = { version: 1, records: {}, refs: {} };
@@ -477,10 +499,21 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
 
   return {
     backupDir,
-    updatedProfiles: profilesToTouch,
+    updatedProfiles: ["home", "acp"],
     exportedSuppliers: activeSuppliers.length,
     exportedModels,
   };
+}
+
+async function writePatchSlices(
+  filePath: string,
+  header: string,
+  slices: readonly TopLevelYamlSlice[],
+): Promise<void> {
+  const headerTrimmed = header.trimEnd();
+  const body = slices.map((s) => s.rawText.trimEnd()).join("\n");
+  const nextContent = headerTrimmed ? `${headerTrimmed}\n${body}\n` : `${body}\n`;
+  await atomicWriteFile(filePath, nextContent, 0o600);
 }
 
 async function rotateExportBackups(backupsDir: string): Promise<void> {

@@ -1929,7 +1929,7 @@ export function SupplierManagerSection({
                     确认手动导出到本机 ~/.dsh？
                   </Text>
                   <Text style={{ color: muted, fontSize: 12 }}>
-                    平时运行绝不改动 ~/.dsh；点击确认后会先自动备份原有配置到 ~/.dsh/backups/，再写入 profiles/{"{web,desktop,acp}"} 与 .credentials.yaml（并修复失效默认项），便于停用插件后直接给原生 dsh 使用。
+                    平时运行绝不改动 ~/.dsh；点击确认后会先自动备份原有配置到 ~/.dsh/backups/，再以 dsh 0.3.0 provider row 形式写入 ~/.dsh/cordis.patch.yml（各 profile 共用，不改动 profiles 内的模型字典）与 .credentials.yaml，并修复 acp 失效默认项，便于停用插件后直接给原生 dsh 使用。
                   </Text>
                   <View style={{ flexDirection: "row", gap: 8 }}>
                     <CompactButton

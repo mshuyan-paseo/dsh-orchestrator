@@ -13,7 +13,9 @@ import {
   normalizePatchPathKey,
   resolveSessionPatchFilePath,
 } from "../server/dsh-patch.ts";
+import { resolveEffectiveRoutes } from "../server/dsh-provider-rows.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+import { patchRouteProfile } from "./helpers.ts";
 
 test("buildManagedSessionPatchOverlay keeps headers in memory routes but strips them from the patch file on disk", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-patch-"));
@@ -58,12 +60,17 @@ test("buildManagedSessionPatchOverlay keeps headers in memory routes but strips 
     assert.equal(route?.headers?.["X-Auth-Token"], "secret-token");
     assert.equal(route?.headers?.["X-Trace-Id"], "trace-abc");
 
-    const written = JSON.parse(await readFile(res.patchFilePath!, "utf8")) as Array<{
-      id: string;
-      config: { providers: Record<string, Record<string, unknown>> };
-    }>;
-    const llmEntry = written.find((e) => e.id === "llm-pi-ai");
-    const provider = llmEntry!.config.providers["managed-supplier"]!;
+    const written = JSON.parse(await readFile(res.patchFilePath!, "utf8")) as Array<Record<string, unknown>>;
+    // dsh >= 0.3.0: rows are inserted (last in the composed list, so they beat any user row of the
+    // same route) and the user's `llm-pi-ai` adapter row is never replaced.
+    assert.equal(written.some((e) => e.id === "llm-pi-ai"), false);
+    assert.deepEqual(written[1], { id: "acp", config: { provider: "managed-supplier", model: "qwen4-max" } });
+    const provider = patchRouteProfile(written, "managed-supplier")!;
+    assert.ok(provider);
+    const rows = (written[0] as { insert: Array<{ id: string; name: string }> }).insert;
+    assert.deepEqual(rows.map((r) => [r.id, r.name]), [["dsh-orch-provider-managed-supplier", "@deepseek-ai/dsh-llm-pi-ai/provider"]]);
+    assert.equal(provider.baseURL, "http://127.0.0.1:49999/s/managed-route-123/managed-supplier");
+    assert.equal(provider.apiKeyEnv, "DSH_ORCH_PROXY_KEY");
     assert.deepEqual(provider.headers, {});
     assert.equal((provider.headers as Record<string, string>)?.["X-Auth-Token"], undefined);
 
@@ -73,7 +80,7 @@ test("buildManagedSessionPatchOverlay keeps headers in memory routes but strips 
   }
 });
 
-test("buildSessionPatchOverlay clones complete llm-pi-ai config, respects home precedence, avoids loops, and cleans up", async () => {
+test("buildSessionPatchOverlay inserts proxied provider rows, respects home precedence, avoids loops, and cleans up", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-patch-test-"));
   try {
     const dshHome = join(dir, ".dsh");
@@ -116,15 +123,13 @@ test("buildSessionPatchOverlay clones complete llm-pi-ai config, respects home p
     assert.equal(res.routes.get("supplier-a"), "https://example.invalid/v1");
     assert.equal(res.routes.has("looping"), false);
 
-    const written = parseYaml(await readFile(res.patchFilePath!, "utf8")) as Array<{
-      id: string;
-      config: { providers: Record<string, Record<string, unknown>> };
-    }>;
+    const written = parseYaml(await readFile(res.patchFilePath!, "utf8")) as Array<Record<string, unknown>>;
     assert.equal(written.length, 1);
-    assert.equal(written[0]?.id, "llm-pi-ai");
-    const tp1 = written[0]!.config.providers["supplier-a"]!;
+    assert.ok(Array.isArray(written[0]?.insert));
+    assert.equal(patchRouteProfile(written, "looping"), undefined);
+    const tp1 = patchRouteProfile(written, "supplier-a")!;
     assert.equal(tp1.baseURL, "http://127.0.0.1:49999/s/route-123/supplier-a");
-    // Must retain models, apiKeyEnv, compat when shallow-replacing target.config!
+    // The proxied row copies the whole route profile: models, apiKeyEnv, compat.
     assert.equal(tp1.apiKeyEnv, "DUMMY_SUPPLIER_A_ENV");
     assert.equal((tp1.compat as Record<string, unknown>).thinkingFormat, "qwen");
     assert.equal((tp1.models as Array<{ id: string }>)[0]?.id, "deepseek-v4.1-flash-1017");
@@ -212,4 +217,79 @@ test("checkManagedModelSelection keeps valid ids, remaps a renamed supplier's mo
   assert.deepEqual(checkManagedModelSelection(document, '["ali1","gone-model"]'), { kind: "missing", modelName: "gone-model" });
   // A plain, unmatched model id is not a managed tuple: pass it through to the inner dsh.
   assert.deepEqual(checkManagedModelSelection(document, "gone-model"), { kind: "ok" });
+});
+
+test("resolveEffectiveRoutes applies dsh 0.3.0 precedence: last dictionary wins, rows override dictionary entries", () => {
+  const row = (id: string, provider: string, baseURL: string) => ({
+    id,
+    name: "@deepseek-ai/dsh-llm-pi-ai/provider",
+    config: { provider, api: "openai-completions", baseURL },
+  });
+  const profileLayer = [
+    { insert: [row("user-row-a", "alpha", "https://row-profile.invalid/v1")] },
+    { id: "llm-pi-ai", config: { providers: { alpha: { baseURL: "https://dict-profile.invalid/v1" }, beta: { baseURL: "https://beta.invalid/v1" } } } },
+  ];
+  const homeLayer = [
+    // A later dictionary replaces the whole earlier dictionary (beta disappears) ...
+    { id: "llm-pi-ai", config: { providers: { gamma: { baseURL: "https://gamma.invalid/v1" } } } },
+    // ... a later config patch of a known row re-targets it ...
+    { id: "user-row-a", config: { provider: "alpha", baseURL: "https://row-home.invalid/v1" } },
+    // ... and an unrelated block is ignored.
+    { id: "hmr", disabled: true },
+  ];
+  const { routes, rowRoutes, hasDictionary } = resolveEffectiveRoutes([profileLayer, homeLayer]);
+  assert.equal(hasDictionary, true);
+  assert.deepEqual([...routes.keys()].sort(), ["alpha", "gamma"]);
+  // Even though the dictionary was written later, the row of the same route wins (dict sits at the adapter row's position).
+  assert.equal(routes.get("alpha")?.baseURL, "https://row-home.invalid/v1");
+  assert.equal(routes.get("alpha")?.provider, undefined, "row profiles drop the route key field");
+  assert.deepEqual([...rowRoutes], ["alpha"]);
+  assert.deepEqual(resolveEffectiveRoutes([[], []]), { routes: new Map(), rowRoutes: new Set(), hasDictionary: false });
+});
+
+test("buildSessionPatchOverlay proxies routes the user declared as dsh 0.3.0 provider rows in the home patch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-patch-rows-"));
+  try {
+    const dshHome = join(dir, ".dsh");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      "- id: llm-pi-ai\n  config:\n    retryPolicy:\n      maxRetries: 1\n    providers:\n      teamgw:\n        baseURL: https://dict.invalid/v1\n",
+      "utf8",
+    );
+    await writeFile(
+      join(dshHome, "cordis.patch.yml"),
+      [
+        "- insert:",
+        "    - id: llm-pi-ai-team-gateway",
+        "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+        "      config:",
+        "        provider: teamgw",
+        "        api: openai-completions",
+        "        apiKeyEnv: TEAM_KEY",
+        "        baseURL: https://row.invalid/v1",
+        "        models:",
+        "          - id: team-large",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const res = await buildSessionPatchOverlay({
+      routeToken: "rows-1",
+      proxyBaseUrl: "http://127.0.0.1:50001",
+      dshHome,
+      patchDir: join(dir, "patches"),
+    });
+    assert.equal(res.routes.get("teamgw"), "https://row.invalid/v1");
+    const written = JSON.parse(await readFile(res.patchFilePath!, "utf8")) as Array<Record<string, unknown>>;
+    assert.equal(written.some((e) => e.id === "llm-pi-ai"), false, "the adapter row config (retryPolicy) is never replaced");
+    const proxied = patchRouteProfile(written, "teamgw")!;
+    assert.equal(proxied.baseURL, "http://127.0.0.1:50001/s/rows-1/teamgw");
+    assert.equal(proxied.apiKeyEnv, "TEAM_KEY");
+    assert.deepEqual(proxied.models, [{ id: "team-large" }]);
+    const rows = (written[0] as { insert: Array<{ id: string }> }).insert;
+    assert.equal(rows[0]?.id, "dsh-orch-proxy-teamgw");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

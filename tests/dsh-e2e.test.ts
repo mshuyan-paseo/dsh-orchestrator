@@ -422,16 +422,29 @@ test(
     const dir = await mkdtemp(join(tmpdir(), "dsh-managed-e2e-"));
     const proxy = new LocalUpstreamProxy();
     const realSecret = "sk-e2e-managed-secret-do-not-write";
-    const observedRequests: Array<{ path: string; auth: string | undefined; custom: string | undefined }> = [];
+    const observedRequests: Array<{
+      path: string;
+      auth: string | undefined;
+      custom: string | undefined;
+      reasoningEffort: unknown;
+    }> = [];
 
-    const mockOpenAi = createServer((req: IncomingMessage, res: ServerResponse) => {
-      req.resume();
+    const mockOpenAi = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
       const urlPath = req.url ?? "";
       if (req.method === "POST" && urlPath.endsWith("/chat/completions")) {
+        let body: { reasoning_effort?: unknown } | null = null;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { reasoning_effort?: unknown };
+        } catch {
+          body = null;
+        }
         observedRequests.push({
           path: urlPath,
           auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
           custom: typeof req.headers["x-managed-e2e"] === "string" ? req.headers["x-managed-e2e"] : undefined,
+          reasoningEffort: body?.reasoning_effort,
         });
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
@@ -483,6 +496,27 @@ test(
           "  config:",
           "    provider: deleted-provider-causing-internal-error",
           "    model: nonexistent-model",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      // dsh 0.3.0 shadowing hazard: a user provider row for the SAME route key in the home patch
+      // beats any dictionary entry (the dict sits at the adapter row's position). The managed
+      // overlay must insert its own row (last in the composed list) or traffic bypasses the proxy
+      // and hits this dead endpoint.
+      await writeFile(
+        join(dshHome, "cordis.patch.yml"),
+        [
+          "- insert:",
+          "    - id: user-row-managedmock",
+          "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+          "      config:",
+          "        provider: managedmock",
+          "        api: openai-completions",
+          "        baseURL: http://127.0.0.1:9/shadow/v1",
+          "        apiKeyEnv: SHADOW_KEY_UNSET",
+          "        models:",
+          "          - id: mock-deepseek",
           "",
         ].join("\n"),
         "utf8",
@@ -603,11 +637,14 @@ test(
       );
       assert.ok(doneTurn.type === "session.turn");
       assert.equal(doneTurn.state, "completed", `Unexpected managed turn failure: ${doneTurn.error?.message}`);
+      // reasoningEffort: the open named no thinking level, so the catalog default (highest
+      // declared level, "high") is applied explicitly — dsh 0.3.0 would otherwise run at `off`.
       assert.deepEqual(observedRequests, [
         {
           path: "/managed/v1/chat/completions",
           auth: `Bearer ${realSecret}`,
           custom: "yes",
+          reasoningEffort: "high",
         },
       ]);
 

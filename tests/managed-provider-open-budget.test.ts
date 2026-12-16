@@ -25,6 +25,7 @@ import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+import { patchRouteProfile } from "./helpers.ts";
 
 const waitFor = async (predicate: () => boolean, timeoutMs = 1500, stepMs = 5): Promise<void> => {
   const start = Date.now();
@@ -250,7 +251,7 @@ test(
       const patchPath = dispatched.config.env.DSH_ORCH_PATCH_FILE!;
       assert.ok(patchPath);
       const patchJson = JSON.parse(await readFile(patchPath, "utf8")) as Array<{ config?: { providers?: Record<string, { baseURL?: string }> } }>;
-      const routeUrl = patchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+      const routeUrl = patchRouteProfile(patchJson, "tp-ff")?.baseURL ?? "";
       assert.ok(routeUrl);
 
       // 永不 emit opened/ready：预算耗尽后必须诚实失败。

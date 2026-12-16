@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
+import type {
+  ProviderConfigState,
+  ProviderConnection,
+  ProviderEvent,
+  ProviderInput,
+} from "@getpaseo/plugin/server/provider";
+import {
+  assessDshVersion,
+  compareDshVersions,
+  explainDshCompatError,
+  MIN_DSH_VERSION,
+  parseDshVersion,
+} from "../server/dsh-version.ts";
+import { createManagedDshProvider, restrictToManagedSuppliers } from "../server/managed-provider.ts";
+import { MANAGED_DSH_PROVIDER_ID } from "../server/models.ts";
+import { SupplierStore } from "../server/supplier-store.ts";
+import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
+import { compatForPreset, type ReasoningEffortsValue } from "../shared/suppliers.ts";
+
+/**
+ * dsh 0.3.0 adaptation contract (v0.8.0):
+ * - version gate: provider rows need dsh >= MIN_DSH_VERSION; status() reports older CLIs honestly;
+ * - thinking defaults: dsh 0.3.0 opens `off`-declaring models at `off` and rejects the empty
+ *   "provider default" value for them, so managed opens/resets apply the catalog default;
+ * - session picker: rows coexist with the user's routes, so managed state lists managed suppliers only.
+ */
+
+test("dsh version helpers follow SemVer precedence including prereleases", () => {
+  assert.equal(parseDshVersion("0.3.0-rc.2\n"), "0.3.0-rc.2");
+  assert.equal(parseDshVersion("dsh version 0.2.2-rc.5 (node 24)"), "0.2.2-rc.5");
+  assert.equal(parseDshVersion("unknown"), null);
+  assert.equal(compareDshVersions("0.3.0-rc.2", "0.3.0-rc.2"), 0);
+  assert.equal(compareDshVersions("0.3.0-rc.10", "0.3.0-rc.2"), 1);
+  assert.equal(compareDshVersions("0.3.0", "0.3.0-rc.2"), 1);
+  assert.equal(compareDshVersions("0.3.0-alpha.1", "0.3.0-rc.1"), -1);
+  assert.equal(compareDshVersions("0.2.3-alpha.4", MIN_DSH_VERSION), -1);
+  assert.equal(compareDshVersions("1.0.0", "0.9.9"), 1);
+
+  assert.deepEqual(assessDshVersion("0.3.0-rc.2\n"), { ok: true, version: "0.3.0-rc.2" });
+  assert.deepEqual(assessDshVersion("0.3.1\n"), { ok: true, version: "0.3.1" });
+  assert.deepEqual(assessDshVersion("custom wrapper"), { ok: true, version: null });
+  const old = assessDshVersion("0.2.2-rc.5\n");
+  assert.equal(old.ok, false);
+  assert.ok(!old.ok && old.diagnostic.includes("0.2.2-rc.5") && old.diagnostic.includes("npm i -g @deepseek-ai/dsh@latest"));
+
+  const raw = 'Internal error: no adapter registered for provider "tp1"';
+  assert.ok(explainDshCompatError(raw).startsWith(raw));
+  assert.ok(explainDshCompatError(raw).includes(MIN_DSH_VERSION));
+  assert.equal(explainDshCompatError(explainDshCompatError(raw)), explainDshCompatError(raw), "idempotent");
+  assert.equal(explainDshCompatError("other failure"), "other failure");
+});
+
+test("status() marks a pre-0.3.0 dsh unavailable with an upgrade diagnostic", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-030-status-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const fakeDsh = async (version: string) => {
+      if (process.platform === "win32") {
+        const file = join(dir, `dsh-${version}.cmd`);
+        await writeFile(file, `@echo ${version}\r\n`, "utf8");
+        return file;
+      }
+      const file = join(dir, `dsh-${version}`);
+      await writeFile(file, `#!/bin/sh\necho ${version}\n`, "utf8");
+      await chmod(file, 0o755);
+      return file;
+    };
+    const provider = createManagedDshProvider({ proxy });
+    const oldStatus = await provider.status!({ launch: { command: await fakeDsh("0.2.2-rc.5"), args: [], env: {} } } as never);
+    assert.equal(oldStatus.available, false);
+    assert.match(String((oldStatus as { diagnostic?: string }).diagnostic), /0\.2\.2-rc\.5.*0\.3\.0-rc\.2/);
+    const newStatus = await provider.status!({ launch: { command: await fakeDsh("0.3.0-rc.2"), args: [], env: {} } } as never);
+    assert.deepEqual(newStatus, { available: true });
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function makeStore(dir: string): Promise<SupplierStore> {
+  const store = new SupplierStore({
+    providersFilePath: join(dir, "providers.json"),
+    secretsFilePath: join(dir, "secrets.json"),
+  });
+  await store.load();
+  const model = (id: string, reasoningEfforts: ReasoningEffortsValue) => ({
+    id,
+    name: id,
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    input: ["text" as const],
+    reasoningEfforts,
+  });
+  await store.upsertSupplier({
+    supplier: {
+      id: "tp1",
+      displayName: "TP1",
+      enabled: true,
+      api: "openai-completions",
+      baseURL: "https://tp1.invalid/v1",
+      compatPreset: "qwen_compat",
+      compat: compatForPreset("qwen_compat"),
+      headers: {},
+      models: [
+        model("thinker", { off: null, low: "low", high: "high", xhigh: "xhigh" }),
+        model("plain", false),
+      ],
+    },
+    apiKey: "sk-tp1",
+  });
+  return store;
+}
+
+test("SupplierStore.defaultThinkingOptionFor mirrors the catalog default and skips non-reasoning models", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-030-store-"));
+  try {
+    const store = await makeStore(dir);
+    const catalog = store.buildProviderCatalog();
+    const thinker = catalog.models.find((m) => m.id === '["tp1","thinker"]');
+    assert.equal(thinker?.defaultThinkingOptionId, "xhigh");
+    assert.equal(store.defaultThinkingOptionFor('["tp1","thinker"]'), "xhigh");
+    assert.equal(store.defaultThinkingOptionFor("thinker"), "xhigh");
+    assert.equal(store.defaultThinkingOptionFor('["tp1","plain"]'), null);
+    // Same resolution as the overlay: an unmatched tuple is not a managed model (open-time remapping happens earlier).
+    assert.equal(store.defaultThinkingOptionFor('["other","thinker"]'), null);
+    assert.equal(store.defaultThinkingOptionFor('["user-route","gpt-x"]'), null);
+    assert.equal(store.defaultThinkingOptionFor(""), null);
+    assert.deepEqual([...store.activeSupplierIds()], ["tp1"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("restrictToManagedSuppliers keeps managed models and the current selection only", () => {
+  const state: ProviderConfigState = {
+    model: '["user-route","gpt-x"]',
+    models: [
+      { id: '["tp1","thinker"]', label: "thinker" },
+      { id: '["user-route","gpt-x"]', label: "gpt-x" },
+      { id: '["user-route","gpt-y"]', label: "gpt-y" },
+      { id: '["deepseek-official","deepseek-v4-flash"]', label: "flash" },
+    ],
+    modes: [],
+    thinkingOptions: [],
+  };
+  const store = { hasActiveManagedSuppliers: () => true, activeSupplierIds: () => new Set(["tp1"]) };
+  assert.deepEqual(
+    restrictToManagedSuppliers(state, store).models.map((m) => m.id),
+    ['["tp1","thinker"]', '["user-route","gpt-x"]'],
+  );
+  const inactive = { hasActiveManagedSuppliers: () => false, activeSupplierIds: () => new Set<string>() };
+  assert.equal(restrictToManagedSuppliers(state, inactive), state);
+  assert.equal(restrictToManagedSuppliers(state, undefined), state);
+});
+
+function makeFakeInner() {
+  const sent: ProviderInput[] = [];
+  const listeners = new Set<(e: ProviderEvent) => void>();
+  const inner: ProviderConnection = {
+    version: 1,
+    capabilities: ["prompt.message", "session.configure", "permission"],
+    send: async (input) => {
+      sent.push(input);
+    },
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close: async () => undefined,
+  };
+  return { inner, sent };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("managed session.open applies the catalog thinking default when the host names none; configure maps 'default' likewise", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-030-open-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = await makeStore(dir);
+    const fake = makeFakeInner();
+    let captured: RunAcpProviderOptions | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      createBaseProvider: (opts) => {
+        captured = opts;
+        return { id: MANAGED_DSH_PROVIDER_ID, label: "DSH", connect: async () => fake.inner };
+      },
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const open = (sessionId: string, extra: Record<string, unknown>) =>
+      conn.send({
+        type: "session.open",
+        requestId: `req-${sessionId}`,
+        sessionId,
+        history: "skip",
+        config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true, ...extra },
+      } as ProviderInput);
+    const forwarded = async (sessionId: string) => {
+      await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === sessionId));
+      const hit = fake.sent.find((i) => i.type === "session.open" && i.sessionId === sessionId);
+      assert.ok(hit && hit.type === "session.open");
+      return hit.config;
+    };
+
+    await open("s-default", { model: '["tp1","thinker"]' });
+    assert.equal((await forwarded("s-default")).thinkingOption, "xhigh");
+
+    await open("s-explicit", { model: '["tp1","thinker"]', thinkingOption: "low" });
+    assert.equal((await forwarded("s-explicit")).thinkingOption, "low");
+
+    await open("s-plain", { model: '["tp1","plain"]' });
+    assert.equal(Object.hasOwn(await forwarded("s-plain"), "thinkingOption"), false);
+
+    // No model at all: the overlay's acp default (first enabled model) decides the thinking default.
+    await open("s-nomodel", {});
+    assert.equal((await forwarded("s-nomodel")).thinkingOption, "xhigh");
+
+    const transformer = captured?.transformers?.[0];
+    assert.ok(transformer?.configure);
+    const applied: unknown[] = [];
+    const context = (model: string) =>
+      ({
+        config: { read: async () => ({ model }), set: async () => undefined },
+        apply: async (change: unknown) => {
+          applied.push(change);
+        },
+      }) as never;
+    assert.equal(await transformer.configure({ target: "thinking", value: "" }, context('["tp1","thinker"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: null }, context('["user-route","x"]')), "handled");
+    assert.deepEqual(applied, [
+      { target: "thinking", value: "xhigh" },
+      { target: "thinking", value: "" },
+    ]);
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

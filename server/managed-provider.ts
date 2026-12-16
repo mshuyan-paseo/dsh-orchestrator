@@ -17,6 +17,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
+import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
@@ -302,6 +303,12 @@ const AUTO_ACCEPT_CONTROL: ProviderOptionControl = {
   defaultValue: false,
 };
 
+/** The `["supplier","model"]` tuple the managed overlay opens with (same resolution as the `acp` row default). */
+function effectiveManagedModelId(document: SupplierRegistryDocument, selected: string | undefined): string | null {
+  const match = resolveEffectiveManagedModel(document, selected);
+  return match ? JSON.stringify([match.supplier.id, match.model.id]) : null;
+}
+
 function supplierFromModelId(modelId: unknown): string {
   if (typeof modelId !== "string" || !modelId.trim()) return "";
   return parseDshModelEntry({ id: modelId }).supplier;
@@ -464,6 +471,27 @@ export function sanitizeProviderCatalog(catalog: ProviderCatalog): ProviderCatal
   };
 }
 
+/**
+ * dsh >= 0.3.0 managed overlays insert provider rows next to the user's own `llm-pi-ai` routes
+ * instead of replacing the adapter dictionary, so dsh's session model option can also list the
+ * user's routes (and built-in ones such as `deepseek-official`). The managed session picker stays
+ * limited to enabled managed suppliers — the same set the overlay registers with the proxy — while
+ * the currently selected model is always kept so the state never loses its selection.
+ */
+export function restrictToManagedSuppliers(
+  config: ProviderConfigState,
+  supplierStore: Pick<SupplierStore, "hasActiveManagedSuppliers" | "activeSupplierIds"> | undefined,
+): ProviderConfigState {
+  if (!supplierStore?.hasActiveManagedSuppliers()) return config;
+  const active = supplierStore.activeSupplierIds();
+  const models = config.models.filter((model) => {
+    if (model.id === config.model) return true;
+    const supplier = explicitSupplierFromModelId(model.id);
+    return supplier !== null && active.has(supplier);
+  });
+  return models.length === config.models.length ? config : { ...config, models };
+}
+
 export function sanitizeConfigState(config: ProviderConfigState): ProviderConfigState {
   const { models, thinkingOptions, thinkingOption, ...rest } = config;
   const nextThinkingOption =
@@ -568,11 +596,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       return sanitizeProviderCatalog(catalog);
     },
     config(state) {
-      return sanitizeConfigState(state);
+      return restrictToManagedSuppliers(sanitizeConfigState(state), options.supplierStore);
     },
     async configure(change, context) {
       if (change.target === "thinking" && (change.value === null || change.value === "")) {
-        await context.apply({ target: "thinking", value: "" });
+        // dsh >= 0.3.0 accepts the empty "provider default" reasoning value only for models that
+        // declare no default effort; an `off`-declaring managed model reports `off` as its
+        // default and rejects "". Managed sessions therefore resolve "default" to the catalog's
+        // advertised default (highest declared level); other sessions keep the empty value.
+        let managedDefault: string | null = null;
+        if (options.supplierStore?.hasActiveManagedSuppliers()) {
+          try {
+            const current = (await context.config.read()).model;
+            managedDefault = options.supplierStore.defaultThinkingOptionFor(typeof current === "string" ? current : null);
+          } catch {
+            managedDefault = null;
+          }
+        }
+        await context.apply({ target: "thinking", value: managedDefault ?? "" });
         return "handled";
       }
       if (change.target === "setting") {
@@ -667,12 +708,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         return { available: false, diagnostic: "dsh CLI not found on PATH." };
       }
       try {
-        await execCommand(launch.command, ["--version"], {
+        const { stdout } = await execCommand(launch.command, ["--version"], {
           env: launch.env,
           timeout: 5_000,
           maxBuffer: 8192,
         });
-        return { available: true };
+        const assessment = assessDshVersion(stdout);
+        return assessment.ok ? { available: true } : { available: false, diagnostic: assessment.diagnostic };
       } catch (err) {
         return {
           available: false,
@@ -1064,7 +1106,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           record.openBudgetTimer = null;
         }
         if (outcome.kind === "failed") {
-          cleanupOpenFailure(record, outcome.emitFailed, outcome.message, outcome.deferEphemeralCleanup ?? false);
+          cleanupOpenFailure(record, outcome.emitFailed, explainDshCompatError(outcome.message), outcome.deferEphemeralCleanup ?? false);
           return true;
         }
         // ready: core settlement; the caller emits the event, logs ready and flushes parked inputs.
@@ -2244,7 +2286,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             // sends only `{ auto_accept: true }`, strippedProviderOptions is undefined and the
             // conditional spread below adds nothing — leaving the ORIGINAL providerOptions in
             // restConfig would leak auto_accept (and any other host option) into the inner ACP.
-            const { thinkingOption, providerOptions: _ignoredProviderOptions, ...restConfig } = input.config;
+            const { thinkingOption: requestedThinking, providerOptions: _ignoredProviderOptions, ...restConfig } = input.config;
+            // dsh >= 0.3.0 opens an `off`-declaring model at `off` when no effort is named (0.2.x
+            // left the gateway default). A managed open without an explicit thinking level gets
+            // the catalog's advertised default so the session runs with what the picker shows.
+            const thinkingOption =
+              typeof requestedThinking === "string" && requestedThinking.length > 0
+                ? requestedThinking
+                : useManagedStore && options.supplierStore
+                  ? (options.supplierStore.defaultThinkingOptionFor(effectiveManagedModelId(
+                      options.supplierStore.getDocument(),
+                      typeof input.config.model === "string" ? input.config.model : undefined,
+                    )) ?? undefined)
+                  : undefined;
             await innerConn.send({
               ...input,
               config: {

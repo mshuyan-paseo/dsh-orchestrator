@@ -13,6 +13,7 @@ import { createManagedDshProvider, DEFAULT_DEFERRED_CAPABILITIES, DSH_LAUNCHER_S
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy, type UpstreamRouteConfig } from "../server/upstream-proxy.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
+import { patchRouteProfile } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -677,9 +678,9 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
     const patchJson1 = JSON.parse(await readFile(patch1, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const rewrittenUrl = patchJson1[0]?.config?.providers?.sessup?.baseURL ?? "";
+    const rewrittenUrl = patchRouteProfile(patchJson1, "sessup")?.baseURL ?? "";
     assert.match(rewrittenUrl, /\/s\/.*\/sessup$/);
-    assert.equal(patchJson1[0]?.config?.providers?.baseup, undefined);
+    assert.equal(patchRouteProfile(patchJson1, "baseup"), undefined);
 
     // 2. Duplicate session.open for active sess-env is rejected (never forwarded bare), and the live
     //    route/patch stay intact (Track 2 single-flight contract). Per the real SDK contract
@@ -747,7 +748,7 @@ test("createManagedDshProvider protects duplicate session.open, cleans up on ses
     const patchJsonBase = JSON.parse(await readFile(openBase.config.env.DSH_ORCH_PATCH_FILE, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    assert.match(patchJsonBase[0]?.config?.providers?.baseup?.baseURL ?? "", /\/s\/.*\/baseup$/);
+    assert.match(patchRouteProfile(patchJsonBase, "baseup")?.baseURL ?? "", /\/s\/.*\/baseup$/);
 
     emitInner({ type: "session.closed", sessionId: "sess-base" });
     await conn.close();
@@ -861,7 +862,7 @@ test("createManagedDshProvider turns unrecovered HTTP 503 completed turn into fa
     const patchJson = JSON.parse(await readFile(patchFilePath, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const proxyTarget = patchJson[0]?.config?.providers?.tp503?.baseURL ?? "";
+    const proxyTarget = patchRouteProfile(patchJson, "tp503")?.baseURL ?? "";
     assert.ok(proxyTarget);
 
     // 1. Unrecovered 503 disguised as completed turn must become failed with dsh_non_quota_error + [HTTP 503]
@@ -1959,7 +1960,7 @@ test("single-flight: duplicate open mid-opening is rejected; parked close auto-c
     const patchJson = JSON.parse(await readFile(patchPath, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const routeUrl = patchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    const routeUrl = patchRouteProfile(patchJson, "tp-ff")?.baseURL ?? "";
     assert.ok(routeUrl);
 
     // Duplicate open while the first is still opening: rejected, nothing extra forwarded. Per the real
@@ -2524,7 +2525,7 @@ test("turn attribution: a failure observed before the current turn started canno
     const patchJson = JSON.parse(await readFile(openSent.config.env.DSH_ORCH_PATCH_FILE!, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const proxyTarget = patchJson[0]?.config?.providers?.tpattr?.baseURL ?? "";
+    const proxyTarget = patchRouteProfile(patchJson, "tpattr")?.baseURL ?? "";
     assert.ok(proxyTarget);
     fake.emit({
       type: "session.opened",
@@ -2761,7 +2762,7 @@ test("generation guard: late session.closed for an auto-closed opening does not 
     const s2PatchJson = JSON.parse(await readFile(s2PatchPath, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const s2RouteUrl = s2PatchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    const s2RouteUrl = patchRouteProfile(s2PatchJson, "tp-ff")?.baseURL ?? "";
     assert.ok(s2RouteUrl);
     fake.emit({ type: "session.ready", requestId: "open-s2", sessionId: "sess-reopen" });
     await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-s2"));
@@ -3124,7 +3125,7 @@ test("auto-close request.failed rolls back the pending count: same-id reopen clo
     const g2PatchJson = JSON.parse(await readFile(g2PatchPath, "utf8")) as Array<{
       config?: { providers?: Record<string, { baseURL?: string }> };
     }>;
-    const g2RouteUrl = g2PatchJson[0]?.config?.providers?.["tp-ff"]?.baseURL ?? "";
+    const g2RouteUrl = patchRouteProfile(g2PatchJson, "tp-ff")?.baseURL ?? "";
     assert.ok(g2RouteUrl);
     fake.emit({ type: "session.ready", requestId: "open-rb-2", sessionId: "sess-rollback" });
     await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-rb-2"));
