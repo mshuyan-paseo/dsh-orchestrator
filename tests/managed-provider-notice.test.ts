@@ -216,6 +216,9 @@ test("B-DSH-1: supplier switch after a failed turn emits one redacted failover n
     if (item.type !== "plugin") return;
     assert.equal(item.pluginId, "dsh-orchestrator");
     assert.equal(item.kind, DSH_TIMELINE_NOTICE_KIND);
+    // R18: the client loader forces addTimelineRenderer.kind through /^[a-z][a-z0-9-]*$/;
+    // the emitted item must carry the plugin attribution AND a bare lowercase-hyphen kind.
+    assert.ok(/^[a-z][a-z0-9-]*$/.test(item.kind), `notice kind must be a bare lowercase-hyphen id, got ${item.kind}`);
     assert.equal(item.version, DSH_TIMELINE_NOTICE_VERSION);
     const data = DshTimelineNoticeSchema.parse(item.data);
     assert.equal(data.event, "supplier_switch");

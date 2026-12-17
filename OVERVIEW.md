@@ -34,7 +34,7 @@ against the official `ProviderRegistration` contract:
 
 When a managed session's supplier changes on a confirmed in-place configure, or the orchestrator
 automatically resumes a failed task in place (authoritative `dsh-orch:resume:` prompt anchor), the
-wrapper emits one structured `plugin` timeline item (`kind: "dsh-orchestrator.notice"`, version 1)
+wrapper emits one structured `plugin` timeline item (`kind: "notice"`, version 1)
 into that session. Paseo 0.21.5 merges assistant chunks across plugin items (#13453), so the notice
 never interrupts a streaming reply. The item data carries only a sanitized single-line Chinese
 summary, supplier aliases, a reason category (`failover` after a failed turn, `config` otherwise)

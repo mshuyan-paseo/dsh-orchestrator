@@ -132,7 +132,11 @@ export const statusUpdates = defineSubscription({
 // B-DSH-1 (#13453): 托管会话流中切换/续跑提示的结构化 plugin 时间线项数据契约。
 // 服务端发射与客户端渲染共用这一权威 schema；内容仅含脱敏后的简洁中文摘要、
 // 供应商别名、原因类别与时间戳，绝不包含 API key、token、完整 URL 或凭据。
-export const DSH_TIMELINE_NOTICE_KIND = "dsh-orchestrator.notice";
+// kind 必须是裸小写连字符标识：Paseo 0.21.5 客户端加载器（web-ui module 878，桌面端与移动端共用）
+// 对 client.addTimelineRenderer 的 kind 强制执行 /^[a-z][a-z0-9-]*$/ 校验，禁止点号与插件前缀。
+// 外层时间线项在传输时已携带 pluginId: "dsh-orchestrator" 归属本插件，kind 不可再重复加点号前缀，
+// 否则 contribute(client) 会同步抛出 Invalid timeline renderer kind 并回滚全部客户端贡献（R18 修复）。
+export const DSH_TIMELINE_NOTICE_KIND = "notice";
 export const DSH_TIMELINE_NOTICE_VERSION = 1;
 
 export const DshTimelineNoticeSchema = z.object({

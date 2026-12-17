@@ -4,8 +4,9 @@ import type { DshTimelineNotice } from "../shared/contracts";
 
 /**
  * B-DSH-1 (#13453): compact single-line notice bar for a managed session's mid-stream
- * supplier switch / auto-resume. Renders ONLY this plugin's `dsh-orchestrator.notice` item
- * kind; built-in streaming messages are untouched (the host merges assistant chunks across
+ * supplier switch / auto-resume. Renders ONLY this plugin's `notice` item kind (the outer
+ * timeline item already carries pluginId "dsh-orchestrator"; the loader requires a bare
+ * lowercase-hyphen kind); built-in streaming messages are untouched (the host merges assistant chunks across
  * plugin items). Colors come from theme semantic tokens so light/dark and mobile/desktop
  * all stay readable; the line never wraps (numberOfLines=1) and never pushes the stream.
  */

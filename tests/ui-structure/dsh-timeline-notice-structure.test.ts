@@ -1,5 +1,5 @@
 /**
- * B-DSH-1 (#13453) G2 运行时结构场景：dsh-orchestrator.notice 单行提示条渲染器。
+ * B-DSH-1 (#13453) G2 运行时结构场景：notice 单行提示条渲染器（kind 为裸小写连字符标识）。
  * 用 react-test-renderer 真实渲染 client/timeline-notice.tsx（宿主 SDK/RN 由 canonical-v3
  * 忠实替身经 node-test-adapter 重定向），断言：
  *  - 单行紧凑提示条：单个 Text、numberOfLines=1、绝不嵌套 Pressable、结构卫生 clean；
@@ -12,6 +12,7 @@ import test from "node:test";
 import { createElement as h } from "react";
 import { assertCleanStructure, renderStructure, unmountStructure, type JsonNode } from "../../scripts/ui-structure/structure-check.ts";
 import { DshTimelineNoticeLine } from "../../client/timeline-notice.tsx";
+import contribute from "../../index.client.tsx";
 import { DSH_TIMELINE_NOTICE_KIND, DSH_TIMELINE_NOTICE_VERSION, DshTimelineNoticeSchema, type DshTimelineNotice } from "../../shared/contracts.ts";
 
 const lightTheme = {
@@ -120,7 +121,8 @@ test("notice: 续跑事件与超长摘要仍渲染为单行", async () => {
 });
 
 test("notice: 数据契约拒绝非法载荷，kind/version 与注册常量一致", () => {
-  assert.equal(DSH_TIMELINE_NOTICE_KIND, "dsh-orchestrator.notice");
+  assert.equal(DSH_TIMELINE_NOTICE_KIND, "notice");
+  assert.ok(/^[a-z][a-z0-9-]*$/.test(DSH_TIMELINE_NOTICE_KIND), "kind 必须满足客户端加载器 /^[a-z][a-z0-9-]*$/ 校验");
   assert.equal(DSH_TIMELINE_NOTICE_VERSION, 1);
   assert.equal(DshTimelineNoticeSchema.safeParse(notice).success, true);
   assert.equal(DshTimelineNoticeSchema.safeParse({ ...notice, event: "unknown" }).success, false);
@@ -128,4 +130,64 @@ test("notice: 数据契约拒绝非法载荷，kind/version 与注册常量一�
   assert.equal(DshTimelineNoticeSchema.safeParse({ ...notice, at: "" }).success, false);
   const { summary: _summary, ...missing } = notice;
   assert.equal(DshTimelineNoticeSchema.safeParse(missing).success, false);
+});
+
+// R18 真实入口回归：按 Paseo 0.21.5 web-ui module 878 的注册校验规则构造严格客户端，
+// 直接执行 index.client.tsx 的默认导出 contribute(strictClient)，验证 v0.9.1 注册完全通过且正常清理。
+function makeStrictClient() {
+  const BARE = /^[a-z][a-z0-9-]*$/;
+  const k = (value: string, label: string) => { const n = value.trim(); if (!BARE.test(n)) throw new Error(`Invalid ${label}: ${value}`); return n; };
+  const registered = { settings: new Set<string>(), renderer: new Set<string>(), command: new Set<string>() };
+  const client = {
+    addSettingsScreen(e: any) {
+      const id = k(e.id, "settings screen id");
+      if (registered.settings.has(id)) throw new Error(`Duplicate settings screen: ${id}`);
+      if (typeof e.title !== "string" || !e.title.trim()) throw new Error(`Invalid settings screen: ${id}`);
+      registered.settings.add(id);
+      return () => registered.settings.delete(id);
+    },
+    addTimelineRenderer(e: any) {
+      const kind = k(e.kind, "timeline renderer kind");
+      if (!Number.isInteger(e.version) || e.version < 1) throw new Error(`Timeline renderer ${kind} has invalid version`);
+      const key = `${kind}/${e.version}`;
+      if (registered.renderer.has(key)) throw new Error(`Duplicate timeline renderer: ${key}`);
+      if (!e.schema || typeof e.schema.safeParse !== "function") throw new Error(`Timeline renderer ${key} has no schema`);
+      if (typeof e.Component !== "function") throw new Error(`Timeline renderer ${key} is not a component`);
+      registered.renderer.add(key);
+      return () => registered.renderer.delete(key);
+    },
+    addCommandCenterItem(e: any) {
+      const id = k(e.id, "Command Center item id");
+      if (registered.command.has(id)) throw new Error(`Duplicate Command Center item: ${id}`);
+      if (!("action" in e)) {
+        if (typeof e.title !== "string" || !e.title.trim()) throw new Error(`Command Center item ${id} has no title`);
+        if (!["global", "workspace", "agent"].includes(e.context)) throw new Error(`Command Center item ${id} has invalid context`);
+        if (typeof e.onSelect !== "function") throw new Error(`Command Center item ${id} has no callback`);
+      }
+      registered.command.add(id);
+      return () => registered.command.delete(id);
+    },
+  };
+  return { client, registered };
+}
+
+test("notice: 真实入口 contribute(strictClient) 注册完全通过并正常清理（v0.9.1）", () => {
+  const { client, registered } = makeStrictClient();
+  const cleanup = contribute(client as any);
+  assert.equal(typeof cleanup, "function", "contribute 必须同步返回 cleanup 函数");
+  assert.ok(registered.settings.has("dsh-orchestrator"), "设置屏注册成功");
+  assert.ok(registered.renderer.has("notice/1"), "时间线渲染器以裸 kind notice 注册成功");
+  assert.ok(registered.command.has("open-dsh-orchestrator"), "Command Center 项注册成功");
+  cleanup();
+  assert.equal(registered.settings.size, 0, "清理后设置屏已移除");
+  assert.equal(registered.renderer.size, 0, "清理后渲染器已移除");
+  assert.equal(registered.command.size, 0, "清理后 Command Center 项已移除");
+});
+
+test("notice: 反例——含点号 kind 被严格校验拒绝（module 878 规则）", () => {
+  const { client } = makeStrictClient();
+  assert.throws(
+    () => client.addTimelineRenderer({ kind: "dsh-orchestrator.notice", version: 1, schema: DshTimelineNoticeSchema, Component: DshTimelineNoticeLine }),
+    /Invalid timeline renderer kind: dsh-orchestrator\.notice/,
+  );
 });
