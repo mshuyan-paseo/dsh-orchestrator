@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { expandPaseoHomePrefix, LocalDaemonClient } from "../server/local-daemon.ts";
+import { WebSocketServer } from "ws";
+import { createLeanHostClient } from "@getpaseo/client/node/lean";
+import {
+  defaultLocalDaemonClientFactory,
+  expandPaseoHomePrefix,
+  LocalDaemonClient,
+  type LocalDaemonClientOptions,
+} from "../server/local-daemon.ts";
 import { waitFor } from "./helpers.ts";
 
 test("PASEO_HOME with a leading ~ expands to homedir (v0.7.2)", () => {
@@ -361,6 +369,75 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
     assert.ok(events.includes("api.dispose"));
     assert.ok(events.includes("client.close"));
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("A-DSH-1: default client factory is the official createLeanHostClient and completes a real loopback handshake", { timeout: 30_000 }, async () => {
+  // Factory identity + injectable type contract (the option type must BE the lean factory type).
+  assert.equal(defaultLocalDaemonClientFactory, createLeanHostClient);
+  const injected: NonNullable<LocalDaemonClientOptions["createClient"]> = createLeanHostClient;
+  assert.equal(typeof injected, "function");
+
+  // Real envelope-level handshake through the DEFAULT factory (no injection): the lean client
+  // must parse the server_info status envelope and resolve connect() without the AOT validator.
+  const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-lean-"));
+  const httpServer = createHttpServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ server: httpServer });
+  const hellos: Array<Record<string, unknown>> = [];
+  wss.on("connection", (socket) => {
+    socket.on("message", (data: unknown) => {
+      const text = typeof data === "string" ? data : Buffer.from(data as Uint8Array).toString("utf8");
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (msg.type !== "hello") return;
+      hellos.push(msg);
+      socket.send(JSON.stringify({
+        type: "session",
+        message: {
+          type: "status",
+          payload: {
+            status: "server_info",
+            serverId: "lean-test-daemon",
+            version: "0.21.5-test",
+            protocolVersion: 1,
+            features: {},
+          },
+        },
+      }));
+    });
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = httpServer.address();
+    assert.ok(address && typeof address === "object");
+    await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: `127.0.0.1:${address.port}` } }), "utf8");
+    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
+
+    const client = new LocalDaemonClient({ home: dir });
+    try {
+      const conn = await client.connect();
+      assert.equal(conn.getConnectionState().status, "connected");
+      assert.ok(hellos.length >= 1, "the lean default factory must complete the real hello handshake");
+      assert.match(String(hellos[0]!.clientId), /^dsh-orchestrator-/);
+      assert.deepEqual(hellos[0]!.auth, { kind: "localCredential", token: "test-cred" });
+    } finally {
+      await client.dispose();
+    }
+  } finally {
+    for (const socket of wss.clients) socket.terminate();
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -452,6 +452,29 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
         </Text>
       )}
 
+      {/* B-DSH-2（默认关闭）：原生用量面板池状态开关。独立于总开关，始终可见；
+          保存后经设置订阅动态生效，无需重启插件。 */}
+      <SettingsCard>
+        <SettingsSwitch
+          testID="dsh-usage-panel-enabled"
+          label="在原生「用量」面板显示 DSH 池状态"
+          hint="在 Paseo 原生「用量」面板中显示 DSH 供应商池健康与熔断状态（默认关闭；当前供应商接口不提供数值剩余额度，开启后仅显示可用与熔断概况）"
+          value={values.usagePanelEnabled}
+          onValueChange={async (usagePanelEnabled) => {
+            if (savingSettingsRef.current) return;
+            savingSettingsRef.current = true;
+            try {
+              await settings.save({ ...values, usagePanelEnabled }, settings.revision);
+            } catch {
+              // saveError is surfaced by useSettings
+            } finally {
+              savingSettingsRef.current = false;
+            }
+          }}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
       <SupplierManagerSection theme={theme} onRegistryChanged={handleRegistryChanged} />
 
       {!values.enabled ? (

@@ -38,6 +38,7 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
   const cleanups: Array<() => void> = [];
   const notificationCalls: Array<Record<string, unknown>> = [];
   let provider: unknown;
+  let usageSource: unknown;
 
   const server = {
     registerSettings: () => ({
@@ -58,6 +59,9 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
     registerProvider: (value: unknown) => {
       provider = value;
     },
+    registerUsageSource: (value: unknown) => {
+      usageSource = value;
+    },
     notifications: {
       send: async (input: Record<string, unknown>) => {
         notificationCalls.push(input);
@@ -74,6 +78,7 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
     cleanups,
     notificationCalls,
     getProvider: () => provider,
+    getUsageSource: () => usageSource,
     setReady(values: Partial<OrchestratorSettingsValues>) {
       settingsState = { status: "ready", revision: String(Date.now()), values: { ...DEFAULT_SETTINGS, ...values } };
     },
@@ -1768,6 +1773,68 @@ test("entry wires server.notifications into the engine: failover exhaustion push
     assert.equal(call.key, `dsh-orch:all-exhausted:${jobId}:r0`);
     assert.deepEqual(call.open, { type: "agent", agentId: "parent-1" });
     assert.match(String(call.title), /全源耗尽/);
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("B-DSH-2: entry registers the pool usage source default-off and the settings gate toggles it dynamically", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-usage-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  const api = paseo.asApi();
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (paseoApi: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+  const fake = fakeServer();
+  const cleanup = createServerContribution({
+    createDaemonClient: () => new EntryDaemon() as never,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  try {
+    const source = fake.getUsageSource() as {
+      id: string;
+      label: string;
+      provider: string;
+      providers: string[];
+      refresh: string;
+      cacheTtlMs: number;
+      discover: (scope: { kind: "global" }) => Promise<Array<{ key: string }>>;
+      fetch: (input: { mode: "pool" }) => Promise<{ status: string; windows?: unknown[] }>;
+    };
+    assert.ok(source, "registerUsageSource must be called at entry");
+    assert.equal(source.id, "dsh-orchestrator-pool");
+    assert.equal(source.label, "DeepSeek Harness (DSH)");
+    assert.equal(source.provider, "dsh-managed");
+    assert.deepEqual(source.providers, ["dsh-managed"]);
+    assert.equal(source.refresh, "automatic");
+    assert.equal(source.cacheTtlMs, 60_000);
+
+    // 默认态（usagePanelEnabled=false）：零条目、零拉取。
+    assert.deepEqual(await source.discover({ kind: "global" }), []);
+
+    // 打开开关并经 RPC 刷新设置门：同一注册实例动态生效，无需重启插件。
+    fake.setReady({ usagePanelEnabled: true });
+    await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+    const accounts = await source.discover({ kind: "global" });
+    assert.equal(accounts.length, 1);
+    assert.equal(accounts[0]!.key, "dsh-pool");
+    const report = await source.fetch({ mode: "pool" });
+    assert.equal(report.status, "available");
+    assert.deepEqual(report.windows, [], "无数值余量：windows 恒为空");
+
+    // 关闭开关：立即回到零条目。
+    fake.setReady({ usagePanelEnabled: false });
+    await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+    assert.deepEqual(await source.discover({ kind: "global" }), []);
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;

@@ -70,6 +70,8 @@ test("orchestratorSettingsSchema accepts and strips legacy manual model/thinking
     autoAccept: false,
     enforceManualDeepSeekHigh: false,
     supplierPriority: "tp2,tp1",
+    // B-DSH-2：新增用量面板开关强制默认 false；旧持久化文档未设置时按默认解析。
+    usagePanelEnabled: false,
   });
   assert.equal("targetModel" in parsed, false);
   assert.equal("thinkingOptionId" in parsed, false);

@@ -37,6 +37,7 @@ import {
 import { redactSecretFromError } from "./model-fetcher.ts";
 import { MANAGED_DSH_PROVIDER_ID, parseDshModelEntry } from "./models.ts";
 import { sanitizePromptConfigText } from "./prompt.ts";
+import { DSH_TIMELINE_NOTICE_KIND, DSH_TIMELINE_NOTICE_VERSION, type DshTimelineNotice } from "../shared/contracts.ts";
 import type { SupplierRegistryDocument } from "../shared/suppliers.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
@@ -229,6 +230,12 @@ interface SessionRecord {
   lastConfig: ProviderConfigState | null;
   activeTurnId: string | null;
   lastTurnErrorText: string;
+  /**
+   * B-DSH-1: the latest turn ended in failure (set on turn failed / runtime_failed, cleared on
+   * turn start / successful completion). Classifies a later supplier switch as failover vs
+   * manual/config from observable session state only — no external hint is trusted.
+   */
+  lastTurnFailed: boolean;
   activeTurnStartedAt: number | null;
   registeredSuppliers: ReadonlySet<string> | null;
 
@@ -292,6 +299,10 @@ export const DEFAULT_DEFERRED_CAPABILITIES = [
   "session.persistence",
   "session.launch_wrap",
   "request.cancel",
+  // B-DSH-1 (#13453): the wrapper itself emits structured plugin timeline notices for
+  // mid-stream supplier switches and auto-resume; the host merges assistant chunks across
+  // plugin items, so a notice never cuts a streaming reply.
+  "timeline.plugin",
 ] as const;
 const DEFAULT_DEFERRED_CAPABILITIES_SET = new Set<string>(DEFAULT_DEFERRED_CAPABILITIES);
 
@@ -818,6 +829,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const deferredCapabilitiesBase = Array.isArray(request.capabilities)
         ? request.capabilities.filter((cap) => DEFAULT_DEFERRED_CAPABILITIES_SET.has(cap))
         : [...DEFAULT_DEFERRED_CAPABILITIES];
+      // B-DSH-1: mirrors the deferred fallback semantics — an omitted capability list (legacy
+      // host / test) means the full default set, so the wrapper may advertise timeline.plugin.
+      const hostOfferedTimelinePlugin =
+        !Array.isArray(request.capabilities) || request.capabilities.includes("timeline.plugin");
       // No enabled managed model accepts images: drop prompt.image from the deferred set
       // (also filtered out of the static set forwarded to the inner SDK via ensureInner).
       const deferredCapabilities =
@@ -854,6 +869,31 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           clientMessageId,
           result: { type: "failed", error: { message } },
         });
+
+      // ---- B-DSH-1 (#13453): structured, redacted mid-stream session notices ----
+      // Emitted ONLY when the connection negotiated timeline.plugin. Data carries sanitized
+      // supplier aliases, a reason category and a timestamp — never API keys, tokens, full
+      // URLs, prompt text or any other credential material.
+      const noticeSupplierLabel = (value: string): string => {
+        const clean = sanitizePromptConfigText(value);
+        return clean.length > 40 ? `${clean.slice(0, 40)}…` : clean;
+      };
+      const emitSessionNotice = (record: SessionRecord, notice: DshTimelineNotice): void => {
+        if (closed || !advertisedCapabilitiesSet?.has("timeline.plugin")) return;
+        emitToAll({
+          type: "timeline.item",
+          sessionId: record.sessionId,
+          timestamp: notice.at,
+          item: {
+            id: `dsh-notice-${randomUUID()}`,
+            type: "plugin",
+            pluginId: "dsh-orchestrator",
+            kind: DSH_TIMELINE_NOTICE_KIND,
+            version: DSH_TIMELINE_NOTICE_VERSION,
+            data: notice,
+          },
+        });
+      };
 
       const clearRecordTimers = (record: SessionRecord) => {
         if (record.fallbackCloseTimer) {
@@ -1294,7 +1334,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
       const clipOpenedCapabilities = (event: Extract<ProviderEvent, { type: "session.opened" }>) => {
         if (advertisedCapabilitiesSet && Array.isArray(event.capabilities)) {
-          return { ...event, capabilities: event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap)) };
+          const clipped = event.capabilities.filter((cap) => advertisedCapabilitiesSet!.has(cap));
+          // B-DSH-1: the wrapper itself emits plugin notices, so a session on a connection that
+          // advertises timeline.plugin reports it too (host requires opened ⊆ connection caps).
+          if (advertisedCapabilitiesSet.has("timeline.plugin") && !clipped.includes("timeline.plugin")) {
+            clipped.push("timeline.plugin");
+          }
+          return { ...event, capabilities: clipped };
         }
         return event;
       };
@@ -1426,6 +1472,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (event.type === "session.runtime_failed") {
           const record = sessionsById.get(event.sessionId) ?? awaitingCloseById.get(event.sessionId);
           if (!record) return;
+          record.lastTurnFailed = true;
           const structured = options.proxy.consumeLatestFailure(event.sessionId, record.activeSupplier);
           const lastErrText = record.lastTurnErrorText;
           resetTurnState(record);
@@ -1486,7 +1533,27 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               const pending = record.pendingConfigRequests.get(event.requestId);
               record.pendingConfigRequests.delete(event.requestId);
               if (pending) {
-                if (pending.pendingSupplier) record.activeSupplier = pending.pendingSupplier;
+                if (pending.pendingSupplier) {
+                  const previousSupplier = record.activeSupplier;
+                  record.activeSupplier = pending.pendingSupplier;
+                  // B-DSH-1: a confirmed supplier change on a live session emits one redacted
+                  // notice. The reason category comes from observable turn state: a failure
+                  // since the last successful turn means failover, otherwise config change.
+                  if (previousSupplier && previousSupplier !== pending.pendingSupplier) {
+                    const reason: "failover" | "config" = record.lastTurnFailed ? "failover" : "config";
+                    const fromSupplier = noticeSupplierLabel(previousSupplier);
+                    const toSupplier = noticeSupplierLabel(pending.pendingSupplier);
+                    emitSessionNotice(record, {
+                      event: "supplier_switch",
+                      summary: `供应商已切换：${fromSupplier} → ${toSupplier}（${reason === "failover" ? "故障转移" : "配置调整"}）`,
+                      at: new Date().toISOString(),
+                      fromSupplier,
+                      toSupplier,
+                      reason,
+                    });
+                    record.lastTurnFailed = false;
+                  }
+                }
                 if (pending.pendingModelId !== undefined) record.activeModelId = pending.pendingModelId;
                 if (pending.pendingAutoAccept !== undefined) {
                   record.autoAccept = pending.pendingAutoAccept;
@@ -1695,12 +1762,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             options.proxy.clearSessionFailures(event.sessionId);
             record.activeTurnId = event.turnId;
             record.lastTurnErrorText = "";
+            record.lastTurnFailed = false;
             record.activeTurnStartedAt = Date.now();
             emitToAll(event);
             return;
           }
           if (event.state === "canceled") {
             options.proxy.clearSessionFailures(event.sessionId);
+            record.lastTurnFailed = false;
             resetTurnState(record);
             emitToAll(event);
             return;
@@ -1712,6 +1781,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               record.activeTurnStartedAt ?? undefined,
             );
             const lastErrText = record.lastTurnErrorText;
+            record.lastTurnFailed = true;
             resetTurnState(record);
             emitToAll(
               structured
@@ -1729,6 +1799,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             const lastErrText = record.lastTurnErrorText;
             resetTurnState(record);
             if (structured) {
+              record.lastTurnFailed = true;
               emitToAll({
                 type: "session.turn",
                 sessionId: event.sessionId,
@@ -1738,6 +1809,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               });
               return;
             }
+            record.lastTurnFailed = false;
             emitToAll(event);
             return;
           }
@@ -1960,6 +2032,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           promptRegistry.set(cmid, { sessionId: record.sessionId, routeToken: record.routeToken });
           try {
             await inner.send(input);
+            // B-DSH-1: the engine's automatic failover resume carries the authoritative
+            // `dsh-orch:resume:` clientMessageId anchor (send messageId → prompt clientMessageId).
+            // Emit one redacted notice AFTER the inner send succeeded; user prompts and
+            // follow-up rounds never match this prefix and stay silent.
+            if (cmid.startsWith("dsh-orch:resume:")) {
+              const supplier = noticeSupplierLabel(record.activeSupplier || supplierFromModelId(record.activeModelId));
+              emitSessionNotice(record, {
+                event: "auto_resume",
+                summary: supplier ? `已自动续跑（当前供应商：${supplier}）` : "已自动续跑",
+                at: new Date().toISOString(),
+                ...(supplier ? { supplier } : {}),
+              });
+            }
           } catch (err) {
             record.pendingPromptClientMessageIds.delete(cmid);
             promptRegistry.delete(cmid);
@@ -2435,6 +2520,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             lastConfig: null,
             activeTurnId: null,
             lastTurnErrorText: "",
+            lastTurnFailed: false,
             activeTurnStartedAt: null,
             registeredSuppliers: null,
             resourcesReleased: false,
@@ -2696,10 +2782,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       }
 
       if (raced.kind === "inner") {
-        advertisedCapabilitiesSet = new Set(raced.inner.capabilities);
+        // B-DSH-1: the wrapper itself can emit plugin notices even when the inner DSH connection
+        // does not offer timeline.plugin; advertise it whenever the host offered it.
+        const capabilities =
+          hostOfferedTimelinePlugin && !raced.inner.capabilities.includes("timeline.plugin")
+            ? [...raced.inner.capabilities, "timeline.plugin"]
+            : raced.inner.capabilities;
+        advertisedCapabilitiesSet = new Set(capabilities);
         return {
           version: raced.inner.version,
-          capabilities: raced.inner.capabilities,
+          capabilities,
           send,
           onEvent,
           close,

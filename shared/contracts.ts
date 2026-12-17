@@ -129,6 +129,26 @@ export const statusUpdates = defineSubscription({
   event: SnapshotSchema,
 });
 
+// B-DSH-1 (#13453): 托管会话流中切换/续跑提示的结构化 plugin 时间线项数据契约。
+// 服务端发射与客户端渲染共用这一权威 schema；内容仅含脱敏后的简洁中文摘要、
+// 供应商别名、原因类别与时间戳，绝不包含 API key、token、完整 URL 或凭据。
+export const DSH_TIMELINE_NOTICE_KIND = "dsh-orchestrator.notice";
+export const DSH_TIMELINE_NOTICE_VERSION = 1;
+
+export const DshTimelineNoticeSchema = z.object({
+  event: z.enum(["supplier_switch", "auto_resume"]),
+  summary: z.string().min(1).max(200),
+  /** ISO 8601 事件时间戳。 */
+  at: z.string().min(1),
+  fromSupplier: z.string().optional(),
+  toSupplier: z.string().optional(),
+  /** auto_resume 时的当前供应商别名。 */
+  supplier: z.string().optional(),
+  /** supplier_switch 的原因类别：failover=故障转移（前一轮失败），config=配置调整。 */
+  reason: z.enum(["failover", "config"]).optional(),
+});
+export type DshTimelineNotice = z.infer<typeof DshTimelineNoticeSchema>;
+
 export const SupplierRegistryStateSchema = z.object({
   document: SupplierRegistryDocumentSchema,
   suppliers: z.array(SupplierPublicViewSchema),

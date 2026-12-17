@@ -257,6 +257,34 @@ test("master switch saves the enabled flag", async () => {
   handle.instance.unmount();
 });
 
+test("B-DSH-2: usage panel switch defaults to false, carries the honest hint and saves toggles", async () => {
+  const { saves } = setupScreen();
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  const toggle = findByTestId(handle.tree, "dsh-usage-panel-enabled");
+  assert.ok(toggle, "usage panel switch must render");
+  assert.equal(toggle!.props.value, false, "强制默认不启用");
+  assert.equal(toggle!.props.label, "在原生「用量」面板显示 DSH 池状态");
+  assert.equal(
+    toggle!.props.hint,
+    "在 Paseo 原生「用量」面板中显示 DSH 供应商池健康与熔断状态（默认关闭；当前供应商接口不提供数值剩余额度，开启后仅显示可用与熔断概况）",
+  );
+  (toggle!.props.onValueChange as (value: boolean) => void)(true);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0]!.values.usagePanelEnabled, true);
+  handle.instance.unmount();
+});
+
+test("B-DSH-2: usage panel switch stays reachable while orchestration is paused", async () => {
+  setupScreen({ enabled: false });
+  mockSnapshotRpc(makeSnapshot());
+  const handle = await renderReady();
+  const toggle = findByTestId(handle.tree, "dsh-usage-panel-enabled");
+  assert.ok(toggle, "池状态源独立于编排总开关，暂停时仍可配置");
+  assert.equal(toggle!.props.value, false);
+  handle.instance.unmount();
+});
+
 /* ------------------------------ strategy section: auto-decision only ------------------------------ */
 
 const REMOVED_MANUAL_TEST_IDS = [

@@ -5,14 +5,23 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocket as NodeWebSocket } from "ws";
 import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
+// A-DSH-1: the public lean node entry parses protocol envelopes without evaluating the
+// 11.5 MB AOT validator, the full Zod message schemas or the relay E2EE code upfront.
+// Every short-lived background connection (in-place model switch, recovery, notification
+// redelivery, close reconciliation) therefore skips that per-connection heap load.
+// Everything this plugin calls lives on DaemonClientCore, so behavior is unchanged
+// (same verified pattern as antigravity-accounts server/paseo-client.ts).
+import { createLeanHostClient } from "@getpaseo/client/node/lean";
 import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 
-export type DaemonHostClient = ReturnType<typeof createHostClient>;
+export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
+
+/** A-DSH-1: the single default client factory — the official lean node client. */
+export const defaultLocalDaemonClientFactory: typeof createLeanHostClient = createLeanHostClient;
 
 export interface LocalDaemonClientOptions {
-  createClient?: typeof createHostClient;
+  createClient?: typeof createLeanHostClient;
   createApi?: typeof createPaseoApi;
   home?: string;
 }
@@ -92,7 +101,7 @@ export function normalizeLocalIpcEndpoint(value: unknown): LocalIpcEndpoint | nu
 
 /** The dual-track resolution result consumed by the dialer and the hello-auth boundary. */
 export interface ResolvedLocalDaemonEndpoint {
-  /** Connection string passed to createHostClient. */
+  /** Connection string passed to createLeanHostClient. */
   endpoint: string;
   /** True when dialing the daemon's private owner IPC: hello must NOT carry localCredential. */
   isOwnerIpc: boolean;
@@ -219,7 +228,7 @@ function createIpcTransportFactory(socketPath: string): DaemonTransportFactory {
 
 export class LocalDaemonClient {
   readonly home: string;
-  readonly #createClient: typeof createHostClient;
+  readonly #createClient: typeof createLeanHostClient;
   readonly #createApi: typeof createPaseoApi;
   readonly #clientId = `dsh-orchestrator-${process.pid}-${randomUUID().slice(0, 8)}`;
   #seq = 0;
@@ -231,7 +240,7 @@ export class LocalDaemonClient {
 
   constructor(options?: LocalDaemonClientOptions) {
     this.home = options?.home ?? expandPaseoHomePrefix(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"));
-    this.#createClient = options?.createClient ?? createHostClient;
+    this.#createClient = options?.createClient ?? defaultLocalDaemonClientFactory;
     this.#createApi = options?.createApi ?? createPaseoApi;
   }
 

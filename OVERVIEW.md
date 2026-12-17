@@ -6,9 +6,9 @@ loopback upstream proxy with per-session patch overlays, translates the `auto_ac
 bridges the ACP `session/load` ↔ `session/resume` dialects, and acts as the authoritative error
 boundary that turns upstream failures into deterministic provider errors.
 
-## Provider contract (Paseo 0.21.4+)
+## Provider contract (Paseo 0.21.5+)
 
-The plugin requires Paseo `>=0.21.4` (Paseo 0.21.4 or later) and registers `dsh-managed`
+The plugin requires Paseo `>=0.21.5` (Paseo 0.21.5 or later) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
@@ -26,6 +26,46 @@ against the official `ProviderRegistration` contract:
   and permission requests. The wrapper forwards both unchanged; it does not re-parse names itself.
 - The managed catalog declares no modes (`modes: []`), so `permissionTier` has no mode to annotate.
   Unattended behavior is carried by the `auto_accept` option, not by a mode.
+- `timeline.plugin` (B-DSH-1, #13453): the deferred capability set and the wrapper's session
+  reporting carry `timeline.plugin` whenever the host offers it, so the wrapper can emit its own
+  structured plugin timeline items mid-stream without cutting a streaming reply.
+
+## Mid-stream switch / resume notices (B-DSH-1, #13453)
+
+When a managed session's supplier changes on a confirmed in-place configure, or the orchestrator
+automatically resumes a failed task in place (authoritative `dsh-orch:resume:` prompt anchor), the
+wrapper emits one structured `plugin` timeline item (`kind: "dsh-orchestrator.notice"`, version 1)
+into that session. Paseo 0.21.5 merges assistant chunks across plugin items (#13453), so the notice
+never interrupts a streaming reply. The item data carries only a sanitized single-line Chinese
+summary, supplier aliases, a reason category (`failover` after a failed turn, `config` otherwise)
+and an ISO timestamp — never API keys, tokens, full URLs or prompt text. The client registers a
+compact single-line renderer through the official `client.addTimelineRenderer` using theme
+semantic tokens; it matches only this plugin's kind/version and leaves built-in messages untouched.
+Notices are emitted only when the connection negotiated `timeline.plugin`.
+
+## Native usage panel pool source (B-DSH-2, default OFF)
+
+The plugin registers an official `UsageSourceRegistration` (`id: "dsh-orchestrator-pool"`,
+`provider: "dsh-managed"`, `refresh: "automatic"`, `cacheTtlMs: 60_000`) gated by the
+`usagePanelEnabled` setting, which defaults to `false`. While off, `discover()` returns `[]` —
+the native usage panel shows zero entries and performs zero fetches; toggling the setting takes
+effect dynamically through the settings subscription without a plugin restart. When enabled,
+discovery returns one stable pool entry (`key: "dsh-pool"`, never a credential or email) and
+`fetch()` reads only the in-memory supplier registry and breaker state (zero vendor requests),
+reporting `status: "available"` with `windows: []` and honest details: available/total suppliers,
+available/total model channels, tripped channel count, the active default-route overview, and the
+explicit note that the current supplier APIs expose no numeric remaining quota. No percentage or
+progress bar is ever fabricated.
+
+## Lean local daemon client (A-DSH-1)
+
+Background daemon connections (in-place model switching, recovery, notification redelivery, close
+reconciliation) use the official `createLeanHostClient` from `@getpaseo/client/node/lean`. The lean
+client parses protocol envelopes without preloading the 11.5 MB AOT validator, the full Zod message
+schemas or relay E2EE, removing that heap load from every short-lived connection. Everything the
+plugin calls lives on `DaemonClientCore`, so behavior is unchanged; the dual-track local endpoint
+resolution, owner-IPC credential boundary and one-shot stale-endpoint fallback described below all
+apply unchanged. The test injection type is `typeof createLeanHostClient`.
 
 ## User-facing notifications
 

@@ -34,6 +34,10 @@ export const orchestratorSettingsSchema = z.object({
   autoAccept: z.boolean().default(true),
   enforceManualDeepSeekHigh: z.boolean().default(true),
   supplierPriority: z.string().default(""),
+  // B-DSH-2（用户拍板 2b，强制默认不启用）：原生「用量」面板的 DSH 池状态源开关。
+  // 默认 false：discover() 返回 []，原生面板零条目、零拉取；修改后经设置订阅动态生效，
+  // 无需重启插件。旧持久化文档未设置该字段时按默认 false 解析，行为与升级前完全一致。
+  usagePanelEnabled: z.boolean().default(false),
 });
 
 export type OrchestratorSettingsValues = z.infer<typeof orchestratorSettingsSchema>;

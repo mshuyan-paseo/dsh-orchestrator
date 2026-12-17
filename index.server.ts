@@ -8,12 +8,13 @@ import { DshOrchestrator } from "./server/engine.ts";
 import { LocalDaemonClient } from "./server/local-daemon.ts";
 import { createManagedDshProvider } from "./server/managed-provider.ts";
 import { fetchUpstreamModels } from "./server/model-fetcher.ts";
-import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache, summarizeAvailableModels } from "./server/models.ts";
+import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache, parseDshModelEntry, summarizeAvailableModels } from "./server/models.ts";
 import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt, ORCHESTRATOR_TOOL_NAMES, selectOrchestratorTools, shouldInjectOrchestrator, type DynamicPromptContext, type OrchestratorToolName } from "./server/prompt.ts";
 import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
+import { buildDshPoolHealthView, createDshUsageSource } from "./server/usage-source.ts";
 import {
   clearBreaker,
   deleteSupplier,
@@ -131,6 +132,26 @@ export function createServerContribution(options?: ServerContributionOptions) {
       handle: server.registerSettings(orchestratorSettings),
       isDisposed: () => disposed,
     });
+
+    // B-DSH-2（默认关闭）：原生「用量」面板的 DSH 池健康状态源。discover() 每次读取实时
+    // 设置门（订阅推送），修改 usagePanelEnabled 后无需重启插件即动态生效；fetch() 只读
+    // 内存中的供应商注册表与熔断器状态，零厂商请求。守卫可选链兼容无该成员的宿主/测试替身。
+    server.registerUsageSource?.(
+      createDshUsageSource({
+        isEnabled: () => settingsGate.values.usagePanelEnabled,
+        readPool: () => {
+          const candidates = supplierStore.buildRawProviderModels().map(parseDshModelEntry);
+          const nowMs = Date.now();
+          return buildDshPoolHealthView({
+            document: supplierStore.getDocument(),
+            statuses: store.buildSupplierStatuses(candidates, nowMs),
+            defaultModelName: supplierStore.resolveEffectiveDefaultModelName(),
+            degraded: store.isDegraded,
+            nowMs,
+          });
+        },
+      }),
+    );
 
     const clearRecoveryTimer = () => {
       if (recoveryTimer) clearTimeout(recoveryTimer);
