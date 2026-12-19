@@ -33,18 +33,34 @@
  *
  * Exit codes: 0 pass; 1 environment/locate/version; 2 host compile failure (host
  * error text passed through verbatim).
- * Usage: node scripts/check-host-compile.mjs [pluginDir]   (default: cwd)
+ * Usage: node scripts/check-host-compile.mjs [pluginDir] [--managed-install]
+ *
+ * --managed-install (dispatch 34-S5 addendum): simulates the MANAGED install
+ * shape before compiling — the plugin dir is copied to a temp dir (node_modules
+ * and .git excluded), `npm ci --omit=dev` (the manifest build command) runs
+ * there, and the REAL host compiler compiles THAT tree. This catches dev-only
+ * type dependencies that the dev tree hides but a managed install omits
+ * (e.g. @getpaseo/protocol 0.22.0's ws-outbound.aot.d.ts importing "zod-aot").
+ * In this mode the installed-@getpaseo/plugin equality precheck is skipped:
+ * managed installs intentionally omit the host-externalized SDK devDep, and
+ * the daemon load path performs no such check either. Runtime-declared
+ * @getpaseo/* dependencies are still verified at their declared versions.
+ * The temp tree is removed on exit (every exit path).
  *
  * Known tradeoff (GATE-REDESIGN §1): dist/server/server/plugins/compiler-build.js is
  * an internal host path, not public API. A host upgrade that moves it fails LOUDLY
  * here instead of drifting silently like a hand-written rule copy.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const PLUGIN_DIR = path.resolve(process.argv[2] ?? process.cwd());
+const ARGS = process.argv.slice(2);
+const MANAGED_FLAG = '--managed-install';
+const MANAGED_MARK = 'PASEO_HOST_COMPILE_MANAGED';
+let PLUGIN_DIR = path.resolve(ARGS.find((arg) => !arg.startsWith('--')) ?? process.cwd());
 const COMPILER_REL = path.join('dist', 'server', 'server', 'plugins', 'compiler-build.js');
 const INNER_MARK = 'PASEO_HOST_COMPILE_INNER';
 
@@ -247,10 +263,31 @@ async function inner(compilerPath, serverDir, declared) {
     fail(`version mismatch: host @getpaseo/server=${hostVersion} but repo declares @getpaseo/plugin=${JSON.stringify(declared)} (must be exactly equal; range declarations are not accepted — they release in sync)`);
   }
   // v3-r3 S1: installed SDK must equal host too (stale node_modules cannot ride on a
-  // matching declaration).
-  const installed = installedSdkVersion();
-  if (installed.version !== hostVersion) {
-    fail(`installed SDK mismatch: node_modules/@getpaseo/plugin=${installed.version} (at ${installed.dir}) but host @getpaseo/server=${hostVersion}; run npm install to align the installed SDK`);
+  // matching declaration). Managed-install mode skips this precheck: npm ci --omit=dev
+  // intentionally omits the host-externalized @getpaseo/plugin devDep, and the daemon
+  // load path performs no such check. Runtime-declared @getpaseo/* deps are verified instead.
+  let installedLabel;
+  if (process.env[MANAGED_MARK]) {
+    const managedPkg = readJson(path.join(PLUGIN_DIR, 'package.json'));
+    for (const name of ['@getpaseo/plugin', '@getpaseo/client', '@getpaseo/protocol']) {
+      const declaredRuntime = managedPkg.dependencies?.[name];
+      if (!declaredRuntime) continue;
+      const manifest = path.join(PLUGIN_DIR, 'node_modules', name, 'package.json');
+      if (!existsSync(manifest)) {
+        fail(`managed-install: runtime dependency ${name}=${declaredRuntime} is missing after npm ci --omit=dev`);
+      }
+      const runtimeVersion = readJson(manifest).version;
+      if (runtimeVersion !== declaredRuntime) {
+        fail(`managed-install: runtime dependency ${name} installed ${runtimeVersion} != declared ${declaredRuntime}`);
+      }
+    }
+    installedLabel = 'omit-dev';
+  } else {
+    const installed = installedSdkVersion();
+    if (installed.version !== hostVersion) {
+      fail(`installed SDK mismatch: node_modules/@getpaseo/plugin=${installed.version} (at ${installed.dir}) but host @getpaseo/server=${hostVersion}; run npm install to align the installed SDK`);
+    }
+    installedLabel = installed.version;
   }
   const t0 = Date.now();
   let mod;
@@ -264,12 +301,46 @@ async function inner(compilerPath, serverDir, declared) {
   }
   try {
     const result = await mod.compileDirectoryPlugin(PLUGIN_DIR, hostVersion);
-    console.log(`[check-host-compile] PASS host=${hostVersion} installedSdk=${installed.version} id=${result.manifest.id} clientBytes=${result.clientBundle?.length ?? 0} serverBytes=${result.serverBundle?.length ?? 0} compileMs=${Date.now() - t0}`);
+    const managedTag = process.env[MANAGED_MARK] ? ' managed-install=ci-omit-dev' : '';
+    console.log(`[check-host-compile] PASS host=${hostVersion} installedSdk=${installedLabel}${managedTag} id=${result.manifest.id} clientBytes=${result.clientBundle?.length ?? 0} serverBytes=${result.serverBundle?.length ?? 0} compileMs=${Date.now() - t0}`);
     process.exit(0);
   } catch (error) {
     console.error(`[check-host-compile] FAIL host=${hostVersion} compile error:\n${error?.message ?? error}`);
     process.exit(2);
   }
+}
+
+// --managed-install: copy the plugin dir to a temp tree, run npm ci --omit=dev
+// there, then run the normal locate/compile flow against THAT tree. The outer
+// process owns the temp tree; the Electron-as-node inner child inherits the
+// MANAGED_MARK env and never re-creates or removes it.
+if (ARGS.includes(MANAGED_FLAG) && !process.env[INNER_MARK]) {
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'paseo-managed-'));
+  process.on('exit', () => {
+    try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* best effort */ }
+  });
+  const copyDir = path.join(tempRoot, 'repo');
+  const excluded = new Set(['node_modules', '.git']);
+  cpSync(PLUGIN_DIR, copyDir, {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(PLUGIN_DIR, src);
+      return !rel.split(/[\\/]/).some((segment) => excluded.has(segment));
+    },
+  });
+  console.log(`[check-host-compile] managed-install: copied plugin tree -> ${copyDir} (node_modules/.git excluded)`);
+  const ciArgs = ['ci', '--omit=dev', '--no-audit', '--no-fund'];
+  const ciOptions = { cwd: copyDir, encoding: 'utf8', windowsHide: true, timeout: 600000, maxBuffer: 64 * 1024 * 1024 };
+  const ci = process.platform === 'win32'
+    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...ciArgs], ciOptions)
+    : spawnSync('npm', ciArgs, ciOptions);
+  if (ci.status !== 0) {
+    const tail = ((ci.stderr || '') + '\n' + (ci.stdout || '')).trim().split('\n').slice(-30).join('\n');
+    fail(`managed-install: npm ci --omit=dev failed (exit ${ci.status}):\n${tail}`);
+  }
+  console.log('[check-host-compile] managed-install: npm ci --omit=dev OK');
+  PLUGIN_DIR = copyDir;
+  process.env[MANAGED_MARK] = '1';
 }
 
 const declared = declaredSdkVersion();
