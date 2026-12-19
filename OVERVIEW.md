@@ -289,6 +289,31 @@ This is an upstream packaging gap, not a plugin API change — details and measu
 
 ## Version notes
 
+### v0.9.3 (2026-12-19) — Paseo 0.22.0 adaptation (R13, dispatch 34/36)
+
+- SDK pins raised to 0.22.0 (`@getpaseo/plugin` dev, `@getpaseo/client` runtime).
+  `requirements.paseo` stays `>=0.21.5`: the bundled client speaks the unchanged hello wire
+  format and no 0.22.0-only host API is used, so this is a compatibility release (patch).
+- The single local-daemon dial boundary now passes the safely-read `local-credential` token
+  once per open as the static `DaemonClientConfig.legacyLocalCredential` string (0.22.0
+  removed the per-attempt `localCredential` function). Owner IPC still never reads or sends
+  a credential; the hello wire format (`auth.kind = "localCredential"`) is unchanged.
+- Shared connection module synced (dispatch 34-S5): 0.22.0 contract notes plus the
+  old-supervisor `worker-owner-endpoint.json` compatibility fallback (fail-closed adoption).
+- DSH upgrade hint fixed: `DSH_UPGRADE_COMMAND` now carries
+  `--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs` — npm 11
+  skips dependency install scripts by default, so the old hint installed dsh without its
+  native modules. Version gate and real-dsh E2E re-verified on 0.3.0-rc.4 (drop-in;
+  `MIN_DSH_VERSION` stays `0.3.0-rc.2`).
+- New type-only runtime dependency `zod-aot` (public npm, exact pin `0.21.9`): protocol
+  0.22.0's published AOT declaration file imports `CompiledSchema` from it while upstream
+  ships it only as a devDependency, which made the host compiler reject any plugin bundling
+  client 0.22.0. Declared in `dependencies` so the manifest build (`npm ci --omit=dev`)
+  installs it; it never enters the plugin bundle (verified on the managed-install
+  simulation's compiled output).
+- Gate sync (dispatch 36): `scripts/check-host-compile.mjs` gains `--managed-install`
+  (temp copy + `npm ci --omit=dev` + real host compiler), now a mandatory pre-release check.
+
 ### v0.9.2 (2026-12-19) — shared local-daemon connection module (R10, dispatch 27A/29A)
 
 - Local daemon address resolution, multi-listen comma-split, wildcard mapping, local-only filtering, readiness/no-address error classification and the credential read are delegated to the fleet-shared `server/local-daemon-connection.ts` module (synced byte-identical from `scripts/templates/local-daemon-connection.ts` across the five connector plugins; `node:` builtins only). `server/local-daemon.ts` keeps the `LocalDaemonClient` dialer, the guarded `readLocalCredentialSafe` boundary and all source-text forward-contract patterns (`#openClient` re-resolves `paseo.pid`, owner IPC skips the credential, `createConnection: () => netConnect(socketPath)`, ErrorEvent unwrap). Behavior is unchanged; multi-listen `daemon.listen` values are now split correctly and the supervisor restart window (`paseo.pid.listen` null) is classified `not-ready` (wait) versus a genuine `no-address` config error.
