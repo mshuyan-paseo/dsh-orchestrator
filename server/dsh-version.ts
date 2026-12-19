@@ -2,10 +2,18 @@
  * dsh CLI version contract. Managed overlays insert `@deepseek-ai/dsh-llm-pi-ai/provider` rows,
  * a module subpath first exported by dsh 0.3.0; dsh 0.2.x rejects it with
  * `ERR_PACKAGE_PATH_NOT_EXPORTED` and every managed `session/new` then fails with
- * `no adapter registered for provider "<supplier>"`. The plugin is verified against 0.3.0-rc.2.
+ * `no adapter registered for provider "<supplier>"`. The plugin is verified against 0.3.0-rc.2
+ * and re-verified on 0.3.0-rc.4 (drop-in; MIN_DSH_VERSION unchanged).
  */
 export const MIN_DSH_VERSION = "0.3.0-rc.2";
-export const DSH_UPGRADE_COMMAND = "npm i -g @deepseek-ai/dsh@latest";
+/**
+ * npm 11 does not run dependency install scripts by default, so the upgrade hint must allow-list
+ * dsh's native-module scripts: @deepseek-ai/dsh-subprocess-local (postinstall spawn helper),
+ * koffi, node-pty and protobufjs. The list is unchanged for 0.3.0-rc.4 (rc.2 install tree +
+ * rc.4 package audit, dispatch 32B §5.4).
+ */
+export const DSH_UPGRADE_COMMAND =
+  "npm i -g @deepseek-ai/dsh@latest --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs";
 
 interface ParsedVersion {
   core: [number, number, number];

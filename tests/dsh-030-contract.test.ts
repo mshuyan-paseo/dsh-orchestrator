@@ -13,6 +13,7 @@ import type {
 import {
   assessDshVersion,
   compareDshVersions,
+  DSH_UPGRADE_COMMAND,
   explainDshCompatError,
   MIN_DSH_VERSION,
   parseDshVersion,
@@ -43,17 +44,26 @@ test("dsh version helpers follow SemVer precedence including prereleases", () =>
   assert.equal(compareDshVersions("0.3.0-alpha.1", "0.3.0-rc.1"), -1);
   assert.equal(compareDshVersions("0.2.3-alpha.4", MIN_DSH_VERSION), -1);
   assert.equal(compareDshVersions("1.0.0", "0.9.9"), 1);
+  // rc.4 (current fleet target) must pass the unchanged rc.2 minimum (SemVer prerelease order).
+  assert.equal(compareDshVersions("0.3.0-rc.4", MIN_DSH_VERSION), 1);
 
   assert.deepEqual(assessDshVersion("0.3.0-rc.2\n"), { ok: true, version: "0.3.0-rc.2" });
+  assert.deepEqual(assessDshVersion("0.3.0-rc.4\n"), { ok: true, version: "0.3.0-rc.4" });
   assert.deepEqual(assessDshVersion("0.3.1\n"), { ok: true, version: "0.3.1" });
   assert.deepEqual(assessDshVersion("custom wrapper"), { ok: true, version: null });
   const old = assessDshVersion("0.2.2-rc.5\n");
   assert.equal(old.ok, false);
-  assert.ok(!old.ok && old.diagnostic.includes("0.2.2-rc.5") && old.diagnostic.includes("npm i -g @deepseek-ai/dsh@latest"));
+  assert.ok(!old.ok && old.diagnostic.includes("0.2.2-rc.5") && old.diagnostic.includes(DSH_UPGRADE_COMMAND));
+  // Lock the native-module allow-list literally: npm 11 skips dependency scripts without it.
+  assert.ok(
+    !old.ok &&
+      old.diagnostic.includes("--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"),
+  );
 
   const raw = 'Internal error: no adapter registered for provider "tp1"';
   assert.ok(explainDshCompatError(raw).startsWith(raw));
   assert.ok(explainDshCompatError(raw).includes(MIN_DSH_VERSION));
+  assert.ok(explainDshCompatError(raw).includes(DSH_UPGRADE_COMMAND));
   assert.equal(explainDshCompatError(explainDshCompatError(raw)), explainDshCompatError(raw), "idempotent");
   assert.equal(explainDshCompatError("other failure"), "other failure");
 });
@@ -79,6 +89,8 @@ test("status() marks a pre-0.3.0 dsh unavailable with an upgrade diagnostic", as
     assert.match(String((oldStatus as { diagnostic?: string }).diagnostic), /0\.2\.2-rc\.5.*0\.3\.0-rc\.2/);
     const newStatus = await provider.status!({ launch: { command: await fakeDsh("0.3.0-rc.2"), args: [], env: {} } } as never);
     assert.deepEqual(newStatus, { available: true });
+    const rc4Status = await provider.status!({ launch: { command: await fakeDsh("0.3.0-rc.4"), args: [], env: {} } } as never);
+    assert.deepEqual(rc4Status, { available: true });
   } finally {
     await proxy.close();
     await rm(dir, { recursive: true, force: true });

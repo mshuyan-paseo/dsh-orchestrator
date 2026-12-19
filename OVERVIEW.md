@@ -157,7 +157,9 @@ Safety boundaries:
 
 ## dsh 0.3.0 composition (v0.8.1)
 
-The plugin requires the dsh CLI `>= 0.3.0-rc.2` (`npm i -g @deepseek-ai/dsh@latest`; dsh 0.3.0
+The plugin requires the dsh CLI `>= 0.3.0-rc.2` (upgrade:
+`npm i -g @deepseek-ai/dsh@latest --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs`
+— npm 11 skips dependency install scripts by default and dsh's native modules need them; dsh 0.3.0
 itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed session with dsh
 0.3.0's native provider rows (`@deepseek-ai/dsh-llm-pi-ai/provider`) instead of replacing the
 `llm-pi-ai` adapter dictionary:
@@ -182,7 +184,8 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
   advertised default (highest declared level).
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
-  registered for provider`) gets the same hint appended.
+  registered for provider`) gets the same hint appended. 0.3.0-rc.4 is a drop-in (package-level
+  code unchanged from rc.2); the gate and the real-dsh E2E suite are re-verified on rc.4.
 - Manual export to `~/.dsh` writes one plugin-owned `insert` of provider rows into the home patch
   `~/.dsh/cordis.patch.yml` (shared by every profile), repairs a stale `acp` default and merges
   `DSH_ORCH_*` credential refs; profile dictionaries written by the Web Models page are no longer
