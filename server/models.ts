@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
 import { DEFAULT_TARGET_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
+import { redactSecretFromError } from "./model-fetcher.ts";
 
 export interface RawProviderModel {
   id: string;
@@ -476,7 +477,10 @@ export class ModelCatalogCache {
               const count = this.#catalogCallbackFailures;
               if (count === 1 || count % 10 === 0) {
                 const message = error instanceof Error ? error.message : String(error);
-                const capped = message.length > 200 ? `${message.slice(0, 200)}…` : message;
+                // R17 R2-2: redact BEFORE truncation so a secret straddling the 200-char
+                // boundary cannot leak a partial token (same order as upstream-proxy.ts).
+                const redacted = redactSecretFromError(message);
+                const capped = redacted.length > 200 ? `${redacted.slice(0, 200)}…` : redacted;
                 console.warn(`[dsh-orchestrator] catalog refresh callback failed (x${count}): ${capped}`);
               }
             }

@@ -66,6 +66,23 @@ test("repeated callback failures are throttled by failure count (first, then eve
   assert.ok(lines[1]!.includes("10"), "the throttled line carries the failure count");
 });
 
+test("callback failure log redacts Bearer secrets before the 200-char cap", async () => {
+  const secret = "sk-live-SECRET1234567890abcdef";
+  const cache = new ModelCatalogCache(0, {
+    onCatalogRefreshed: () => {
+      throw new Error(`upstream rejected Authorization: Bearer ${secret} while refreshing`);
+    },
+  });
+  const lines = await captureWarn(async () => {
+    const result = await cache.getModels(fakePaseo());
+    assert.equal(result.models.length, 1, "catalog result must survive the callback throw");
+  });
+  assert.equal(lines.length, 1, "first failure logs exactly one line");
+  assert.ok(!lines[0]!.includes(secret), "Bearer secret must never reach the log");
+  assert.ok(lines[0]!.includes("Bearer [REDACTED]"), "Bearer token replaced with the redaction marker");
+  assert.ok(lines[0]!.length <= 320, "message still length-capped after redaction");
+});
+
 test("a successful callback resets the failure streak", async () => {
   let fail = true;
   const cache = new ModelCatalogCache(0, {

@@ -317,11 +317,17 @@ This is an upstream packaging gap, not a plugin API change — details and measu
   names (they went stale as the catalog changed); it points at the authoritative live list
   (`dsh_pool_status` `availableModels` when the session can call it, otherwise "当前可用模型")
   and warns against guessing names from memory. The dynamic tier selection logic is unchanged.
-- New tests: `tests/dsh-installation.test.ts` (22: inspect paths, pure update decision,
+- New tests (corrected counts, R17 R2-6): as released in v0.9.4,
+  `tests/dsh-installation.test.ts` had **19** cases (inspect paths, pure update decision,
   checkForUpdates degradation, real-HTTP dist-tags fetch incl. abort, registration shape without
-  `update`), `tests/model-catalog-callback.test.ts` (3: log once / throttle / reset), and one
-  `tests/server-entry.test.ts` case asserting the description carries no hardcoded model names
-  in both tool-availability variants.
+  `update`), `tests/model-catalog-callback.test.ts` had 3 (log once / throttle / reset), and one
+  `tests/server-entry.test.ts` case asserts the description carries no hardcoded model names in
+  both tool-availability variants — 23 dsh cases; together with paseo-island-reporter's 1 case,
+  dispatch 44-Y added **24** new tests across both repos (the earlier "22 / 26" wording was a
+  miscount). Unreleased dev follow-up (dispatch 47-Y) adds 2 dsh cases: 1 whole-request timeout
+  case in `dsh-installation.test.ts` (now 20) and 1 Bearer-redaction case in
+  `model-catalog-callback.test.ts` (now 4); the B1-3 log now redacts via `redactSecretFromError`
+  before the 200-char cap, matching the "redacted" claim above.
 - Patch bump per dispatch 44: the installation surface is additive and optional (inert on
   pre-0.22.0 hosts); `requirements.paseo` stays `>=0.21.5`, SDK pins and the shared
   local-daemon connection module are unchanged.

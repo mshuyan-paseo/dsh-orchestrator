@@ -222,6 +222,34 @@ test("fetchDshDistTags honours an already-aborted signal and a mid-flight abort"
   );
 });
 
+test("fetchDshDistTags rejects within the overall timeout window against a silent server", async () => {
+  // R17 R2-5: the whole-request timer (not just the socket idle timeout) must fire
+  // when the server accepts the connection but never responds.
+  const server: Server = createServer(() => {
+    // Intentionally never respond.
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as import("node:net").AddressInfo).port;
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      () => fetchDshDistTags(signal(), { url: `http://127.0.0.1:${port}/dist-tags`, env: {}, timeoutMs: 200 }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /超时/);
+        assert.match(error.message, /200ms/);
+        return true;
+      },
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 2_000, `must reject near the injected 200ms window, not the 10s default (took ${elapsed}ms)`);
+  } finally {
+    // Close the listener AND any lingering sockets so no handle keeps the test process alive.
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 // --- registration surface --------------------------------------------------------------------
 
 test("dsh-managed registration declares installation inspect/checkForUpdates/URLs and NO update", async () => {
