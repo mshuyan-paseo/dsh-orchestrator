@@ -606,9 +606,28 @@ const DEFAULT_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Unified readiness retry: each retry logs ONE short line; only the FINAL
- * failure logs the full error; success logs ONE "connected" line. Permanent
- * errors (e.g. NoLocalAddressError) give up immediately without retrying.
+ * Pure inline zero-dependency log sanitizer (dispatch 53): fold newlines, redact credential material
+ * (Bearer tokens, URL `user:pass@` userinfo, `api_key`/`token`/`secret`/`password` key=value pairs and
+ * secret-like runs >= 32 chars), THEN cap to <= 800 characters with a truncation marker. Applied to
+ * both the final-failure and retry logs so a raw unlimited `error.stack` is never printed verbatim.
+ */
+export function redactAndCapLog(value: unknown, maxLen = 800): string {
+  let text = value instanceof Error ? (value.stack ?? value.message) : String(value);
+  text = text.replace(/\r\n/g, "\n").replace(/[\r\n]+/g, " ");
+  text = text.replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, "://<REDACTED>@");
+  text = text.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <REDACTED>");
+  text = text.replace(
+    /\b(api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|secret|password|passwd)\s*[=:]\s*\S+/gi,
+    "$1=<REDACTED>",
+  );
+  text = text.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, "<REDACTED>");
+  return text.length > maxLen ? `${text.slice(0, maxLen)}…[truncated]` : text;
+}
+
+/**
+ * Unified readiness retry: each retry logs ONE short sanitized line; only the FINAL failure logs the
+ * sanitized (redacted + length-capped) error; success logs ONE "connected" line. Permanent errors
+ * (e.g. NoLocalAddressError) give up immediately without retrying.
  */
 export async function connectWithReadinessRetry<T>(options: ReadinessRetryOptions<T>): Promise<T> {
   const log = options.log ?? { info: (l) => console.log(l), warn: (l) => console.warn(l) };
@@ -627,13 +646,12 @@ export async function connectWithReadinessRetry<T>(options: ReadinessRetryOption
       lastError = error;
       if (isCancelled()) throw error;
       if (!isTransient(error) || attempt >= delays.length) {
-        // Final failure: the ONLY place the full error is logged.
-        log.warn(`[${options.label}] local daemon connection failed after ${attempt + 1} attempt(s): ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+        // Final failure: the ONLY place the full error is logged — redacted and length-capped.
+        log.warn(`[${options.label}] local daemon connection failed after ${attempt + 1} attempt(s): ${redactAndCapLog(error)}`);
         throw error;
       }
       const delay = delays[attempt]!;
-      const reason = error instanceof Error ? error.message : String(error);
-      log.warn(`[${options.label}] daemon not ready (attempt ${attempt + 1}/${delays.length + 1}), retrying in ${delay}ms: ${reason}`);
+      log.warn(`[${options.label}] daemon not ready (attempt ${attempt + 1}/${delays.length + 1}), retrying in ${delay}ms: ${redactAndCapLog(error)}`);
       await sleep(delay);
     }
   }

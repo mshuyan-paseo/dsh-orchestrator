@@ -73,6 +73,15 @@ function runWorkspaceChecks() {
   // repository whose test chain includes the UI gate never runs it twice.
   if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure');
   if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui');
+  // Dispatch 53 / R20: when the requirements gate is synced into the repo, run it before publishing;
+  // a non-zero exit blocks the release (only --skip-checks bypasses, with the loud audit warning).
+  const reqGate = join(cwd, 'scripts', 'check-requirements.mjs');
+  if (existsSync(reqGate)) {
+    const result = spawnSync(process.execPath, [reqGate, cwd], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    if (result.stdout) console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    if (result.status !== 0) throw new Error('check-requirements.mjs failed with status ' + result.status);
+  }
 }
 
 function requireObject(value, label) {

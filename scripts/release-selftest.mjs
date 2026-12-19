@@ -58,6 +58,10 @@ function fixture(t, options = {}) {
   if (options.versionTs) {
     writeText('shared/version.ts', options.versionTs);
   }
+  if (options.reqGate !== undefined) {
+    // Stub requirements gate synced into the repo: exit code controlled by the test.
+    writeText('scripts/check-requirements.mjs', `process.exit(${options.reqGate});\n`);
+  }
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
@@ -398,4 +402,54 @@ test('blocks release when a standalone verify:ui gate fails and leaves refs unto
   assert.match(result.stderr, /verify:ui failed/);
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
+});
+
+// --- Requirements gate (dispatch 53 / R20) ----------------------------------
+
+test('blocks release when the check-requirements gate fails and leaves dev/main/tag untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    reqGate: 1,
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-requirements\.mjs failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when the check-requirements gate passes', (t) => {
+  const { read, run, git } = fixture(t, {
+    reqGate: 0,
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+test('--skip-checks bypasses a failing check-requirements gate and records the audit marker', (t) => {
+  const { run, git } = fixture(t, {
+    reqGate: 1,
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch', ['--skip-checks']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
+  const commitMsg = git('log', '-1', '--format=%B');
+  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
+  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
 });

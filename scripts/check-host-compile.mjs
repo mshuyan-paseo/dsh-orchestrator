@@ -108,12 +108,15 @@ function readAsarJson(asarPath, innerPath) {
     const sizeBuf = Buffer.alloc(8);
     readSync(fd, sizeBuf, 0, 8, 0);
     const headerSize = sizeBuf.readUInt32LE(4);
+    if (headerSize < 8) return null;
     const headerBuf = Buffer.alloc(headerSize);
     readSync(fd, headerBuf, 0, headerSize, 8);
-    const start = headerBuf.indexOf(0x7b);
-    const end = headerBuf.lastIndexOf(0x7d);
-    if (start < 0 || end < start) return null;
-    const header = JSON.parse(headerBuf.subarray(start, end + 1).toString('utf8'));
+    // Exact Chromium/Electron ASAR Pickle decode (dispatch 53 G1-17): the header pickle stores the
+    // JSON byte length at its own offset 4 (file offset 12); slice precisely instead of scanning for
+    // braces (a length-prefix byte equal to 0x7b broke the old indexOf approach).
+    const jsonLen = headerBuf.readUInt32LE(4);
+    if (!(jsonLen > 0 && 8 + jsonLen <= headerSize)) return null;
+    const header = JSON.parse(headerBuf.subarray(8, 8 + jsonLen).toString('utf8'));
     let node = header;
     for (const part of innerPath.split('/')) {
       node = node?.files?.[part];
