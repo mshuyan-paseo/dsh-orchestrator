@@ -93,7 +93,17 @@ export const execVersionWithTreeKill: VersionExec = (command, args, options = {}
       }
       stdout += d.toString("utf8");
     });
-    child.stderr?.on("data", (d: Buffer) => { bytes += d.length; stderr += d.toString("utf8"); });
+    // R2-G2-05 (dispatch 65-B, C3): maxBuffer covers stderr exactly like stdout (Node execFile
+    // semantics); an abnormal probe flooding stderr must tree-kill instead of growing unbounded.
+    child.stderr?.on("data", (d: Buffer) => {
+      bytes += d.length;
+      if (bytes > maxBuffer) {
+        void terminateProcess(child).catch(() => undefined);
+        settle(false, Object.assign(new Error("version probe maxBuffer exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
+        return;
+      }
+      stderr += d.toString("utf8");
+    });
     child.once("error", (err) => settle(false, err));
     child.once("close", (code) => {
       if (settled) return;

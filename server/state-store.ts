@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
+import { sanitizeLogText } from "./log-sanitize.ts";
 import {
   QUOTA_RESET_POLICY,
   QUOTA_RESET_POLICY_ID,
@@ -174,7 +175,7 @@ export class StateStore {
     } catch (backupError) {
       this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${describeError(backupError)}`;
     }
-    console.warn("[dsh-orchestrator] Failed to load state file, enabling write protection:", error);
+    console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
   }
 
   /** Fail-closed load: root corruption is quarantined and blocks writes until an explicit reload. */
@@ -201,7 +202,7 @@ export class StateStore {
         }
         this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${describeError(error)}`;
         this.#state = emptyState();
-        console.warn("[dsh-orchestrator] Failed to read state file, enabling write protection:", error);
+        console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
         void this.#cleanupOrphanArtifacts().catch(() => undefined);
         return this.#state;
       }
@@ -273,7 +274,7 @@ export class StateStore {
       // exactly once, so later restarts neither re-warn nor keep re-normalizing the same file.
       if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0) {
         await this.save().catch((saveError) => {
-          console.warn("[dsh-orchestrator] Failed to persist sanitized state after load:", saveError);
+          console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${sanitizeLogText(saveError instanceof Error ? saveError.message : String(saveError))}`);
         });
       }
     } catch (error) {

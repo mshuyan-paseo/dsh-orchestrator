@@ -986,7 +986,7 @@ export class DshOrchestrator {
     if (this.#disposed || !notifications || !input.agentId) return;
     void notifications
       .send({ title: input.title, body: input.body, key: input.key, open: { type: "agent", agentId: input.agentId } })
-      .catch((error) => console.warn("[dsh-orchestrator] Failed to send user notification:", error));
+      .catch((error) => console.warn(`[dsh-orchestrator] Failed to send user notification: ${sanitizeLogText(errorMessage(error))}`));
   }
 
   async #deadLetterNotification(job: ManagedJob, pending: { lastError: string | null }, expectedEpoch?: number): Promise<false> {
@@ -1083,7 +1083,7 @@ export class DshOrchestrator {
       if (this.#daemon.withPaseoApi) {
         void this.#daemon
           .withPaseoApi((activePaseo, signal) => deliverOnce(activePaseo, signal), { timeoutMs: this.#timeouts.create })
-          .catch((error) => console.error("[dsh-orchestrator] Failed to retry parent notification via fresh connection:", error))
+          .catch((error) => console.error(`[dsh-orchestrator] Failed to retry parent notification via fresh connection: ${sanitizeLogText(errorMessage(error))}`))
           .finally(handOffIfStillPending);
         return;
       }
@@ -1094,7 +1094,7 @@ export class DshOrchestrator {
         return;
       }
       void deliverOnce(fallbackPaseo)
-        .catch((error) => console.error("[dsh-orchestrator] Failed to retry parent notification:", error))
+        .catch((error) => console.error(`[dsh-orchestrator] Failed to retry parent notification: ${sanitizeLogText(errorMessage(error))}`))
         .finally(handOffIfStillPending);
     }, Math.max(0, delayMs));
     timer.unref?.();
@@ -1412,8 +1412,7 @@ export class DshOrchestrator {
         } catch (error) {
           if (isAbortError(error) && !this.#disposed) {
             console.warn(
-              `[dsh-orchestrator] In-place switch failed for ${params.childAgentId} -> ${candidate.supplier}; falling back to replacement:`,
-              error,
+              `[dsh-orchestrator] In-place switch failed for ${params.childAgentId} -> ${candidate.supplier}; falling back to replacement: ${sanitizeLogText(errorMessage(error))}`,
             );
           }
           return false;
@@ -2337,11 +2336,11 @@ ${reason}
             if (!acquired && !this.#disposed) return reconcileWith(paseo);
             throw error;
           })
-          .catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
+          .catch((error) => console.error(`[dsh-orchestrator] Deferred close reconcile failed: ${sanitizeLogText(errorMessage(error))}`));
         return;
       }
       // Only a pure unit-test stub without withPaseoApi may reuse the captured handle.
-      void reconcileWith(paseo).catch((error) => console.error("[dsh-orchestrator] Deferred close reconcile failed:", error));
+      void reconcileWith(paseo).catch((error) => console.error(`[dsh-orchestrator] Deferred close reconcile failed: ${sanitizeLogText(errorMessage(error))}`));
     }, Math.max(0, delayMs));
     timer.unref?.();
     this.#closeTimers.set(job.jobId, timer);

@@ -2,6 +2,7 @@ import { chmod, copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/pro
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { sanitizeLogText } from "./log-sanitize.ts";
 import {
   clampMaxTokensForContextWindow,
   compatForPreset,
@@ -576,10 +577,10 @@ async function rotateExportBackups(backupsDir: string): Promise<void> {
       try {
         await rm(join(backupsDir, name), { recursive: true, force: true });
       } catch (err) {
-        console.warn(`清理陈旧备份目录失败: ${name}`, err);
+        console.warn(`清理陈旧备份目录失败: ${name} ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
       }
     }
   } catch (err) {
-    console.warn("备份清理轮转失败", err);
+    console.warn(`备份清理轮转失败 ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
   }
 }

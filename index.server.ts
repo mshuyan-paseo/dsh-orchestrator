@@ -251,7 +251,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       .then(async (results) => {
         for (const result of results) {
           if (result.status === "rejected") {
-            console.error("[dsh-orchestrator] Initialization error:", result.reason);
+            console.error(`[dsh-orchestrator] Initialization error: ${sanitizeLogText(result.reason instanceof Error ? result.reason.message : String(result.reason))}`);
           }
         }
         if (disposed) return;
@@ -695,7 +695,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
             await context.push(snapshot);
           } while (queued && !closed && !disposed && !context.signal.aborted);
         } catch (error) {
-          if (!closed && !disposed && !context.signal.aborted) console.error("[dsh-orchestrator] Failed to push status update:", error);
+          if (!closed && !disposed && !context.signal.aborted) console.error(`[dsh-orchestrator] Failed to push status update: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
         } finally {
           inFlight = false;
         }

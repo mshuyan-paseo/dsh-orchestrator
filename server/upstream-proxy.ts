@@ -24,6 +24,7 @@ import {
   type StructuredUpstreamFailure,
 } from "./errors.ts";
 import { redactSecretFromError } from "./model-fetcher.ts";
+import { sanitizeLogText } from "./log-sanitize.ts";
 import { isSecretBearingHeaderName } from "../shared/suppliers.ts";
 
 export interface SessionUpstreamFailure extends StructuredUpstreamFailure {
@@ -1055,7 +1056,7 @@ export class LocalUpstreamProxy {
     this.#onServerError =
       options?.onServerError ??
       ((error) => {
-        console.warn("[dsh-orchestrator] LocalUpstreamProxy server error:", error);
+        console.warn(`[dsh-orchestrator] LocalUpstreamProxy server error: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
       });
     this.#createServer = options?.createServer ?? createServer;
   }

@@ -394,6 +394,10 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
           apiKey,
           env,
           extraSecrets,
+          // R2-G2-01 (dispatch 65-B, C3): the retry must honor the same in-flight cancellation as
+          // the first request; otherwise abort/dispose during a retry runs to the full timeout.
+          signal: options.signal,
+          isDisposed: options.isDisposed,
         });
       } else {
         throw err;
@@ -417,6 +421,9 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
         apiKey,
         env,
         extraSecrets,
+        // R2-G2-01 (dispatch 65-B, C3): gateway-status retry carries the same cancellation wiring.
+        signal: options.signal,
+        isDisposed: options.isDisposed,
       });
     }
   }

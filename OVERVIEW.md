@@ -300,6 +300,44 @@ This is an upstream packaging gap, not a plugin API change — details and measu
 
 ## Version notes
 
+### Unreleased
+
+- Dispatch 65-B (R2-G2, C3): `fetchUpstreamModels` now wires `signal`/`isDisposed` into BOTH retry
+  paths (transient-network and 502/503/504 gateway), not just the first request, so an abort/dispose
+  during an in-flight retry cancels the outbound socket promptly instead of running to the full
+  timeout (R2-G2-01). Regression: `tests/fix65b-c3.test.ts` (real hung HTTP server, retry in flight).
+- Dispatch 65-B (R2-G2, C3): `execVersionWithTreeKill` enforces `maxBuffer` on stderr exactly like
+  stdout (Node execFile semantics); an abnormal probe flooding stderr is tree-killed and rejects with
+  `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` instead of growing unbounded within the timeout window
+  (R2-G2-05). Regression: `tests/fix65b-c3.test.ts` (real .cmd + node grandchild stderr flood).
+- Dispatch 65-B (R2-G2, C2): every raw error-object log exit across `server/` and `index.server.ts`
+  (~27 sites: dsh-sync, dsh-ephemeral-cleanup, dsh-patch, engine, managed-provider, state-store,
+  upstream-proxy, entry) is converged to `sanitizeLogText` (redact + 200-char cap); continuous-failure
+  paths keep their existing throttle. New static invariant test `tests/fix65b-c2.test.ts` asserts zero
+  raw error-object dumps (R2-G2-02), mirroring the shared C2 gate planned in dispatch 65-E.
+- R2-G2-06 reclassified (audit premise corrected): the host dispatches ordinary plugin RPCs with
+  `{ paseo }` only — no abort signal (`plugin-process.js` `invoke`; SDK `PluginHandlerContext` matches).
+  The audited "forward context.signal" wiring is therefore not a real contract and was reverted;
+  ordinary-RPC cancellation is an upstream SDK capability boundary, and `isDisposed` already covers
+  plugin teardown. Subscription/hook contexts (which do carry `signal`) are unaffected.
+
+### v0.9.5 (2026-12-20) — version-probe tree-kill, unified log hygiene, in-flight cancellation (R20, dispatch 51-B/53)
+
+- G2-1: `inspect`/`status` version probes use the SDK's public `spawnProcess` + a private deadline +
+  `terminateProcess` (Windows `taskkill /T /F` whole-tree kill), so a hung `dsh --version` behind a
+  `.cmd` no longer orphans the node grandchild on timeout/abort/overflow (`server/dsh-installation.ts`,
+  `server/managed-provider.ts`). ENOENT still maps to `not_installed`.
+- G2-3/G2-6: new zero-dependency `server/log-sanitize.ts` (`redactLogSecrets` Bearer/URL userinfo/query/
+  key=value/≥32-char runs, `sanitizeLogText` redact-before-cap, `createFailureThrottle` first+every-10th);
+  persist/recovery/auto-close/catalog-callback logs converged to it.
+- G2-4: `fetchDshDistTags` whole-request timeout detaches its abort listener (no accumulation on a
+  long-lived signal). G2-5: `fetchUpstreamModels` first request honors `signal`/`isDisposed` for
+  in-flight cancellation (retry paths completed in Unreleased above).
+- Dispatch 53: synced `check-requirements.mjs` gate, exact ASAR Pickle reader in `check-host-compile`,
+  and `redactAndCapLog` in the shared `local-daemon-connection.ts`. REQUIREMENTS.md archive added (12 REQ).
+- Patch bump: observability/resource-safety fixes, no user-facing contract change; `requirements.paseo`
+  stays `>=0.21.5`, SDK pins unchanged.
+
 ### v0.9.4 (2026-12-19) — installation surface + audit fixes (R16, dispatch 44-Y)
 
 - B1-2: dsh-managed declares the 0.22.0 `installation` contract — `inspect` (resolved-launch

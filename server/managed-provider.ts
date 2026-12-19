@@ -1097,8 +1097,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           );
         } catch (err) {
           console.warn(
-            `[dsh-orchestrator] Failed to schedule ephemeral session cleanup for ${record.sessionId}:`,
-            err,
+            `[dsh-orchestrator] Failed to schedule ephemeral session cleanup for ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
           );
         }
       };
@@ -1333,7 +1332,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               },
               (err) => {
                 const elapsedMs = Date.now() - startedAt;
-                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms:`, err);
+                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(errorMessage(err))}`);
                 if (!closed) {
                   innerPromise = null;
                   attemptStartedAt = Date.now();
@@ -1628,8 +1627,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               if (record.autoClose) record.autoClose.waitReady = true;
             } else if (record) {
               console.warn(
-                `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${record.sessionId}:`,
-                event.error,
+                `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${record.sessionId}: ${sanitizeLogText(errorMessage(event.error))}`,
               );
               retireUnconfirmedAutoClose(record, "上一代次自动关闭失败");
             }
@@ -1746,8 +1744,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 .catch((err) => {
                   record.autoApprovedPermissionIds.delete(event.request.id);
                   console.warn(
-                    "[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt:",
-                    err,
+                    `[dsh-orchestrator] Failed to auto-approve permission on dsh-managed, falling back to Paseo prompt: ${sanitizeLogText(errorMessage(err))}`,
                   );
                   if (!closed && sessionsById.has(event.sessionId)) emitToAll(event);
                 });
@@ -1904,8 +1901,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           return;
         }
         console.warn(
-          `[dsh-orchestrator] dsh-managed deferred send failed for input without requestId (${input.type}):`,
-          err,
+          `[dsh-orchestrator] dsh-managed deferred send failed for input without requestId (${input.type}): ${sanitizeLogText(errorMessage(err))}`,
         );
       };
 
@@ -2267,8 +2263,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               return;
             }
             console.warn(
-              `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${record.sessionId}:`,
-              err,
+              `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
             );
           }
           if (closed || record.phase !== "opening") {
@@ -2371,8 +2366,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 return;
               }
               console.warn(
-                `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}:`,
-                err,
+                `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
               );
             }
           } else if (record.reservedPatchKey !== null) {

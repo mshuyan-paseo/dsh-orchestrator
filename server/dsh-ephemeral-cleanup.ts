@@ -2,6 +2,7 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
+import { sanitizeLogText } from "./log-sanitize.ts";
 
 /**
  * Ephemeral native DSH session self-cleanup (Layer A of the two-layer design).
@@ -264,7 +265,7 @@ export async function cleanupEphemeralDshSession(
       try {
         if (await removeTreeWithRetry(victim, delays, removeTree)) deleted = true;
       } catch (err) {
-        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${victim}:`, err);
+        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${victim}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
       }
     }
   }
@@ -285,7 +286,7 @@ export async function cleanupEphemeralDshSession(
       try {
         if (await unlinkFileWithRetry(target, delays, unlinkFile)) deleted = true;
       } catch (err) {
-        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${target}:`, err);
+        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${target}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
       }
     }
   }
@@ -348,7 +349,7 @@ export function createEphemeralDshCleaner(options?: EphemeralDshCleanerOptions):
         try {
           return await run(nativeSessionId, scheduleOptions);
         } catch (err) {
-          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}:`, err);
+          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
           return { deleted: false };
         }
       });

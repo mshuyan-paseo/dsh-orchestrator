@@ -113,9 +113,11 @@
 - 原始需求：dsh --version 挂死时探测超时后不得留下孤儿 node 孙进程占用资源。
 - 验收场景与真实宿主契约：
   1. 超时/abort 用公开 spawnProcess+terminateProcess 整树杀，cmd 子与 node 孙均终止、定时器/监听清理。
+  2. stderr 与 stdout 同样受 maxBuffer 上限约束；异常探针喷 stderr 超限时整树终止并以 ERR_CHILD_PROCESS_STDIO_MAXBUFFER 拒绝（派单 65-B / R2-G2-05）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.ts` :: `G2-1 inspect timeout tree-kills cmd child and node grandchild (no orphan)`
+  - `tests/fix65b-c3.test.ts` :: `R2-G2-05 execVersionWithTreeKill stderr over maxBuffer tree-kills and rejects`
 
 ### REQ-11：日志统一脱敏限长节流
 - 状态：`active`
@@ -123,10 +125,12 @@
 - 原始需求：错误日志不得泄露凭据、不得无限刷日志；先脱敏再限长，持续失败节流。
 - 验收场景与真实宿主契约：
   1. Bearer/URL userinfo/key=value/长秘密串脱敏先于 200 字符截断；首条+每第10节流、成功重置。
+  2. server/ 与 index.server.ts 全部错误日志出口收敛到 sanitizeLogText（脱敏+限长），不得有原始错误对象直接进日志；静态不变量扫描零命中（派单 65-B / R2-G2-02）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/log-sanitize.test.ts` :: `sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial`
   - `tests/log-sanitize.test.ts` :: `failure throttle logs 1st + every 10th and resets on success`
+  - `tests/fix65b-c2.test.ts` :: `R2-G2-02 no raw error-object dumps in dsh server/entry log exits (C2 convergence)`
 
 ### REQ-12：dist-tags 超时监听移除与 /models 在途取消
 - 状态：`active`
@@ -134,10 +138,12 @@
 - 原始需求：重复超时不累积 abort 监听；插件停用/取消时在途 /models 请求立即取消而非跑满超时。
 - 验收场景与真实宿主契约：
   1. 同 signal 重复整体超时监听数不增长；在途 abort 立即拒绝并销毁套接字。
+  2. /models 的首次请求与两条重试路径（瞬时网络错误、502/503/504 网关）均贯通 signal/isDisposed；重试在途 abort 同样立即取消（派单 65-B / R2-G2-01）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.ts` :: `G2-4 fetchDshDistTags overall timeout removes its abort listener (no accumulation)`
   - `tests/g2-behavior.test.ts` :: `G2-5 fetchUpstreamModels abort cancels in-flight request promptly`
+  - `tests/fix65b-c3.test.ts` :: `R2-G2-01 fetchUpstreamModels abort cancels in-flight RETRY request promptly`
 
 ## 非目标与显式取舍
 
@@ -148,4 +154,5 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-10 补 stderr maxBuffer 验收与绑定（R2-G2-05）；REQ-11 补全出口收敛验收与静态扫描绑定（R2-G2-02）；REQ-12 补重试路径贯通验收与绑定（R2-G2-01）。R2-G2-06 经宿主源码复核（plugin-process.js invoke 仅传 {paseo}，SDK PluginHandlerContext 无 signal）重新归类为上游 SDK 能力边界，已回退错误接线，不影响 REQ-12 的 fetchUpstreamModels 层取消承诺。OVERVIEW.md 版本说明新增 Unreleased 与 v0.9.5 条目。
 - `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…09 为历史需求忠实还原（待用户核对），REQ-10…12 绑定 51-B 修复（commit 5e6e02f，dev）。
