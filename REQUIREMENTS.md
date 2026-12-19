@@ -1,0 +1,151 @@
+# DSH 智能调度 — 原始需求档案
+
+- 插件 ID：`dsh-orchestrator`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：托管 DSH 供应商零侵入接入与按会话路由
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；见 OVERVIEW.md「dsh 0.3.0 composition」与 v0.8.1 说明（provider row 托管、按会话 patch overlay、本地回环代理）。
+- 原始需求：用户希望在不改自己 `~/.dsh` 配置的前提下，把多个 DeepSeek 兼容供应商托管进 Paseo，每个会话的 HTTP 流量经本地代理以便统计与熔断，且真实 API Key 不落盘、不进子进程环境。
+- 验收场景与真实宿主契约：
+  1. 真实 dsh ≥0.3.0 下，托管 overlay 以 `@deepseek-ai/dsh-llm-pi-ai/provider` row 插入且最后声明生效，用户自有 adapter 配置不被改写（dsh 0.3.0 组合规则）。
+  2. 补丁文件只含占位 `DSH_ORCH_PROXY_KEY`，真实密钥仅存于代理内存路由；磁盘 patch 不含 secret 头。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/dsh-patch.test.ts` :: `buildManagedSessionPatchOverlay keeps headers in memory routes but strips them from the patch file on disk`
+  - `tests/upstream-proxy.test.ts` :: `blocks SSRF`
+
+### REQ-02：额度/限流自动熔断与切源续跑
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「In-session provider and model switching」与 errors.ts 分类口径。
+- 原始需求：子任务遇到某供应商额度耗尽或限流时，用户不希望任务直接失败，而是自动切换到可用供应商继续完成，并把结果通知主会话。
+- 验收场景与真实宿主契约：
+  1. 真实 429/额度错误触发熔断，按优先级切到下一供应商并续跑；半开探针租约防止并发误判。
+  2. 非额度错误（上下文超长/内容过滤等）不触发切源，如实失败通知。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/engine.test.ts` :: `a 429 turn failure trips the source, switches model in place and retries the next supplier`
+  - `tests/engine.test.ts` :: `half-open probes are claimed once, report probe_in_flight, and can be reclaimed after lease expiry`
+
+### REQ-03：主代理委派、返工与池状态工具
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW 工具面与 prompt.ts（dsh_dispatch/dsh_followup/dsh_pool_status）。
+- 原始需求：主会话可以把任务委派给 DSH 子代理、对结果验收返工、并随时查看供应商池可用性；并发要有上限、子代理不得再嵌套委派。
+- 验收场景与真实宿主契约：
+  1. 同一主会话在途任务达上限（6）时新委派被限流；完成通知幂等送达一次。
+  2. 拒绝递归委派、跨工作区与越界 cwd。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/engine.test.ts` :: `six in-flight jobs are allowed per parent and the seventh is rate limited`
+  - `tests/engine.test.ts` :: `completion delivers one idempotent notification and followup reuses the same child`
+  - `tests/engine.test.ts` :: `dispatch rejects recursion, cross-workspace requests and out-of-root cwd`
+
+### REQ-04：供应商管理与密钥安全
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；DSH-L1/P4-10 专题（supplier-store、resolveRedactedHeaders）。
+- 原始需求：用户能在设置里增删改/测试/排序供应商，密钥单独安全存储，界面与 RPC 只看到脱敏占位；改服务器地址后旧密钥/敏感头绝不发往新地址。
+- 验收场景与真实宿主契约：
+  1. public view 与 registry 状态对 secret 头恒为 `[REDACTED]`；同 origin 占位回填、跨 origin 拒绝保存。
+  2. providers/secrets 两文件原子写入，失败回滚不丢密钥。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/supplier-header-redaction.test.ts` :: `DSH-L1: getPublicView redacts secret-bearing headers to [REDACTED] and keeps non-secret values`
+  - `tests/supplier-header-redaction.test.ts` :: `P4-10: cross-origin save with placeholders is rejected, names the headers, and persists nothing`
+
+### REQ-05：手动导出/导入 ~/.dsh
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Manual export to ~/.dsh」与 dsh-sync.ts。
+- 原始需求：用户可把托管供应商显式导出到自己的 `~/.dsh`（含凭据 refs），或从本地导入；导出须备份并保留用户自定义块（含 `!!js`）。
+- 验收场景与真实宿主契约：
+  1. 导出先备份、字节校验、保留无关块、修复陈旧 acp 默认、合并 DSH_ORCH_* refs；中途失败回滚。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/dsh-sync.test.ts` :: `exportSuppliersToLocalDsh backs up existing files, preserves !!js blocks, repairs broken - id: acp, and merges .credentials.yaml refs`
+
+### REQ-06：installation 探测与更新检查（不代执行升级）
+- 状态：`active`
+- 来源：用户原始指令（派单 44-Y / B1-2，2026-12-19）；OVERVIEW v0.9.4。
+- 原始需求：在 Paseo 供应商面板如实显示 dsh 是否安装/版本/有无新版；网络失败降级 unknown 不抛错；升级由用户自行执行。
+- 验收场景与真实宿主契约：
+  1. inspect 探测与 session 同源的 daemon-resolved launch；未解析/ENOENT 报 not_installed。
+  2. checkForUpdates 预发布比 next/latest 较新者、稳定比 latest；失败 unknown。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/dsh-installation.test.ts` :: `dsh-managed registration declares installation inspect/checkForUpdates/URLs and NO update`
+  - `tests/dsh-installation.test.ts` :: `checkForUpdates degrades to unknown on registry failure instead of throwing`
+
+### REQ-07：推理等级选择与托管默认
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Thinking default」与 dsh 0.3.0 契约。
+- 原始需求：用户可为任务选推理等级；未选时自动用所选模型最高档；非推理模型不转发任何 thought_level。
+- 验收场景与真实宿主契约：
+  1. dsh 0.3.0 对 `reasoningEfforts:false` 模型不暴露 thought_level，托管 open/reset 不转发/应用 thinking。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/dsh-030-contract.test.ts` :: `non-thinking managed models expose no thinking tier and never forward/apply a thinking option (D1)`
+
+### REQ-08：原生用量面板池状态源（默认关闭）
+- 状态：`active`
+- 来源：用户原始指令（B-DSH-2 用户拍板 2b，默认不启用）；usage-source.ts。
+- 原始需求：用量面板可选展示 DSH 池健康（可用/熔断数），默认关闭零拉取；不伪造数值余量/进度条。
+- 验收场景与真实宿主契约：
+  1. 默认 OFF discover 返回 []；开关动态生效无需重启；windows 恒 []。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/usage-source.test.ts` :: `B-DSH-2: default OFF discover returns [] and the toggle takes effect dynamically without restart`
+
+### REQ-09：ACP session/load↔resume 桥与临时会话自清理
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Ephemeral probe and session self-cleanup」与 dsh-launcher.ts。
+- 原始需求：Paseo 的 session/load 能在只支持 resume 的 dsh 上重开会话；探针/一次性会话不留垃圾 transcript，且绝不误删持久/重开会话。
+- 验收场景与真实宿主契约：
+  1. 桥只改名 session/load→session/resume，错误如实透传；Layer A/B 仅删验证过的临时 native ID，不跟随符号链接/junction。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/dsh-launcher.test.ts` :: `generated launcher bridges initialize capabilities and session/load→session/resume end-to-end, errors pass through honestly`
+
+### REQ-10：版本探针超时整树终止无孤儿
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-1，2026-12-20）；r1-audit-G2.md。
+- 原始需求：dsh --version 挂死时探测超时后不得留下孤儿 node 孙进程占用资源。
+- 验收场景与真实宿主契约：
+  1. 超时/abort 用公开 spawnProcess+terminateProcess 整树杀，cmd 子与 node 孙均终止、定时器/监听清理。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/g2-behavior.test.ts` :: `G2-1 inspect timeout tree-kills cmd child and node grandchild (no orphan)`
+
+### REQ-11：日志统一脱敏限长节流
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-3、G2-6，2026-12-20）。
+- 原始需求：错误日志不得泄露凭据、不得无限刷日志；先脱敏再限长，持续失败节流。
+- 验收场景与真实宿主契约：
+  1. Bearer/URL userinfo/key=value/长秘密串脱敏先于 200 字符截断；首条+每第10节流、成功重置。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/log-sanitize.test.ts` :: `sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial`
+  - `tests/log-sanitize.test.ts` :: `failure throttle logs 1st + every 10th and resets on success`
+
+### REQ-12：dist-tags 超时监听移除与 /models 在途取消
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-4、G2-5，2026-12-20）。
+- 原始需求：重复超时不累积 abort 监听；插件停用/取消时在途 /models 请求立即取消而非跑满超时。
+- 验收场景与真实宿主契约：
+  1. 同 signal 重复整体超时监听数不增长；在途 abort 立即拒绝并销毁套接字。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/g2-behavior.test.ts` :: `G2-4 fetchDshDistTags overall timeout removes its abort listener (no accumulation)`
+  - `tests/g2-behavior.test.ts` :: `G2-5 fetchUpstreamModels abort cancels in-flight request promptly`
+
+## 非目标与显式取舍
+
+- 有意不实现 `installation.update`：3 台 Windows 安装布局不同，代执行升级会切断运行中 DSH 会话（含编排自身），用户已批准（派单 44-Y / 50-G2 排除清单）。
+- 不伪造数值剩余额度/进度条（供应商接口无数值余量），用量面板 windows 恒 []。
+- 不向 DSH worker/背景/嵌套子会话注入编排 prompt；仅用户面根会话注入。
+- 除用户显式手动导出外，不改写用户 `~/.dsh` 配置/凭据。
+
+## 需求变更记录
+
+- `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…09 为历史需求忠实还原（待用户核对），REQ-10…12 绑定 51-B 修复（commit 5e6e02f，dev）。
