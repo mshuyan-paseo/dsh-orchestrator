@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +13,22 @@ import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
 import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
+import {
+  assertResolutionReady,
+  expandPaseoHomePrefix,
+  normalizeLocalIpcEndpoint,
+  readLocalCredentialText,
+  resolveLocalDaemonCandidates,
+  strictOwnerValidator,
+  type LocalIpcEndpoint,
+} from "./local-daemon-connection.ts";
+
+// Address resolution, IPC validation, PASEO_HOME expansion and the credential
+// read live in the shared local-daemon-connection module (sync-gates template,
+// byte-identical across the five connector plugins). This file keeps the
+// dsh-orchestrator dialer and the single guarded credential boundary.
+export { expandPaseoHomePrefix, normalizeLocalIpcEndpoint };
+export type { LocalIpcEndpoint };
 
 export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
 
@@ -26,78 +41,10 @@ export interface LocalDaemonClientOptions {
   home?: string;
 }
 
-/**
- * Expands a leading `~` in PASEO_HOME (v0.7.2): bare `~` maps to homedir(), `~/…` and `~\…`
- * map under homedir(). Anything else is returned unchanged.
- */
-export function expandPaseoHomePrefix(value: string): string {
-  if (value === "~") return homedir();
-  if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
-  return value;
-}
-
-function normalizeLoopbackListen(raw: unknown): string {
-  const value = typeof raw === "string" && raw.trim() ? raw.trim() : "127.0.0.1:6767";
-  const mapped = value
-    .replace(/^0\.0\.0\.0:(\d{1,5})$/, "127.0.0.1:$1")
-    .replace(/^\[::\]:(\d{1,5})$/, "[::1]:$1");
-  const match = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/.exec(mapped);
-  if (!match) {
-    throw new Error("Only loopback daemon connections are allowed.");
-  }
-  const port = Number(match[1]);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("Only loopback daemon connections are allowed.");
-  }
-  return mapped;
-}
-
 // ---------------------------------------------------------------------------
 // v0.7.5 (#13415): unified local daemon endpoint resolution (owner IPC first).
 // Authority: artifacts/paseo-0214-full-fix-20261215/IPC-CONTRACT.md.
 // ---------------------------------------------------------------------------
-
-/** A validated local IPC endpoint: Windows named pipe or absolute POSIX Unix socket. */
-export interface LocalIpcEndpoint {
-  kind: "pipe" | "unix";
-  /** Normalized OS socket path dialable by net.connect. */
-  socketPath: string;
-}
-
-/**
- * Strict local-IPC validation (security boundary, never relaxed):
- * - Windows pipe: `\\.\pipe\<name>` or `pipe://\\.\pipe\<name>`; the name must be a single
- *   non-empty segment (no separators, no `.`/`..`). Remote UNC hosts (`\\other-host\pipe\`)
- *   never match the local `\\.\pipe\` namespace and are rejected.
- * - Unix socket: absolute POSIX path `/...` or `unix:///...`; `..` segments are rejected.
- * Control characters, empty values and every other form return null. TCP loopback
- * validation stays in normalizeLoopbackListen.
- */
-export function normalizeLocalIpcEndpoint(value: unknown): LocalIpcEndpoint | null {
-  if (typeof value !== "string") return null;
-  let raw = value.trim();
-  if (!raw) return null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return null;
-  }
-  if (raw.startsWith("pipe://")) raw = raw.slice("pipe://".length);
-  else if (raw.startsWith("unix://")) raw = raw.slice("unix://".length);
-  // Local pipe namespace prefix built from char codes (no escape-sequence ambiguity).
-  const bs = String.fromCharCode(92);
-  const pipePrefix = bs + bs + "." + bs + "pipe" + bs;
-  if (raw.toLowerCase().startsWith(pipePrefix)) {
-    const name = raw.slice(pipePrefix.length);
-    if (!name || name === "." || name === "..") return null;
-    if (name.includes(bs) || name.includes("/")) return null;
-    return { kind: "pipe", socketPath: pipePrefix + name };
-  }
-  if (raw.startsWith("/")) {
-    if (raw === "/" || raw.split("/").some((segment) => segment === "..")) return null;
-    return { kind: "unix", socketPath: raw };
-  }
-  return null;
-}
 
 /** The dual-track resolution result consumed by the dialer and the hello-auth boundary. */
 export interface ResolvedLocalDaemonEndpoint {
@@ -111,87 +58,41 @@ export interface ResolvedLocalDaemonEndpoint {
   fallbackListen?: string;
 }
 
-/** paseo.pid read that never throws: missing, unreadable or malformed files become null. */
-async function readPidFileSafe(home: string): Promise<Record<string, unknown> | null> {
-  try {
-    const raw = await readFile(join(home, "paseo.pid"), "utf8");
-    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-    const parsed: unknown = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+/**
+ * Dual-track local endpoint resolution (IPC-CONTRACT section 2), delegated to the
+ * shared module: owner IPC → pid.listen → config daemon.listen → 127.0.0.1:6767,
+ * multi-listen comma-split, wildcard mapping, local-only filtering. Non-loopback
+ * listen values fail closed with an accurate classified error (no-address vs the
+ * transient not-ready restart window). config.json is read fail-safe.
+ */
+export async function resolveLocalDaemonEndpoint(home: string): Promise<ResolvedLocalDaemonEndpoint> {
+  const resolution = resolveLocalDaemonCandidates(home, strictOwnerValidator);
+  if (resolution.owner) {
+    return {
+      endpoint: resolution.owner.address,
+      isOwnerIpc: true,
+      socketPath: resolution.owner.socketPath,
+      ...(resolution.fallbackListen ? { fallbackListen: resolution.fallbackListen } : {}),
+    };
   }
+  if (!resolution.fallbackListen) assertResolutionReady(resolution);
+  return { endpoint: resolution.fallbackListen as string, isOwnerIpc: false };
 }
 
 /**
  * v0.7.5 (#13415): the ONLY place that reads `local-credential`, and only for the non-owner
  * TCP fallback track. Missing file (ENOENT), empty or unreadable content returns undefined —
- * never throws — so hello simply omits `auth` on credential-less old daemons.
- * MIGRATION(#13415): on the next @getpaseo/client, DaemonClientConfig.localCredential becomes
- * `legacyLocalCredential`; this reader stays unchanged and only the config field name at the
- * single dial boundary in #openClient moves. HostTransportOptions.localCredential (removed
- * upstream) must never be used.
+ * never throws — so hello simply omits `auth` on credential-less old daemons. The guarded
+ * read itself lives in the shared module's single credential function.
+ * MIGRATION(#13415 / 0.21.7): on the next @getpaseo/client, DaemonClientConfig.localCredential
+ * becomes the static `legacyLocalCredential` string; this reader stays unchanged and only the
+ * config field name at the single dial boundary in #openClient moves. A static credential
+ * cannot be re-read per retry, so a rotated credential needs a client rebuild (owner IPC avoids
+ * this entirely). HostTransportOptions.localCredential (removed upstream) must never be used.
  */
 export async function readLocalCredentialSafe(home: string): Promise<string | undefined> {
   try {
-    const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
-    return token || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Dual-track local endpoint resolution (IPC-CONTRACT section 2):
- * 1. `<home>/paseo.pid` `ownerEndpoint` when it is a valid local IPC endpoint → owner IPC
- *    (no local-credential read, no localCredential hello);
- * 2. otherwise `paseo.pid.listen` → `config.json daemon.listen` → `127.0.0.1:6767`, each
- *    validated by normalizeLoopbackListen (wildcard mapping kept; non-loopback throws).
- * B-P2-4: config.json is read fail-safe (missing, unreadable, malformed JSON or a non-object
- * shape all fall back to null, aligned with antigravity-accounts readJsonFileSafe) so a corrupt
- * config.json can never block a valid owner IPC track or the default loopback fallback.
- * A valid ownerEndpoint also exposes the validated loopback fallback (when present) so a stale
- * pipe/socket can downgrade once. Non-loopback listen values still fail the security boundary.
- */
-export async function resolveLocalDaemonEndpoint(home: string): Promise<ResolvedLocalDaemonEndpoint> {
-  const pid = await readPidFileSafe(home);
-  const cfgListen = await readConfigListenSafe(home);
-  const owner = normalizeLocalIpcEndpoint(pid?.ownerEndpoint);
-  const candidate = typeof pid?.listen === "string" && pid.listen.trim() ? pid.listen : cfgListen;
-  let fallbackListen: string | undefined;
-  let fallbackError: unknown;
-  try {
-    fallbackListen = normalizeLoopbackListen(candidate);
-  } catch (err) {
-    fallbackError = err;
-  }
-  if (owner) {
-    return {
-      endpoint: owner.socketPath,
-      isOwnerIpc: true,
-      socketPath: owner.socketPath,
-      ...(fallbackListen ? { fallbackListen } : {}),
-    };
-  }
-  if (fallbackError) throw fallbackError;
-  return { endpoint: fallbackListen!, isOwnerIpc: false };
-}
-
-/**
- * B-P2-4: config.json daemon.listen read that never throws: missing (ENOENT), unreadable,
- * malformed JSON or a non-object shape all become undefined so endpoint resolution continues
- * with paseo.pid and the default loopback fallback (aligned with antigravity-accounts
- * readJsonFileSafe). BOM-prefixed files are tolerated like readPidFileSafe.
- */
-async function readConfigListenSafe(home: string): Promise<unknown> {
-  try {
-    const raw = await readFile(join(home, "config.json"), "utf8");
-    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-    const parsed: unknown = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    return (parsed as { daemon?: { listen?: unknown } }).daemon?.listen;
+    return readLocalCredentialText(home, "local-credential") ?? undefined;
   } catch {
     return undefined;
   }
