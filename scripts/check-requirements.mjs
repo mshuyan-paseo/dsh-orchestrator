@@ -30,7 +30,14 @@ import { fileURLToPath } from 'node:url';
 
 const REQUIRED_TAIL = ['## 非目标与显式取舍', '## 需求变更记录'];
 const PLACEHOLDERS = ['TODO', 'TBD', 'FIXME', '待补充'];
-const SKIP_MARKERS = ['.skip(', 'skip: true', 'xit(', 'xtest('];
+// Dispatch 65-E (C6): definition-time skip markers only. A runtime platform guard inside the test
+// body (e.g. `if (win32) t.skip(...)`) is NOT a definition skip — the test is active and runs on its
+// target platform — so it must not be flagged. `.skip(` is anchored to test/it/describe receivers.
+const SKIP_PATTERNS = [
+  /\b(?:test|it|describe)\s*\.\s*skip(?:If)?\s*\(/,
+  /skip:\s*true/,
+  /\b(?:xit|xtest)\s*\(/,
+];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function fail(msg) {
@@ -143,10 +150,27 @@ function validate(pluginDir) {
         continue;
       }
       const lines = src.split('\n');
-      const hitIdx = lines.findIndex((l) => l.includes(needle));
-      const window = lines.slice(Math.max(0, hitIdx - 2), hitIdx + 1).join('\n');
-      if (SKIP_MARKERS.some((m) => window.includes(m))) {
-        errors.push(`${head} 绑定测试含跳过标记: ${file} :: ${needle}`);
+      // Dispatch 65-E R2-G1-09 (C6): iterate EVERY needle hit, anchor test-definition lines
+      // (the hit line itself, or its previous/next line opening test(/it(/test.skip( …), and
+      // widen the skip-marker window to anchor ±2 ([idx-2, idx+3)) so a multi-line { skip: true }
+      // written AFTER the title line is caught. If no hit anchors a definition (needle only in
+      // comments/strings), emit a REMINDER instead of silently passing.
+      const defRe = /\b(?:test|it|xit|xtest)\s*(?:\.\s*\w+)?\s*\(/;
+      const hitIdxs = lines.map((l, i) => (l.includes(needle) ? i : -1)).filter((i) => i >= 0);
+      const anchors = hitIdxs.filter((idx) =>
+        defRe.test(lines[idx]) ||
+        (idx > 0 && defRe.test(lines[idx - 1])) ||
+        (idx < lines.length - 1 && defRe.test(lines[idx + 1])));
+      if (anchors.length === 0) {
+        reminders.push(`${head} 绑定关键字仅命中注释/字符串，未锚定测试定义行: ${file} :: ${needle}`);
+      } else {
+        for (const idx of anchors) {
+          const window = lines.slice(Math.max(0, idx - 2), idx + 3).join('\n');
+          if (SKIP_PATTERNS.some((re) => re.test(window))) {
+            errors.push(`${head} 绑定测试含跳过标记: ${file} :: ${needle}`);
+            break;
+          }
+        }
       }
     }
   });

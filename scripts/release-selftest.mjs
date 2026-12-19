@@ -62,6 +62,20 @@ function fixture(t, options = {}) {
     // Stub requirements gate synced into the repo: exit code controlled by the test.
     writeText('scripts/check-requirements.mjs', `process.exit(${options.reqGate});\n`);
   }
+  // Dispatch 65-E (C1/C2): stub docs/version-drift and error-log hygiene gates.
+  if (options.docsGate !== undefined) {
+    writeText('scripts/check-docs.mjs', `process.exit(${options.docsGate});\n`);
+  }
+  if (options.logGate !== undefined) {
+    writeText('scripts/check-log-sanitize.mjs', `process.exit(${options.logGate});\n`);
+  }
+  // Single version-history source: root CHANGELOG.md when present, else OVERVIEW.md Version notes.
+  if (options.changelog !== undefined) {
+    writeText('CHANGELOG.md', options.changelog);
+  }
+  if (!options.noHistory) {
+    writeText('OVERVIEW.md', options.history ?? '# Test plugin\n\nPresent-tense overview.\n\n## Version notes\n\n### Unreleased\n\n- dev changes\n\n### v0.2.3 (2026-01-01) — baseline\n');
+  }
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
@@ -77,7 +91,7 @@ function fixture(t, options = {}) {
       assert.equal(git('rev-parse', 'refs/heads/main'), before, 'main must not move on a refused release');
     }
   };
-  return { cwd, git, read, readText, run, unchanged, before };
+  return { cwd, git, read, readText, writeText, run, unchanged, before };
 }
 
 test('releases metadata and an annotated tag, atomically advances dev AND main, and repeating an explicit version is a no-op', (t) => {
@@ -122,8 +136,17 @@ test('creates main at the release commit when main does not exist yet', (t) => {
 });
 
 test('relative versions reset the appropriate components', (t) => {
-  const { read, run, git } = fixture(t, { mainBranch: true });
+  const { read, run, git, readText, writeText } = fixture(t, { mainBranch: true });
+  // Each release is preceded by dev changes documented under Unreleased (consumed by the promotion).
+  const ensureUnreleased = () => {
+    const ov = readText('OVERVIEW.md');
+    if (/^### Unreleased/m.test(ov)) return;
+    writeText('OVERVIEW.md', ov.replace('## Version notes\n', '## Version notes\n\n### Unreleased\n\n- dev changes\n'));
+    git('add', 'OVERVIEW.md');
+    git('commit', '-qm', 'dev changes');
+  };
   for (const [bump, expected] of [['patch', '0.2.4'], ['minor', '0.3.0'], ['major', '1.0.0']]) {
+    ensureUnreleased();
     const result = run(bump);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(read('package.json').version, expected);
@@ -452,4 +475,95 @@ test('--skip-checks bypasses a failing check-requirements gate and records the a
   assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
   const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
   assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
+});
+
+// --- Dispatch 65-E (C1): Unreleased auto-promotion + single version-history source --------------
+
+test('promotes Unreleased to the released version with today’s date, preserves heading level, keeps worktree clean', (t) => {
+  const { git, run, readText } = fixture(t, { mainBranch: true });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  const date = new Date().toISOString().slice(0, 10);
+  const ov = readText('OVERVIEW.md');
+  assert.ok(ov.includes(`### v0.2.4（${date}）`), 'Unreleased promoted to ### v0.2.4 with today’s date');
+  assert.ok(!/^### Unreleased/m.test(ov), 'no Unreleased heading remains after release');
+  assert.equal(git('status', '--porcelain'), '', 'worktree clean after release');
+  assert.ok(git('show', 'HEAD:OVERVIEW.md').includes(`### v0.2.4（${date}）`), 'promotion is in the release commit');
+});
+
+test('refuses release when neither Unreleased nor the target version entry exists, moving no ref', (t) => {
+  const { run, unchanged } = fixture(t, {
+    mainBranch: true,
+    history: '# T\n\nPresent-tense.\n\n## Version notes\n\n### v0.2.3 (2026-01-01) — baseline\n',
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /neither an Unreleased section nor a v0\.2\.4/);
+  unchanged();
+});
+
+test('passes without rewriting when the target version entry is already hand-written', (t) => {
+  const { run, git, readText } = fixture(t, {
+    history: '# T\n\nPresent-tense.\n\n## Version notes\n\n### v0.2.4 (2026-01-01) — pre-written\n\n### v0.2.3 (2026-01-01) — baseline\n',
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  const ov = readText('OVERVIEW.md');
+  assert.ok(ov.includes('### v0.2.4 (2026-01-01) — pre-written'), 'pre-written target entry preserved verbatim');
+  assert.ok(!/Unreleased/.test(ov), 'no Unreleased was introduced');
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('promotes Unreleased in root CHANGELOG.md when it is the single version-history source', (t) => {
+  const { git, run, readText } = fixture(t, {
+    mainBranch: true,
+    changelog: '# Changelog\n\n## Unreleased\n\n- dev changes\n\n## v0.2.3\n\n- baseline\n',
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  const date = new Date().toISOString().slice(0, 10);
+  const cl = readText('CHANGELOG.md');
+  assert.ok(cl.includes(`## v0.2.4（${date}）`), 'CHANGELOG Unreleased promoted preserving ## level');
+  assert.ok(!/^## Unreleased/m.test(cl), 'no Unreleased remains in CHANGELOG');
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+// --- Dispatch 65-E (C1/C2): docs + log-sanitize gates wired into release ------------------------
+
+test('blocks release when the check-docs gate fails and leaves dev/main/tag untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    docsGate: 1,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-docs\.mjs failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('blocks release when the check-log-sanitize gate fails and leaves dev/main/tag untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    logGate: 1,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-log-sanitize\.mjs failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when check-docs and check-log-sanitize gates pass', (t) => {
+  const { read, run, git } = fixture(t, {
+    docsGate: 0,
+    logGate: 0,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
 });

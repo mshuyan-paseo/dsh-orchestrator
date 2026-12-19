@@ -82,6 +82,16 @@ function runWorkspaceChecks() {
     if (result.stderr) console.error(result.stderr);
     if (result.status !== 0) throw new Error('check-requirements.mjs failed with status ' + result.status);
   }
+  // Dispatch 65-E (C1/C2): the deterministic docs/version-drift and error-log hygiene gates are
+  // mandatory pre-release checks whenever synced into the repo (same contract as check-requirements).
+  for (const gate of ['check-docs.mjs', 'check-log-sanitize.mjs']) {
+    const gatePath = join(cwd, 'scripts', gate);
+    if (!existsSync(gatePath)) continue;
+    const result = spawnSync(process.execPath, [gatePath, cwd], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    if (result.stdout) console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    if (result.status !== 0) throw new Error(gate + ' failed with status ' + result.status);
+  }
 }
 
 function requireObject(value, label) {
@@ -282,6 +292,9 @@ function release(input, { skipChecks } = {}) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
+  // Dispatch 65-E (C1): promote Unreleased -> vX.Y.Z (or validate an existing entry) before checks/tree.
+  prepareHistoryEdit(base, version, edits);
+
   if (skipChecks) {
     // v0.7.5 gate hygiene (D1-5): the emergency bypass must be loud and auditable.
     // ANSI red + bold built from char codes (no escape-sequence ambiguity in this file).
@@ -303,6 +316,32 @@ function release(input, { skipChecks } = {}) {
   });
   publishLocalRefs(base, commit, tagRef, tagObject);
   console.log(tag + ' created at ' + commit);
+}
+
+/**
+ * Dispatch 65-E (C1): deterministically promote the version-history "Unreleased" heading to the
+ * released version. Single source: root CHANGELOG.md when tracked, else OVERVIEW.md (Version notes).
+ * NEVER creates a CHANGELOG.md. The rewritten file joins the release tree edits; publishLocalRefs'
+ * `read-tree -m -u` syncs the worktree, so the post-release worktree stays clean.
+ *  - target vX.Y.Z heading already present -> pass, no rewrite;
+ *  - top Unreleased heading present -> rewrite preserving its level (## / ###) with today's date;
+ *  - neither -> refuse the release with a clear error.
+ */
+function prepareHistoryEdit(base, version, edits) {
+  const historyFile = git(['ls-tree', '--name-only', base, '--', 'CHANGELOG.md']) === 'CHANGELOG.md'
+    ? 'CHANGELOG.md'
+    : 'OVERVIEW.md';
+  const text = readOptionalText(base, historyFile);
+  if (text === null) throw new Error('Release refused: no version-history file (CHANGELOG.md or OVERVIEW.md) at ' + historyFile);
+  const esc = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp('^#{2,3}\\s+\\[?v' + esc + '\\]?\\b', 'm').test(text)) return; // target entry already hand-written
+  const unreleased = /^(#{2,3})[ \t]+Unreleased[ \t]*$/mi;
+  if (!unreleased.test(text)) {
+    throw new Error('Release refused: ' + historyFile + ' has neither an Unreleased section nor a v' + version + ' entry; document the release first');
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  const rewritten = text.replace(unreleased, (_full, level) => level + ' v' + version + '（' + date + '）');
+  edits.push([historyFile, rewritten]);
 }
 
 const args = process.argv.slice(2);
