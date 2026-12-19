@@ -1,7 +1,7 @@
 // v0.7.5 (#13415): REAL OS-level local IPC integration tests (IPC-CONTRACT section 3).
 // No fake WebSocket: node:http + the `ws` WebSocketServer listen on a REAL Windows named
 // pipe (win32) or a REAL Unix domain socket file (linux), and the plugin's actual
-// LocalDaemonClient dials through @getpaseo/client 0.21.5 (A-DSH-1: createLeanHostClient,
+// LocalDaemonClient dials through @getpaseo/client 0.22.0 (A-DSH-1: createLeanHostClient,
 // envelope-level parsing without the 11.5 MB AOT validator). The fake daemon answers hello
 // with a minimal server_info status so the real SDK handshake completes.
 //

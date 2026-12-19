@@ -226,7 +226,10 @@ close reconciliation) now resolve the local endpoint through the unified dual-tr
   rejected exactly as before.
 - The fallback credential read is wrapped in try/catch: a missing (`ENOENT`), empty or
   unreadable `local-credential` file yields no credential instead of throwing, so hello simply
-  omits `auth` on credential-less old daemons.
+  omits `auth` on credential-less daemons. Since SDK 0.22.0 (#13415) the token is passed once
+  per open as the static `DaemonClientConfig.legacyLocalCredential` string (the 0.21.x
+  per-attempt `localCredential` function was removed upstream); the hello wire format is
+  unchanged (`auth.kind = "localCredential"`), and a rotated credential needs a client rebuild.
 - When `paseo.pid` carries both `ownerEndpoint` and a loopback `listen`, an owner connection
   that fails with `ENOENT`/`ECONNREFUSED` downgrades to the loopback fallback exactly once
   inside the same open. Every open re-reads `paseo.pid`, so a daemon restart that publishes a
@@ -259,6 +262,26 @@ no pre-response replay was observed, the dispatch precondition for enabling
 `loadReplayEndsAtResponse: () => true` is not met; `acpOptions` stays unchanged
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
+
+## SDK 0.22.0 pin (R13, dispatch 34)
+
+The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.0`;
+`requirements.paseo` stays `>=0.21.5` (the bundled client speaks the same hello wire format,
+and 0.22.0 removed no SDK symbol this plugin uses). The single dial boundary in
+`server/local-daemon.ts` now passes the safely-read file token once per open as the static
+`legacyLocalCredential` string (see the IPC section above); the shared resolution module is
+unchanged.
+
+Type-only dev dependency `zod-aot` (the exact GitHub release tarball that upstream
+`@getpaseo/protocol` 0.22.0 itself pins): protocol 0.22.0's published
+`dist/generated/validation/ws-outbound.aot.d.ts` imports `CompiledSchema` from `zod-aot`,
+but upstream ships `zod-aot` only as a devDependency, so consumers never receive it. The
+host plugin compiler's runtime-boundary scan follows declaration-file type imports and
+hard-fails on the unresolvable specifier (`Could not resolve type dependency "zod-aot"`),
+which rejects any plugin bundling `@getpaseo/client` 0.22.0. Pinning the same tarball here
+restores the host-compile gate; it is erased at runtime (the generated AOT JavaScript is
+self-contained) and never enters the plugin bundle. This is an upstream packaging gap,
+not a plugin API change — flagged fleet-wide in `artifacts/r13-adapt/report-34-S3.md`.
 
 ## Version notes
 

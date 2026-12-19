@@ -82,13 +82,13 @@ export async function resolveLocalDaemonEndpoint(home: string): Promise<Resolved
 /**
  * v0.7.5 (#13415): the ONLY place that reads `local-credential`, and only for the non-owner
  * TCP fallback track. Missing file (ENOENT), empty or unreadable content returns undefined —
- * never throws — so hello simply omits `auth` on credential-less old daemons. The guarded
+ * never throws — so hello simply omits `auth` on credential-less daemons. The guarded
  * read itself lives in the shared module's single credential function.
- * MIGRATION(#13415 / 0.21.7): on the next @getpaseo/client, DaemonClientConfig.localCredential
- * becomes the static `legacyLocalCredential` string; this reader stays unchanged and only the
- * config field name at the single dial boundary in #openClient moves. A static credential
- * cannot be re-read per retry, so a rotated credential needs a client rebuild (owner IPC avoids
- * this entirely). HostTransportOptions.localCredential (removed upstream) must never be used.
+ * #13415 / 0.22.0 (migrated): DaemonClientConfig takes the static `legacyLocalCredential`
+ * string; the single dial boundary in #openClient reads this token ONCE per open. A static
+ * credential cannot be re-read per retry, so a rotated credential needs a client rebuild
+ * (owner IPC avoids credentials entirely). HostTransportOptions.localCredential (removed
+ * upstream) must never be used.
  */
 export async function readLocalCredentialSafe(home: string): Promise<string | undefined> {
   try {
@@ -391,27 +391,19 @@ export class LocalDaemonClient {
     }
     const openOnce = async (endpoint: ResolvedLocalDaemonEndpoint): Promise<DaemonHostClient> => {
       // Owner IPC is pre-admitted by the daemon: never read or send the file token there.
-      // MIGRATION(#13415): single localCredential boundary; on the next @getpaseo/client this
-      // DaemonClientConfig field becomes `legacyLocalCredential`. HostTransportOptions
+      // #13415 / 0.22.0: single credential boundary — the SDK config field is the STATIC
+      // `legacyLocalCredential` string, read once per open (the 0.21.x per-attempt
+      // `localCredential` function was removed upstream). HostTransportOptions
       // .localCredential (removed upstream) must never be used.
-      const localCredential = endpoint.isOwnerIpc
+      const legacyLocalCredential = endpoint.isOwnerIpc
         ? undefined
-        : async () => {
-            if (this.#disposed || isAborted()) {
-              throw new Error("LocalDaemonClient connection was aborted or disposed.");
-            }
-            const token = await readLocalCredentialSafe(this.home);
-            if (this.#disposed || isAborted()) {
-              throw new Error("LocalDaemonClient connection was aborted or disposed.");
-            }
-            return token;
-          };
+        : await readLocalCredentialSafe(this.home);
       const client = this.#createClient(endpoint.endpoint, {
         clientId: `${this.#clientId}-${++this.#seq}`,
         clientType: "cli",
         connectTimeoutMs,
         reconnect: { enabled: false },
-        ...(localCredential ? { localCredential } : {}),
+        ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
         ...(endpoint.isOwnerIpc
           ? { transportFactory: createIpcTransportFactory(endpoint.socketPath ?? endpoint.endpoint) }
           : {}),
