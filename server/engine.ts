@@ -19,6 +19,7 @@ import {
   type ModelCatalogCache,
 } from "./models.ts";
 import { buildCompletionNotificationBody, sanitizePromptConfigText } from "./prompt.ts";
+import { createFailureThrottle, sanitizeLogText } from "./log-sanitize.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import {
   ACTIVE_JOB_WATCHDOG_MS,
@@ -291,6 +292,7 @@ export class DshOrchestrator {
   readonly #switching = new Set<string>();
   readonly #earlyTurnJobs = new Set<string>();
   readonly #disposeController = new AbortController();
+  readonly #persistLogThrottle = createFailureThrottle();
   #disposed = false;
   /**
    * Monotonic reset generation. Every `clearTransientStateForReset()` bumps it so long-running
@@ -403,8 +405,12 @@ export class DshOrchestrator {
     if (this.#disposed) return;
     try {
       await this.#store.save(nowMs);
+      this.#persistLogThrottle.reset();
     } catch (error) {
-      console.error(`[dsh-orchestrator] Failed to persist state (${label}):`, error);
+      // G2-6 (dispatch 51-B): redacted + capped + throttled instead of a raw error-object dump.
+      if (this.#persistLogThrottle.next()) {
+        console.error(`[dsh-orchestrator] Failed to persist state (${label}) (x${this.#persistLogThrottle.count()}): ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+      }
     }
   }
 

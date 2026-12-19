@@ -14,6 +14,7 @@ import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
+import { createFailureThrottle, sanitizeLogText } from "./server/log-sanitize.ts";
 import { buildDshPoolHealthView, createDshUsageSource } from "./server/usage-source.ts";
 import {
   clearBreaker,
@@ -84,6 +85,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     let recoveryDueAt: number | undefined;
     let recoveryInFlight = false;
     let recoveryAttempts = 0;
+    const recoveryLogThrottle = createFailureThrottle();
     let startupFull = false;
     let activeSignature = "";
     let initialized = false;
@@ -227,8 +229,13 @@ export function createServerContribution(options?: ServerContributionOptions) {
         // One successful startup sweep is enough: keeping this flag on would re-poll every healthy
         // long-running job every 60s and rewrite the state file for no new information.
         if (hadStartupFull) startupFull = false;
+        recoveryLogThrottle.reset();
       } catch (error) {
-        if (!disposed) console.warn("[dsh-orchestrator] Background recovery pass failed:", error);
+        // G2-6 (dispatch 51-B): redacted + capped + throttled (1st + every 10th) instead of a raw
+        // error-object dump; a successful pass resets the streak.
+        if (!disposed && recoveryLogThrottle.next()) {
+          console.warn(`[dsh-orchestrator] Background recovery pass failed (x${recoveryLogThrottle.count()}): ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+        }
       } finally {
         recoveryInFlight = false;
       }

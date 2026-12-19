@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider, type AcpTransformer, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderCatalog,
@@ -17,7 +16,8 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
-import { DSH_NPM_PACKAGE_URL, checkDshUpdates, inspectDshInstallation } from "./dsh-installation.ts";
+import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
+import { sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -734,7 +734,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         return { available: false, diagnostic: "dsh CLI not found on PATH." };
       }
       try {
-        const { stdout } = await execCommand(launch.command, ["--version"], {
+        // G2-1 (dispatch 51-B): tree-killing version probe so a hung dsh grandchild cannot orphan.
+        const { stdout } = await execVersionWithTreeKill(launch.command, ["--version"], {
           env: launch.env,
           timeout: 5_000,
           maxBuffer: 8192,
@@ -1270,9 +1271,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               record.ownedTimers.add(timer);
               return;
             }
+            // G2-6 (dispatch 51-B): redacted + capped single-line reason, no raw error-object dump.
             console.warn(
-              `[dsh-orchestrator] Failed to auto-close canceled opening session ${record.sessionId}:`,
-              err,
+              `[dsh-orchestrator] Failed to auto-close canceled opening session ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
             );
             retireUnconfirmedAutoClose(record, "上一代次自动关闭失败");
           });

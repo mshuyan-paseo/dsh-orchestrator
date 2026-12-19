@@ -1,4 +1,4 @@
-import { execCommand } from "@getpaseo/plugin/server";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import type {
   ProviderInstallationContext,
   ProviderInspection,
@@ -36,9 +36,76 @@ function cappedMessage(error: unknown): string {
   return message.length > ERROR_MESSAGE_LIMIT ? `${message.slice(0, ERROR_MESSAGE_LIMIT)}…` : message;
 }
 
+export interface VersionExecOptions {
+  env?: NodeJS.ProcessEnv;
+  timeout?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+}
+export type VersionExec = (command: string, args: string[], options?: VersionExecOptions) => Promise<{ stdout: string; stderr: string }>;
+
+/**
+ * G2-1 (dispatch 51-B): version probe via the SDK's PUBLIC `spawnProcess` + a private deadline +
+ * `terminateProcess` (Windows `taskkill /PID <pid> /T /F` whole-tree kill). Unlike `execCommand`'s
+ * execFile timeout (which only kills the direct cmd.exe child and orphans a hung dsh node
+ * grandchild), this terminates the entire process tree on timeout/abort/overflow, clears its
+ * timer and abort listener, and never leaves an unhandled rejection. ENOENT spawn errors keep
+ * their code so callers can map them to not_installed.
+ */
+export const execVersionWithTreeKill: VersionExec = (command, args, options = {}) => {
+  const timeoutMs = options.timeout ?? INSPECT_TIMEOUT_MS;
+  const maxBuffer = options.maxBuffer ?? 8192;
+  const child = spawnProcess(command, args, { env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let bytes = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const signal = options.signal;
+    const detach = () => { if (timer) clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
+    const settle = (ok: boolean, value: unknown) => {
+      if (settled) return;
+      settled = true;
+      detach();
+      if (ok) resolve(value as { stdout: string; stderr: string });
+      else reject(value);
+    };
+    const onAbort = () => {
+      void terminateProcess(child).catch(() => undefined);
+      settle(false, Object.assign(new Error("version probe aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    };
+    timer = setTimeout(() => {
+      void terminateProcess(child).catch(() => undefined);
+      settle(false, Object.assign(new Error(`version probe timed out after ${timeoutMs}ms`), { code: "ETIMEDOUT" }));
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    child.stdout?.on("data", (d: Buffer) => {
+      bytes += d.length;
+      if (bytes > maxBuffer) {
+        void terminateProcess(child).catch(() => undefined);
+        settle(false, Object.assign(new Error("version probe maxBuffer exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
+        return;
+      }
+      stdout += d.toString("utf8");
+    });
+    child.stderr?.on("data", (d: Buffer) => { bytes += d.length; stderr += d.toString("utf8"); });
+    child.once("error", (err) => settle(false, err));
+    child.once("close", (code) => {
+      if (settled) return;
+      if (code === 0) settle(true, { stdout, stderr });
+      else settle(false, Object.assign(new Error(`version probe exited with code ${code}`), { code: code ?? undefined }));
+    });
+  });
+};
+
 export async function inspectDshInstallation(
   context: ProviderInstallationContext,
-  exec: typeof execCommand = execCommand,
+  exec: VersionExec = execVersionWithTreeKill,
 ): Promise<ProviderInspection> {
   const launch = context.launch;
   // The daemon resolves overrides before calling us; `resolved: false` means the
@@ -90,6 +157,9 @@ export function fetchDshDistTags(signal: AbortSignal, options?: FetchDistTagsOpt
     const overallTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      // G2-4 (dispatch 51-B): mirror finishError/finishOk — detach the abort listener so repeated
+      // whole-request timeouts on a long-lived signal never accumulate listeners.
+      signal.removeEventListener("abort", onAbort);
       cancelOutbound();
       reject(new Error(`查询 npm dist-tags 超时（${timeoutMs}ms）`));
     }, timeoutMs);

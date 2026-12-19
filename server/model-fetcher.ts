@@ -159,15 +159,34 @@ async function executeSingleModelsFetch(params: {
   apiKey: string;
   env: Readonly<Record<string, string | undefined>>;
   extraSecrets?: readonly string[];
+  signal?: AbortSignal;
+  isDisposed?: () => boolean;
 }): Promise<{ statusCode: number; bodyText: string }> {
-  const { targetUrl, requestHeaders, timeoutMs, apiKey, env, extraSecrets } = params;
+  const { targetUrl, requestHeaders, timeoutMs, apiKey, env, extraSecrets, signal, isDisposed } = params;
   return new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
     let settled = false;
     let cancelOutbound: () => void = () => {};
+    let disposeWatch: ReturnType<typeof setInterval> | undefined;
+
+    const cancellationError = (): Error | null => {
+      if (signal?.aborted) return new Error("模型列表请求已取消");
+      if (isDisposed?.()) return new Error("dsh-orchestrator has been disposed.");
+      return null;
+    };
+    const stopWatch = () => {
+      if (disposeWatch) clearInterval(disposeWatch);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      cancelOutbound();
+      finishError(cancellationError() ?? new Error("模型列表请求已取消"));
+    };
 
     const overallTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      stopWatch();
       cancelOutbound();
       reject(new Error(`请求模型列表超时（${timeoutMs}ms）`));
     }, timeoutMs);
@@ -177,6 +196,7 @@ async function executeSingleModelsFetch(params: {
       if (settled) return;
       settled = true;
       clearTimeout(overallTimer);
+      stopWatch();
       cancelOutbound();
       const rawMsg = err instanceof Error ? err.message : String(err);
       reject(new Error(redactSecretFromError(rawMsg, apiKey, extraSecrets)));
@@ -186,8 +206,23 @@ async function executeSingleModelsFetch(params: {
       if (settled) return;
       settled = true;
       clearTimeout(overallTimer);
+      stopWatch();
       resolve({ statusCode, bodyText });
     };
+
+    // G2-5 (dispatch 51-B): in-flight cancellation. An abort (or a dispose observed by the watch)
+    // destroys the outbound sockets/timers immediately instead of letting the request run to its
+    // full timeout after the plugin has been torn down.
+    const pre = cancellationError();
+    if (pre) { reject(pre); return; }
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (isDisposed) {
+      disposeWatch = setInterval(() => {
+        if (settled) { stopWatch(); return; }
+        if (isDisposed()) onAbort();
+      }, 200);
+      disposeWatch.unref?.();
+    }
 
     cancelOutbound = openProxiedHttpRequest({
       targetUrl,
@@ -341,6 +376,8 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       apiKey,
       env,
       extraSecrets,
+      signal: options.signal,
+      isDisposed: options.isDisposed,
     });
   } catch (err) {
     if (isTransientNetworkError(err) && retryDelayMs > 0) {
@@ -383,6 +420,11 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       });
     }
   }
+
+  // G2-5: re-check cancellation after the fetch settles so an aborted/disposed caller never
+  // receives a result (and the outbound transport was already destroyed by the in-flight watch).
+  const lateCancellation = cancellationError();
+  if (lateCancellation) throw lateCancellation;
 
   if (rawBody.statusCode < 200 || rawBody.statusCode >= 300) {
     throw new Error(summarizeHttpErrorBody(rawBody.statusCode, rawBody.bodyText, apiKey, extraSecrets));
