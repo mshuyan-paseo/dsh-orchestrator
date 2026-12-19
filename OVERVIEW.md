@@ -29,6 +29,17 @@ against the official `ProviderRegistration` contract:
 - `timeline.plugin` (B-DSH-1, #13453): the deferred capability set and the wrapper's session
   reporting carry `timeline.plugin` whenever the host offers it, so the wrapper can emit its own
   structured plugin timeline items mid-stream without cutting a streaming reply.
+- `installation` (0.22.0, dispatch 44-Y / B1-2): `inspect` runs `--version` on the SAME
+  daemon-resolved launch a session would use (`context.launch`, covering per-host custom
+  binaries / provider overrides / runtime layouts) and reports `installed` with the parsed
+  version, or `not_installed` when the executable is unresolved or ENOENT. `checkForUpdates`
+  reads the npm dist-tags document for `@deepseek-ai/dsh` through the shared proxy-aware HTTP
+  helper (10s timeout, caller-abort honored): a prerelease install compares against the newer
+  of `next` and `latest`, a stable install against `latest`; network failures or uncomparable
+  versions return `unknown`, never a throw. `installUrl` / `updateUrl` point at the public npm
+  package page. **`update` is deliberately NOT implemented**: hosts have different install
+  layouts, and an upgrade would interrupt running DSH sessions (including the orchestrator's
+  own). On hosts older than 0.22.0 the field is inert.
 
 ## Mid-stream switch / resume notices (B-DSH-1, #13453)
 
@@ -288,6 +299,32 @@ This is an upstream packaging gap, not a plugin API change — details and measu
 `artifacts/r13-adapt/report-34-S3.md`.
 
 ## Version notes
+
+### v0.9.4 (2026-12-19) — installation surface + audit fixes (R16, dispatch 44-Y)
+
+- B1-2: dsh-managed declares the 0.22.0 `installation` contract — `inspect` (resolved-launch
+  `--version` probe, honest `not_installed`), `checkForUpdates` (npm dist-tags with the
+  prerelease/stable comparison rule, bounded timeout, `unknown` on any failure) and public
+  `installUrl` / `updateUrl` (npm package page). `update` is intentionally absent: per-host
+  install layouts differ and upgrading would cut running DSH sessions, including the
+  orchestrator's own. New module `server/dsh-installation.ts`; pure SemVer decision
+  (`isPrereleaseDshVersion`, `resolveDshUpdateCandidate`) lives in `server/dsh-version.ts`.
+- B1-3: the model-catalog refresh callback no longer silently swallows a synchronous throw
+  (`server/models.ts`). Failures log a redacted, 200-char-capped message throttled by failure
+  count (first, then every 10th); a successful callback resets the streak. Catalog results and
+  best-effort breaker pruning are unchanged.
+- B1-5: the `dsh_dispatch` `model` parameter description no longer hardcodes example model
+  names (they went stale as the catalog changed); it points at the authoritative live list
+  (`dsh_pool_status` `availableModels` when the session can call it, otherwise "当前可用模型")
+  and warns against guessing names from memory. The dynamic tier selection logic is unchanged.
+- New tests: `tests/dsh-installation.test.ts` (22: inspect paths, pure update decision,
+  checkForUpdates degradation, real-HTTP dist-tags fetch incl. abort, registration shape without
+  `update`), `tests/model-catalog-callback.test.ts` (3: log once / throttle / reset), and one
+  `tests/server-entry.test.ts` case asserting the description carries no hardcoded model names
+  in both tool-availability variants.
+- Patch bump per dispatch 44: the installation surface is additive and optional (inert on
+  pre-0.22.0 hosts); `requirements.paseo` stays `>=0.21.5`, SDK pins and the shared
+  local-daemon connection module are unchanged.
 
 ### v0.9.3 (2026-12-19) — Paseo 0.22.0 adaptation (R13, dispatch 34/36)
 

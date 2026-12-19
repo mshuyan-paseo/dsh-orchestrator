@@ -305,6 +305,8 @@ export class ModelCatalogCache {
   readonly #inFlightTimeoutMs: number;
   readonly #buckets = new Map<string, CatalogBucket>();
   #accessSeq = 0;
+  /** B1-3: consecutive synchronous throws of the refresh callback; throttles its log. */
+  #catalogCallbackFailures = 0;
 
   constructor(ttlMs = 30_000, options?: ModelCatalogCacheOptions) {
     this.#ttlMs = ttlMs;
@@ -464,7 +466,20 @@ export class ModelCatalogCache {
           if (mergedModels.length > 0) {
             try {
               this.#onCatalogRefreshed(mergedModels);
-            } catch {}
+              this.#catalogCallbackFailures = 0;
+            } catch (error) {
+              // B1-3 (dispatch 44-Y): never silently swallow the callback throw. Log a
+              // redacted, length-capped message throttled by failure count (first, then
+              // every 10th); a successful callback resets the streak. The catalog result
+              // itself is unaffected — pruning stale breakers stays best-effort.
+              this.#catalogCallbackFailures += 1;
+              const count = this.#catalogCallbackFailures;
+              if (count === 1 || count % 10 === 0) {
+                const message = error instanceof Error ? error.message : String(error);
+                const capped = message.length > 200 ? `${message.slice(0, 200)}…` : message;
+                console.warn(`[dsh-orchestrator] catalog refresh callback failed (x${count}): ${capped}`);
+              }
+            }
           }
         }
         return { models: [...bucket.cached], providerId: bucket.providerId, error: null };

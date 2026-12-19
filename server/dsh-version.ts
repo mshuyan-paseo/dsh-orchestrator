@@ -84,3 +84,43 @@ export function explainDshCompatError(message: string): string {
   if (!/no adapter registered for provider/i.test(message) || message.includes(DSH_UPGRADE_COMMAND)) return message;
   return `${message}（若本机 dsh < ${MIN_DSH_VERSION}，其不支持托管所用的 provider row，请运行 ${DSH_UPGRADE_COMMAND}）`;
 }
+
+/** True when the version parses and carries a prerelease segment (e.g. `0.3.0-rc.4`). */
+export function isPrereleaseDshVersion(version: string): boolean {
+  const parsed = parse(version);
+  return parsed !== null && parsed.prerelease.length > 0;
+}
+
+export type DshUpdateDecision =
+  | { kind: "current" }
+  | { kind: "available"; candidate: string }
+  | { kind: "unknown" };
+
+/**
+ * Pure npm dist-tags comparison for `installation.checkForUpdates` (dispatch 44-Y / B1-2).
+ * A prerelease install compares against the NEWER of `next` and `latest` (a stable release
+ * outranks a same-core prerelease under SemVer 2.0); a stable install compares against
+ * `latest` only. Unparseable installed versions or missing/unparseable tags degrade to
+ * `unknown` — the caller surfaces that instead of throwing into the provider UI.
+ */
+export function resolveDshUpdateCandidate(
+  installedVersion: string,
+  distTags: { latest?: unknown; next?: unknown },
+): DshUpdateDecision {
+  if (!parse(installedVersion)) return { kind: "unknown" };
+  const latest = typeof distTags.latest === "string" ? distTags.latest.trim() : "";
+  const next = typeof distTags.next === "string" ? distTags.next.trim() : "";
+  let candidate: string | null = null;
+  if (isPrereleaseDshVersion(installedVersion)) {
+    for (const tag of [next, latest]) {
+      if (!tag || !parse(tag)) continue;
+      if (candidate === null || compareDshVersions(tag, candidate) > 0) candidate = tag;
+    }
+  } else if (latest && parse(latest)) {
+    candidate = latest;
+  }
+  if (!candidate) return { kind: "unknown" };
+  return compareDshVersions(installedVersion, candidate) >= 0
+    ? { kind: "current" }
+    : { kind: "available", candidate };
+}

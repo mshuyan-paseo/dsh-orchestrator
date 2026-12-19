@@ -17,6 +17,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
+import { DSH_NPM_PACKAGE_URL, checkDshUpdates, inspectDshInstallation } from "./dsh-installation.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -746,6 +747,17 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           diagnostic: err instanceof Error ? err.message : String(err),
         };
       }
+    },
+    // 0.22.0 installation surface (dispatch 44-Y / B1-2): inspect probes the same
+    // daemon-resolved launch a session uses; checkForUpdates compares npm dist-tags and
+    // degrades to `unknown` on any failure. `update` is deliberately NOT implemented —
+    // hosts have different install layouts and upgrading would interrupt running DSH
+    // sessions (including the orchestrator's own); the URLs point at the public npm page.
+    installation: {
+      installUrl: DSH_NPM_PACKAGE_URL,
+      updateUrl: DSH_NPM_PACKAGE_URL,
+      inspect: (context) => inspectDshInstallation(context),
+      checkForUpdates: (context) => checkDshUpdates(context),
     },
     async connect(request: ProviderConnectRequest): Promise<ProviderConnection> {
       if (request.versions && !request.versions.includes(1)) {

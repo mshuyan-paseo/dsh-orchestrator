@@ -1842,3 +1842,60 @@ test("B-DSH-2: entry registers the pool usage source default-off and the setting
     await rm(home, { recursive: true, force: true });
   }
 });
+
+// Dispatch 44-Y / B1-5: the dsh_dispatch `model` parameter description must not hardcode
+// example model names (they go stale as the catalog changes); it points at the authoritative
+// live list instead. Covers both the pool-status-available and pool-status-blocked variants.
+test("dsh_dispatch model parameter description carries no hardcoded example model names", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-desc-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const paseo = new FakePaseo();
+  paseo.models = [
+    { id: JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]), label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "high" }, { id: "xhigh" }] },
+  ];
+  const api = paseo.asApi();
+
+  class EntryDaemon {
+    async switchAgentModelInPlace(): Promise<void> {}
+    async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+      return fn(api, new AbortController().signal);
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const fake = fakeServer();
+  const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
+  try {
+    const modelDescription = async (disabledTools: string[] = []): Promise<string> => {
+      const request = { ...openRequest(), capabilities: { tools: true, disabledTools, appendSystemPrompt: true, mcpServers: false } };
+      const opened = (await fake.hooks.get("agent.open.before")!({ request }, { paseo: api, signal: new AbortController().signal })) as {
+        tools: Array<{ name: string; input: unknown }>;
+      };
+      const dispatch = opened.tools.find((tool) => tool.name === "dsh_dispatch")!;
+      const shape = (dispatch.input as { shape: { model: { description?: string } } }).shape;
+      return shape.model.description ?? "";
+    };
+
+    for (const disabled of [[], ["dsh_pool_status"]]) {
+      const description = await modelDescription(disabled);
+      assert.ok(description.length > 0, "model parameter keeps a description");
+      assert.ok(!description.includes("kimi-k2.7-code"), "no stale example model name");
+      assert.ok(!description.includes("deepseek-v4.1-flash-1017"), "no stale example model name");
+      assert.ok(!description.includes("glm-5.4"), "no hardcoded example model name");
+      assert.ok(!/如\s*qwen4-max/.test(description), "no hardcoded example list");
+      assert.ok(description.includes("自主选择"), "keeps the quality-first self-selection guidance");
+      assert.ok(description.includes("省略"), "keeps the omit-for-default guidance");
+      if (disabled.includes("dsh_pool_status")) {
+        assert.ok(!description.includes("dsh_pool_status"), "no pointer to a tool the session cannot call");
+      } else {
+        assert.ok(description.includes("dsh_pool_status") && description.includes("availableModels"), "points at the authoritative live list");
+      }
+    }
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
