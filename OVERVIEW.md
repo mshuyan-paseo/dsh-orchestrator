@@ -256,3 +256,10 @@ no pre-response replay was observed, the dispatch precondition for enabling
 `loadReplayEndsAtResponse: () => true` is not met; `acpOptions` stays unchanged
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
+
+## Version notes
+
+### v0.9.2 (2026-12-19) — shared local-daemon connection module (R10, dispatch 27A/29A)
+
+- Local daemon address resolution, multi-listen comma-split, wildcard mapping, local-only filtering, readiness/no-address error classification and the credential read are delegated to the fleet-shared `server/local-daemon-connection.ts` module (synced byte-identical from `scripts/templates/local-daemon-connection.ts` across the five connector plugins; `node:` builtins only). `server/local-daemon.ts` keeps the `LocalDaemonClient` dialer, the guarded `readLocalCredentialSafe` boundary and all source-text forward-contract patterns (`#openClient` re-resolves `paseo.pid`, owner IPC skips the credential, `createConnection: () => netConnect(socketPath)`, ErrorEvent unwrap). Behavior is unchanged; multi-listen `daemon.listen` values are now split correctly and the supervisor restart window (`paseo.pid.listen` null) is classified `not-ready` (wait) versus a genuine `no-address` config error.
+- New regression tests in `tests/local-daemon-connection.test.ts` (multi-listen, null-listen readiness, non-loopback rejection, owner IPC priority, default loopback). All existing tests and gates retained. Patch bump: internal refactor, no user-facing behavior change; `requirements.paseo` stays `>=0.21.5`, SDK pins unchanged.
