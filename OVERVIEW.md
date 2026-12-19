@@ -272,16 +272,20 @@ and 0.22.0 removed no SDK symbol this plugin uses). The single dial boundary in
 `legacyLocalCredential` string (see the IPC section above); the shared resolution module is
 unchanged.
 
-Type-only dev dependency `zod-aot` (the exact GitHub release tarball that upstream
-`@getpaseo/protocol` 0.22.0 itself pins): protocol 0.22.0's published
-`dist/generated/validation/ws-outbound.aot.d.ts` imports `CompiledSchema` from `zod-aot`,
-but upstream ships `zod-aot` only as a devDependency, so consumers never receive it. The
-host plugin compiler's runtime-boundary scan follows declaration-file type imports and
-hard-fails on the unresolvable specifier (`Could not resolve type dependency "zod-aot"`),
-which rejects any plugin bundling `@getpaseo/client` 0.22.0. Pinning the same tarball here
-restores the host-compile gate; it is erased at runtime (the generated AOT JavaScript is
-self-contained) and never enters the plugin bundle. This is an upstream packaging gap,
-not a plugin API change — flagged fleet-wide in `artifacts/r13-adapt/report-34-S3.md`.
+Type-only runtime dependency `zod-aot` (public npm, exact pin `0.21.9`): protocol 0.22.0's
+published `dist/generated/validation/ws-outbound.aot.d.ts` imports `CompiledSchema` from
+`zod-aot`, but upstream ships `zod-aot` only as a devDependency (a GitHub release tarball),
+so consumers never receive it. The host plugin compiler's runtime-boundary scan follows
+declaration-file type imports and hard-fails on the unresolvable specifier
+(`Could not resolve type dependency "zod-aot"`), which rejects any plugin bundling
+`@getpaseo/client` 0.22.0. The fleet decision (dispatch 34) pins the public npm `0.21.9`
+in `dependencies` — not devDependencies — because the manifest build is `npm ci --omit=dev`:
+only a runtime dependency reaches managed installations, and every host can reach the npm
+registry (no GitHub fetch at install time). `zod-aot` is erased at runtime (the generated
+AOT JavaScript is self-contained; no runtime import exists) and never enters the plugin
+bundle — verified by compiling a managed-install simulation with the real host compiler.
+This is an upstream packaging gap, not a plugin API change — details and measurements in
+`artifacts/r13-adapt/report-34-S3.md`.
 
 ## Version notes
 
