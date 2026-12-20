@@ -300,7 +300,7 @@ This is an upstream packaging gap, not a plugin API change — details and measu
 
 ## Version notes
 
-### Unreleased
+### v0.9.6（2026-12-20）
 
 - Dispatch 65-B (R2-G2, C3): `fetchUpstreamModels` now wires `signal`/`isDisposed` into BOTH retry
   paths (transient-network and 502/503/504 gateway), not just the first request, so an abort/dispose
