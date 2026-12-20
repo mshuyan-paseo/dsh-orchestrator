@@ -1846,3 +1846,76 @@ test("N2 加固: LAUNCHER_BODY Layer B 纯函数与 TS 助手行为级一致（�
     );
   }
 });
+
+// ---------------------------------------------------------------------------
+// 派单 100-C DSH-2（新门禁 G1-12 检出的 6 处真实未脱敏 process.stderr.write 根治）
+// ---------------------------------------------------------------------------
+
+test("DSH-2: launcher body defines a self-contained sanitizeLogText that redacts email/Bearer/secrets and caps length", async () => {
+  const body = DSH_LAUNCHER_SOURCE;
+  const startMarker = "function sanitizeLogText(text, cap = 200) {";
+  const start = body.indexOf(startMarker);
+  assert.ok(start >= 0, "launcher body must define the self-contained sanitizeLogText（修复前不存在 → 红）");
+  const end = body.indexOf("\n}", start);
+  assert.ok(end > start);
+  const snippet = body.slice(start, end + 2);
+  const moduleUrl = "data:text/javascript," + encodeURIComponent(snippet + "\nexport { sanitizeLogText };\n");
+  const { sanitizeLogText } = (await import(moduleUrl)) as { sanitizeLogText(text: string, cap?: number): string };
+  const secret = "spawn failed for user@example.test Bearer shorttok123 api_key=KEYVALUE999 " + "Z".repeat(40);
+  const clean = sanitizeLogText(secret);
+  assert.ok(!clean.includes("user@example.test"), "email must be redacted");
+  assert.ok(!clean.includes("shorttok123"), "Bearer token must be redacted");
+  assert.ok(!clean.includes("KEYVALUE999"), "secret param value must be redacted");
+  assert.ok(!/Z{40}/.test(clean), "long secret-like run must be redacted");
+  assert.match(clean, /REDACTED|<email>/);
+  assert.ok(clean.length <= 201, `must be length-capped, got ${clean.length}`);
+  // 先脱敏再限长：跨截断边界的长令牌绝不泄漏部分片段。
+  const straddle = "x".repeat(190) + " Bearer " + "t".repeat(60);
+  assert.ok(!sanitizeLogText(straddle).includes("t".repeat(20)));
+  // 正常中文诊断不被误脱敏。
+  assert.equal(sanitizeLogText("托管供应商配置加载失败"), "托管供应商配置加载失败");
+});
+
+test("DSH-2: every error-bearing stderr write in the launcher body is wrapped by sanitizeLogText (full-file sweep)", () => {
+  const body = DSH_LAUNCHER_SOURCE;
+  const writes = [...body.matchAll(/process\.stderr\.write\((.*)\);/g)].map((m) => m[1]!);
+  assert.ok(writes.length >= 9, "expected the known stderr diagnostic sites");
+  const errorWrites = writes.filter((w) => /\berr\b/.test(w));
+  assert.equal(errorWrites.length, 6, "the six error-callback writes must all be present");
+  for (const w of errorWrites) {
+    assert.ok(w.includes("sanitizeLogText("), `unwrapped stderr error write: ${w}`);
+  }
+  // 纯固定文案/信号编号出口不含错误对象，保持原样（零误报）。
+  assert.ok(writes.some((w) => w.includes("missing target executable argument")));
+  assert.ok(writes.some((w) => w.includes("ephemeral cleanup budget exhausted")));
+});
+
+test("DSH-2: real launcher spawn-failure stderr is sanitized end-to-end (email/Bearer/secrets never leak)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-launcher-sanitize-"));
+  try {
+    const launcherPath = join(dir, "dsh-launcher.mjs");
+    await ensureLauncherFile(launcherPath);
+    // 不存在的目标可执行文件（带路径分隔符 → 直接 spawn → ENOENT → child.on("error") 出口）；
+    // 文件名注入邮箱/Bearer/密钥参数，验证整段诊断（含 targetCmd 本身）经脱敏漏斗。
+    const secretTarget = join(dir, "missing user@example.test Bearer shorttok123 api_key=KEYVALUE999.exe");
+    const child = spawn(process.execPath, [launcherPath, secretTarget], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stderrText = "";
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => { stderrText += chunk; });
+    const exitCode = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(exitCode, 1);
+    assert.match(stderrText, /failed to spawn/, "the actionable diagnostic must survive sanitization");
+    assert.doesNotMatch(stderrText, /user@example\.test/, "email must be redacted");
+    assert.doesNotMatch(stderrText, /shorttok123/, "Bearer token must be redacted");
+    assert.doesNotMatch(stderrText, /KEYVALUE999/, "secret param value must be redacted");
+    assert.match(stderrText, /REDACTED|<email>/);
+    for (const line of stderrText.split("\n").filter(Boolean)) {
+      assert.ok(line.length <= 201, `sanitized stderr line must be length-capped, got ${line.length}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

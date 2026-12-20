@@ -606,10 +606,18 @@ const DEFAULT_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Truncation marker appended when capping. G1-14 (capText parity, dispatch 93 R4-A-01): the marker is
+ * counted WITHIN maxLen so the capped result is STRICTLY <= maxLen chars — the former slice-then-append
+ * form produced maxLen+12. Mirrors archived-session-cleanup shared/sanitize.ts capText.
+ */
+const TRUNCATION_MARKER = "…[truncated]";
+
+/**
  * Pure inline zero-dependency log sanitizer (dispatch 53): fold newlines, redact credential material
  * (Bearer tokens, URL `user:pass@` userinfo, `api_key`/`token`/`secret`/`password` key=value pairs and
- * secret-like runs >= 32 chars), THEN cap to <= 800 characters with a truncation marker. Applied to
- * both the final-failure and retry logs so a raw unlimited `error.stack` is never printed verbatim.
+ * secret-like runs >= 32 chars), THEN cap to strictly <= maxLen characters (default 800) with the
+ * truncation marker counted WITHIN the cap (G1-14, capText parity). Applied to both the final-failure
+ * and retry logs so a raw unlimited `error.stack` is never printed verbatim.
  */
 export function redactAndCapLog(value: unknown, maxLen = 800): string {
   let text = value instanceof Error ? (value.stack ?? value.message) : String(value);
@@ -621,7 +629,9 @@ export function redactAndCapLog(value: unknown, maxLen = 800): string {
     "$1=<REDACTED>",
   );
   text = text.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, "<REDACTED>");
-  return text.length > maxLen ? `${text.slice(0, maxLen)}…[truncated]` : text;
+  if (text.length <= maxLen) return text;
+  const keep = Math.max(0, maxLen - TRUNCATION_MARKER.length);
+  return `${text.slice(0, keep)}${TRUNCATION_MARKER}`;
 }
 
 /**

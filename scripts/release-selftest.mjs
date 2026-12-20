@@ -69,6 +69,18 @@ function fixture(t, options = {}) {
   if (options.logGate !== undefined) {
     writeText('scripts/check-log-sanitize.mjs', `process.exit(${options.logGate});\n`);
   }
+  // G1-11: stub host-compile gate. Records 'H' when invoked WITH --managed-install ('h' otherwise)
+  // and exits with the test-controlled code ONLY for the managed-install invocation, so the negative
+  // case proves release.mjs both passes the flag and blocks on its failure.
+  if (options.hostCompileGate !== undefined) {
+    writeText('scripts/check-host-compile.mjs', [
+      "import { appendFileSync } from 'node:fs';",
+      "const managed = process.argv.includes('--managed-install');",
+      "appendFileSync('.git/gate-runs', managed ? 'H' : 'h');",
+      `process.exit(managed ? ${options.hostCompileGate} : 0);`,
+      '',
+    ].join('\n'));
+  }
   // Single version-history source: root CHANGELOG.md when present, else OVERVIEW.md Version notes.
   if (options.changelog !== undefined) {
     writeText('CHANGELOG.md', options.changelog);
@@ -566,4 +578,56 @@ test('completes release when check-docs and check-log-sanitize gates pass', (t) 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(read('package.json').version, '0.2.4');
   assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+// --- G1-11: check-host-compile --managed-install gate wired into release ----------------------
+
+test('blocks release when check-host-compile --managed-install fails and leaves dev/main/tag untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    hostCompileGate: 1,
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-host-compile\.mjs --managed-install failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when check-host-compile --managed-install passes, running it exactly once WITH the flag', (t) => {
+  const { cwd, read, run, git } = fixture(t, {
+    hostCompileGate: 0,
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(readFileSync(join(cwd, '.git', 'gate-runs'), 'utf8'), 'H', 'host-compile ran exactly once WITH --managed-install');
+});
+
+test('--skip-checks bypasses a failing check-host-compile --managed-install gate and records the audit marker', (t) => {
+  const { run, git } = fixture(t, {
+    hostCompileGate: 1,
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch', ['--skip-checks']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
+  const commitMsg = git('log', '-1', '--format=%B');
+  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
+  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
 });

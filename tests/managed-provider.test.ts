@@ -4206,3 +4206,81 @@ test("managed open remaps a stale supplier id to the same model and fails fast f
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * 派单 100-C DSH-1（audit-98-g2 高价值优化，真实线上案例 [tokenplan,qwen4-max]）：
+ * 畸形模型元组在 openSetup（早于 ensureInner，零进程开销）与 session.configure 统一快速失败，
+ * 报错含收到的畸形串与正确格式指引 ["供应商","模型"]；合法元组与普通模型 ID 行为 100% 不变。
+ * 修复前：畸形串按普通 ID 放行 → 内层连接启动后才被上游晚拒（~6s）→ 本用例红。
+ */
+test("DSH-1: a malformed model tuple fails open and configure fast with an actionable format hint, zero inner connects", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-managed-malformed-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = await makeManagedStore(dir);
+    const fake = makeFakeInner();
+    let connects = 0;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      patchDir: join(dir, "patches"),
+      launcherPath: join(dir, "unused-launcher.mjs"),
+      activePatchFiles: new Set<string>(),
+      createBaseProvider: () => ({
+        id: "dsh-managed",
+        label: "DSH",
+        connect: async () => {
+          connects += 1;
+          return fake.inner;
+        },
+      }),
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure"],
+    });
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+
+    // 畸形串打开：0 次内层连接即失败，报错列出收到串与格式指引。
+    const bad = managedOpenInput("open-malformed", "sess-malformed", dir);
+    await conn.send({ ...bad, config: { ...(bad as Extract<ProviderInput, { type: "session.open" }>).config, model: "[tokenplan,qwen4-max]" } } as ProviderInput);
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-malformed"));
+    const failed = received.find((e) => e.type === "request.failed" && e.requestId === "open-malformed");
+    assert.ok(failed && failed.type === "request.failed");
+    assert.match(failed.error.message, /\[tokenplan,qwen4-max\]/);
+    assert.match(failed.error.message, /\["供应商","模型"\]/);
+    assert.equal(fake.sent.filter((input) => input.type === "session.open").length, 0);
+    assert.equal(connects, 0);
+
+    // 合法元组行为 100% 不变：正常打开到达内层并就绪。
+    await conn.send(managedOpenInput("open-valid", "sess-valid", dir));
+    await waitFor(() => fake.sent.some((input) => input.type === "session.open" && input.requestId === "open-valid"));
+    const opened = fake.sent.find((input) => input.type === "session.open" && input.requestId === "open-valid");
+    assert.ok(opened && opened.type === "session.open");
+    assert.equal(opened.config.model, '["tp-ff","deepseek-v4.1-flash-1017"]');
+    fake.emit({ type: "session.ready", requestId: "open-valid", sessionId: "sess-valid" });
+    await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-valid"));
+
+    // 中途 configure 同一畸形串：本地立即失败，绝不转发内层晚拒。
+    const sentBefore = fake.sent.length;
+    await conn.send({ type: "session.configure", requestId: "cfg-malformed", sessionId: "sess-valid", changes: { model: "[tokenplan,qwen4-max]" } });
+    await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "cfg-malformed"));
+    const cfgFailed = received.find((e) => e.type === "request.failed" && e.requestId === "cfg-malformed");
+    assert.ok(cfgFailed && cfgFailed.type === "request.failed");
+    assert.match(cfgFailed.error.message, /\[tokenplan,qwen4-max\]/);
+    assert.match(cfgFailed.error.message, /\["供应商","模型"\]/);
+    assert.equal(fake.sent.slice(sentBefore).some((i) => i.type === "session.configure"), false);
+
+    // 合法元组 configure 行为不变：照常转发内层。
+    await conn.send({ type: "session.configure", requestId: "cfg-valid", sessionId: "sess-valid", changes: { model: '["tp-ff","deepseek-v4.1-flash-1017"]' } });
+    await waitFor(() => fake.sent.some((i) => i.type === "session.configure" && i.requestId === "cfg-valid"));
+    assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-valid"), false);
+
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

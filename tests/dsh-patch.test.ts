@@ -219,6 +219,40 @@ test("checkManagedModelSelection keeps valid ids, remaps a renamed supplier's mo
   assert.deepEqual(checkManagedModelSelection(document, "gone-model"), { kind: "ok" });
 });
 
+/**
+ * 派单 100-C DSH-1（audit-98-g2 高价值优化）：畸形模型元组确定性语法校验。
+ * 「[ 开头 ] 结尾 + 含逗号 + JSON 非法或解析结果非二元非空字符串数组」→ malformed；
+ * 普通模型 ID（不以方括号包裹）与合法元组行为 100% 不变。
+ * 修复前：`[tokenplan,qwen4-max]` 走普通 ID 放行分支（kind ok）→ 本用例红。
+ */
+test("DSH-1: checkManagedModelSelection rejects malformed tuples deterministically; plain ids and valid tuples unchanged", () => {
+  const model = (id: string) => ({ id }) as never;
+  const document = {
+    suppliers: [
+      { id: "tokenplan", enabled: true, models: [model("qwen4-max")] },
+      { id: "ali2", enabled: true, models: [model("qwen4-max")] },
+    ],
+  } as never;
+  // 真实线上案例：未加引号的非 JSON 数组状串。
+  assert.deepEqual(checkManagedModelSelection(document, "[tokenplan,qwen4-max]"), { kind: "malformed", raw: "[tokenplan,qwen4-max]" });
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan",qwen4-max]'), { kind: "malformed", raw: '["tokenplan",qwen4-max]' });
+  assert.deepEqual(checkManagedModelSelection(document, "[a,b]"), { kind: "malformed", raw: "[a,b]" });
+  // 首尾空白 trim 后判定，raw 为 trim 后的收到串。
+  assert.deepEqual(checkManagedModelSelection(document, "  [tokenplan,qwen4-max]  "), { kind: "malformed", raw: "[tokenplan,qwen4-max]" });
+  // 合法 JSON 但非二元非空字符串数组：三元素 / 非字符串 / 空串 / 纯空白。
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan","qwen4-max","extra"]'), { kind: "malformed", raw: '["tokenplan","qwen4-max","extra"]' });
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan",123]'), { kind: "malformed", raw: '["tokenplan",123]' });
+  assert.deepEqual(checkManagedModelSelection(document, '["","qwen4-max"]'), { kind: "malformed", raw: '["","qwen4-max"]' });
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan","   "]'), { kind: "malformed", raw: '["tokenplan","   "]' });
+  // 合法元组与合法普通 ID 行为 100% 不变。
+  assert.deepEqual(checkManagedModelSelection(document, '["tokenplan","qwen4-max"]'), { kind: "ok" });
+  assert.deepEqual(checkManagedModelSelection(document, '["ali1","qwen4-max"]'), { kind: "remapped", modelId: '["tokenplan","qwen4-max"]' });
+  assert.deepEqual(checkManagedModelSelection(document, "qwen4-max"), { kind: "ok" });
+  assert.deepEqual(checkManagedModelSelection(document, "deepseek-official"), { kind: "ok" });
+  // 无逗号的方括号串不属畸形判定（三条件必须同时成立）：单元素数组仍按普通 ID 透传。
+  assert.deepEqual(checkManagedModelSelection(document, '["qwen4-max"]'), { kind: "ok" });
+});
+
 test("resolveEffectiveRoutes applies dsh 0.3.0 precedence: last dictionary wins, rows override dictionary entries", () => {
   const row = (id: string, provider: string, baseURL: string) => ({
     id,

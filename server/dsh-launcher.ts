@@ -584,6 +584,23 @@ import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 
+// 派单 100-C DSH-2（新门禁 G1-12 检出的 6 处真实未脱敏 process.stderr.write 根治）：
+// 自包含零三方依赖日志脱敏漏斗——先脱敏（邮箱/Bearer/URL 凭据/密钥键值/≥32 位长秘密串）
+// 再限长 200，防截断边界泄漏部分令牌；契约对齐 server/log-sanitize.ts sanitizeLogText 并补邮箱覆盖。
+// 全部错误回调诊断（含 targetCmd/victim 等拼接段）整段经此漏斗；固定文案出口保持原样。
+function sanitizeLogText(text, cap = 200) {
+  const clean = String(text)
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1[REDACTED]@")
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[REDACTED]")
+    .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, "$1=[REDACTED]")
+    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean.length > cap ? clean.slice(0, cap) + "…" : clean;
+}
+
 function hasPathSeparator(value) {
   return value.includes("/") || value.includes("\\");
 }
@@ -1073,7 +1090,7 @@ const forwardSignal = (signal) => {
   }
   if (child.pid !== undefined) {
     execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
-      if (err) process.stderr.write("dsh-launcher: taskkill failed for PID " + child.pid + ": " + err.message + "\n");
+      if (err) process.stderr.write(sanitizeLogText("dsh-launcher: taskkill failed for PID " + child.pid + ": " + err.message) + "\n");
     });
   }
 };
@@ -1082,7 +1099,7 @@ process.on("SIGTERM", () => forwardSignal("SIGTERM"));
 process.on("SIGINT", () => forwardSignal("SIGINT"));
 
 child.on("error", (err) => {
-  process.stderr.write("dsh-launcher: failed to spawn " + targetCmd + ": " + err.message + "\n");
+  process.stderr.write(sanitizeLogText("dsh-launcher: failed to spawn " + targetCmd + ": " + err.message) + "\n");
   process.exit(1);
 });
 
@@ -1178,7 +1195,7 @@ async function cleanupEphemeralDshSessionArtifacts(dshHome, nativeSessionId, dea
       try {
         if (await ephemeralRemoveTree(victim, deadline)) deleted = true;
       } catch (err) {
-        process.stderr.write("dsh-launcher: ephemeral transcript cleanup failed for " + victim + ": " + (err && err.message ? err.message : String(err)) + "\n");
+        process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral transcript cleanup failed for " + victim + ": " + (err && err.message ? err.message : String(err))) + "\n");
       }
     }
   }
@@ -1198,7 +1215,7 @@ async function cleanupEphemeralDshSessionArtifacts(dshHome, nativeSessionId, dea
       try {
         if (await ephemeralUnlinkFile(target, deadline)) deleted = true;
       } catch (err) {
-        process.stderr.write("dsh-launcher: ephemeral projcache cleanup failed for " + target + ": " + (err && err.message ? err.message : String(err)) + "\n");
+        process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral projcache cleanup failed for " + target + ": " + (err && err.message ? err.message : String(err))) + "\n");
       }
     }
   }
@@ -1217,7 +1234,7 @@ async function cleanupCapturedEphemeralSessions() {
     try {
       await cleanupEphemeralDshSessionArtifacts(dshHome, id, deadline);
     } catch (err) {
-      process.stderr.write("dsh-launcher: ephemeral cleanup failed for " + id + ": " + (err && err.message ? err.message : String(err)) + "\n");
+      process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral cleanup failed for " + id + ": " + (err && err.message ? err.message : String(err))) + "\n");
     }
   }
 }
@@ -1235,7 +1252,7 @@ child.on("close", (code, signal) => {
       try {
         await cleanupCapturedEphemeralSessions();
       } catch (err) {
-        process.stderr.write("dsh-launcher: ephemeral cleanup failed: " + (err && err.message ? err.message : String(err)) + "\n");
+        process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral cleanup failed: " + (err && err.message ? err.message : String(err))) + "\n");
       }
     }
     let exited = false;

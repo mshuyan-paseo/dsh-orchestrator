@@ -933,6 +933,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         const text = String(value ?? "").replace(/\s+/g, " ").trim();
         return text.length > cap ? `${text.slice(0, cap)}…` : text;
       };
+      // 派单 100-C DSH-1：畸形模型元组的可行动中文报错（列出收到串 + 正确格式指引），
+      // openSetup 与 session.configure 共用同一判定与文案。
+      const malformedModelMessage = (raw: string): string =>
+        `模型选择串畸形：收到 ${oneLine(raw, 120)}。托管模型必须为合法 JSON 二元组，格式 ["供应商","模型"]（如 ["tokenplan","qwen4-max"]）；请修正传参或在会话中重新选择模型`;
       const sessionLogFields = (record: SessionRecord): string => {
         const supplier = record.activeSupplier || supplierFromModelId(record.activeModelId);
         return `sessionId=${oneLine(record.sessionId, 80)} supplier=${oneLine(supplier, 60)} model=${oneLine(record.activeModelId, 120)} generation=${record.generation}`;
@@ -1976,6 +1980,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         }
         if (input.type === "session.configure") {
           const { nextAutoAccept, strippedChanges } = prepareConfigure(input);
+          // 派单 100-C DSH-1：畸形元组语法校验与 openSetup 统一拦截——本地立即失败，
+          // 绝不转发内层晚拒；合法元组与普通模型 ID 的既有注册守卫/转发行为 100% 不变。
+          if (typeof strippedChanges.model === "string" && options.supplierStore?.hasActiveManagedSuppliers()) {
+            const selection = checkManagedModelSelection(options.supplierStore.getDocument(), strippedChanges.model);
+            if (selection.kind === "malformed") {
+              failRequest(input.requestId, malformedModelMessage(selection.raw));
+              return;
+            }
+          }
           const pendingSupplier =
             typeof strippedChanges.model === "string" ? supplierFromModelId(strippedChanges.model) : undefined;
           const explicitSupplier =
@@ -2211,6 +2224,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             if (options.supplierStore.hasActiveManagedSuppliers()) {
               const requested = typeof input.config.model === "string" ? input.config.model : undefined;
               const selection = checkManagedModelSelection(options.supplierStore.getDocument(), requested);
+              if (selection.kind === "malformed") {
+                // 早于 ensureInner() 零进程开销快速失败（真实线上案例 [tokenplan,qwen4-max]）。
+                failManagedOpen(record, malformedModelMessage(selection.raw));
+                return;
+              }
               if (selection.kind === "missing") {
                 failManagedOpen(
                   record,

@@ -68,6 +68,15 @@ function runWorkspaceChecks() {
   const scripts = pkg.scripts ?? {};
   if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
+  // G1-11: the real host-compile gate (--managed-install) is mandatory whenever synced into the repo;
+  // a non-zero exit blocks the release (only --skip-checks bypasses, with the loud audit warning).
+  const hostCompileGate = join(cwd, 'scripts', 'check-host-compile.mjs');
+  if (existsSync(hostCompileGate)) {
+    const result = spawnSync(process.execPath, [hostCompileGate, '--managed-install'], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    if (result.stdout) console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    if (result.status !== 0) throw new Error('check-host-compile.mjs --managed-install failed with status ' + result.status);
+  }
   if (scripts.test) runNpmScript('test');
   // Standalone UI gates run only when `test` does not already invoke them, so a
   // repository whose test chain includes the UI gate never runs it twice.

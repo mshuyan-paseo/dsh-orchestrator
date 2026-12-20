@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-20`（派单 100-C：DSH-1 畸形元组快速失败 + DSH-2 启动器 stderr 脱敏 + L-5 底线 >=0.22.0）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -13,10 +13,13 @@
 - 验收场景与真实宿主契约：
   1. 真实 dsh ≥0.3.0 下，托管 overlay 以 `@deepseek-ai/dsh-llm-pi-ai/provider` row 插入且最后声明生效，用户自有 adapter 配置不被改写（dsh 0.3.0 组合规则）。
   2. 补丁文件只含占位 `DSH_ORCH_PROXY_KEY`，真实密钥仅存于代理内存路由；磁盘 patch 不含 secret 头。
+  3. 派单 100-C DSH-1（audit-98-g2 高价值优化，真实线上案例 `[tokenplan,qwen4-max]`）：畸形模型元组确定性快速失败——`checkManagedModelSelection` 对「`[` 开头 `]` 结尾 + 含逗号 + JSON 非法或解析结果非二元非空字符串数组」返回 malformed；`openSetup` 早于 `ensureInner()` 零进程开销拒绝（0 次内层连接启动）、`session.configure` 转发前统一拦截，报错列出收到的畸形串并指引正确格式 `["供应商","模型"]`；普通模型 ID（不以方括号包裹）与合法元组行为 100% 不变。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/dsh-patch.test.ts` :: `buildManagedSessionPatchOverlay keeps headers in memory routes but strips them from the patch file on disk`
   - `tests/upstream-proxy.test.ts` :: `blocks SSRF`
+  - `tests/dsh-patch.test.ts` :: `DSH-1: checkManagedModelSelection rejects malformed tuples`
+  - `tests/managed-provider.test.ts` :: `DSH-1: a malformed model tuple fails open and configure fast`
 
 ### REQ-02：额度/限流自动熔断与切源续跑
 - 状态：`active`
@@ -136,11 +139,15 @@
 - 验收场景与真实宿主契约：
   1. Bearer/URL userinfo/key=value/长秘密串脱敏先于 200 字符截断；首条+每第10节流、成功重置。
   2. server/ 与 index.server.ts 全部错误日志出口收敛到 sanitizeLogText（脱敏+限长），不得有原始错误对象直接进日志；静态不变量扫描零命中（派单 65-B / R2-G2-02）。
+  3. 派单 100-C DSH-2（新门禁 G1-12 检出的 6 处真实未脱敏出口根治）：生成启动器（dsh-launcher.ts LAUNCHER_BODY）内全部 6 处错误回调 `process.stderr.write`（taskkill 失败/spawn 失败/transcript 清理/projcache 清理/会话清理/总清理）整段诊断经自包含零三方依赖 `sanitizeLogText`——邮箱/Bearer/URL 凭据/密钥键值/≥32 位长秘密串先脱敏再限长 200（含 targetCmd/victim 等拼接段）；固定文案出口保持原样；全文件横扫无遗漏，真实进程级注入（spawn ENOENT 携带敏感文件名）验证 stderr 零明文泄漏。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/log-sanitize.test.ts` :: `sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial`
   - `tests/log-sanitize.test.ts` :: `failure throttle logs 1st + every 10th and resets on success`
   - `tests/fix65b-c2.test.ts` :: `R2-G2-02 no raw error-object dumps in dsh server/entry log exits (C2 convergence)`
+  - `tests/dsh-launcher.test.ts` :: `DSH-2: launcher body defines a self-contained sanitizeLogText`
+  - `tests/dsh-launcher.test.ts` :: `DSH-2: every error-bearing stderr write in the launcher body is wrapped`
+  - `tests/dsh-launcher.test.ts` :: `DSH-2: real launcher spawn-failure stderr is sanitized end-to-end`
 
 ### REQ-12：dist-tags 超时监听移除与 /models 在途取消
 - 状态：`active`
@@ -164,6 +171,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`（派单 100-C，R31，基线 dev `fe1b0f6` / v0.9.7，仅推 dev 不发版，严禁触碰运行中 DSH 进程）：① DSH-1 畸形模型元组确定性快速失败——checkManagedModelSelection 新增 malformed 判定（先于托管命中与普通 ID 放行分支），openSetup 早于 ensureInner 零进程开销拒绝 + session.configure 统一拦截，可行动中文报错列出收到串与格式指引；普通模型 ID 与合法元组行为 100% 不变。先红后绿：旧代码单元用例红（畸形串返回 ok）、集成用例红（畸形串启动内层连接、supplier=default 误标签重现）→ 修复后 0 次内层连接快速失败绿。② DSH-2 生成启动器 6 处错误回调 process.stderr.write 整段接入自包含 sanitizeLogText（邮箱/Bearer/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），全文件横扫无遗漏；函数级/结构横扫/真实进程级三条回归先红后绿（修复前真实 stderr 明文泄漏邮箱/Bearer/密钥红 → 修复后全脱敏绿）；check-log-sanitize 新门禁 0 违例。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态契约叙述同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-11 增补验收场景并绑定新测试。
 - `2026-12-20`：派单 82-C 收口（主控裁定）：主控肯定 REQ-06 不伪造绑定/不弱化规则的停手汇报，并在 requirements-spec.md §三.7 确立根因层规则——UI_REQ_RE 一字不删，引入带机械防滥用护栏的 `- 渲染面：`host-native`` 显式声明（仅适用纯服务端协议、插件客户端零自绘 UI、由 Paseo 宿主原生界面负责显示的条目）。据此为 REQ-06 添加 `- 渲染面：`host-native`（理由：插件仅提供服务端 installation.inspect 与 checkForUpdates 契约，client/ 零安装状态渲染，显示面由 Paseo 宿主原生供应商面板负责）`；门禁强制三条防滥用约束（① 非空理由、② 禁任何 STATIC 绑定、③ 醒目 REMINDER），校验通过后跳过该条目 U1。母版自测先红后绿（red-baseline-host-native.txt 5 红 → selftest-green.txt 59/59 全绿）。未改生产代码、未新增测试、未弱化 U1 词表。
 - `2026-12-20`：派单 82-C（R26 共享门禁 U0–U5 升级）：REQ-08（标题/原始需求含「用量面板」，插件设置屏含 usagePanelEnabled 开关 client/settings-screen.tsx:459）按 U1 如实补绑既有真实浏览器 E2E `tests/ui-e2e/verify-ui.mjs` 设置屏 PageLayout 真实渲染用例（真实渲染含用量面板开关节的设置屏并断言像素高度>0）；discover/开关动态生效逻辑仍由 usage-source 绑定覆盖。另：REQ-06（installation 探测与更新检查）经实跑核查为纯服务端协议 REQ——验收场景 100% 服务端契约（inspect/checkForUpdates），插件客户端不渲染任何安装/版本信息（显示面为宿主原生供应商面板），仓内无真实用例覆盖安装显示；按红线不伪造绑定、不弱化 U1，已单独标记停手汇报待主控校准裁定（详见 artifacts/goal-zero/r26-fix-82C/report.md）。仅补绑既有真实用例，未改生产代码、未新增测试。
 - `2026-12-20`：派单 82-B2（R26 G6）：新增真实浏览器 UI E2E 门禁 `verify:ui`（`tests/ui-e2e/`，playwright-core + react-dom 仅 devDependencies，PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1，回退系统 Edge 无头）并串入 `npm test`。真实 react + react-dom 在忠实 0.22.1 PageLayout 滚动壳体中渲染生产设置屏与 SupplierManagerSection；供应商 CRUD RPC 经 HTTP 桥接真实服务端 SupplierStore（临时目录，绝不触碰 ~/.dsh），脱敏/跨 origin 拒绝/回填/排序均为生产服务端代码。10 项真实点击与像素断言检查连跑 5 次 0 失败。REQ-04 补齐真实浏览器绑定。fetch/test 的上游网络栈为文档化最小替身（其真实网络行为由 tests/model-fetcher.test.ts 与 tests/errors-and-models.test.ts 覆盖）。

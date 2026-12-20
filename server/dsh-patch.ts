@@ -233,7 +233,8 @@ export function findEnabledManagedModel(
 export type ManagedModelSelection =
   | { kind: "ok" }
   | { kind: "remapped"; modelId: string }
-  | { kind: "missing"; modelName: string };
+  | { kind: "missing"; modelName: string }
+  | { kind: "malformed"; raw: string };
 
 /**
  * Checks an explicit model selection against the enabled managed suppliers before a session opens.
@@ -243,6 +244,10 @@ export type ManagedModelSelection =
  * in supplier order), the tuple is remapped to that supplier. A plain model id that matches no
  * managed record is "ok" and must pass through to the inner dsh, whose opened capabilities drive
  * the image preflight. An empty selection is also "ok": the default-model fallback applies.
+ * 派单 100-C DSH-1（audit-98-g2 高价值优化）：确定性畸形元组语法校验——「[ 开头 ] 结尾 + 含逗号 +
+ * JSON 非法或解析结果非二元非空字符串数组」三条件同时成立时返回 malformed（raw 为 trim 后的收到串），
+ * 由 openSetup / session.configure 在 ensureInner 之前快速失败并给出可行动中文格式指引；
+ * 普通模型 ID（不以方括号包裹）与合法元组行为 100% 不变。
  */
 export function checkManagedModelSelection(
   document: Pick<SupplierRegistryDocument, "suppliers">,
@@ -251,6 +256,28 @@ export function checkManagedModelSelection(
   if (typeof modelId !== "string" || !modelId.trim()) return { kind: "ok" };
   // No enabled supplier at all is reported by the overlay builder (no_active_managed_suppliers).
   if (!document.suppliers.some((s) => s.enabled && s.models.length > 0)) return { kind: "ok" };
+  // Malformed-tuple syntax gate (before any pass-through branch): a bracket-wrapped,
+  // comma-bearing string that is not a well-formed two-non-empty-string JSON tuple can never be a
+  // legitimate plain model id — fail it deterministically instead of letting the inner dsh reject
+  // it late (~6s of process/session setup for the real-world `[tokenplan,qwen4-max]` case).
+  // 先于托管命中检查：三元素等「前两位恰好命中」的非二元串同样属畸形（派单 100-C 契约）。
+  const trimmed = modelId.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.includes(",")) {
+    let wellFormedTuple = false;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      wellFormedTuple =
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === "string" &&
+        typeof parsed[1] === "string" &&
+        parsed[0].trim().length > 0 &&
+        parsed[1].trim().length > 0;
+    } catch {
+      wellFormedTuple = false;
+    }
+    if (!wellFormedTuple) return { kind: "malformed", raw: trimmed };
+  }
   if (findEnabledManagedModel(document, modelId)) return { kind: "ok" };
   let modelName: string;
   try {
