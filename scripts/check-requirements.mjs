@@ -35,13 +35,17 @@
  *       host-native escape (spec §三.7, dispatch 82-C closure): a pure server-side protocol REQ whose
  *       display is rendered by the Paseo host native UI (plugin client draws zero UI) may declare
  *       `- 渲染面：`host-native`（理由：…）` to skip U1. UI_REQ_RE is unchanged. Three mechanical
- *       anti-abuse guardrails: ① a non-empty 理由： is mandatory (same-line parenthetical or next-line
- *       `- 理由：`, both match /理由：\S/); ② NO bound file may be `static` (any static binding proves
- *       a plugin frontend component exists → FAIL); ③ a loud REMINDER is always emitted (never silent).
+ *       anti-abuse guardrails: ① a non-empty 理由： is mandatory, ANCHORED to the declaration line
+ *       (same-line parenthetical /^- 渲染面：[^\n]*理由：\S/m) or the immediately following `- 理由：`
+ *       line (/^- 渲染面：[^\n]*\n- 理由：\S/m) — a 理由： elsewhere does NOT count (89-A R3-G1-05);
+ *       ② NO bound file may be `static` (any static binding proves a plugin frontend component exists
+ *       → FAIL); ③ a loud REMINDER is always emitted (never silent).
  *       Any other 渲染面 value FAILs. Only validated host-native entries skip U1.
  *   U2  hybrid: a non-empty `- 手动/真机验证范围与最近实测：` line carrying a literal YYYY-MM-DD date
  *       is mandatory (FAIL). manual-only/device-only: non-empty reason (existing criterion) AND a
- *       literal YYYY-MM-DD date inside the entry (FAIL). Loud REMINDERs are kept.
+ *       literal YYYY-MM-DD date ANCHORED to a 最近实测 marker on the same line
+ *       (/最近实测[^\n]*\b\d{4}-\d{2}-\d{2}\b/) — a 来源 date alone does NOT count (89-A R3-G1-05).
+ *       Loud REMINDERs are kept.
  *   U3  binding reachability (WARN only, exit 0): every bound file must be covered by at least one
  *       test / test:* / verify:ui runner command, glob, npm-run chain, direct-node entry import
  *       closure, custom readdir runner derivation, or default vitest/node --test discovery.
@@ -581,8 +585,11 @@ function validate(pluginDir) {
       if (!/理由：\S/.test(body) && !/无法自动化/.test(body)) {
         errors.push(`${head} ${level} 缺少非空理由`);
       }
-      if (!LITERAL_DATE_RE.test(entryBody)) {
-        errors.push(`${head} ${level} 条目内无字面 YYYY-MM-DD 最近实测日期 (U2)`);
+      // 89-A R3-G1-05: the literal date must be anchored to a 最近实测 marker on the same line
+      // (e.g. 「最近实测 2026-12-20」 or a dedicated 「- 最近实测日期：2026-12-20」 line), not just
+      // any date in the entry — a `- 来源：` date must not pass as the measurement date.
+      if (!/最近实测[^\n]*\b\d{4}-\d{2}-\d{2}\b/.test(entryBody)) {
+        errors.push(`${head} ${level} 缺少锚定到「最近实测」标记的字面 YYYY-MM-DD 日期 (U2)`);
       }
       return;
     }
@@ -645,7 +652,10 @@ function validate(pluginDir) {
     // ③ loud REMINDER. U1 is skipped ONLY when both ① and ② pass — never silent.
     let hostNativeSkipU1 = false;
     if (renderSurface === 'host-native') {
-      const hasReason = /理由：\S/.test(body);
+      // 89-A R3-G1-05: anchor the reason to the 渲染面 declaration line (same-line parenthetical)
+      // or the immediately following `- 理由：` line — a 理由： text elsewhere in the entry must
+      // not satisfy anti-abuse ①.
+      const hasReason = /^- 渲染面：[^\n]*理由：\S/m.test(body) || /^- 渲染面：[^\n]*\n- 理由：\S/m.test(body);
       if (!hasReason) errors.push(`${head} 渲染面=host-native 缺少非空理由 (防滥用①)`);
       if (staticBoundFiles.length > 0) {
         errors.push(`${head} 渲染面=host-native 绑定含 STATIC 文件（证明存在插件前端组件，防滥用②）: ${staticBoundFiles.join(', ')}`);
