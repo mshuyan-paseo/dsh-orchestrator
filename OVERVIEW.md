@@ -303,6 +303,10 @@ details and measurements in `artifacts/r13-adapt/report-34-S3.md`.
 
 ## Version notes
 
+### Unreleased
+
+- 派单 82-B2（R26 G6）：新增真实浏览器 UI 交互 E2E 门禁 `verify:ui` 并串入 `npm test`（`tests/ui-e2e/`）。仅 devDependencies 添加 `playwright-core` + `react-dom`（安装跳过浏览器下载，回退系统 Microsoft Edge 无头，`CA_BROWSER_CHANNEL` 可覆盖），运行时零依赖污染。真实 react + react-dom 在忠实 Paseo 0.22.1 PageLayout 滚动壳体中渲染生产设置屏与供应商管理节；供应商 CRUD RPC 经 HTTP 桥接真实服务端 SupplierStore（临时目录），覆盖添加/保存/重开编辑器密钥零明文与 `[REDACTED]` 占位、跨 origin 保存拒绝文案像素可见、同 origin 占位回填、测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加模型 ID/供应商上下移排序，10 项真实点击与像素断言检查。REQUIREMENTS.md REQ-04 同步补齐真实浏览器绑定。
+
 ### v0.9.7（2026-12-20）
 
 - Aligned the Paseo SDK pins to `0.22.1` (`@getpaseo/plugin` dev, `@getpaseo/client` runtime) and removed the temporary `0.22.0`-era compatibility dependency `zod-aot`: upstream `0.22.1` (#14061) inlines the `CompiledSchema` local interface in `ws-outbound.aot.d.ts`, so the host compiler's type scan no longer needs it (dispatch 76-B).

@@ -50,10 +50,18 @@
 - 验收场景与真实宿主契约：
   1. public view 与 registry 状态对 secret 头恒为 `[REDACTED]`；同 origin 占位回填、跨 origin 拒绝保存。
   2. providers/secrets 两文件原子写入，失败回滚不丢密钥。
+  3. 真实浏览器（真实 react + react-dom + 真实 DOM）在忠实 0.22.1 PageLayout 壳体中渲染设置屏与供应商管理：添加供应商保存后重开编辑器，密钥输入框真实 value 恒空、敏感头恒为 `[REDACTED]`、全页零明文；跨 origin 保存被拒错误文案真实渲染可见（像素高度 > 0）；测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加/上下移排序均为真实点击。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/supplier-header-redaction.test.ts` :: `DSH-L1: getPublicView redacts secret-bearing headers to [REDACTED] and keeps non-secret values`
   - `tests/supplier-header-redaction.test.ts` :: `P4-10: cross-origin save with placeholders is rejected, names the headers, and persists nothing`
+  - `tests/ui-e2e/verify-ui.mjs` :: `重开编辑器：密钥输入框真实 value 恒空`
+  - `tests/ui-e2e/verify-ui.mjs` :: `跨 origin 修改 baseURL 保存被拒`
+  - `tests/ui-e2e/verify-ui.mjs` :: `同 origin 恢复保存成功`
+  - `tests/ui-e2e/verify-ui.mjs` :: `真实点击「测试连通性」`
+  - `tests/ui-e2e/verify-ui.mjs` :: `真实点击「获取可用模型」`
+  - `tests/ui-e2e/verify-ui.mjs` :: `真实点击模型勾选、推理档展开与勾选、手动添加模型 ID`
+  - `tests/ui-e2e/verify-ui.mjs` :: `供应商上下移排序`
 
 ### REQ-05：手动导出/导入 ~/.dsh
 - 状态：`active`
@@ -154,5 +162,6 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 82-B2（R26 G6）：新增真实浏览器 UI E2E 门禁 `verify:ui`（`tests/ui-e2e/`，playwright-core + react-dom 仅 devDependencies，PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1，回退系统 Edge 无头）并串入 `npm test`。真实 react + react-dom 在忠实 0.22.1 PageLayout 滚动壳体中渲染生产设置屏与 SupplierManagerSection；供应商 CRUD RPC 经 HTTP 桥接真实服务端 SupplierStore（临时目录，绝不触碰 ~/.dsh），脱敏/跨 origin 拒绝/回填/排序均为生产服务端代码。10 项真实点击与像素断言检查连跑 5 次 0 失败。REQ-04 补齐真实浏览器绑定。fetch/test 的上游网络栈为文档化最小替身（其真实网络行为由 tests/model-fetcher.test.ts 与 tests/errors-and-models.test.ts 覆盖）。
 - `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-10 补 stderr maxBuffer 验收与绑定（R2-G2-05）；REQ-11 补全出口收敛验收与静态扫描绑定（R2-G2-02）；REQ-12 补重试路径贯通验收与绑定（R2-G2-01）。R2-G2-06 经宿主源码复核（plugin-process.js invoke 仅传 {paseo}，SDK PluginHandlerContext 无 signal）重新归类为上游 SDK 能力边界，已回退错误接线，不影响 REQ-12 的 fetchUpstreamModels 层取消承诺。OVERVIEW.md 版本说明新增 Unreleased 与 v0.9.5 条目。
 - `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…09 为历史需求忠实还原（待用户核对），REQ-10…12 绑定 51-B 修复（commit 5e6e02f，dev）。

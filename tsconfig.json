@@ -21,5 +21,9 @@
   "include": [
     "**/*.ts",
     "**/*.tsx"
+  ],
+  "exclude": [
+    "node_modules",
+    "tests/ui-e2e"
   ]
 }

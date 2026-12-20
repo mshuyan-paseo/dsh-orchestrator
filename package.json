@@ -18,8 +18,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
-    "test": "node scripts/run-tests.mjs && npm run test:ui-structure",
-    "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts"
+    "test": "node scripts/run-tests.mjs && npm run test:ui-structure && npm run verify:ui",
+    "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts",
+    "verify:ui": "node --experimental-strip-types tests/ui-e2e/verify-ui.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.1",
@@ -28,7 +29,9 @@
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
     "esbuild": "0.28.2",
+    "playwright-core": "^1.58.2",
     "react": "19.1.0",
+    "react-dom": "19.1.0",
     "react-native": "0.81.5",
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",
