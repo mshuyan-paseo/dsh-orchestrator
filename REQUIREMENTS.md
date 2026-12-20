@@ -81,6 +81,7 @@
   1. inspect 探测与 session 同源的 daemon-resolved launch；未解析/ENOENT 报 not_installed。
   2. checkForUpdates 预发布比 next/latest 较新者、稳定比 latest；失败 unknown。
 - 验证级别：`auto`
+- 渲染面：`host-native`（理由：插件仅提供服务端 installation.inspect 与 checkForUpdates 契约，client/ 零安装状态渲染，显示面由 Paseo 宿主原生供应商面板负责）
 - 自动化验证：
   - `tests/dsh-installation.test.ts` :: `dsh-managed registration declares installation inspect/checkForUpdates/URLs and NO update`
   - `tests/dsh-installation.test.ts` :: `checkForUpdates degrades to unknown on registry failure instead of throwing`
@@ -104,6 +105,7 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/usage-source.test.ts` :: `B-DSH-2: default OFF discover returns [] and the toggle takes effect dynamically without restart`
+  - `tests/ui-e2e/verify-ui.mjs` :: `设置屏真实渲染于 0.22.1 PageLayout 滚动壳体，供应商管理节与空态可见`
 
 ### REQ-09：ACP session/load↔resume 桥与临时会话自清理
 - 状态：`active`
@@ -162,6 +164,8 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 82-C 收口（主控裁定）：主控肯定 REQ-06 不伪造绑定/不弱化规则的停手汇报，并在 requirements-spec.md §三.7 确立根因层规则——UI_REQ_RE 一字不删，引入带机械防滥用护栏的 `- 渲染面：`host-native`` 显式声明（仅适用纯服务端协议、插件客户端零自绘 UI、由 Paseo 宿主原生界面负责显示的条目）。据此为 REQ-06 添加 `- 渲染面：`host-native`（理由：插件仅提供服务端 installation.inspect 与 checkForUpdates 契约，client/ 零安装状态渲染，显示面由 Paseo 宿主原生供应商面板负责）`；门禁强制三条防滥用约束（① 非空理由、② 禁任何 STATIC 绑定、③ 醒目 REMINDER），校验通过后跳过该条目 U1。母版自测先红后绿（red-baseline-host-native.txt 5 红 → selftest-green.txt 59/59 全绿）。未改生产代码、未新增测试、未弱化 U1 词表。
+- `2026-12-20`：派单 82-C（R26 共享门禁 U0–U5 升级）：REQ-08（标题/原始需求含「用量面板」，插件设置屏含 usagePanelEnabled 开关 client/settings-screen.tsx:459）按 U1 如实补绑既有真实浏览器 E2E `tests/ui-e2e/verify-ui.mjs` 设置屏 PageLayout 真实渲染用例（真实渲染含用量面板开关节的设置屏并断言像素高度>0）；discover/开关动态生效逻辑仍由 usage-source 绑定覆盖。另：REQ-06（installation 探测与更新检查）经实跑核查为纯服务端协议 REQ——验收场景 100% 服务端契约（inspect/checkForUpdates），插件客户端不渲染任何安装/版本信息（显示面为宿主原生供应商面板），仓内无真实用例覆盖安装显示；按红线不伪造绑定、不弱化 U1，已单独标记停手汇报待主控校准裁定（详见 artifacts/goal-zero/r26-fix-82C/report.md）。仅补绑既有真实用例，未改生产代码、未新增测试。
 - `2026-12-20`：派单 82-B2（R26 G6）：新增真实浏览器 UI E2E 门禁 `verify:ui`（`tests/ui-e2e/`，playwright-core + react-dom 仅 devDependencies，PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1，回退系统 Edge 无头）并串入 `npm test`。真实 react + react-dom 在忠实 0.22.1 PageLayout 滚动壳体中渲染生产设置屏与 SupplierManagerSection；供应商 CRUD RPC 经 HTTP 桥接真实服务端 SupplierStore（临时目录，绝不触碰 ~/.dsh），脱敏/跨 origin 拒绝/回填/排序均为生产服务端代码。10 项真实点击与像素断言检查连跑 5 次 0 失败。REQ-04 补齐真实浏览器绑定。fetch/test 的上游网络栈为文档化最小替身（其真实网络行为由 tests/model-fetcher.test.ts 与 tests/errors-and-models.test.ts 覆盖）。
 - `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-10 补 stderr maxBuffer 验收与绑定（R2-G2-05）；REQ-11 补全出口收敛验收与静态扫描绑定（R2-G2-02）；REQ-12 补重试路径贯通验收与绑定（R2-G2-01）。R2-G2-06 经宿主源码复核（plugin-process.js invoke 仅传 {paseo}，SDK PluginHandlerContext 无 signal）重新归类为上游 SDK 能力边界，已回退错误接线，不影响 REQ-12 的 fetchUpstreamModels 层取消承诺。OVERVIEW.md 版本说明新增 Unreleased 与 v0.9.5 条目。
 - `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…09 为历史需求忠实还原（待用户核对），REQ-10…12 绑定 51-B 修复（commit 5e6e02f，dev）。
