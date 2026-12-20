@@ -22,7 +22,7 @@
     "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.0",
+    "@getpaseo/plugin": "0.22.1",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
@@ -35,10 +35,9 @@
     "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.0",
+    "@getpaseo/client": "0.22.1",
     "ws": "8.23.2",
-    "yaml": "^2.9.1",
-    "zod-aot": "0.21.9"
+    "yaml": "^2.9.1"
   },
   "paseoGates": {
     "sanitizers": [

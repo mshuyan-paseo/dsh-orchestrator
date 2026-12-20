@@ -274,31 +274,38 @@ no pre-response replay was observed, the dispatch precondition for enabling
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
 
-## SDK 0.22.0 pin (R13, dispatch 34)
+## SDK 0.22.1 pin (R13, dispatch 34; 76-B alignment)
 
-The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.0`;
-`requirements.paseo` stays `>=0.21.5` (the bundled client speaks the same hello wire format,
-and 0.22.0 removed no SDK symbol this plugin uses). The single dial boundary in
-`server/local-daemon.ts` now passes the safely-read file token once per open as the static
+The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.1`;
+`requirements.paseo` stays `>=0.21.5` (the bundled client speaks the same hello wire format;
+the real 0.22.1 host compile and the full test suite pass unchanged). The single dial boundary
+in `server/local-daemon.ts` now passes the safely-read file token once per open as the static
 `legacyLocalCredential` string (see the IPC section above); the shared resolution module is
 unchanged.
 
-Type-only runtime dependency `zod-aot` (public npm, exact pin `0.21.9`): protocol 0.22.0's
-published `dist/generated/validation/ws-outbound.aot.d.ts` imports `CompiledSchema` from
-`zod-aot`, but upstream ships `zod-aot` only as a devDependency (a GitHub release tarball),
-so consumers never receive it. The host plugin compiler's runtime-boundary scan follows
-declaration-file type imports and hard-fails on the unresolvable specifier
-(`Could not resolve type dependency "zod-aot"`), which rejects any plugin bundling
-`@getpaseo/client` 0.22.0. The fleet decision (dispatch 34) pins the public npm `0.21.9`
-in `dependencies` — not devDependencies — because the manifest build is `npm ci --omit=dev`:
-only a runtime dependency reaches managed installations, and every host can reach the npm
-registry (no GitHub fetch at install time). `zod-aot` is erased at runtime (the generated
-AOT JavaScript is self-contained; no runtime import exists) and never enters the plugin
-bundle — verified by compiling a managed-install simulation with the real host compiler.
-This is an upstream packaging gap, not a plugin API change — details and measurements in
-`artifacts/r13-adapt/report-34-S3.md`.
+The temporary type-only runtime dependency `zod-aot` (public npm, exact pin `0.21.9`,
+dispatch 34) is REMOVED (dispatch 76-B). Background: protocol 0.22.0's published
+`dist/generated/validation/ws-outbound.aot.d.ts` imported `CompiledSchema` from `zod-aot`,
+but upstream shipped `zod-aot` only as a devDependency (a GitHub release tarball), so
+consumers never received it. The host plugin compiler's runtime-boundary scan follows
+declaration-file type imports and hard-failed on the unresolvable specifier
+(`Could not resolve type dependency "zod-aot"`), rejecting any plugin bundling the
+0.22.0-era client under the manifest build `npm ci --omit=dev`. The fleet decision
+(dispatch 34) therefore pinned the public npm `0.21.9` in `dependencies` — only a runtime
+dependency reaches managed installations, and every host can reach the npm registry (no
+GitHub fetch at install time). Upstream 0.22.1 (#14061, commit 9569589d) inlines the
+`CompiledSchema` local interface in that declaration file, so the workaround is obsolete:
+the dependency is deleted, the lockfile no longer contains `zod-aot` (direct or transitive),
+and the managed-install simulation compiles clean on the real 0.22.1 host. `zod-aot` was
+always erased at runtime (the generated AOT JavaScript is self-contained) and never entered
+the plugin bundle. This was an upstream packaging gap, not a plugin API change — historical
+details and measurements in `artifacts/r13-adapt/report-34-S3.md`.
 
 ## Version notes
+
+### Unreleased
+
+- Aligned the Paseo SDK pins to `0.22.1` (`@getpaseo/plugin` dev, `@getpaseo/client` runtime) and removed the temporary `0.22.0`-era compatibility dependency `zod-aot`: upstream `0.22.1` (#14061) inlines the `CompiledSchema` local interface in `ws-outbound.aot.d.ts`, so the host compiler's type scan no longer needs it (dispatch 76-B).
 
 ### v0.9.6（2026-12-20）
 
