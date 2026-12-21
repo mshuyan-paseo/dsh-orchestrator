@@ -9,7 +9,8 @@
  *   "paseoGates": { "sanitizers": ["sanitizeErrorForLog", ...] }
  * (precise per-repo real names — never a broad pass).
  *
- * Rule: in EVERY production console.(log|warn|error) AND process.(stdout|stderr).write call, an
+ * Rule: in EVERY production console.(log|warn|error|info|debug|dir|trace|table) (all console.*
+ * production log sinks) AND process.(stdout|stderr).write call, an
  * error object / error text must NOT reach the log raw. Forbidden in the call arguments unless
  * wrapped in a whitelisted sanitizer call (or a same-file local variable assigned from one, except
  * when that name is also a catch / .catch binding):
@@ -220,9 +221,10 @@ function analyzeFile(file, sanitizers) {
   };
   const inSpan = (spans, pos) => spans.some(([a, b]) => pos >= a && pos <= b);
 
-  // G1-12: scan BOTH console.(log|warn|error) and process.(stdout|stderr).write calls — a raw error
-  // token is equally forbidden in either log sink (the capture group is unused; kept non-capturing).
-  const consoleRe = /\b(?:console\s*\.\s*(?:log|warn|error)|process\s*\.\s*(?:stdout|stderr)\s*\.\s*write)\s*\(/g;
+  // G1-12 / 125-Fix-Z101: scan ALL console.(log|warn|error|info|debug|dir|trace|table) and
+  // process.(stdout|stderr).write calls — a raw error token is equally forbidden in every log sink
+  // (the capture group is unused; kept non-capturing).
+  const consoleRe = /\b(?:console\s*\.\s*(?:log|warn|error|info|debug|dir|trace|table)|process\s*\.\s*(?:stdout|stderr)\s*\.\s*write)\s*\(/g;
   let cm;
   while ((cm = consoleRe.exec(masked)) !== null) {
     const open = cm.index + cm[0].length - 1;
