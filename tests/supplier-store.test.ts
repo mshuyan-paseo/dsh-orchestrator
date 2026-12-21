@@ -291,8 +291,10 @@ test("official thinking profiles, DSH reasoningEfforts normalization, and non-re
 
   const glm54 = inferOfficialThinkingProfile("glm-5.4");
   assert.equal(glm54.supportsReasoning, true);
-  assert.ok(glm54.supportedLevels.includes("max"));
-  assert.ok(glm54.defaultSelectedLevels.includes("max"));
+  assert.deepEqual(glm54.supportedLevels, ["low", "high", "max"]);
+  assert.deepEqual(glm54.defaultSelectedLevels, ["low", "high", "max"]);
+  assert.ok(glm54.note?.includes("仅支持 low / high / max"));
+  assert.deepEqual(inferModelDefaults("glm-5.4").reasoningEfforts, { low: "low", high: "high", max: "max" });
 
   const kimi27 = inferOfficialThinkingProfile("kimi-k2.7-code");
   assert.ok(kimi27.supportedLevels.includes("max"));
@@ -1498,4 +1500,64 @@ test("SupplierStore.load() keeps consistent and empty registries warning-free, a
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("R41: buildManagedProvidersPatchObject emits safe provider-level reasoning only for all-thinking suppliers with no-off models and common safe level", () => {
+  const mkModel = (id: string, reasoningEfforts: ManagedSupplierConfig["models"][number]["reasoningEfforts"]) => ({
+    id,
+    name: id,
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    input: ["text" as const],
+    reasoningEfforts,
+  });
+
+  const suppliers: ManagedSupplierConfig[] = [
+    {
+      ...makeSupplier("tp-high", []),
+      models: [
+        mkModel("glm-5.4", { low: "low", high: "high", max: "max" }),
+        mkModel("qwen4-max", { off: null, low: "low", high: "high", xhigh: "xhigh" }),
+        mkModel("deepseek-v4.1-flash-1214", { low: "low", high: "high", max: "max" }),
+      ],
+    },
+    {
+      ...makeSupplier("tp-low", []),
+      models: [
+        mkModel("glm-5.4", { low: "low", high: "high", max: "max" }),
+        mkModel("custom-low", { low: "low", medium: "medium" }),
+      ],
+    },
+    {
+      ...makeSupplier("tp-mixed-plain", []),
+      models: [
+        mkModel("glm-5.4", { low: "low", high: "high", max: "max" }),
+        mkModel("deepseek-chat", false),
+      ],
+    },
+    {
+      ...makeSupplier("tp-disjoint", []),
+      models: [
+        mkModel("glm-5.4", { low: "low", high: "high", max: "max" }),
+        mkModel("minimal-only", { minimal: "minimal" }),
+      ],
+    },
+    {
+      ...makeSupplier("tp-all-allow-off", []),
+      models: [
+        mkModel("qwen4-max", { off: null, low: "low", high: "high", xhigh: "xhigh" }),
+        mkModel("deepseek-v4.1-flash-1017", { off: null, low: "low", high: "high", max: "max" }),
+      ],
+    },
+  ];
+
+  const patch = buildManagedProvidersPatchObject({ suppliers }, {}) as Record<string, { reasoning?: string }>;
+  assert.equal(patch["tp-high"]?.reasoning, "high");
+  assert.equal(patch["tp-low"]?.reasoning, "low");
+  assert.equal(patch["tp-mixed-plain"]?.reasoning, undefined);
+  assert.equal(Object.hasOwn(patch["tp-mixed-plain"] ?? {}, "reasoning"), false);
+  assert.equal(patch["tp-disjoint"]?.reasoning, undefined);
+  assert.equal(Object.hasOwn(patch["tp-disjoint"] ?? {}, "reasoning"), false);
+  assert.equal(patch["tp-all-allow-off"]?.reasoning, undefined);
+  assert.equal(Object.hasOwn(patch["tp-all-allow-off"] ?? {}, "reasoning"), false);
 });

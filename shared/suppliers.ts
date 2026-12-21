@@ -355,9 +355,9 @@ export function inferOfficialThinkingProfile(modelId: string): OfficialThinkingP
       matched: true,
       sourceLabel: "GLM-5.4（Z.ai / 百炼）",
       supportsReasoning: true,
-      supportedLevels: ["off", "low", "medium", "high", "max"],
-      defaultSelectedLevels: ["off", "low", "high", "max"],
-      note: "官方主推 low / high / max（部分原生端点不支持关闭思考）",
+      supportedLevels: ["low", "high", "max"],
+      defaultSelectedLevels: ["low", "high", "max"],
+      note: "仅支持 low / high / max 且始终开启思考（不支持关闭思考或 medium）",
     };
   }
   if (/^glm-5/i.test(id)) {

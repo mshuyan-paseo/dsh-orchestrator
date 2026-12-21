@@ -202,7 +202,13 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
   (`reasoningEfforts: false`), so the managed catalog advertises no thinking tier for them and the
   open/reset boundary never forwards or applies a thinking option (not even a legacy `off`). A
   thinking managed model opened without a level, and a "default" reset, apply the catalog's
-  advertised default (highest declared level).
+  advertised default (highest declared level). For always-on thinking models that do not declare
+  `"off"` (dispatch 122 / R41: `glm-5.4` now declares only `["low", "high", "max"]`), `"off"` in
+  `session.open` / `configure` maps to the lowest declared active level (e.g. `"low"`) and any
+  other undeclared level (e.g. `"medium"`) falls back to the highest declared level; the overlay
+  builder emits a provider-level `reasoning` default only when every model on the supplier is a
+  thinking model, at least one model omits `"off"`, and all models share a common active level
+  (`high`/`low` preferred so `qwen4-max` without `max` and non-thinking models are never broken).
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
   registered for provider`) gets the same hint appended. 0.3.0-rc.4 is a drop-in (package-level
@@ -292,6 +298,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ### v0.9.8（2026-12-20）
 
+- 派单 122（R41，仅推 dev 不发版）：① `inferOfficialThinkingProfile("glm-5.4")` 收敛为仅 `["low", "high", "max"]`（不支持关闭思考或 `medium`）；② 新增 `SupplierStore.resolveThinkingOptionFor`，在 `session.open` 与 `configure`（`target === "thinking"`）将未声明 `"off"` 托管思考模型的 `"off"` 映射为最低已声明开启档位（如 `"low"`），其他未声明档位（如 `"medium"`）映射为最高档；③ `buildManagedProvidersPatchObject` 按最小安全原则写入 provider 级 `reasoning` 默认值（仅当全部模型均为思考模型、存在未声明 `"off"` 模型且有公共非 `"off"` 交集时写入，避免误伤非思考模型及不含 `max` 的 `qwen4-max`）。先红后绿证据见 `artifacts/dsh-provider-cleanup/red-baseline-dsh-r41.log`（不入 Git）。
 - 派单 100-C（R31，audit-98-g2 高价值优化 + 新门禁 G1-12 真实漏脱敏根治 + L-5 底线抬升，仅推 dev 不发版）：① DSH-1 畸形模型元组确定性快速失败——`checkManagedModelSelection` 新增 malformed 判定（`[` 开头 `]` 结尾 + 含逗号 + JSON 非法或非二元非空字符串数组），`openSetup` 早于 `ensureInner()` 零进程开销拒绝、`session.configure` 统一拦截，报错列出收到串并指引正确格式 `["供应商","模型"]`；普通模型 ID 与合法元组行为 100% 不变（真实线上案例 `[tokenplan,qwen4-max]` 回归锁定 0 次内层连接）。② DSH-2 生成启动器内 6 处错误回调 `process.stderr.write`（taskkill/spawn/transcript/projcache/会话清理/总清理）整段接入自包含零依赖 `sanitizeLogText`（邮箱/Bearer/URL 凭据/密钥键值/≥32 位长秘密串先脱敏再限长 200），全文件横扫无遗漏，真实进程级注入回归先红后绿。③ L-5 `requirements.paseo` `>=0.21.5` → `>=0.22.0`（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），现时态契约叙述同步；G1-14 共享 `local-daemon-connection.ts` `redactAndCapLog` 严格限长经 sync-gates 母版同步。先红后绿与全门禁、verify:ui 5 连跑证据见 `artifacts/optimize-check-97/fix-100c-sw-ag-dsh/`（不入 Git）。
 - 派单 82-B2（R26 G6）：新增真实浏览器 UI 交互 E2E 门禁 `verify:ui` 并串入 `npm test`（`tests/ui-e2e/`）。仅 devDependencies 添加 `playwright-core` + `react-dom`（安装跳过浏览器下载，回退系统 Microsoft Edge 无头，`CA_BROWSER_CHANNEL` 可覆盖），运行时零依赖污染。真实 react + react-dom 在忠实 Paseo 0.22.1 PageLayout 滚动壳体中渲染生产设置屏与供应商管理节；供应商 CRUD RPC 经 HTTP 桥接真实服务端 SupplierStore（临时目录），覆盖添加/保存/重开编辑器密钥零明文与 `[REDACTED]` 占位、跨 origin 保存拒绝文案像素可见、同 origin 占位回填、测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加模型 ID/供应商上下移排序，10 项真实点击与像素断言检查。REQUIREMENTS.md REQ-04 同步补齐真实浏览器绑定。
 

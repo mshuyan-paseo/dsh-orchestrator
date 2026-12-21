@@ -640,7 +640,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           await context.apply({ target: "thinking", value: managedDefault ?? "" });
           return "handled";
         }
-        // Concrete levels (and "off" on a thinking model) pass through to the inner connection.
+        if (typeof change.value === "string" && currentModel !== null && options.supplierStore?.hasActiveManagedSuppliers()) {
+          // R41: undeclared "off" on always-on thinking models (e.g. glm-5.4) maps to the lowest
+          // declared active level; other undeclared levels fall back to the highest declared level.
+          const resolved = options.supplierStore.resolveThinkingOptionFor(currentModel, change.value);
+          if (resolved !== null && resolved !== change.value) {
+            await context.apply({ target: "thinking", value: resolved });
+            return "handled";
+          }
+        }
+        // Declared levels (including "off" on models that allow it) pass through unchanged.
       }
       if (change.target === "setting") {
         // v0.7.2 whitelist gate: the SDK passes `change.id` VERBATIM as the ACP configId to
@@ -2425,10 +2434,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             const nonThinkingManaged = managedModelId !== null && options.supplierStore!.isNonThinkingManagedModel(managedModelId);
             const thinkingOption = nonThinkingManaged
               ? undefined
-              : typeof requestedThinking === "string" && requestedThinking.length > 0
-                ? requestedThinking
-                : managedModelId !== null && options.supplierStore
-                  ? (options.supplierStore.defaultThinkingOptionFor(managedModelId) ?? undefined)
+              : managedModelId !== null && options.supplierStore
+                ? (options.supplierStore.resolveThinkingOptionFor(managedModelId, requestedThinking) ?? undefined)
+                : typeof requestedThinking === "string" && requestedThinking.length > 0
+                  ? requestedThinking
                   : undefined;
             await innerConn.send({
               ...input,

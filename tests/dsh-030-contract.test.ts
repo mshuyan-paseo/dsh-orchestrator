@@ -356,3 +356,149 @@ test("non-thinking managed models expose no thinking tier and never forward/appl
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("R41: managed thinking model without off (glm-5.4) maps off to lowest active level and undeclared levels to highest in open and configure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r41-thinking-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp1",
+        displayName: "TP1",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://tp1.invalid/v1",
+        compatPreset: "qwen_compat",
+        compat: compatForPreset("qwen_compat"),
+        headers: {},
+        models: [
+          {
+            id: "glm-5.4",
+            name: "glm-5.4",
+            contextWindow: 1_000_000,
+            maxTokens: 131_072,
+            input: ["text", "image"],
+            reasoningEfforts: { low: "low", high: "high", max: "max" },
+          },
+          {
+            id: "thinker",
+            name: "thinker",
+            contextWindow: 128_000,
+            maxTokens: 16_384,
+            input: ["text"],
+            reasoningEfforts: { off: null, low: "low", high: "high", xhigh: "xhigh" },
+          },
+          {
+            id: "plain",
+            name: "plain",
+            contextWindow: 128_000,
+            maxTokens: 16_384,
+            input: ["text"],
+            reasoningEfforts: false,
+          },
+        ],
+      },
+      apiKey: "sk-tp1",
+    });
+
+    // 1. Direct SupplierStore resolution contract
+    const resolver = (store as unknown as {
+      resolveThinkingOptionFor?: (modelId: string | null | undefined, requested: string | null | undefined) => string | null;
+    }).resolveThinkingOptionFor;
+    assert.equal(typeof resolver, "function", "SupplierStore.resolveThinkingOptionFor must exist");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', "off"), "low");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', "medium"), "max");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', ""), "max");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', undefined), "max");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', null), "max");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', "low"), "low");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', "high"), "high");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","glm-5.4"]', "max"), "max");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","thinker"]', "off"), "off");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","thinker"]', "medium"), "xhigh");
+    assert.equal(store.resolveThinkingOptionFor('["tp1","plain"]', "off"), null);
+    assert.equal(store.resolveThinkingOptionFor('["tp1","plain"]', "high"), null);
+
+    // 2. session.open forwarding contract
+    const fake = makeFakeInner();
+    let captured: RunAcpProviderOptions | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      createBaseProvider: (opts) => {
+        captured = opts;
+        return { id: MANAGED_DSH_PROVIDER_ID, label: "DSH", connect: async () => fake.inner };
+      },
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const open = (sessionId: string, extra: Record<string, unknown>) =>
+      conn.send({
+        type: "session.open",
+        requestId: `req-${sessionId}`,
+        sessionId,
+        history: "skip",
+        config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true, ...extra },
+      } as ProviderInput);
+    const forwarded = async (sessionId: string) => {
+      await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === sessionId));
+      const hit = fake.sent.find((i) => i.type === "session.open" && i.sessionId === sessionId);
+      assert.ok(hit && hit.type === "session.open");
+      return hit.config;
+    };
+
+    await open("r41-off", { model: '["tp1","glm-5.4"]', thinkingOption: "off" });
+    assert.equal((await forwarded("r41-off")).thinkingOption, "low");
+    await open("r41-medium", { model: '["tp1","glm-5.4"]', thinkingOption: "medium" });
+    assert.equal((await forwarded("r41-medium")).thinkingOption, "max");
+    await open("r41-omit", { model: '["tp1","glm-5.4"]' });
+    assert.equal((await forwarded("r41-omit")).thinkingOption, "max");
+    for (const lvl of ["low", "high", "max"] as const) {
+      await open(`r41-${lvl}`, { model: '["tp1","glm-5.4"]', thinkingOption: lvl });
+      assert.equal((await forwarded(`r41-${lvl}`)).thinkingOption, lvl);
+    }
+    await open("r41-thinker-off", { model: '["tp1","thinker"]', thinkingOption: "off" });
+    assert.equal((await forwarded("r41-thinker-off")).thinkingOption, "off");
+
+    // 3. transformer.configure contract
+    const transformer = captured?.transformers?.[0];
+    assert.ok(transformer?.configure);
+    const applied: unknown[] = [];
+    const context = (model: string) =>
+      ({
+        config: { read: async () => ({ model }), set: async () => undefined },
+        apply: async (change: unknown) => {
+          applied.push(change);
+        },
+      }) as never;
+
+    assert.equal(await transformer.configure({ target: "thinking", value: "off" }, context('["tp1","glm-5.4"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: "medium" }, context('["tp1","glm-5.4"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: "" }, context('["tp1","glm-5.4"]')), "handled");
+    assert.equal(await transformer.configure({ target: "thinking", value: null }, context('["tp1","glm-5.4"]')), "handled");
+    assert.deepEqual(applied, [
+      { target: "thinking", value: "low" },
+      { target: "thinking", value: "max" },
+      { target: "thinking", value: "max" },
+      { target: "thinking", value: "max" },
+    ]);
+    for (const lvl of ["low", "high", "max"] as const) {
+      assert.equal(await transformer.configure({ target: "thinking", value: lvl }, context('["tp1","glm-5.4"]')), "pass");
+    }
+    assert.equal(await transformer.configure({ target: "thinking", value: "off" }, context('["tp1","thinker"]')), "pass");
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

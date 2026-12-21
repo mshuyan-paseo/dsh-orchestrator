@@ -13,6 +13,7 @@ import {
   redactSecretHeaders,
   resolveRedactedHeaders,
   sameUrlOrigin,
+  selectedThinkingLevels,
   SupplierExportBundleSchema,
   SupplierRegistryDocumentSchema,
   type ManagedModelConfig,
@@ -21,6 +22,7 @@ import {
   type SupplierExportBundle,
   type SupplierPublicView,
   type SupplierRegistryDocument,
+  type ThinkingLevelKey,
 } from "../shared/suppliers.ts";
 import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
 import { resolveHighestThinkingOption, type RawProviderModel } from "./models.ts";
@@ -307,6 +309,31 @@ export class SupplierStore {
     if (!hit || normalizeReasoningEffortsForDsh(hit.reasoningEfforts) === false) return null;
     const ids = modelThinkingOptions(hit).map((item) => item.id);
     return resolveHighestThinkingOption({ thinkingOptionIds: ids, defaultThinkingOptionId: undefined });
+  }
+
+  /**
+   * Resolves a requested thinking level against an enabled managed thinking model:
+   * - non-managed or non-thinking (`reasoningEfforts: false`) returns `null`;
+   * - empty/omitted returns the highest declared level;
+   * - a declared level passes through unchanged;
+   * - undeclared `"off"` maps to the lowest declared active (non-`"off"`) level so models that
+   *   cannot disable thinking (e.g. `glm-5.4`) never receive `"off"` / `enable_thinking: false`;
+   * - any other undeclared level (e.g. `"medium"`) falls back to the highest declared level.
+   */
+  resolveThinkingOptionFor(
+    modelId: string | null | undefined,
+    requested: string | null | undefined,
+  ): string | null {
+    const hit = this.#findEnabledManagedModel(modelId);
+    if (!hit || normalizeReasoningEffortsForDsh(hit.reasoningEfforts) === false) return null;
+    const ids = modelThinkingOptions(hit).map((item) => item.id);
+    if (ids.length === 0) return null;
+    const highest = resolveHighestThinkingOption({ thinkingOptionIds: ids, defaultThinkingOptionId: undefined });
+    const trimmed = typeof requested === "string" ? requested.trim() : "";
+    if (!trimmed) return highest;
+    if (ids.includes(trimmed)) return trimmed;
+    if (trimmed === "off") return ids.find((id) => id !== "off") ?? highest;
+    return highest;
   }
 
   /**
@@ -756,6 +783,50 @@ export class SupplierStore {
   }
 }
 
+const PROVIDER_DEFAULT_REASONING_PRIORITY: readonly ThinkingLevelKey[] = [
+  "high",
+  "low",
+  "max",
+  "xhigh",
+  "medium",
+  "minimal",
+];
+
+/**
+ * Computes a safe provider-level `reasoning` default for `dsh-llm-pi-ai` (R41).
+ * Only emits a value when EVERY model on the supplier is a thinking model, at least one model
+ * forbids `"off"`, and all models share at least one common active (non-`"off"`) level.
+ */
+function inferSafeProviderDefaultReasoning(
+  models: readonly ManagedModelConfig[],
+): ThinkingLevelKey | undefined {
+  if (models.length === 0) return undefined;
+  let hasNoOffModel = false;
+  let commonActive: Set<ThinkingLevelKey> | null = null;
+  for (const model of models) {
+    const normalized = normalizeReasoningEffortsForDsh(model.reasoningEfforts);
+    if (normalized === false) return undefined;
+    const levels = selectedThinkingLevels(normalized);
+    if (!levels.includes("off")) {
+      hasNoOffModel = true;
+    }
+    const active = new Set<ThinkingLevelKey>(levels.filter((level) => level !== "off"));
+    if (commonActive === null) {
+      commonActive = active;
+    } else {
+      for (const level of commonActive) {
+        if (!active.has(level)) {
+          commonActive.delete(level);
+        }
+      }
+    }
+  }
+  if (!hasNoOffModel || commonActive === null || commonActive.size === 0) {
+    return undefined;
+  }
+  return PROVIDER_DEFAULT_REASONING_PRIORITY.find((level) => commonActive.has(level));
+}
+
 export function buildManagedProvidersPatchObject(
   document: Pick<SupplierRegistryDocument, "suppliers">,
   secrets: Readonly<Record<string, string>>,
@@ -771,11 +842,13 @@ export function buildManagedProvidersPatchObject(
       ? resolveApiKeyEnv(supplier, hasSecret)
       : supplier.apiKeyEnv || "DSH_ORCH_PROXY_KEY";
     const apiKeyEnv = resolvedApiKeyEnv?.trim() || undefined;
+    const safeDefaultReasoning = inferSafeProviderDefaultReasoning(supplier.models);
     providers[supplier.id] = {
       api: supplier.api,
       displayName: supplier.displayName,
       baseURL: rewriteBaseUrl ? rewriteBaseUrl(supplier) : supplier.baseURL,
       ...(apiKeyEnv ? { apiKeyEnv } : {}),
+      ...(safeDefaultReasoning ? { reasoning: safeDefaultReasoning } : {}),
       models: supplier.models.map((m: ManagedModelConfig) => {
         const normalizedEfforts = normalizeReasoningEffortsForDsh(m.reasoningEfforts);
         return {
