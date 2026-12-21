@@ -127,21 +127,42 @@ export function supplierStateBadge(item: SupplierStatus): { label: string; tone:
   return { label: "正常", tone: "success" };
 }
 
+/** Human-readable short cooldown countdown (e.g. `45 秒`, `1 分 30 秒`, `2 分钟`). */
+export function formatCooldownRemaining(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1_000));
+  if (totalSec < 60) return `${totalSec} 秒`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return sec === 0 ? `${min} 分钟` : `${min} 分 ${sec} 秒`;
+}
+
 /**
  * Supplier hint without the repetitive `模型名：xxx` prefix: only information worth showing.
  * Fresh idle suppliers get `undefined` so the row renders without a hint line at all.
  */
-export function buildSupplierHint(item: SupplierStatus): string | undefined {
+export function buildSupplierHint(item: SupplierStatus, nowMs?: number): string | undefined {
   if (item.state === "closed") {
     if (item.lastSuccessAt) return `最近成功 ${formatTime(item.lastSuccessAt)}`;
     if (item.tripCount > 0) return `累计熔断 ${item.tripCount} 次`;
     return undefined;
   }
   const parts: string[] = [];
+  if (item.state === "open" && item.tripKind === "supplier_unavailable") {
+    parts.push("上游网络/网关不可达（短冷却）");
+  }
   if (item.state === "half-open") {
     parts.push(item.probeInFlightJobId ? "探测任务运行中" : "待试探恢复");
   } else if (item.resetAt) {
-    parts.push(`预计 ${formatTime(item.resetAt)} 恢复`);
+    if (
+      item.tripKind === "supplier_unavailable" &&
+      typeof nowMs === "number" &&
+      Number.isFinite(nowMs) &&
+      item.resetAt > nowMs
+    ) {
+      parts.push(`剩余 ${formatCooldownRemaining(item.resetAt - nowMs)}（预计 ${formatTime(item.resetAt)} 恢复）`);
+    } else {
+      parts.push(`预计 ${formatTime(item.resetAt)} 恢复`);
+    }
   }
   if (item.tripCount > 0) parts.push(`累计熔断 ${item.tripCount} 次`);
   if (item.lastError) parts.push(item.lastError.slice(0, 120));

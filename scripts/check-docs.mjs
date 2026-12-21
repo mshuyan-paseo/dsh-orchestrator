@@ -17,7 +17,8 @@
  *     the Paseo floor version (e.g. "requires Paseo 0.21.5") which is NOT an SDK pin.
  *  2. The single version-history file exists and its highest released vX.Y.Z heading is >= the
  *     current package.json version (agent-evolver: root CHANGELOG.md vs ROOT package.json version;
- *     its paseo-plugin/OVERVIEW.md SDK pin is checked against paseo-plugin/package.json).
+ *     its paseo-plugin/OVERVIEW.md SDK pin is checked against paseo-plugin/package.json). When root
+ *     CHANGELOG.md exists, OVERVIEW.md must NOT retain any `##/### Unreleased` heading (G1-MASTER-02).
  *
  * Exit: 0 pass; 1 any violation.
  */
@@ -99,6 +100,16 @@ else {
 // ---- Check 2: single version-history source, highest released >= current version ----
 const rootChangelog = join(repoRoot, 'CHANGELOG.md');
 const useHistoryChangelog = existsSync(rootChangelog);
+if (useHistoryChangelog && existsSync(overviewPath)) {
+  const ovLines = readFileSync(overviewPath, 'utf8').split(/\r?\n/);
+  for (let i = 0; i < ovLines.length; i += 1) {
+    if (/^#{2,3}\s+Unreleased\b/i.test(ovLines[i])) {
+      errors.push(
+        `OVERVIEW.md:${i + 1} 残留 "${ovLines[i].trim()}" 段；请将未发布条目写入根目录 CHANGELOG.md，不要在 OVERVIEW.md 残留 Unreleased 段`,
+      );
+    }
+  }
+}
 const historyPath = useHistoryChangelog ? rootChangelog : overviewPath;
 const versionTargetPkg = dual ? readJson(join(repoRoot, 'package.json')) : pkg;
 const targetVersion = versionTargetPkg.version;

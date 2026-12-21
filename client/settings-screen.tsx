@@ -772,7 +772,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
                       key={item.modelId}
                       testID={`dsh-supplier-${testSuffix}`}
                       label={item.supplier}
-                      hint={buildSupplierHint(item)}
+                      hint={buildSupplierHint(item, snapshot?.updatedAt)}
                     >
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                         {statusPill(badge.label, toneColor[badge.tone], theme.colors.surface2)}

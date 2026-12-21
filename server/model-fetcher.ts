@@ -51,7 +51,21 @@ export function redactSecretFromError(
       }
     }
   }
-  clean = clean.replace(/Bearer\s+[A-Za-z0-9._+/=-]+/gi, "Bearer [REDACTED]");
+  clean = clean
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi, "$1[REDACTED]@")
+    .replace(
+      /([?&](?:api[_-]?key|apikey|access[_-]?key|key|access[_-]?token|refresh[_-]?token|token|secret|auth(?:orization)?|password|passwd)=)[^&#\s"'<>)]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(?<![A-Za-z0-9_"])\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*=\s*(?!\[REDACTED\]|Bearer\b)[^&\s"'<>),;]+/gi,
+      "$1=[REDACTED]",
+    )
+    .replace(
+      /\b(?:sk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,})\b/g,
+      "[REDACTED]",
+    );
   return clean;
 }
 

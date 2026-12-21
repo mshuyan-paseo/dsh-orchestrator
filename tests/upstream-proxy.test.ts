@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import test from "node:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
@@ -820,8 +820,9 @@ test("long-thinking SSE idle phases survive requestTimeoutMs while connection-ph
     assert.match(errBody.error.message, /timed out/i);
     assert.ok(Date.now() - t0 < 1_500);
     const transportFail = proxy.consumeLatestFailure("sess-slow", "sup");
-    assert.equal(transportFail?.failureKind, "none");
-    assert.equal(transportFail?.httpStatus, 0);
+    assert.equal(transportFail?.failureKind, "supplier_unavailable");
+    assert.equal(transportFail?.httpStatus, 502);
+    assert.equal(transportFail?.rawCode, "upstream_proxy_error");
   } finally {
     await proxy.close();
     await upstream.close();
@@ -866,7 +867,7 @@ test("createResponseDecompressor decodes multi-encoding chains in reverse order 
   }
 });
 
-test("transport failures before response headers record a structured failureKind none entry", async () => {
+test("transport failures before response headers record canonical 502 supplier_unavailable", async () => {
   // Reserve a port then release it so connect() is refused deterministically.
   const tmp = createServer();
   await new Promise<void>((resolve) => tmp.listen(0, "127.0.0.1", () => resolve()));
@@ -883,8 +884,9 @@ test("transport failures before response headers record a structured failureKind
     await res.text();
     const failure = proxy.consumeLatestFailure("sess-dead", "sup");
     assert.ok(failure);
-    assert.equal(failure?.failureKind, "none");
-    assert.equal(failure?.httpStatus, 0);
+    assert.equal(failure?.failureKind, "supplier_unavailable");
+    assert.equal(failure?.httpStatus, 502);
+    assert.equal(failure?.rawCode, "upstream_proxy_error");
     assert.equal(failure?.fromStream, false);
     assert.equal(failure?.observedAt, now);
     assert.match(failure?.rawMessage ?? "", /ECONNREFUSED/i);
@@ -1534,4 +1536,123 @@ test("registerSessionRoutes throws after close()", async () => {
     () => proxy.registerSessionRoutes("tok-late", "sess-late", new Map([["sup", "https://example.com/v1"]])),
     /closed/,
   );
+});
+
+test("DSH-03: two-phase connect timeout fails hung CONNECT and TLS handshakes fast without cutting slow first byte", { timeout: 15_000 }, async () => {
+  const trackSockets = (srv: Server) => {
+    const sockets = new Set<Socket>();
+    const add = (socket: Socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    };
+    srv.on("connection", add);
+    return {
+      add,
+      destroyAll: () => {
+        for (const s of sockets) s.destroy();
+        sockets.clear();
+      },
+    };
+  };
+
+  // 1. Proxy accepts TCP and stalls forever before answering CONNECT.
+  const hungConnectProxy = createServer((req, res) => {
+    req.resume();
+    res.writeHead(502);
+    res.end();
+  });
+  const hcSockets = trackSockets(hungConnectProxy);
+  hungConnectProxy.on("connect", (_req, socket) => {
+    hcSockets.add(socket as Socket);
+    socket.on("error", () => {});
+    // Intentionally never reply to CONNECT.
+  });
+  await new Promise<void>((r) => hungConnectProxy.listen(0, "127.0.0.1", () => r()));
+  const hungConnectPort = (hungConnectProxy.address() as AddressInfo).port;
+
+  // 2. Proxy confirms CONNECT tunnel, then stalls TLS handshake without ServerHello.
+  const hungTlsProxy = createServer((req, res) => {
+    req.resume();
+    res.writeHead(502);
+    res.end();
+  });
+  const htSockets = trackSockets(hungTlsProxy);
+  hungTlsProxy.on("connect", (_req, socket) => {
+    htSockets.add(socket as Socket);
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    socket.on("error", () => {});
+    socket.resume();
+    // Intentionally never send TLS ServerHello.
+  });
+  await new Promise<void>((r) => hungTlsProxy.listen(0, "127.0.0.1", () => r()));
+  const hungTlsPort = (hungTlsProxy.address() as AddressInfo).port;
+
+  // 3. Fast TCP connect + slow first byte (600ms > connectTimeoutMs 250ms, < requestTimeoutMs 2500ms).
+  const slowFirstByteUpstream = await startMockUpstream((req, res) => {
+    req.resume();
+    const timer = setTimeout(() => {
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      }
+    }, 600);
+    res.on("close", () => {
+      if (!res.writableEnded) clearTimeout(timer);
+    });
+  });
+
+  const makeProxy = (env: Record<string, string | undefined>, opts: { requestTimeoutMs: number; connectTimeoutMs: number }) =>
+    new LocalUpstreamProxy({ env, ...opts });
+
+  const proxyConnect = makeProxy(
+    { https_proxy: `http://127.0.0.1:${hungConnectPort}` },
+    { requestTimeoutMs: 2_500, connectTimeoutMs: 250 },
+  );
+  const proxyTls = makeProxy(
+    { https_proxy: `http://127.0.0.1:${hungTlsPort}` },
+    { requestTimeoutMs: 2_500, connectTimeoutMs: 250 },
+  );
+  const proxySlow = makeProxy({}, { requestTimeoutMs: 2_500, connectTimeoutMs: 250 });
+  try {
+    const c1 = await proxyConnect.ensureStarted();
+    proxyConnect.registerSessionRoutes("tok-hc", "sess-hc", new Map([["sup", "https://example.invalid/v1"]]));
+    const t0 = Date.now();
+    const r1 = await fetch(`${c1.baseUrl}/s/tok-hc/sup/chat/completions`, { method: "POST", body: "{}" });
+    const e1 = Date.now() - t0;
+    assert.equal(r1.status, 502);
+    await r1.text();
+    assert.ok(e1 < 1_200, `hung CONNECT must fail fast under connectTimeoutMs, took ${e1}ms`);
+    const f1 = proxyConnect.consumeLatestFailure("sess-hc", "sup");
+    assert.equal(f1?.httpStatus, 502);
+    assert.equal(f1?.failureKind, "supplier_unavailable");
+
+    const c2 = await proxyTls.ensureStarted();
+    proxyTls.registerSessionRoutes("tok-ht", "sess-ht", new Map([["sup", "https://example.invalid/v1"]]));
+    const t1 = Date.now();
+    const r2 = await fetch(`${c2.baseUrl}/s/tok-ht/sup/chat/completions`, { method: "POST", body: "{}" });
+    const e2 = Date.now() - t1;
+    assert.equal(r2.status, 502);
+    await r2.text();
+    assert.ok(e2 < 1_200, `hung TLS handshake must fail fast under connectTimeoutMs, took ${e2}ms`);
+    const f2 = proxyTls.consumeLatestFailure("sess-ht", "sup");
+    assert.equal(f2?.httpStatus, 502);
+    assert.equal(f2?.failureKind, "supplier_unavailable");
+
+    const c3 = await proxySlow.ensureStarted();
+    proxySlow.registerSessionRoutes("tok-slow", "sess-slow", new Map([["sup", slowFirstByteUpstream.baseUrl]]));
+    const r3 = await fetch(`${c3.baseUrl}/s/tok-slow/sup/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(r3.status, 200, "slow first byte after fast connect must survive connectTimeoutMs");
+    assert.deepEqual(await r3.json(), { ok: true });
+  } finally {
+    await proxyConnect.close();
+    await proxyTls.close();
+    await proxySlow.close();
+    await slowFirstByteUpstream.close();
+    hcSockets.destroyAll();
+    htSockets.destroyAll();
+    hungConnectProxy.closeAllConnections?.();
+    hungTlsProxy.closeAllConnections?.();
+    await new Promise<void>((r) => hungConnectProxy.close(() => r()));
+    await new Promise<void>((r) => hungTlsProxy.close(() => r()));
+  }
 });

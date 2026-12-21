@@ -62,7 +62,6 @@ test("LocalDaemonClient enforces switchAgentModelInPlace timeout and rejects cal
       JSON.stringify({ daemon: { listen: `127.0.0.1:${address.port}` } }),
       "utf8",
     );
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     process.env.PASEO_HOME = dir;
     const client = new LocalDaemonClient();
@@ -90,7 +89,6 @@ test("LocalDaemonClient isolates concurrent switches so one timeout does not tea
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-concurrent-"));
   try {
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: "127.0.0.1:6767" } }), "utf8");
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     const clientIds: string[] = [];
     const closedIds = new Set<string>();
@@ -152,7 +150,6 @@ test("LocalDaemonClient skips setAgentModel and setAgentThinkingOption if timeou
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-preabort-"));
   try {
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: "127.0.0.1:6767" } }), "utf8");
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     let releaseConnect!: () => void;
     const connectGate = new Promise<void>((r) => {
@@ -203,7 +200,6 @@ test("LocalDaemonClient dispose() immediately rejects in-flight switchAgentModel
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-dispose-fast-"));
   try {
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: "127.0.0.1:6767" } }), "utf8");
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     let connectStartedResolve!: () => void;
     const connectStarted = new Promise<void>((r) => {
@@ -237,8 +233,6 @@ test("LocalDaemonClient dispose() immediately rejects in-flight switchAgentModel
 test("LocalDaemonClient maps wildcard 0.0.0.0/[::] to loopback, defaults missing config.json, and uses atomic applyAgentConfig when supported", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-listen-atomic-"));
   try {
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
-
     const observedListens: string[] = [];
     const applyCalls: Array<{ agentId: string; config: unknown }> = [];
     const legacyCalls: string[] = [];
@@ -307,7 +301,6 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
   const dir = await mkdtemp(join(tmpdir(), "dsh-daemon-with-api-"));
   try {
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: "127.0.0.1:6767" } }), "utf8");
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     const events: string[] = [];
     let observedSignal: AbortSignal | undefined;
@@ -422,7 +415,6 @@ test("A-DSH-1: default client factory is the official createLeanHostClient and c
     const address = httpServer.address();
     assert.ok(address && typeof address === "object");
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: `127.0.0.1:${address.port}` } }), "utf8");
-    await writeFile(join(dir, "local-credential"), "test-cred", "utf8");
 
     const client = new LocalDaemonClient({ home: dir });
     try {
@@ -430,7 +422,7 @@ test("A-DSH-1: default client factory is the official createLeanHostClient and c
       assert.equal(conn.getConnectionState().status, "connected");
       assert.ok(hellos.length >= 1, "the lean default factory must complete the real hello handshake");
       assert.match(String(hellos[0]!.clientId), /^dsh-orchestrator-/);
-      assert.deepEqual(hellos[0]!.auth, { kind: "localCredential", token: "test-cred" });
+      assert.equal(hellos[0]!.auth, undefined);
     } finally {
       await client.dispose();
     }

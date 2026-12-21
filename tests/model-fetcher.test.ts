@@ -633,3 +633,33 @@ test("fetchUpstreamModels retry wait is cancelled by signal/isDisposed and never
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("DSH-04: redactSecretFromError strips URL userinfo, sensitive query params, and common key prefixes while keeping valid JSON", () => {
+  const proxyErr = "connect failed via http://alice:superpass@proxy.local:8080/tunnel";
+  const redactedProxy = redactSecretFromError(proxyErr);
+  assert.equal(redactedProxy.includes("alice"), false);
+  assert.equal(redactedProxy.includes("superpass"), false);
+  assert.equal(redactedProxy, "connect failed via http://[REDACTED]@proxy.local:8080/tunnel");
+
+  const queryErr =
+    "GET https://api.example.com/v1?api-version=2024-06-01&key=secret123&api_key=abc456&token=tok789&secret=sec000&auth=au111 failed";
+  const redactedQuery = redactSecretFromError(queryErr);
+  assert.ok(redactedQuery.includes("api-version=2024-06-01"), `non-secret param preserved: ${redactedQuery}`);
+  for (const leaked of ["secret123", "abc456", "tok789", "sec000", "au111"]) {
+    assert.equal(redactedQuery.includes(leaked), false, `query secret ${leaked} must be redacted: ${redactedQuery}`);
+  }
+
+  const samples = [
+    "sk-live1234567890abcdef",
+    "AIzaSyA12345678901234567890",
+    "ghp_12345678901234567890123456",
+    "AKIAIOSFODNN7EXAMPLE",
+  ];
+  const jsonBody = JSON.stringify({ error: { message: `bad keys ${samples.join(" ")} http://bob:pw99@proxy.local:8080` } });
+  const redactedJson = redactSecretFromError(jsonBody);
+  const parsed = JSON.parse(redactedJson) as { error: { message: string } };
+  for (const leaked of [...samples, "bob", "pw99"]) {
+    assert.equal(parsed.error.message.includes(leaked), false, `token ${leaked} leaked: ${parsed.error.message}`);
+  }
+  assert.match(parsed.error.message, /\[REDACTED\]/);
+});

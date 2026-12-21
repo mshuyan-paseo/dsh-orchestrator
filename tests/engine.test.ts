@@ -3638,3 +3638,53 @@ test("handleBeforeAgentCreate remaps a model whose supplier left the catalog to 
     await harness.cleanup();
   }
 });
+
+test("DSH-01: upstream_proxy_error 502 ETIMEDOUT short-cools tp1 (no monthly lock) and fails over to tp2", async () => {
+  const now = 1_795_900_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "proxy-502-failover", prompt: "original task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const job = harness.store.getJob(dispatched.jobId)!;
+    const childId = job.phase.kind === "running" ? job.phase.runtime.childAgentId : "";
+    const child = harness.paseo.agents.get(childId)!;
+    const errText = "[HTTP 502 upstream_proxy_error] connect ETIMEDOUT 203.0.113.10:443";
+
+    await harness.engine.handleTurnAfter(
+      {
+        agent: hookAgent(child),
+        turnId: "turn-502",
+        outcome: { kind: "failed", error: { message: errText } },
+      },
+      { paseo: harness.api, signal: new AbortController().signal },
+      harness.settings,
+    );
+
+    const breaker = harness.store.current.breakers[targetModelId("tp1")];
+    assert.ok(breaker, "tp1 breaker entry must be recorded");
+    assert.equal(breaker.state, "open");
+    assert.equal(breaker.tripKind, "supplier_unavailable");
+    assert.equal(breaker.resetAt, now + 120_000, "must apply 2-minute short cooldown, never monthly quota");
+    assert.equal(breaker.lastError, errText);
+
+    const updated = harness.store.getJob(dispatched.jobId)!;
+    assert.equal(updated.phase.kind, "running");
+    if (updated.phase.kind === "running") {
+      assert.equal(updated.phase.runtime.supplier, "tp2");
+      assert.equal(updated.phase.runtime.modelId, targetModelId("tp2"));
+    }
+
+    const snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
+    const tp1 = snap.suppliers.find((item) => item.supplier === "tp1");
+    assert.equal(tp1?.state, "open");
+    assert.equal(tp1?.tripKind, "supplier_unavailable");
+    assert.equal(tp1?.lastError, errText);
+    assert.equal(tp1?.resetAt, now + 120_000);
+  } finally {
+    await harness.cleanup();
+  }
+});

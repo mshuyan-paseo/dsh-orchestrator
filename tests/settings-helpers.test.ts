@@ -220,6 +220,19 @@ test("buildSupplierHint only carries information worth showing", () => {
   // Open breaker: recovery estimate + trip count + error.
   const open: SupplierStatus = { ...base, state: "open", tripKind: "quota", resetAt: SAMPLE_TS, tripCount: 3, lastError: "额度耗尽" };
   assert.equal(buildSupplierHint(open), "预计 01-05 08:30 恢复 · 累计熔断 3 次 · 额度耗尽");
+  // DSH-01: supplier_unavailable distinguishes network/gateway short cooldown and shows countdown.
+  const unavailable: SupplierStatus = {
+    ...base,
+    state: "open",
+    tripKind: "supplier_unavailable",
+    resetAt: SAMPLE_TS + 90_000,
+    tripCount: 1,
+    lastError: "[HTTP 502 upstream_proxy_error] connect ETIMEDOUT",
+  };
+  assert.equal(
+    (buildSupplierHint as (item: SupplierStatus, nowMs?: number) => string | undefined)(unavailable, SAMPLE_TS),
+    "上游网络/网关不可达（短冷却） · 剩余 1 分 30 秒（预计 01-05 08:31 恢复） · 累计熔断 1 次 · [HTTP 502 upstream_proxy_error] connect ETIMEDOUT",
+  );
   // Half-open without a reset time: probe wording instead of a bogus timestamp.
   assert.equal(buildSupplierHint({ ...base, state: "half-open", tripCount: 1 }), "待试探恢复 · 累计熔断 1 次");
   assert.equal(

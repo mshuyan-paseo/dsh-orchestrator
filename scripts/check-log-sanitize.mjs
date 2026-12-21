@@ -11,9 +11,10 @@
  *
  * Rule: in EVERY production console.(log|warn|error) AND process.(stdout|stderr).write call, an
  * error object / error text must NOT reach the log raw. Forbidden in the call arguments unless
- * wrapped in a whitelisted sanitizer call (or a same-file local variable assigned from one):
- *   - a bare `.message` / `.stack` member expression;
- *   - `String(<error>)` over an error variable;
+ * wrapped in a whitelisted sanitizer call (or a same-file local variable assigned from one, except
+ * when that name is also a catch / .catch binding):
+ *   - a bare `.message` / `.stack` / `.cause` / `.stderr` / `.stdout` member expression or `.toString()`;
+ *   - `String(<error>)` over an error variable or dangerous error member expression;
  *   - a bare error variable (a catch / .catch binding, or any identifier used elsewhere in the
  *     file as `X.message` / `X.stack`).
  * Plain string variables (e.g. a notification `reason` code, a `line`/`message` string param)
@@ -121,6 +122,17 @@ function callSpan(masked, openParen) {
   return masked.length - 1;
 }
 
+/** Extract the balanced-brace body span starting at openBrace index in masked text. */
+function braceSpan(masked, openBrace) {
+  let depth = 0;
+  for (let k = openBrace; k < masked.length; k++) {
+    const c = masked[k];
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return k; }
+  }
+  return masked.length - 1;
+}
+
 function walkFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) { if (!EXCLUDE_DIR.has(entry.name)) walkFiles(join(dir, entry.name), out); }
@@ -147,10 +159,29 @@ function analyzeFile(file, sanitizers) {
   const errorVars = new Set();
   const errorNameHint = new Set(['err', 'error', 'reason', 'cause', 'e', 'ex']);
   const catchBound = new Set();
+  const catchScopes = new Map(); // varName -> Array<[lo, hi]>
+  const addCatchScope = (name, lo, hi) => {
+    catchBound.add(name);
+    let list = catchScopes.get(name);
+    if (!list) { list = []; catchScopes.set(name, list); }
+    list.push([lo, hi]);
+  };
   const messageVars = new Set();
   const stringTyped = new Set();
-  for (const m of masked.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) catchBound.add(m[1]);
-  for (const m of masked.matchAll(/\.catch\s*\(\s*(?:async\s+)?\(?\s*([A-Za-z_$][\w$]*)/g)) catchBound.add(m[1]);
+  for (const m of masked.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
+    const bodyOpen = masked.indexOf('{', m.index + m[0].length);
+    if (bodyOpen >= 0) addCatchScope(m[1], bodyOpen, braceSpan(masked, bodyOpen));
+    else catchBound.add(m[1]);
+  }
+  for (const m of masked.matchAll(/\.catch\s*\(\s*(?:async\s+)?\(?\s*([A-Za-z_$][\w$]*)/g)) {
+    const callOpen = masked.indexOf('(', m.index);
+    if (callOpen >= 0) addCatchScope(m[1], callOpen, callSpan(masked, callOpen));
+    else catchBound.add(m[1]);
+  }
+  const inCatchScope = (name, pos) => {
+    const list = catchScopes.get(name);
+    return Array.isArray(list) && list.some(([a, b]) => pos >= a && pos <= b);
+  };
   for (const m of masked.matchAll(/\b([A-Za-z_$][\w$]*)\s*\.\s*(?:message|stack)\b/g)) messageVars.add(m[1]);
   for (const m of masked.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*(Error|unknown|any)\b/g)) {
     if (m[2] === 'Error' || errorNameHint.has(m[1])) errorVars.add(m[1]);
@@ -199,10 +230,11 @@ function analyzeFile(file, sanitizers) {
     const argLo = open + 1; const argHi = close;
     const spans = sanitizerSpans(masked, argLo, argHi);
     const found = [];
-    // bare .message / .stack
-    for (const m of masked.slice(argLo, argHi).matchAll(/\.\s*(message|stack)\b/g)) {
+    // bare .message / .stack / .cause / .stderr / .stdout / .toString()
+    for (const m of masked.slice(argLo, argHi).matchAll(/\.\s*(?:(message|stack|cause|stderr|stdout)\b|(toString)\s*(?:\?\.\s*)?\()/g)) {
       const pos = argLo + m.index;
-      if (!inSpan(spans, pos)) found.push({ pos, what: `bare .${m[1]}` });
+      const what = m[1] ? `bare .${m[1]}` : 'bare .toString()';
+      if (!inSpan(spans, pos)) found.push({ pos, what });
     }
     // String(<error>) not wrapped
     for (const m of masked.slice(argLo, argHi).matchAll(/\bString\s*\(/g)) {
@@ -210,18 +242,18 @@ function analyzeFile(file, sanitizers) {
       if (inSpan(spans, pos)) continue;
       const sOpen = pos + m[0].length - 1; const sClose = callSpan(masked, sOpen);
       const inner = masked.slice(sOpen + 1, sClose);
-      if (/\.\s*(message|stack)\b/.test(inner) || [...errorVars].some((v) => new RegExp(`\\b${v}\\b`).test(inner))) {
+      if (/\.\s*(?:message|stack|cause|stderr|stdout)\b|\.\s*toString\s*(?:\?\.\s*)?\(/.test(inner) || [...errorVars].some((v) => new RegExp(`\\b${v}\\b`).test(inner))) {
         found.push({ pos, what: 'bare String(error)' });
       }
     }
-    // bare error variable identifiers (not property keys, not safe locals, not wrapped)
+    // bare error variable identifiers (not property keys, not safe locals outside a catch binding scope, not wrapped)
     for (const v of errorVars) {
-      if (safeVars.has(v)) continue;
       const re = new RegExp(`(?<![.\\w$])${v}\\b`, 'g');
       const slice = masked.slice(argLo, argHi);
       let m;
       while ((m = re.exec(slice)) !== null) {
         const pos = argLo + m.index;
+        if (safeVars.has(v) && !inCatchScope(v, pos)) continue;
         if (inSpan(spans, pos)) continue;
         // skip property keys (followed by ':') and member bases (followed by '.')
         const after = masked.slice(pos + v.length, pos + v.length + 2).trimStart();

@@ -14,13 +14,13 @@
  * Hard constraint: this module depends ONLY on `node:` builtins — never on
  * `@getpaseo/*` — so every repository can compile it regardless of its SDK pin.
  * The repo-specific dialer (ws / @getpaseo/client transport) stays in each
- * plugin and consumes the resolution / credential / retry helpers below.
+ * plugin and consumes the resolution / retry helpers below.
  *
  * Candidate order (IPC-CONTRACT §2): owner IPC → pid.listen → config daemon.listen
  * → 127.0.0.1:6767. Owner IPC prefers paseo.pid `ownerEndpoint` (published by
- * 0.22.0 supervisors); during an in-place upgrade whose ≤0.21.6 supervisor drops
- * ownerEndpoint from paseo.pid, the supervised 0.22.0 worker's private
- * `worker-owner-endpoint.json` record is adopted fail-closed (supervisorPid +
+ * 0.22.0+ supervisors); when absent, the supervised worker's private
+ * `worker-owner-endpoint.json` compat record (`COMPAT(legacySupervisorOwnerEndpoint)`,
+ * retained in Paseo 0.22.2 until 2027-06-15) is adopted fail-closed (supervisorPid +
  * serverId must match paseo.pid, the publishing worker must be alive, and the
  * endpoint passes the same local-IPC validation). Every listen value is
  * comma-split (Paseo multi-listen, e.g.
@@ -62,7 +62,7 @@ export interface LocalIpcEndpoint {
 }
 
 /**
- * Strict local-IPC validation for `ownerEndpoint` / `sockPath`:
+ * Strict local-IPC validation for `ownerEndpoint`:
  * - Windows pipe `\\.\pipe\<name>` or `pipe://\\.\pipe\<name>`: single non-empty
  *   name segment, no separators / `.` / `..`; remote UNC hosts never match.
  * - Unix socket: absolute POSIX path `/…` or `unix:///…`, no `..` segments.
@@ -306,7 +306,6 @@ export function isLocalListenTarget(raw: unknown, mapWildcards = true): boolean 
 export interface PidInfo {
   listen?: string;
   ownerEndpoint?: string;
-  sockPath?: string;
   /** Supervisor pid recorded by paseo.pid (matches worker-owner-endpoint.json). */
   pid?: number;
   /** Daemon serverId recorded by paseo.pid (matches worker-owner-endpoint.json). */
@@ -338,7 +337,6 @@ export function readPidInfoSafe(home: string): PidInfo | null {
   if (typeof parsed.ownerEndpoint === "string" && parsed.ownerEndpoint.trim()) {
     info.ownerEndpoint = parsed.ownerEndpoint.trim();
   }
-  if (typeof parsed.sockPath === "string" && parsed.sockPath.trim()) info.sockPath = parsed.sockPath.trim();
   if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) info.pid = parsed.pid;
   if (typeof parsed.serverId === "string" && parsed.serverId.trim()) info.serverId = parsed.serverId.trim();
   return info;
@@ -373,25 +371,24 @@ const defaultProcessAliveProbe: ProcessAliveProbe = (pid) => {
 
 /**
  * Fail-safe read of `<home>/worker-owner-endpoint.json`, the private record a
- * supervised 0.22.0 worker publishes when an in-place upgrade keeps a ≤0.21.6
- * supervisor running that drops `ownerEndpoint` from the worker's paseo:ready
- * message, so paseo.pid names only the TCP listener.
+ * supervised worker publishes under `COMPAT(legacySupervisorOwnerEndpoint)`
+ * (still retained by Paseo 0.22.2 until 2027-06-15) when a supervisor omits
+ * `ownerEndpoint` from paseo.pid and records only the TCP listener.
  *
  * Mirrors the host's `withWorkerOwnerEndpoint` adoption rules: ONLY when
  * paseo.pid records a supervisor pid, a listen value and a serverId but NO
- * ownerEndpoint/sockPath, and the record's supervisorPid and serverId both
- * match paseo.pid, and the publishing worker process is still alive. The raw
- * endpoint returned here still passes the caller's owner-IPC validator, so the
- * local-only security boundary is unchanged. Missing/corrupt/mismatched/stale
- * records return null — the loopback TCP fallback remains the answer (a
- * passwordless daemon admits an auth-free hello on both 0.21.6 and 0.22.0).
+ * ownerEndpoint, and the record's supervisorPid and serverId both match
+ * paseo.pid, and the publishing worker process is still alive. The raw endpoint
+ * returned here still passes the caller's owner-IPC validator, so the local-only
+ * security boundary is unchanged. Missing/corrupt/mismatched/stale records
+ * return null — the loopback TCP fallback remains the answer.
  */
 export function readWorkerOwnerEndpointSafe(
   home: string,
   pid: PidInfo | null,
   isProcessAlive: ProcessAliveProbe = defaultProcessAliveProbe,
 ): string | null {
-  if (!pid || pid.ownerEndpoint || pid.sockPath) return null;
+  if (!pid || pid.ownerEndpoint) return null;
   if (!pid.listen || !pid.serverId || pid.pid === undefined) return null;
   const record = readJsonSafe(join(home, "worker-owner-endpoint.json"));
   if (!record) return null;
@@ -460,10 +457,10 @@ export function resolveLocalDaemonCandidates(
   const mapWildcards = options?.mapWildcards ?? true;
   const pid = readPidInfoSafe(home);
   const cfgListen = readConfigListenSafe(home);
-  // ownerEndpoint (0.22.0 supervisor) → sockPath (legacy) → the supervised
-  // worker's compat record (old-supervisor upgrade window only).
+  // ownerEndpoint (0.22.0+ supervisor) → supervised worker's compat record
+  // (`COMPAT(legacySupervisorOwnerEndpoint)`, retained until 2027-06-15).
   const ownerRaw =
-    pid?.ownerEndpoint ?? pid?.sockPath ?? readWorkerOwnerEndpointSafe(home, pid, options?.isProcessAlive);
+    pid?.ownerEndpoint ?? readWorkerOwnerEndpointSafe(home, pid, options?.isProcessAlive);
   const owner = validateOwner(ownerRaw);
 
   const candidates: string[] = [];
@@ -540,45 +537,6 @@ export function assertResolutionReady(resolution: LocalDaemonResolution): void {
   if (resolution.readiness === "ready") return;
   if (resolution.readiness === "not-ready") throw new DaemonNotReadyError();
   throw new NoLocalAddressError();
-}
-
-// ---------------------------------------------------------------------------
-// Credential read — the SINGLE guarded read site (0.22.0 legacyLocalCredential)
-// ---------------------------------------------------------------------------
-
-/**
- * The one function that reads the local credential file. Missing (ENOENT),
- * empty, unreadable or malformed content returns null — never throws — so the
- * hello simply omits the credential on credential-less daemons. Callers pass
- * the standard file name ("local-credential"); owner-IPC tracks must NOT call
- * this at all (owner pre-admission carries no file token).
- *
- * MIGRATION(0.21.7 / #13415) — LANDED in 0.22.0 (dispatch 34-S5):
- * `DaemonClientConfig.localCredential` (a per-attempt function) is REMOVED;
- * `legacyLocalCredential?: string` (a STATIC string) replaces it, and the
- * transport-layer `localCredential` option is gone. The dial boundary reads
- * this token ONCE at client creation and passes it as `legacyLocalCredential`;
- * `password` takes precedence when both are set. The wire hello keeps the
- * `auth: { kind: "localCredential", token }` shape for old-daemon compatibility.
- *
- * 0.22.0 daemons no longer write `local-credential` at all, so on the current
- * fleet this read is always null and the TCP hello omits auth: a passwordless
- * daemon admits it as `unprotected` (0.21.6 daemons admit passwordless hellos
- * the same way, so the mixed-version upgrade window keeps working).
- *
- * LIMITATION: a static credential cannot be re-read per retry/reconnect. A
- * daemon restart that rotates `local-credential` mid-connection keeps the stale
- * token until the client is RECREATED (the gateway's failed-connect release
- * path does exactly that). The owner-IPC track avoids this entirely (no file
- * token).
- */
-export function readLocalCredentialText(home: string, fileName: string): string | null {
-  try {
-    const token = readFileSync(join(home, fileName), "utf8").trim();
-    return token || null;
-  } catch {
-    return null;
-  }
 }
 
 // ---------------------------------------------------------------------------

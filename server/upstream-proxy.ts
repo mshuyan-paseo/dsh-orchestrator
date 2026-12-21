@@ -41,6 +41,7 @@ export interface UpstreamRouteConfig {
 export interface LocalUpstreamProxyOptions {
   now?: () => number;
   requestTimeoutMs?: number;
+  connectTimeoutMs?: number;
   env?: Readonly<Record<string, string | undefined>>;
   onServerError?: (error: Error) => void;
   createServer?: (requestListener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
@@ -66,6 +67,7 @@ interface ParsedProxyRoute {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const MAX_ERROR_BODY_BYTES = 16_384;
 const MAX_SSE_LINE_CHARS = 65_536;
 // Bounds for the side-channel SSE inspection buffer of a single event (many `data:` lines joined at
@@ -494,6 +496,7 @@ export function openProxiedHttpRequest(params: {
   method: string;
   headers: Readonly<Record<string, string | string[]>>;
   timeoutMs: number;
+  connectTimeoutMs?: number;
   env: Readonly<Record<string, string | undefined>>;
   selfPort?: number | null;
   /**
@@ -518,24 +521,64 @@ export function openProxiedHttpRequest(params: {
     onError,
     onClientRequest,
   } = params;
+  const effectiveConnectTimeoutMs = Math.min(timeoutMs, Math.max(1, params.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS));
   let closed = false;
   let connectReq: ClientRequest | null = null;
   let tunnelSocket: Socket | null = null;
   let tlsTunnelSocket: TLSSocket | null = null;
   let upstreamReq: ClientRequest | null = null;
+  let requestPhaseEntered = false;
   // v0.7.2 tunnel-reset fix: a CONNECT tunnel reset during/before the TLS handshake must surface
   // as an upstream error immediately. On Node 24 the httpsRequest built with `createConnection`
   // does NOT reliably emit 'error' when its TLS socket dies pre-response, so the socket failure
   // is forwarded here exactly once (the old code swallowed it and the request hung to its timeout).
   let errorSettled = false;
   let responseReceived = false;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+
+  const destroyActiveTransport = (err?: Error) => {
+    if (connectReq && !connectReq.destroyed) connectReq.destroy(err);
+    if (upstreamReq && !upstreamReq.destroyed) upstreamReq.destroy(err);
+    if (tlsTunnelSocket && !tlsTunnelSocket.destroyed) tlsTunnelSocket.destroy(err);
+    if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy(err);
+  };
+
   const failOnce = (err: Error) => {
+    clearConnectTimer();
     if (errorSettled) return;
     errorSettled = true;
     onError(err);
   };
 
+  const armConnectTimeout = (label: string) => {
+    clearConnectTimer();
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      const timeoutErr = new Error(`${label} timed out after ${effectiveConnectTimeoutMs}ms`);
+      destroyActiveTransport(timeoutErr);
+      failOnce(timeoutErr);
+    }, effectiveConnectTimeoutMs);
+    connectTimer.unref?.();
+  };
+
+  const enterRequestPhase = (clientReq: ClientRequest) => {
+    if (requestPhaseEntered || closed || errorSettled) return;
+    requestPhaseEntered = true;
+    clearConnectTimer();
+    if (!clientReq.destroyed) {
+      clientReq.setTimeout(timeoutMs);
+    }
+  };
+
   const handleResponse = (res: IncomingMessage) => {
+    clearConnectTimer();
     responseReceived = true;
     if (clearTimeoutOnResponse && upstreamReq && !upstreamReq.destroyed) {
       upstreamReq.setTimeout(0);
@@ -549,18 +592,43 @@ export function openProxiedHttpRequest(params: {
 
   const cleanup = () => {
     closed = true;
-    if (connectReq && !connectReq.destroyed) connectReq.destroy();
-    if (upstreamReq && !upstreamReq.destroyed) upstreamReq.destroy();
-    if (tlsTunnelSocket && !tlsTunnelSocket.destroyed) tlsTunnelSocket.destroy();
-    if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+    clearConnectTimer();
+    destroyActiveTransport();
   };
 
-  const attachReq = (clientReq: ClientRequest) => {
+  const attachReq = (clientReq: ClientRequest, opts: { tls: boolean; label: string; preTlsSocket?: TLSSocket }) => {
     upstreamReq = clientReq;
     clientReq.on("timeout", () => {
-      clientReq.destroy(new Error(`Upstream proxy request timed out after ${timeoutMs}ms`));
+      const err = requestPhaseEntered
+        ? new Error(`Upstream proxy request timed out after ${timeoutMs}ms`)
+        : new Error(`${opts.label} timed out after ${effectiveConnectTimeoutMs}ms`);
+      clientReq.destroy(err);
+      failOnce(err);
     });
     clientReq.on("error", failOnce);
+    if (opts.preTlsSocket) {
+      const tlsSock = opts.preTlsSocket;
+      if (!tlsSock.connecting && Boolean(tlsSock.getCipher?.())) {
+        enterRequestPhase(clientReq);
+      } else {
+        tlsSock.once("secureConnect", () => enterRequestPhase(clientReq));
+      }
+    } else {
+      clientReq.once("socket", (sock) => {
+        if (opts.tls) {
+          const tlsSock = sock as TLSSocket;
+          if (!tlsSock.connecting && Boolean(tlsSock.getCipher?.())) {
+            enterRequestPhase(clientReq);
+          } else {
+            tlsSock.once("secureConnect", () => enterRequestPhase(clientReq));
+          }
+        } else if (!sock.connecting) {
+          enterRequestPhase(clientReq);
+        } else {
+          sock.once("connect", () => enterRequestPhase(clientReq));
+        }
+      });
+    }
     if (closed) {
       clientReq.destroy();
       return;
@@ -570,17 +638,20 @@ export function openProxiedHttpRequest(params: {
 
   const outboundProxy = resolveOutboundProxy(targetUrl, env, selfPort);
   if (!outboundProxy) {
-    const requestFn = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
+    const isHttps = targetUrl.protocol === "https:";
+    const requestFn = isHttps ? httpsRequest : httpRequest;
+    const label = isHttps ? "Upstream TLS handshake" : "Upstream TCP connect";
+    armConnectTimeout(label);
     attachReq(
       requestFn(
         targetUrl.toString(),
         {
           method,
           headers: { ...headers },
-          timeout: timeoutMs,
         },
         handleResponse,
       ),
+      { tls: isHttps, label },
     );
     return cleanup;
   }
@@ -590,6 +661,8 @@ export function openProxiedHttpRequest(params: {
   const proxyPort = Number(effectivePort(outboundProxy));
 
   if (targetUrl.protocol === "http:") {
+    const label = "Outbound HTTP proxy connect";
+    armConnectTimeout(label);
     attachReq(
       proxyReqFn(
         {
@@ -603,10 +676,10 @@ export function openProxiedHttpRequest(params: {
             host: targetUrl.host,
             ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
           },
-          timeout: timeoutMs,
         },
         handleResponse,
       ),
+      { tls: outboundProxy.protocol === "https:", label },
     );
     return cleanup;
   }
@@ -614,6 +687,7 @@ export function openProxiedHttpRequest(params: {
   // `targetUrl.hostname` already carries the square brackets for an IPv6 literal (WHATWG URL), so
   // the CONNECT authority is correctly `[...]:port` here — do NOT add another layer of brackets.
   const connectAuthority = `${targetUrl.hostname}:${effectivePort(targetUrl)}`;
+  armConnectTimeout("Outbound proxy CONNECT");
   const cReq = proxyReqFn({
     protocol: outboundProxy.protocol,
     hostname: outboundProxy.hostname,
@@ -624,13 +698,9 @@ export function openProxiedHttpRequest(params: {
       host: connectAuthority,
       ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
     },
-    timeout: timeoutMs,
   });
   connectReq = cReq;
 
-  cReq.on("timeout", () => {
-    cReq.destroy(new Error(`Outbound proxy CONNECT timed out after ${timeoutMs}ms`));
-  });
   cReq.on("error", failOnce);
   cReq.on("connect", (connectRes, socket, head) => {
     tunnelSocket = socket;
@@ -638,15 +708,18 @@ export function openProxiedHttpRequest(params: {
       socket.unshift(head);
     }
     if (closed) {
+      clearConnectTimer();
       socket.destroy();
       return;
     }
     const connectStatus = connectRes.statusCode ?? 502;
     if (connectStatus < 200 || connectStatus >= 300) {
+      clearConnectTimer();
       socket.destroy();
-      onError(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
+      failOnce(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
       return;
     }
+    armConnectTimeout("Upstream TLS handshake");
     const tlsSock = tlsConnect({
       socket,
       servername: resolveTlsServerName(targetUrl.hostname),
@@ -670,11 +743,11 @@ export function openProxiedHttpRequest(params: {
           method,
           headers: { ...headers },
           agent: false,
-          timeout: timeoutMs,
           createConnection: () => tlsSock,
         },
         handleResponse,
       ),
+      { tls: true, label: "Upstream TLS handshake", preTlsSocket: tlsSock },
     );
   });
   cReq.end();
@@ -1033,6 +1106,7 @@ function buildFailureFromHttpResponse(
 export class LocalUpstreamProxy {
   readonly #now: () => number;
   readonly #requestTimeoutMs: number;
+  readonly #connectTimeoutMs: number;
   readonly #env?: Readonly<Record<string, string | undefined>>;
   readonly #onServerError: (error: Error) => void;
   readonly #createServer: (
@@ -1052,6 +1126,7 @@ export class LocalUpstreamProxy {
   constructor(options?: LocalUpstreamProxyOptions) {
     this.#now = options?.now ?? (() => Date.now());
     this.#requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.#connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.#env = options?.env;
     this.#onServerError =
       options?.onServerError ??
@@ -1343,24 +1418,24 @@ export class LocalUpstreamProxy {
         routeEntry.apiKey,
         routeExtraSecrets,
       );
-      // Record pure transport failures (no upstream response headers received yet) so downstream
-      // gets connection-level diagnostics. httpStatus 0 is the "no HTTP response" sentinel because
-      // StructuredUpstreamFailure.httpStatus is a non-nullable number in errors.ts. Never overwrite
-      // a failure recorded by a newer request, and never clobber an in-flight HTTP error baseline.
+      // Record pure transport failures (no upstream response headers received yet) as canonical
+      // 502 upstream_proxy_error / supplier_unavailable so multi-source pools trip a short
+      // cooldown and fail over instead of permanently emitting invalid [HTTP 0] non-quota errors.
+      // Never overwrite a failure recorded by a newer request or an in-flight HTTP error baseline.
       if (!res.headersSent && table.sessionId.trim()) {
         const existing = this.#sessionFailures.get(failureKey(table.sessionId, parsed.supplier));
         if (!existing || existing.seq <= requestStartSeq) {
           this.#setSessionFailure({
             sessionId: table.sessionId,
             supplier: parsed.supplier,
-            httpStatus: 0,
-            rawCode: null,
+            httpStatus: 502,
+            rawCode: "upstream_proxy_error",
             rawType: null,
             rawMessage: safeMessage,
             retryAfterMs: null,
             requestId: null,
             fromStream: false,
-            failureKind: "none",
+            failureKind: "supplier_unavailable",
             observedAt: this.#now(),
           });
         }
@@ -1773,6 +1848,7 @@ export class LocalUpstreamProxy {
         method: req.method ?? "POST",
         headers: forwardHeaders,
         timeoutMs: this.#requestTimeoutMs,
+        connectTimeoutMs: this.#connectTimeoutMs,
         env: this.#env ?? process.env,
         selfPort: this.#port,
         clearTimeoutOnResponse: true,

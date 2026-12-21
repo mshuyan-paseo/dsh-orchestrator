@@ -607,10 +607,19 @@ export class DshOrchestrator {
     const nextResetAt = this.#earliestResetAt(candidates, targetModel);
     const exhaustedSuppliers = candidates.map((candidate) => candidate.supplier);
     const safeExhaustedSuppliers = exhaustedSuppliers.map((supplier) => sanitizePromptConfigText(supplier));
+    const allUnavailable =
+      candidates.length > 0 &&
+      candidates.every((candidate) => {
+        const entry = this.#store.current.breakers[candidate.modelId];
+        return entry?.state === "open" && entry.tripKind === "supplier_unavailable";
+      });
+    const reasonLine = allUnavailable
+      ? `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均因上游网络/网关不可达处于短冷却中。`
+      : `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`;
     return {
       status: "all_exhausted", targetModel, exhaustedSuppliers, nextResetAt,
       message: [
-        `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`,
+        reasonLine,
         `最早将在 ${new Date(nextResetAt).toLocaleString("zh-CN", { hour12: false })} 自动进入试探恢复（也可在设置中手动清除熔断）。`,
         "【重要指令】本任务请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch 或手动创建 dsh 会话；用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。",
       ].join("\n"),
@@ -1282,7 +1291,11 @@ export class DshOrchestrator {
       return;
     }
 
-    const skipped = params.failureKind === "none" ? "非额度错误，不触发熔断" : "当前 DSH 调度设置无效或尚未就绪，已跳过自动切源";
+    const skipped = params.failureKind === "none"
+      ? "非额度任务错误，不触发熔断"
+      : params.failureKind === "supplier_unavailable"
+        ? "上游网络/网关不可达（当前 DSH 调度设置无效或尚未就绪，已跳过短冷却与自动切源）"
+        : "当前 DSH 调度设置无效或尚未就绪，已跳过自动切源";
     const prefix = params.source === "turn" ? "DSH 子任务执行失败" : "DSH 子任务异常结束（对账补偿）";
     const lastError = params.failureKind === "none" ? params.combinedError : `${skipped}（原始报错：${params.combinedError}）`;
     await this.#terminateJob({

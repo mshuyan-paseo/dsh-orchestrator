@@ -4,7 +4,7 @@
  * components (settings-screen.tsx / supplier-manager.tsx) run UNMODIFIED.
  *
  * PROVENANCE / VERSION: rendered semantics verified against the installed Paseo
- * 0.22.1 desktop web bundle (D:\software\Paseo\resources\app-dist\_expo\static\js\web):
+ * 0.22.2 desktop web bundle (D:\software\Paseo\resources\app-dist\_expo\static\js\web):
  *  - PageLayout: container {flex:1, backgroundColor:surface0}; ScrollView {flex:1}
  *    carrying the passed testID (settings-detail-scroll-body); content
  *    {padding:spacing[4], paddingTop:spacing[6], width:100%, maxWidth:720/1080,
@@ -468,7 +468,7 @@ export function Loading() {
 }
 
 // ---------------------------------------------------------------------------
-// Host PageLayout shell (0.22.1 contract, see provenance header)
+// Host PageLayout shell (0.22.2 contract, see provenance header)
 // ---------------------------------------------------------------------------
 
 export function PageLayout({ title, testID, children, width = "default" }: { title?: string; testID?: string; children?: ReactNode; width?: "default" | "wide" }) {

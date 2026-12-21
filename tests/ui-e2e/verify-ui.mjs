@@ -1,12 +1,13 @@
 /**
- * verify:ui — dsh-orchestrator real-browser E2E gate (dispatch 82-B2, G6).
+ * verify:ui — dsh-orchestrator real-browser E2E gate (dispatch 82-B2 / 120-C).
  *
  * REAL react + react-dom render the production settings screen + supplier
- * manager inside the faithful 0.22.1 PageLayout shell. Supplier CRUD RPCs are
- * bridged to the REAL server SupplierStore (temporary directory, never ~/.dsh),
- * so [REDACTED] redaction, cross-origin rejection and persistence are exercised
- * through production server code. Fetch/test RPCs return delayed fixture results
- * (documented-minimal; the upstream network stack has its own server tests).
+ * manager inside the faithful 0.22.2 PageLayout shell. Supplier CRUD and breaker
+ * snapshot/clear-breaker/reset-state RPCs are bridged to the REAL server
+ * SupplierStore + StateStore (temporary directory, never ~/.dsh), so [REDACTED]
+ * redaction, cross-origin rejection, persistence, breaker badges/cooldown/lastError
+ * and clear-breaker flows all run through production server code. Fetch/test RPCs
+ * return delayed fixture results (documented-minimal; upstream network tests cover them).
  *
  * Run: node --experimental-strip-types tests/ui-e2e/verify-ui.mjs
  */
@@ -18,6 +19,7 @@ import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessBrowser } from './launch-browser.mjs';
 import { SupplierStore } from '../../server/supplier-store.ts';
+import { StateStore, QUOTA_RESET_POLICY, RATE_LIMIT_COOLDOWN_MS } from '../../server/state-store.ts';
 import { inferModelDefaults } from '../../shared/suppliers.ts';
 
 const REAL_API_KEY = 'sk-test-secret-key-1234567890abcd';
@@ -26,30 +28,66 @@ const MASKED_KEY = 'sk-t****abcd'; // maskApiKey: first4 + **** + last4
 const BASE_URL = 'https://api.example.com/v1';
 const CROSS_ORIGIN_URL = 'https://other.example.com/v1';
 
-// ---- Node side: the REAL SupplierStore behind the RPC bridge ----
+// ---- Node side: REAL SupplierStore + REAL StateStore behind the RPC bridge ----
 const tempDir = await mkdtemp(join(tmpdir(), 'dsh-ui-e2e-'));
 const store = new SupplierStore({
   providersFilePath: join(tempDir, 'providers.json'),
   secretsFilePath: join(tempDir, 'secrets.json'),
 });
 await store.load();
+const stateStore = new StateStore(join(tempDir, 'state.json'));
+await stateStore.load();
 
 const fixtureModels = [inferModelDefaults('qwen4-max'), inferModelDefaults('deepseek-v4.1-flash-1017')];
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const minimalSnapshot = () => ({
-  updatedAt: Date.now(),
-  targetModel: 'qwen4-max',
-  nextResetAt: Date.now() + 86_400_000,
-  canDispatch: true,
-  availabilityReason: 'available',
-  availableCount: 0,
-  availableSuppliers: [],
-  effectiveThinkingOptionId: 'auto',
-  availableModels: [],
-  suppliers: [],
-  recentJobs: [],
-  discoveryError: null,
-});
+const buildLiveSnapshot = (requestedModel) => {
+  const now = Date.now();
+  const doc = store.getDocument();
+  const enabledSuppliers = doc.suppliers.filter((s) => s.enabled && s.models.length > 0);
+  const modelMap = new Map();
+  for (const s of enabledSuppliers) {
+    for (const m of s.models) {
+      const existing = modelMap.get(m.id) ?? {
+        modelName: m.id,
+        suppliers: [],
+        thinkingOptionIds: m.thinkingLevels ?? [],
+        highestThinkingOptionId: (m.thinkingLevels ?? []).at(-1) ?? 'auto',
+      };
+      if (!existing.suppliers.includes(s.id)) existing.suppliers.push(s.id);
+      modelMap.set(m.id, existing);
+    }
+  }
+  const availableModels = [...modelMap.values()];
+  const targetModel = requestedModel?.trim() || doc.routingRoles?.defaultModel || availableModels[0]?.modelName || 'qwen4-max';
+  const candidates = enabledSuppliers
+    .filter((s) => s.models.some((m) => m.id === targetModel))
+    .map((s) => ({
+      modelId: JSON.stringify([s.id, targetModel]),
+      supplier: s.id,
+      modelName: targetModel,
+    }));
+  const availableCandidates = stateStore.listAvailableCandidates(candidates, now);
+  const statuses = stateStore.buildSupplierStatuses(candidates, now, targetModel);
+  const nextResetAt = statuses
+    .filter((s) => s.state === 'open' && typeof s.resetAt === 'number')
+    .reduce((min, s) => Math.min(min, s.resetAt), QUOTA_RESET_POLICY.nextResetAt(now));
+  return {
+    updatedAt: now,
+    targetModel,
+    nextResetAt,
+    canDispatch: availableCandidates.length > 0,
+    availabilityReason: candidates.length === 0 ? 'no_models' : availableCandidates.length > 0 ? 'available' : 'all_exhausted',
+    availableCount: availableCandidates.length,
+    availableSuppliers: [...new Set(availableCandidates.map((c) => c.supplier))],
+    effectiveThinkingOptionId: availableModels.find((m) => m.modelName === targetModel)?.highestThinkingOptionId ?? 'auto',
+    availableModels,
+    suppliers: statuses,
+    recentJobs: stateStore.listRecentJobs(10),
+    discoveryError: null,
+    persistenceError: stateStore.persistenceError,
+    failedNotificationCount: 0,
+  };
+};
 const registryResult = () => ({ registry: store.getRegistryState(), catalogRefreshed: false });
 
 async function dispatch(name, input) {
@@ -78,9 +116,28 @@ async function dispatch(name, input) {
       await delay(400);
       return { ok: true, latencyMs: 400, modelCount: fixtureModels.length, error: null };
     case 'dsh-orchestrator.snapshot':
+      return buildLiveSnapshot(input?.model);
     case 'dsh-orchestrator.clear-breaker':
+      await stateStore.saveBreakerMutation((draft) => {
+        const targets = input?.modelId !== undefined ? [draft[input.modelId]] : Object.values(draft);
+        for (const entry of targets) {
+          if (!entry) continue;
+          Object.assign(entry, {
+            state: 'closed',
+            tripKind: null,
+            trippedAt: null,
+            resetAt: null,
+            lastError: null,
+            consecutiveBurstTrips: 0,
+            probeInFlightJobId: null,
+            probeLeaseExpiresAt: null,
+          });
+        }
+      }, { allowRuntimeDegradedRetry: true });
+      return buildLiveSnapshot(input?.viewModel);
     case 'dsh-orchestrator.reset-state':
-      return minimalSnapshot();
+      await stateStore.resetAfterCorruption();
+      return buildLiveSnapshot(input?.viewModel);
     default:
       throw new Error(`verify:ui fixture has no RPC impl for ${name}`);
   }
@@ -173,7 +230,7 @@ try {
   await page.waitForSelector('[data-testid="dsh-supplier-manager-section"]');
   await quietRpc();
 
-  await test('设置屏真实渲染于 0.22.1 PageLayout 滚动壳体，供应商管理节与空态可见', async () => {
+  await test('设置屏真实渲染于 0.22.2 PageLayout 滚动壳体，供应商管理节与空态可见', async () => {
     const shell = await rectOf('[data-testid="settings-detail-scroll-body"]');
     assert.ok(shell && shell.height > 0, `scroll shell pixels: ${JSON.stringify(shell)}`);
     const section = await rectOf('[data-testid="dsh-supplier-manager-section"]');
@@ -328,11 +385,153 @@ try {
     assert.deepEqual(await supplierIds(), ['tokenplan-alpha', 'tokenplan-beta']);
   });
 
+  await test('真实 StateStore 熔断态渲染（supplier_unavailable 短冷却 / quota / half-open + lastError）与真实点击清除熔断', async () => {
+    const modelName = 'shared-breaker-model';
+    await store.upsertSupplier({
+      supplier: {
+        id: 'sup-unavail',
+        displayName: 'Sup Unavail',
+        enabled: true,
+        baseURL: 'https://unavail.example.com/v1',
+        models: [inferModelDefaults(modelName)],
+      },
+    });
+    await store.upsertSupplier({
+      supplier: {
+        id: 'sup-quota',
+        displayName: 'Sup Quota',
+        enabled: true,
+        baseURL: 'https://quota.example.com/v1',
+        models: [inferModelDefaults(modelName)],
+      },
+    });
+    await store.upsertSupplier({
+      supplier: {
+        id: 'sup-half',
+        displayName: 'Sup Half',
+        enabled: true,
+        baseURL: 'https://half.example.com/v1',
+        models: [inferModelDefaults(modelName)],
+      },
+    });
+    await store.updateRoutingRoles({ defaultModel: modelName, fastModel: modelName, complexModel: modelName });
+    const now = Date.now();
+    await stateStore.saveBreakerMutation((draft) => {
+      draft[JSON.stringify(['sup-unavail', modelName])] = {
+        modelId: JSON.stringify(['sup-unavail', modelName]),
+        supplier: 'sup-unavail',
+        modelName,
+        state: 'open',
+        tripKind: 'supplier_unavailable',
+        trippedAt: now - 5_000,
+        resetAt: now + RATE_LIMIT_COOLDOWN_MS,
+        lastError: '[HTTP 502 upstream_proxy_error] connect ETIMEDOUT 203.0.113.10:443',
+        tripCount: 1,
+        consecutiveBurstTrips: 0,
+        probeInFlightJobId: null,
+        probeLeaseExpiresAt: null,
+        lastSuccessAt: null,
+      };
+      draft[JSON.stringify(['sup-quota', modelName])] = {
+        modelId: JSON.stringify(['sup-quota', modelName]),
+        supplier: 'sup-quota',
+        modelName,
+        state: 'open',
+        tripKind: 'quota',
+        trippedAt: now - 10_000,
+        resetAt: now + 86_400_000,
+        lastError: '[HTTP 402 AllocationQuota] insufficient balance',
+        tripCount: 2,
+        consecutiveBurstTrips: 0,
+        probeInFlightJobId: null,
+        probeLeaseExpiresAt: null,
+        lastSuccessAt: null,
+      };
+      draft[JSON.stringify(['sup-half', modelName])] = {
+        modelId: JSON.stringify(['sup-half', modelName]),
+        supplier: 'sup-half',
+        modelName,
+        state: 'open',
+        tripKind: 'supplier_unavailable',
+        trippedAt: now - 180_000,
+        resetAt: now - 1_000,
+        lastError: '[HTTP 502 upstream_proxy_error] socket hang up',
+        tripCount: 1,
+        consecutiveBurstTrips: 0,
+        probeInFlightJobId: null,
+        probeLeaseExpiresAt: null,
+        lastSuccessAt: null,
+      };
+    });
+
+    await page.locator('[data-testid="dsh-refresh-models"]').click();
+    await page.waitForSelector('[data-testid="dsh-supplier-sup-unavail"]');
+    await page.waitForSelector('[data-testid="dsh-supplier-sup-quota"]');
+    await page.waitForSelector('[data-testid="dsh-supplier-sup-half"]');
+
+    const unavailText = await page.locator('[data-testid="dsh-supplier-sup-unavail"]').textContent();
+    assert.ok(unavailText.includes('冷却中'), unavailText);
+    assert.ok(unavailText.includes('上游网络/网关不可达（短冷却）'), unavailText);
+    assert.ok(unavailText.includes('connect ETIMEDOUT'), unavailText);
+    const quotaText = await page.locator('[data-testid="dsh-supplier-sup-quota"]').textContent();
+    assert.ok(quotaText.includes('已熔断'), quotaText);
+    assert.ok(quotaText.includes('AllocationQuota'), quotaText);
+    const halfText = await page.locator('[data-testid="dsh-supplier-sup-half"]').textContent();
+    assert.ok(halfText.includes('待试探'), halfText);
+
+    // Single-source clear restores only sup-unavail in real StateStore.
+    await page.locator('[data-testid="dsh-clear-sup-unavail"]').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="dsh-supplier-sup-unavail"]');
+      return el && el.textContent.includes('正常');
+    });
+    assert.equal(stateStore.effectiveState(JSON.stringify(['sup-unavail', modelName])), 'closed');
+    assert.equal(stateStore.effectiveState(JSON.stringify(['sup-quota', modelName])), 'open');
+
+    // Clear all restores remaining tripped suppliers in real StateStore.
+    await page.locator('[data-testid="dsh-clear-all-breakers"] button').click();
+    await page.waitForFunction(() => {
+      const q = document.querySelector('[data-testid="dsh-supplier-sup-quota"]');
+      const h = document.querySelector('[data-testid="dsh-supplier-sup-half"]');
+      return q && h && q.textContent.includes('正常') && h.textContent.includes('正常');
+    });
+    assert.equal(stateStore.effectiveState(JSON.stringify(['sup-quota', modelName])), 'closed');
+    assert.equal(stateStore.effectiveState(JSON.stringify(['sup-half', modelName])), 'closed');
+  });
+
+  await test('390×844 移动端窄屏渲染无水平溢出', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(100);
+    const layout = await page.evaluate(() => {
+      const shell = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+      const section = document.querySelector('[data-testid="dsh-supplier-manager-section"]');
+      const refresh = document.querySelector('[data-testid="dsh-refresh-models"]');
+      const rShell = shell?.getBoundingClientRect();
+      const rSec = section?.getBoundingClientRect();
+      const rRefresh = refresh?.getBoundingClientRect();
+      return {
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: shell?.scrollWidth ?? 0,
+        shellClientWidth: shell?.clientWidth ?? 0,
+        shellHeight: rShell?.height ?? 0,
+        secRight: rSec?.right ?? 0,
+        secHeight: rSec?.height ?? 0,
+        refreshRight: rRefresh?.right ?? 0,
+        refreshHeight: rRefresh?.height ?? 0,
+      };
+    });
+    assert.ok(layout.docScrollWidth <= 390, `document overflows horizontally: ${JSON.stringify(layout)}`);
+    assert.ok(layout.shellScrollWidth <= layout.shellClientWidth + 1, `scroll shell overflows: ${JSON.stringify(layout)}`);
+    assert.ok(layout.secHeight > 0 && layout.secRight <= 391, `manager section clipped: ${JSON.stringify(layout)}`);
+    assert.ok(layout.refreshHeight > 0 && layout.refreshRight <= 391, `refresh button clipped: ${JSON.stringify(layout)}`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+  });
+
   await test('全程零页面错误', async () => {
     assert.deepEqual(pageErrors, []);
   });
 
-  console.log(`[verify:ui] dsh-orchestrator ${count}/${count} checks PASS (real React/DOM, real SupplierStore, trusted clicks, pixel assertions)`);
+  console.log(`[verify:ui] dsh-orchestrator ${count}/${count} checks PASS (real React/DOM, real SupplierStore + StateStore, trusted clicks, pixel & 390x844 assertions)`);
 } catch (error) {
   console.error(`[verify:ui] FAIL after ${count} checks: ${error?.stack ?? error}`);
   process.exitCode = 1;
@@ -340,6 +539,7 @@ try {
   await page.close().catch(() => {});
   await browser.close().catch(() => {});
   await new Promise((r) => server.close(r));
+  stateStore.dispose();
   await store.dispose().catch(() => {});
   await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 }

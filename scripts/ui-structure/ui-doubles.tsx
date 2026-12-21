@@ -158,6 +158,8 @@ export const StreamedText = "StreamedText";
 export const Shortcut = "Shortcut";
 export const ExternalLink = "ExternalLink";
 export const SidebarRow = "SidebarRow";
+// Added for SDK 0.22.2 (dist/client/ui.d.ts: SidebarFooterIcon, leaf action control with no children/slots).
+export const SidebarFooterIcon = "SidebarFooterIcon";
 export const SidebarSeparator = "SidebarSeparator";
 export const WorkspaceRowBadge = "WorkspaceRowBadge";
 export const ComposerPill = "ComposerPill";

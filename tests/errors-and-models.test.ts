@@ -46,9 +46,56 @@ test("legacy text classification still distinguishes hard quota from short burst
   assert.equal(classifySupplierFailure({ message: "Throttling.RateQuota" }), "rate_limit_burst");
   assert.equal(classifySupplierFailure({ message: "model_not_found" }), "supplier_unavailable");
   assert.equal(classifySupplierFailure({ message: "maximum context length exceeded" }), "none");
-  assert.equal(classifySupplierFailure({ code: "ETIMEDOUT", message: "fetch failed" }), "none");
+  assert.equal(classifySupplierFailure({ code: "ETIMEDOUT", message: "fetch failed" }), "supplier_unavailable");
   assert.equal(isUncertainTransportError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), true);
   assert.equal(isUncertainTransportError(new Error("invalid request")), false);
+});
+
+test("DSH-01: transport/gateway 5xx failures classify as supplier_unavailable and round-trip [HTTP 502 upstream_proxy_error]", () => {
+  assert.equal(
+    classifyStructuredUpstreamFailure({
+      httpStatus: 502,
+      rawCode: "upstream_proxy_error",
+      rawMessage: "connect ETIMEDOUT 203.0.113.10:443",
+    }),
+    "supplier_unavailable",
+  );
+  for (const status of [502, 503, 504]) {
+    for (const prose of [
+      "connect ETIMEDOUT 203.0.113.10:443",
+      "TLS handshake timeout",
+      "socket hang up",
+      "connect ECONNREFUSED 127.0.0.1:443",
+    ]) {
+      assert.equal(
+        classifyStructuredUpstreamFailure({ httpStatus: status, rawMessage: prose }),
+        "supplier_unavailable",
+        `HTTP ${status} with ${prose}`,
+      );
+    }
+  }
+  const tag = formatHttpFailureTag({
+    httpStatus: 502,
+    rawCode: "upstream_proxy_error",
+    rawType: null,
+    retryAfterMs: null,
+    fromStream: false,
+    failureKind: "supplier_unavailable",
+  });
+  assert.equal(tag, "[HTTP 502 upstream_proxy_error]");
+  assert.equal(tag.includes("[HTTP 0"), false);
+  const parsed = parsePersistedHttpFailureTag(`${tag} connect ETIMEDOUT 203.0.113.10:443`);
+  assert.ok(parsed);
+  assert.equal(parsed.httpStatus, 502);
+  assert.equal(parsed.rawCode, "upstream_proxy_error");
+  assert.equal(classifyStructuredUpstreamFailure(parsed), "supplier_unavailable");
+
+  // Task-level errors stay "none", and ambiguous 5xx quota prose still avoids monthly quota lock.
+  for (const code of ["context_length_exceeded", "content_filter", "DataInspectionFailed", "aborted", "canceled"]) {
+    assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 400, rawCode: code, rawMessage: code }), "none");
+  }
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 500, rawMessage: "quota service degraded" }), "none");
+  assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 503, rawMessage: "Service overloaded: quota check unreachable" }), "none");
 });
 
 test("Retry-After parsing and persisted HTTP tag round-trip", () => {

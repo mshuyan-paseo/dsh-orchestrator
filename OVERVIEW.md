@@ -11,8 +11,8 @@ cap; dispatch 100-C DSH-2), so launcher diagnostics never leak credential materi
 
 ## Provider contract (Paseo 0.22.0+)
 
-The plugin requires Paseo `>=0.22.0` (Paseo 0.22.0 or later; dispatch 100-C L-5 raised the floor —
-all four hosts run 0.22.1) and registers `dsh-managed`
+The plugin requires Paseo `>=0.22.0` (three Windows hosts run `0.22.2`, `cage` runs `0.22.1`;
+`@getpaseo/plugin` and `@getpaseo/client` are pinned at `0.22.2`) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
@@ -238,19 +238,15 @@ Background daemon connections (in-place model switching, recovery, notification 
 close reconciliation) now resolve the local endpoint through the unified dual-track contract:
 
 - `<PASEO_HOME>/paseo.pid` `ownerEndpoint` is preferred when it is a valid local IPC endpoint
-  (Windows `\\.\pipe\<name>` named pipe or an absolute POSIX Unix socket path). The owner
-  track never reads `local-credential` and never sends a `localCredential` hello field — the
-  daemon pre-admits owner sockets.
+  (Windows `\\.\pipe\<name>` named pipe or an absolute POSIX Unix socket path). Owner sockets are
+  pre-admitted by the daemon.
 - Without a valid `ownerEndpoint`, resolution falls back through `paseo.pid.listen` →
   `config.json daemon.listen` → `127.0.0.1:6767`, each validated as loopback TCP (wildcard
   `0.0.0.0`/`[::]` mapping kept). Remote IPs, remote UNC hosts and traversal injections are
   rejected exactly as before.
-- The fallback credential read is wrapped in try/catch: a missing (`ENOENT`), empty or
-  unreadable `local-credential` file yields no credential instead of throwing, so hello simply
-  omits `auth` on credential-less daemons. Since SDK 0.22.0 (#13415) the token is passed once
-  per open as the static `DaemonClientConfig.legacyLocalCredential` string (the 0.21.x
-  per-attempt `localCredential` function was removed upstream); the hello wire format is
-  unchanged (`auth.kind = "localCredential"`), and a rotated credential needs a client rebuild.
+- On Paseo `>=0.22.0`, daemons no longer write `local-credential`; neither the owner IPC track nor
+  the loopback fallback reads or sends any local credential file (the old `readLocalCredentialText`
+  / `pid.sockPath` compat path was retired with `G1-MASTER-04`).
 - When `paseo.pid` carries both `ownerEndpoint` and a loopback `listen`, an owner connection
   that fails with `ENOENT`/`ECONNREFUSED` downgrades to the loopback fallback exactly once
   inside the same open. Every open re-reads `paseo.pid`, so a daemon restart that publishes a
@@ -284,32 +280,13 @@ no pre-response replay was observed, the dispatch precondition for enabling
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
 
-## SDK 0.22.1 pin (R13, dispatch 34; 76-B alignment)
+## SDK 0.22.2 pin (dispatch 120-C)
 
-The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.1`;
-`requirements.paseo` stays `>=0.21.5` (the bundled client speaks the same hello wire format;
-the real 0.22.1 host compile and the full test suite pass unchanged). The single dial boundary
-in `server/local-daemon.ts` now passes the safely-read file token once per open as the static
-`legacyLocalCredential` string (see the IPC section above); the shared resolution module is
-unchanged.
-
-The temporary type-only runtime dependency `zod-aot` (public npm, exact pin `0.21.9`,
-dispatch 34) is REMOVED (dispatch 76-B). Background: protocol 0.22.0's published
-`dist/generated/validation/ws-outbound.aot.d.ts` imported `CompiledSchema` from `zod-aot`,
-but upstream shipped `zod-aot` only as a devDependency (a GitHub release tarball), so
-consumers never received it. The host plugin compiler's runtime-boundary scan follows
-declaration-file type imports and hard-failed on the unresolvable specifier
-(`Could not resolve type dependency "zod-aot"`), rejecting any plugin bundling the
-0.22.0-era client under the manifest build `npm ci --omit=dev`. The fleet decision
-(dispatch 34) therefore pinned the public npm `0.21.9` in `dependencies` — only a runtime
-dependency reaches managed installations, and every host can reach the npm registry (no
-GitHub fetch at install time). Upstream 0.22.1 (#14061, commit 9569589d) inlines the
-`CompiledSchema` local interface in that declaration file, so the workaround is obsolete:
-the dependency is deleted, the lockfile no longer contains `zod-aot` (direct or transitive),
-and the managed-install simulation compiles clean on the real 0.22.1 host. `zod-aot` was
-always erased at runtime (the generated AOT JavaScript is self-contained) and never entered
-the plugin bundle. This was an upstream packaging gap, not a plugin API change — historical
-details and measurements in `artifacts/r13-adapt/report-34-S3.md`.
+The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.2`, while
+`requirements.paseo` stays `>=0.22.0` so `cage` (`0.22.1`) remains supported. Legacy
+`readLocalCredentialText` / `legacyLocalCredential` / `pid.sockPath` paths are retired in sync
+with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temporary type-only
+`zod-aot` dependency remains removed (upstream `0.22.1+` inlines `CompiledSchema`).
 
 ## Version notes
 

@@ -17,16 +17,14 @@ import {
   assertResolutionReady,
   expandPaseoHomePrefix,
   normalizeLocalIpcEndpoint,
-  readLocalCredentialText,
   resolveLocalDaemonCandidates,
   strictOwnerValidator,
   type LocalIpcEndpoint,
 } from "./local-daemon-connection.ts";
 
-// Address resolution, IPC validation, PASEO_HOME expansion and the credential
-// read live in the shared local-daemon-connection module (sync-gates template,
-// byte-identical across the five connector plugins). This file keeps the
-// dsh-orchestrator dialer and the single guarded credential boundary.
+// Address resolution, IPC validation and PASEO_HOME expansion live in the
+// shared local-daemon-connection module (sync-gates template, byte-identical
+// across the five connector plugins). This file keeps the dsh-orchestrator dialer.
 export { expandPaseoHomePrefix, normalizeLocalIpcEndpoint };
 export type { LocalIpcEndpoint };
 
@@ -50,7 +48,7 @@ export interface LocalDaemonClientOptions {
 export interface ResolvedLocalDaemonEndpoint {
   /** Connection string passed to createLeanHostClient. */
   endpoint: string;
-  /** True when dialing the daemon's private owner IPC: hello must NOT carry localCredential. */
+  /** True when dialing the daemon's private owner IPC endpoint. */
   isOwnerIpc: boolean;
   /** Normalized OS socket path (IPC endpoints only). */
   socketPath?: string;
@@ -77,25 +75,6 @@ export async function resolveLocalDaemonEndpoint(home: string): Promise<Resolved
   }
   if (!resolution.fallbackListen) assertResolutionReady(resolution);
   return { endpoint: resolution.fallbackListen as string, isOwnerIpc: false };
-}
-
-/**
- * v0.7.5 (#13415): the ONLY place that reads `local-credential`, and only for the non-owner
- * TCP fallback track. Missing file (ENOENT), empty or unreadable content returns undefined —
- * never throws — so hello simply omits `auth` on credential-less daemons. The guarded
- * read itself lives in the shared module's single credential function.
- * #13415 / 0.22.0 (migrated): DaemonClientConfig takes the static `legacyLocalCredential`
- * string; the single dial boundary in #openClient reads this token ONCE per open. A static
- * credential cannot be re-read per retry, so a rotated credential needs a client rebuild
- * (owner IPC avoids credentials entirely). HostTransportOptions.localCredential (removed
- * upstream) must never be used.
- */
-export async function readLocalCredentialSafe(home: string): Promise<string | undefined> {
-  try {
-    return readLocalCredentialText(home, "local-credential") ?? undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -390,20 +369,13 @@ export class LocalDaemonClient {
       throw new Error("LocalDaemonClient connection was aborted or disposed.");
     }
     const openOnce = async (endpoint: ResolvedLocalDaemonEndpoint): Promise<DaemonHostClient> => {
-      // Owner IPC is pre-admitted by the daemon: never read or send the file token there.
-      // #13415 / 0.22.0: single credential boundary — the SDK config field is the STATIC
-      // `legacyLocalCredential` string, read once per open (the 0.21.x per-attempt
-      // `localCredential` function was removed upstream). HostTransportOptions
-      // .localCredential (removed upstream) must never be used.
-      const legacyLocalCredential = endpoint.isOwnerIpc
-        ? undefined
-        : await readLocalCredentialSafe(this.home);
+      // Paseo >=0.22.0 daemons pre-admit owner IPC and no longer write local-credential;
+      // neither the owner IPC track nor the loopback fallback reads or sends a credential file.
       const client = this.#createClient(endpoint.endpoint, {
         clientId: `${this.#clientId}-${++this.#seq}`,
         clientType: "cli",
         connectTimeoutMs,
         reconnect: { enabled: false },
-        ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
         ...(endpoint.isOwnerIpc
           ? { transportFactory: createIpcTransportFactory(endpoint.socketPath ?? endpoint.endpoint) }
           : {}),

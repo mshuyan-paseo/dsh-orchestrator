@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-20`（派单 100-C：DSH-1 畸形元组快速失败 + DSH-2 启动器 stderr 脱敏 + L-5 底线 >=0.22.0）
+- 最后更新：`2026-12-21`（派单 120-C：DSH-01 502 规范状态码与短冷却熔断 + DSH-02 SDK 0.22.2 + DSH-03 两阶段超时 + DSH-04 脱敏统一 + DSH-05 文档去矛盾 + DSH-06 真实 StateStore 与 390×844 UI E2E + G1-MASTER-04 旧凭据/sockPath 清理）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -27,11 +27,18 @@
 - 原始需求：子任务遇到某供应商额度耗尽或限流时，用户不希望任务直接失败，而是自动切换到可用供应商继续完成，并把结果通知主会话。
 - 验收场景与真实宿主契约：
   1. 真实 429/额度错误触发熔断，按优先级切到下一供应商并续跑；半开探针租约防止并发误判。
-  2. 非额度错误（上下文超长/内容过滤等）不触发切源，如实失败通知。
+  2. 非额度任务级错误（上下文超长/内容过滤/DataInspectionFailed/aborted/canceled）不触发切源，如实失败通知。
+  3. 派单 120-C DSH-01/DSH-03：纯传输层上游不可达与本地代理 502 统一记录规范 `httpStatus: 502`、`rawCode: "upstream_proxy_error"`、`failureKind: "supplier_unavailable"`（2 分钟短冷却，绝不升级月度配额，彻底消除 `[HTTP 0]`），支持多源池故障转移并在设置页/池状态如实展示「上游网络/网关不可达（短冷却）」、倒计时与 `lastError`；`openProxiedHttpRequest` 建连/CONNECT/TLS 握手使用独立短超时（默认 15s），连接建立后切换为 `requestTimeoutMs`（300s）护航长思考首字节。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/engine.test.ts` :: `a 429 turn failure trips the source, switches model in place and retries the next supplier`
   - `tests/engine.test.ts` :: `half-open probes are claimed once, report probe_in_flight, and can be reclaimed after lease expiry`
+  - `tests/engine.test.ts` :: `DSH-01: upstream_proxy_error 502 ETIMEDOUT short-cools tp1 (no monthly lock) and fails over to tp2`
+  - `tests/upstream-proxy.test.ts` :: `transport failures before response headers record canonical 502 supplier_unavailable`
+  - `tests/upstream-proxy.test.ts` :: `DSH-03: two-phase connect timeout fails hung CONNECT and TLS handshakes fast without cutting slow first byte`
+  - `tests/errors-and-models.test.ts` :: `DSH-01: transport/gateway 5xx failures classify as supplier_unavailable and round-trip [HTTP 502 upstream_proxy_error]`
+  - `tests/settings-helpers.test.ts` :: `buildSupplierHint only carries information worth showing`
+  - `tests/ui-e2e/verify-ui.mjs` :: `真实 StateStore 熔断态渲染`
 
 ### REQ-03：主代理委派、返工与池状态工具
 - 状态：`active`
@@ -53,7 +60,7 @@
 - 验收场景与真实宿主契约：
   1. public view 与 registry 状态对 secret 头恒为 `[REDACTED]`；同 origin 占位回填、跨 origin 拒绝保存。
   2. providers/secrets 两文件原子写入，失败回滚不丢密钥。
-  3. 真实浏览器（真实 react + react-dom + 真实 DOM）在忠实 0.22.1 PageLayout 壳体中渲染设置屏与供应商管理：添加供应商保存后重开编辑器，密钥输入框真实 value 恒空、敏感头恒为 `[REDACTED]`、全页零明文；跨 origin 保存被拒错误文案真实渲染可见（像素高度 > 0）；测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加/上下移排序均为真实点击。
+  3. 真实浏览器（真实 react + react-dom + 真实 DOM）在忠实 0.22.2 PageLayout 壳体中渲染设置屏与供应商管理：添加供应商保存后重开编辑器，密钥输入框真实 value 恒空、敏感头恒为 `[REDACTED]`、全页零明文；跨 origin 保存被拒错误文案真实渲染可见（像素高度 > 0）；测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加/上下移排序均为真实点击；`snapshot`/`clear-breaker` 接入真实 `StateStore`（覆盖 `supplier_unavailable` 短冷却/`quota`/`half-open` + `lastError` + 单源/全部清除），并验证 `390×844` 窄屏无水平溢出（派单 120-C DSH-06）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/supplier-header-redaction.test.ts` :: `DSH-L1: getPublicView redacts secret-bearing headers to [REDACTED] and keeps non-secret values`
@@ -65,6 +72,7 @@
   - `tests/ui-e2e/verify-ui.mjs` :: `真实点击「获取可用模型」`
   - `tests/ui-e2e/verify-ui.mjs` :: `真实点击模型勾选、推理档展开与勾选、手动添加模型 ID`
   - `tests/ui-e2e/verify-ui.mjs` :: `供应商上下移排序`
+  - `tests/ui-e2e/verify-ui.mjs` :: `390×844 移动端窄屏渲染无水平溢出`
 
 ### REQ-05：手动导出/导入 ~/.dsh
 - 状态：`active`
@@ -108,7 +116,7 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/usage-source.test.ts` :: `B-DSH-2: default OFF discover returns [] and the toggle takes effect dynamically without restart`
-  - `tests/ui-e2e/verify-ui.mjs` :: `设置屏真实渲染于 0.22.1 PageLayout 滚动壳体，供应商管理节与空态可见`
+  - `tests/ui-e2e/verify-ui.mjs` :: `设置屏真实渲染于 0.22.2 PageLayout 滚动壳体，供应商管理节与空态可见`
 
 ### REQ-09：ACP session/load↔resume 桥与临时会话自清理
 - 状态：`active`
@@ -148,6 +156,7 @@
   - `tests/dsh-launcher.test.ts` :: `DSH-2: launcher body defines a self-contained sanitizeLogText`
   - `tests/dsh-launcher.test.ts` :: `DSH-2: every error-bearing stderr write in the launcher body is wrapped`
   - `tests/dsh-launcher.test.ts` :: `DSH-2: real launcher spawn-failure stderr is sanitized end-to-end`
+  - `tests/model-fetcher.test.ts` :: `DSH-04: redactSecretFromError strips URL userinfo, sensitive query params, and common key prefixes while keeping valid JSON`
 
 ### REQ-12：dist-tags 超时监听移除与 /models 在途取消
 - 状态：`active`
@@ -171,6 +180,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`（派单 120-C，基线 dev `efc570af` / v0.9.8，仅推 dev 不发版）：① DSH-01 根治上游代理 502/传输错误 `[HTTP 0]` 不熔断缺陷——`failProxyRequest` 记录 `httpStatus: 502`、`rawCode: "upstream_proxy_error"`、`failureKind: "supplier_unavailable"`；`errors.ts` 分离任务级故障与供应商网络/网关故障，保留 5xx 含糊 quota 防误锁与 `isUncertainTransportError` 语义，`formatHttpFailureTag` 兜底杜绝非法 `[HTTP 0]`；`engine.ts`、`settings-helpers.ts`、`settings-screen.tsx` 区分不可达短冷却与非额度任务错误并展示倒计时与 `lastError`。② DSH-02 SDK `@getpaseo/plugin`、`@getpaseo/client` 升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ DSH-03 `openProxiedHttpRequest` 实现两阶段超时（建连/CONNECT/TLS 默认 15s，`connect`/`secureConnect` 后切 `requestTimeoutMs` 护航长思考首字节）。④ DSH-04 `redactSecretFromError` 补齐 URL userinfo、敏感 query 参数值与通用密钥前缀脱敏。⑤ DSH-05 清理 `OVERVIEW.md` 矛盾的 `>=0.21.5`/`0.22.1` 现时态段落。⑥ DSH-06 `verify-ui.mjs` 接入真实 `StateStore`（覆盖 `supplier_unavailable`/`quota`/`half-open` 与真实点击清除）并补齐 `390×844` 窄屏无水平溢出断言。⑦ G1-MASTER-04 同步母版清理 `server/local-daemon.ts` 及测试中的旧凭据/sockPath 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
 - `2026-12-20`（派单 100-C，R31，基线 dev `fe1b0f6` / v0.9.7，仅推 dev 不发版，严禁触碰运行中 DSH 进程）：① DSH-1 畸形模型元组确定性快速失败——checkManagedModelSelection 新增 malformed 判定（先于托管命中与普通 ID 放行分支），openSetup 早于 ensureInner 零进程开销拒绝 + session.configure 统一拦截，可行动中文报错列出收到串与格式指引；普通模型 ID 与合法元组行为 100% 不变。先红后绿：旧代码单元用例红（畸形串返回 ok）、集成用例红（畸形串启动内层连接、supplier=default 误标签重现）→ 修复后 0 次内层连接快速失败绿。② DSH-2 生成启动器 6 处错误回调 process.stderr.write 整段接入自包含 sanitizeLogText（邮箱/Bearer/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），全文件横扫无遗漏；函数级/结构横扫/真实进程级三条回归先红后绿（修复前真实 stderr 明文泄漏邮箱/Bearer/密钥红 → 修复后全脱敏绿）；check-log-sanitize 新门禁 0 违例。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态契约叙述同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-11 增补验收场景并绑定新测试。
 - `2026-12-20`：派单 82-C 收口（主控裁定）：主控肯定 REQ-06 不伪造绑定/不弱化规则的停手汇报，并在 requirements-spec.md §三.7 确立根因层规则——UI_REQ_RE 一字不删，引入带机械防滥用护栏的 `- 渲染面：`host-native`` 显式声明（仅适用纯服务端协议、插件客户端零自绘 UI、由 Paseo 宿主原生界面负责显示的条目）。据此为 REQ-06 添加 `- 渲染面：`host-native`（理由：插件仅提供服务端 installation.inspect 与 checkForUpdates 契约，client/ 零安装状态渲染，显示面由 Paseo 宿主原生供应商面板负责）`；门禁强制三条防滥用约束（① 非空理由、② 禁任何 STATIC 绑定、③ 醒目 REMINDER），校验通过后跳过该条目 U1。母版自测先红后绿（red-baseline-host-native.txt 5 红 → selftest-green.txt 59/59 全绿）。未改生产代码、未新增测试、未弱化 U1 词表。
 - `2026-12-20`：派单 82-C（R26 共享门禁 U0–U5 升级）：REQ-08（标题/原始需求含「用量面板」，插件设置屏含 usagePanelEnabled 开关 client/settings-screen.tsx:459）按 U1 如实补绑既有真实浏览器 E2E `tests/ui-e2e/verify-ui.mjs` 设置屏 PageLayout 真实渲染用例（真实渲染含用量面板开关节的设置屏并断言像素高度>0）；discover/开关动态生效逻辑仍由 usage-source 绑定覆盖。另：REQ-06（installation 探测与更新检查）经实跑核查为纯服务端协议 REQ——验收场景 100% 服务端契约（inspect/checkForUpdates），插件客户端不渲染任何安装/版本信息（显示面为宿主原生供应商面板），仓内无真实用例覆盖安装显示；按红线不伪造绑定、不弱化 U1，已单独标记停手汇报待主控校准裁定（详见 artifacts/goal-zero/r26-fix-82C/report.md）。仅补绑既有真实用例，未改生产代码、未新增测试。

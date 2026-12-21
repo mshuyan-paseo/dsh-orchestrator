@@ -25,7 +25,7 @@ export interface StructuredUpstreamFailure {
 /** Task-level faults: switching suppliers cannot help. */
 const NON_QUOTA_CODES = new Set([
   DSH_NON_QUOTA_ERROR_CODE, "context_length_exceeded", "content_filter", "datainspectionfailed",
-  "aborted", "canceled", "econnrefused", "econnreset", "etimedout", "enotfound", "epipe",
+  "aborted", "canceled",
 ]);
 const HARD_QUOTA_CODES = new Set([
   DSH_QUOTA_EXHAUSTED_CODE, "402", "quota_exceeded", "quota_exhausted", "insufficient_quota",
@@ -34,7 +34,9 @@ const HARD_QUOTA_CODES = new Set([
   "throttling_allocationquota", "throttling.allocationquota", "freetieronly",
 ]);
 const SUPPLIER_UNAVAILABLE_CODES = new Set([
-  DSH_SUPPLIER_UNAVAILABLE_CODE, "503", "529", "overloaded", "overloaded_error", "service_unavailable",
+  DSH_SUPPLIER_UNAVAILABLE_CODE, "upstream_proxy_error", "502", "503", "504", "529",
+  "overloaded", "overloaded_error", "service_unavailable",
+  "econnrefused", "econnreset", "etimedout", "enotfound", "epipe",
   "invalid_api_key", "incorrect_api_key", "unauthorized", "authentication_error", "permission_denied", "model_not_found",
 ]);
 const BURST_LIMIT_CODES = new Set([DSH_RATE_LIMIT_BURST_CODE, "throttling", "throttling_ratequota", "throttling.ratequota", "rate_limit"]);
@@ -50,11 +52,11 @@ const RETRY_LIMIT_WRAPPER_PATTERN = /\b(?:retries|retry|max[_ -]?retries)\s+limi
 const NON_SOURCE_TEXT_PATTERNS: readonly RegExp[] = [
   /\b(?:context[_ ]length(?:_exceeded)?|maximum context length|prompt is too long|token limit of the model)\b/i,
   /\b(?:recursion|turns?|steps?|iterations?|depth|output|max[_ -]?(?:turns?|steps?|iterations?|recursion|depth|tokens?))\s+limit(?:[_ -]?(?:exceeded|reached))?\b/i,
-  /\b(?:econnrefused|etimedout|enotfound|econnreset|socket hang up|network error|tls handshake)\b/i,
   /\b(?:DataInspectionFailed|content[_ ]filter)\b/i,
 ];
 const SUPPLIER_UNAVAILABLE_TEXT_PATTERNS: readonly RegExp[] = [
   /\b(?:overloaded(?:_error)?|service[\s_-]+(?:is\s+)?(?:temporarily\s+|currently\s+)?unavailable|temporarily[\s_-]+unavailable|bad[\s_-]+gateway|gateway[\s_-]+timeout|(?:server|provider|model|service)\s+(?:is\s+)?(?:temporarily\s+)?at capacity)\b/i,
+  /\b(?:upstream_proxy_error|econnrefused|etimedout|enotfound|econnreset|epipe|socket hang up|network error|tls handshake|outbound proxy connect)\b/i,
   /\b(?:unauthorized|authentication[_ ]error|permission[_ ]denied|model[_ ]not[_ ]found|model\s+(?:does\s+not\s+exist|not\s+found)|no\s+such\s+model)\b/i,
   /\b(?:invalid|incorrect|bad)[\s_-]+api[\s_-]+key\b/i,
   /\bauthentication\s+(?:failed|failure)\b/i,
@@ -213,14 +215,17 @@ function selectAuthoritativeTagCode(rawCode?: string | null, rawType?: string | 
 
 /** Persists a losslessly classifiable `[HTTP ...]` tag at the provider boundary. */
 export function formatHttpFailureTag(failure: Pick<StructuredUpstreamFailure, "httpStatus" | "rawCode" | "rawType" | "retryAfterMs" | "fromStream"> & { failureKind?: FailureKind }): string {
+  const normalizedStatus = Number.isInteger(failure.httpStatus) && failure.httpStatus >= 100 && failure.httpStatus <= 599
+    ? failure.httpStatus
+    : 502;
   let codeToken = selectAuthoritativeTagCode(failure.rawCode, failure.rawType);
   if (failure.failureKind !== undefined) {
-    const roundTrip = classifyStructuredUpstreamFailure({ httpStatus: failure.httpStatus, rawCode: codeToken, retryAfterMs: failure.retryAfterMs, rawMessage: "" });
-    const legacy5xxNone = failure.failureKind === "none" && failure.httpStatus >= 500 && roundTrip === "supplier_unavailable";
+    const roundTrip = classifyStructuredUpstreamFailure({ httpStatus: normalizedStatus, rawCode: codeToken, retryAfterMs: failure.retryAfterMs, rawMessage: "" });
+    const legacy5xxNone = failure.failureKind === "none" && normalizedStatus >= 500 && roundTrip === "supplier_unavailable";
     if (legacy5xxNone) codeToken = null;
     else if (roundTrip !== failure.failureKind) codeToken = canonicalCodeForFailureKind(failure.failureKind);
   }
-  const parts = [`HTTP ${failure.httpStatus}`];
+  const parts = [`HTTP ${normalizedStatus}`];
   if (codeToken) parts.push(codeToken);
   if (typeof failure.retryAfterMs === "number" && failure.retryAfterMs > 0) parts.push(`retryAfter=${Math.ceil(failure.retryAfterMs / 1_000)}s`);
   if (failure.fromStream) parts.push("stream");
@@ -287,6 +292,7 @@ export function classifyStructuredUpstreamFailure(input: {
   if (message && EXPLICIT_NON_QUOTA_NEGATIONS.some((pattern) => pattern.test(message))) return "none";
   if (codes.some((code) => HARD_QUOTA_CODES.has(code))) return "quota_exhausted";
   if (input.httpStatus === 402) return "quota_exhausted";
+  if (codes.includes("upstream_proxy_error")) return "supplier_unavailable";
 
   const hasHardGuard = hardQuotaText(message);
   if (message && !hasHardGuard && NON_SOURCE_TEXT_PATTERNS.some((pattern) => pattern.test(message))) return "none";

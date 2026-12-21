@@ -3,10 +3,10 @@
  *
  * Renders the plugin's REAL settings screen (client/settings-screen.tsx, which
  * mounts client/supplier-manager.tsx) with REAL react + react-dom inside the
- * faithful Paseo 0.22.1 PageLayout scroll shell. Supplier CRUD RPCs bridge over
- * HTTP to the Node driver, which runs the REAL server SupplierStore against a
- * temporary directory — redaction, cross-origin rejection and persistence are
- * the production server code, not a re-implementation. Fetch/test RPCs return
+ * faithful Paseo 0.22.2 PageLayout scroll shell. Supplier CRUD and breaker RPCs
+ * bridge over HTTP to the Node driver, which runs the REAL server SupplierStore
+ * and StateStore against a temporary directory — redaction, cross-origin rejection,
+ * persistence and breaker state are production server code, not a re-implementation. Fetch/test RPCs return
  * delayed fixture results (documented-minimal: the upstream network stack is
  * covered by tests/model-fetcher.test.ts and tests/errors-and-models.test.ts).
  */
