@@ -209,6 +209,12 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
   builder emits a provider-level `reasoning` default only when every model on the supplier is a
   thinking model, at least one model omits `"off"`, and all models share a common active level
   (`high`/`low` preferred so `qwen4-max` without `max` and non-thinking models are never broken).
+  Dispatch 131-C / R44: `qwen4-max` does not support `minimal` (the vendor answers HTTP 400
+  `level "minimal" not supported, valid levels: low, medium, high`), so its official profile
+  declares only `["off", "low", "medium", "high", "xhigh", "max"]` with a "不支持 minimal" note;
+  an explicit `"minimal"` request maps to the highest declared level (`"max"`) through the same
+  undeclared-level rule, and the settings UI renders no minimal chip until "显示全部 7 档" is
+  clicked. The global level lists and the generic `^qwen` / `o*` / `gpt-*` profiles keep `minimal`.
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
   registered for provider`) gets the same hint appended. 0.3.0-rc.4 is a drop-in (package-level
@@ -295,6 +301,10 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 `zod-aot` dependency remains removed (upstream `0.22.1+` inlines `CompiledSchema`).
 
 ## Version notes
+
+### Unreleased
+
+- 派单 131-C（R44）：`qwen4-max` 官方思考档位移除供应商不支持的 `minimal`（实测 HTTP 400：level "minimal" not supported, valid levels: low, medium, high），`supportedLevels` 收敛为 `["off", "low", "medium", "high", "xhigh", "max"]` 并新增「不支持 minimal」note；`defaultSelectedLevels` 保持 `["off", "low", "high", "xhigh"]`。显式 `"minimal"` 经 R41 `resolveThinkingOptionFor` 未声明档位映射安全落到最高已声明档 `"max"`，设置界面未展开时不渲染 minimal 芯片。全局 `ALL_THINKING_LEVELS` / `MODEL_THINKING_ORDER` / `THINKING_LEVELS`、`o*` / `gpt-*` 与通用 `^qwen` 的 `minimal` 全部保留不变。先红后绿证据见 `artifacts/self-check-0222/fix-131c-qwen-minimal/`（不入 Git）。
 
 ### v0.9.9（2026-12-21）
 

@@ -22,7 +22,14 @@ import { createManagedDshProvider, restrictToManagedSuppliers } from "../server/
 import { MANAGED_DSH_PROVIDER_ID } from "../server/models.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
-import { compatForPreset, type ReasoningEffortsValue } from "../shared/suppliers.ts";
+import {
+  compatForPreset,
+  inferModelDefaults,
+  inferOfficialThinkingProfile,
+  modelThinkingOptions,
+  reasoningEffortsFromLevels,
+  type ReasoningEffortsValue,
+} from "../shared/suppliers.ts";
 
 /**
  * dsh 0.3.0 adaptation contract (v0.8.1):
@@ -496,6 +503,118 @@ test("R41: managed thinking model without off (glm-5.4) maps off to lowest activ
       assert.equal(await transformer.configure({ target: "thinking", value: lvl }, context('["tp1","glm-5.4"]')), "pass");
     }
     assert.equal(await transformer.configure({ target: "thinking", value: "off" }, context('["tp1","thinker"]')), "pass");
+    await conn.close();
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R44: qwen4-max excludes minimal from official profile and maps explicit minimal safely to highest declared level", async () => {
+  // 1. 官方画像与推断默认值均不得暴露 minimal（供应商实测 HTTP 400：level "minimal" not supported）。
+  const profile = inferOfficialThinkingProfile("qwen4-max");
+  assert.equal(profile.supportsReasoning, true);
+  assert.ok(!profile.supportedLevels.includes("minimal"), "official qwen4-max profile must not declare minimal");
+  const defaults = inferModelDefaults("qwen4-max");
+  assert.ok(defaults.reasoningEfforts !== false && !("minimal" in defaults.reasoningEfforts));
+  assert.ok(!modelThinkingOptions(defaults).some((option) => option.id === "minimal"));
+
+  // 2. 以官方 supportedLevels 构建的托管 qwen4-max 模型：目录不暴露 minimal，
+  //    显式 minimal 必须安全映射为最高已声明档位（max），而非透传给内层连接。
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r44-qwen-minimal-"));
+  const proxy = new LocalUpstreamProxy();
+  try {
+    const store = new SupplierStore({
+      providersFilePath: join(dir, "providers.json"),
+      secretsFilePath: join(dir, "secrets.json"),
+    });
+    await store.load();
+    await store.upsertSupplier({
+      supplier: {
+        id: "tp1",
+        displayName: "TP1",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://tp1.invalid/v1",
+        compatPreset: "qwen_compat",
+        compat: compatForPreset("qwen_compat"),
+        headers: {},
+        models: [
+          {
+            id: "qwen4-max",
+            name: "qwen4-max",
+            contextWindow: 1_000_000,
+            maxTokens: 262_144,
+            input: ["text", "image"],
+            reasoningEfforts: reasoningEffortsFromLevels(profile.supportedLevels),
+          },
+        ],
+      },
+      apiKey: "sk-tp1",
+    });
+    const managed = store.getDocument().suppliers[0]?.models[0];
+    assert.ok(managed, "managed qwen4-max model must persist");
+    assert.ok(!modelThinkingOptions(managed).some((option) => option.id === "minimal"));
+    assert.equal(store.resolveThinkingOptionFor('["tp1","qwen4-max"]', "minimal"), "max");
+    assert.equal(store.resolveThinkingOptionFor("qwen4-max", "minimal"), "max");
+    for (const lvl of ["off", "low", "medium", "high", "xhigh", "max"] as const) {
+      assert.equal(store.resolveThinkingOptionFor('["tp1","qwen4-max"]', lvl), lvl);
+    }
+
+    // 3. session.open 转发契约：显式 minimal 不得透传，缺省解析为最高已声明档位。
+    const fake = makeFakeInner();
+    let captured: RunAcpProviderOptions | undefined;
+    const provider = createManagedDshProvider({
+      proxy,
+      supplierStore: store,
+      dshHome: join(dir, ".dsh"),
+      patchDir: join(dir, "patches"),
+      createBaseProvider: (opts) => {
+        captured = opts;
+        return { id: MANAGED_DSH_PROVIDER_ID, label: "DSH", connect: async () => fake.inner };
+      },
+    });
+    const conn = await provider.connect({
+      launch: { command: "dsh", args: ["--profile", "acp"], env: {} },
+      versions: [1],
+      capabilities: ["prompt.message", "session.configure", "permission"],
+    });
+    const open = (sessionId: string, extra: Record<string, unknown>) =>
+      conn.send({
+        type: "session.open",
+        requestId: `req-${sessionId}`,
+        sessionId,
+        history: "skip",
+        config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true, ...extra },
+      } as ProviderInput);
+    const forwarded = async (sessionId: string) => {
+      await waitFor(() => fake.sent.some((i) => i.type === "session.open" && i.sessionId === sessionId));
+      const hit = fake.sent.find((i) => i.type === "session.open" && i.sessionId === sessionId);
+      assert.ok(hit && hit.type === "session.open");
+      return hit.config;
+    };
+
+    await open("r44-minimal", { model: '["tp1","qwen4-max"]', thinkingOption: "minimal" });
+    assert.equal((await forwarded("r44-minimal")).thinkingOption, "max");
+    await open("r44-omit", { model: '["tp1","qwen4-max"]' });
+    assert.equal((await forwarded("r44-omit")).thinkingOption, "max");
+    await open("r44-xhigh", { model: '["tp1","qwen4-max"]', thinkingOption: "xhigh" });
+    assert.equal((await forwarded("r44-xhigh")).thinkingOption, "xhigh");
+
+    // 4. transformer.configure 契约：显式 minimal 映射为 max（handled），已声明档位透传（pass）。
+    const transformer = captured?.transformers?.[0];
+    assert.ok(transformer?.configure);
+    const applied: unknown[] = [];
+    const context = (model: string) =>
+      ({
+        config: { read: async () => ({ model }), set: async () => undefined },
+        apply: async (change: unknown) => {
+          applied.push(change);
+        },
+      }) as never;
+    assert.equal(await transformer.configure({ target: "thinking", value: "minimal" }, context('["tp1","qwen4-max"]')), "handled");
+    assert.deepEqual(applied, [{ target: "thinking", value: "max" }]);
+    assert.equal(await transformer.configure({ target: "thinking", value: "xhigh" }, context('["tp1","qwen4-max"]')), "pass");
     await conn.close();
   } finally {
     await proxy.close();

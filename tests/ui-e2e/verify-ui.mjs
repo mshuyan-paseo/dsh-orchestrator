@@ -346,12 +346,13 @@ try {
       const el = document.querySelector('[data-testid="dsh-model-thinking-qwen4-max-high"] [data-icon]');
       return el && el.getAttribute('data-icon') !== before;
     }, beforeIcon);
-    // Expand all 7 tiers when the official profile is narrower.
+    // R44 (派单 131-C)：qwen4-max 官方档位不含 minimal —— 未展开时不得渲染 minimal 芯片，
+    // 且官方列表窄于全局 7 档时必须出现「显示全部 7 档」开关；点击后才展开全部 7 档。
+    assert.equal(await page.locator('[data-testid="dsh-model-thinking-qwen4-max-minimal"]').count(), 0);
     const allToggle = page.locator('[data-testid="dsh-model-all-thinking-qwen4-max"]');
-    if (await allToggle.count() > 0) {
-      await allToggle.click();
-      await page.waitForFunction(() => document.querySelectorAll('[data-testid^="dsh-model-thinking-qwen4-max-"]').length >= 7);
-    }
+    assert.equal(await allToggle.count(), 1);
+    await allToggle.click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid^="dsh-model-thinking-qwen4-max-"]').length >= 7);
     // Manual model id addition through the real input + button.
     await addManualModel('another-manual-model');
     await page.waitForSelector('[data-testid="dsh-model-check-another-manual-model"]');

@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-21`（派单 122 / R41：`glm-5.4` 仅声明 `low/high/max`、未声明 `off` 的思考模型安全映射 `off`→最低开启档与未声明档位→最高档、provider 级 `reasoning` 最小安全默认；派单 120-C：DSH-01..06 + G1-MASTER-04）
+- 最后更新：`2026-12-21`（派单 131-C / R44：`qwen4-max` 官方档位移除供应商不支持的 `minimal`、显式 `minimal` 安全映射为最高已声明档；派单 122 / R41：`glm-5.4` 仅声明 `low/high/max`、未声明 `off` 的思考模型安全映射 `off`→最低开启档与未声明档位→最高档、provider 级 `reasoning` 最小安全默认；派单 120-C：DSH-01..06 + G1-MASTER-04）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -99,16 +99,20 @@
 
 ### REQ-07：推理等级选择与托管默认
 - 状态：`active`
-- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Thinking default」与 dsh 0.3.0 契约；派单 122（R41，2026-12-21）。
-- 原始需求：用户可为任务选推理等级；未选时自动用所选模型最高档；非推理模型不转发任何 thought_level。对于不支持关闭思考的常开思考模型（如 `glm-5.4`），默认与全部档位必须持续开启思考且绝不透传 `off` 或 `medium`。
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Thinking default」与 dsh 0.3.0 契约；派单 122（R41，2026-12-21）；派单 131-C（R44，2026-12-21）。
+- 原始需求：用户可为任务选推理等级；未选时自动用所选模型最高档；非推理模型不转发任何 thought_level。对于不支持关闭思考的常开思考模型（如 `glm-5.4`），默认与全部档位必须持续开启思考且绝不透传 `off` 或 `medium`。供应商明确不支持的档位（如 `qwen4-max` 的 `minimal`，实测 HTTP 400）不得出现在官方档位声明中，显式请求须安全映射为最高已声明档。
 - 验收场景与真实宿主契约：
   1. dsh 0.3.0 对 `reasoningEfforts:false` 模型不暴露 thought_level，托管 open/reset 不转发/应用 thinking。
   2. 派单 122（R41）：`inferOfficialThinkingProfile("glm-5.4")` 仅声明 `["low", "high", "max"]`；托管思考模型未声明 `"off"` 时，`session.open` 与 `configure`（`target === "thinking"`）将 `"off"` 映射为最低已声明开启档（如 `"low"`），将其他未声明档位（如 `"medium"`）映射为最高已声明档；`buildManagedProvidersPatchObject` 仅当供应商全部模型均为思考模型、存在未声明 `"off"` 模型且所有模型存在公共非 `"off"` 交集时写入 provider 级 `reasoning` 安全默认值（`high`/`low` 优先，绝不误伤非思考模型或不含 `"max"` 的 `qwen4-max`）。
+  3. 派单 131-C（R44）：`inferOfficialThinkingProfile("qwen4-max")` 仅声明 `["off", "low", "medium", "high", "xhigh", "max"]`（供应商实测 `minimal` 返回 HTTP 400：level "minimal" not supported, valid levels: low, medium, high），`note` 标明「不支持 minimal」，`defaultSelectedLevels` 保持 `["off", "low", "high", "xhigh"]`；`inferModelDefaults("qwen4-max").reasoningEfforts` 与托管目录 `modelThinkingOptions` 均不暴露 `minimal`；`session.open` / `configure`（`target === "thinking"`）收到显式 `"minimal"` 时经 `SupplierStore.resolveThinkingOptionFor` 安全映射为最高已声明档 `"max"`，绝不向内层连接透传 `"minimal"`；设置界面未展开时 qwen4-max 不渲染 minimal 芯片，点击「显示全部 7 档」后才展开全部全局 7 档。全局 `ALL_THINKING_LEVELS` / `MODEL_THINKING_ORDER` / `THINKING_LEVELS`、`o*` / `gpt-*` 与通用 `^qwen` 的 `minimal` 全部保留不变。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/dsh-030-contract.test.ts` :: `non-thinking managed models expose no thinking tier and never forward/apply a thinking option (D1)`
   - `tests/dsh-030-contract.test.ts` :: `R41: managed thinking model without off (glm-5.4) maps off to lowest active level and undeclared levels to highest in open and configure`
   - `tests/supplier-store.test.ts` :: `R41: buildManagedProvidersPatchObject emits safe provider-level reasoning only for all-thinking suppliers with no-off models and common safe level`
+  - `tests/dsh-030-contract.test.ts` :: `R44: qwen4-max excludes minimal from official profile and maps explicit minimal safely to highest declared level`
+  - `tests/supplier-store.test.ts` :: `official thinking profiles, DSH reasoningEfforts normalization, and non-reasoning false emission`
+  - `tests/ui-e2e/verify-ui.mjs` :: `真实点击模型勾选、推理档展开与勾选、手动添加模型 ID`
 
 ### REQ-08：原生用量面板池状态源（默认关闭）
 - 状态：`active`
@@ -183,6 +187,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`（派单 131-C / R44，基线 dev `2682aa5` / v0.9.9，仅推 dev 不发版）：① `shared/suppliers.ts`：`inferOfficialThinkingProfile("qwen4-max")` 的 `supportedLevels` 移除供应商不支持的 `minimal`（实测 HTTP 400：level "minimal" not supported, valid levels: low, medium, high），收敛为 `["off", "low", "medium", "high", "xhigh", "max"]`，`defaultSelectedLevels` 不变，新增 `note`「支持 off / low / medium / high / xhigh / max（不支持 minimal）」；全局 `ALL_THINKING_LEVELS`、`MODEL_THINKING_ORDER`、`THINKING_LEVELS`、`o*` / `gpt-*` 与通用 `^qwen` 的 `minimal` 全部保留。② 显式 `"minimal"` 经 `SupplierStore.resolveThinkingOptionFor` 与 `session.open` / `configure` 安全映射为最高已声明档 `"max"`（复用 R41 未声明档位映射，零新增生产逻辑）。③ `tests/supplier-store.test.ts`、`tests/dynamic-model-lock.test.ts` 断言/夹具同步，`tests/dsh-030-contract.test.ts` 新增 R44 回归，`tests/ui-e2e/verify-ui.mjs` 新增未展开零 minimal 芯片与「显示全部 7 档」开关显式断言（先红后绿日志 `artifacts/self-check-0222/fix-131c-qwen-minimal/red-baseline.log`，不入 Git），`REQ-07` 补验收场景与绑定。
 - `2026-12-21`（派单 122 / R41，基线 dev `c4170b3` / v0.9.8，仅推 dev 不发版）：① `shared/suppliers.ts`：`inferOfficialThinkingProfile("glm-5.4")` 收敛为 `supportedLevels` / `defaultSelectedLevels` 仅 `["low", "high", "max"]` 并更新 `note`。② `server/supplier-store.ts` & `server/managed-provider.ts`：新增 `SupplierStore.resolveThinkingOptionFor`，托管思考模型未声明 `"off"` 时在 `session.open` 与 `configure`（`target === "thinking"`）将 `"off"` 映射为最低已声明开启档（如 `"low"`），其余未声明档位（如 `"medium"`）映射为最高已声明档；`buildManagedProvidersPatchObject` 新增最小安全 provider 级 `reasoning` 写入策略（仅当全部模型均为思考模型、存在未声明 `"off"` 模型且存在公共非 `"off"` 档位交集时按 `high`/`low`/… 优先级写入）。③ `tests/supplier-store.test.ts`、`tests/dsh-030-contract.test.ts`、`tests/dynamic-model-lock.test.ts` 同步并新增对抗回归（先红后绿日志 `artifacts/dsh-provider-cleanup/red-baseline-dsh-r41.log`，不入 Git），`REQ-07` 补绑新测试。
 - `2026-12-21`（派单 120-C，基线 dev `efc570af` / v0.9.8，仅推 dev 不发版）：① DSH-01 根治上游代理 502/传输错误 `[HTTP 0]` 不熔断缺陷——`failProxyRequest` 记录 `httpStatus: 502`、`rawCode: "upstream_proxy_error"`、`failureKind: "supplier_unavailable"`；`errors.ts` 分离任务级故障与供应商网络/网关故障，保留 5xx 含糊 quota 防误锁与 `isUncertainTransportError` 语义，`formatHttpFailureTag` 兜底杜绝非法 `[HTTP 0]`；`engine.ts`、`settings-helpers.ts`、`settings-screen.tsx` 区分不可达短冷却与非额度任务错误并展示倒计时与 `lastError`。② DSH-02 SDK `@getpaseo/plugin`、`@getpaseo/client` 升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ DSH-03 `openProxiedHttpRequest` 实现两阶段超时（建连/CONNECT/TLS 默认 15s，`connect`/`secureConnect` 后切 `requestTimeoutMs` 护航长思考首字节）。④ DSH-04 `redactSecretFromError` 补齐 URL userinfo、敏感 query 参数值与通用密钥前缀脱敏。⑤ DSH-05 清理 `OVERVIEW.md` 矛盾的 `>=0.21.5`/`0.22.1` 现时态段落。⑥ DSH-06 `verify-ui.mjs` 接入真实 `StateStore`（覆盖 `supplier_unavailable`/`quota`/`half-open` 与真实点击清除）并补齐 `390×844` 窄屏无水平溢出断言。⑦ G1-MASTER-04 同步母版清理 `server/local-daemon.ts` 及测试中的旧凭据/sockPath 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
 - `2026-12-20`（派单 100-C，R31，基线 dev `fe1b0f6` / v0.9.7，仅推 dev 不发版，严禁触碰运行中 DSH 进程）：① DSH-1 畸形模型元组确定性快速失败——checkManagedModelSelection 新增 malformed 判定（先于托管命中与普通 ID 放行分支），openSetup 早于 ensureInner 零进程开销拒绝 + session.configure 统一拦截，可行动中文报错列出收到串与格式指引；普通模型 ID 与合法元组行为 100% 不变。先红后绿：旧代码单元用例红（畸形串返回 ok）、集成用例红（畸形串启动内层连接、supplier=default 误标签重现）→ 修复后 0 次内层连接快速失败绿。② DSH-2 生成启动器 6 处错误回调 process.stderr.write 整段接入自包含 sanitizeLogText（邮箱/Bearer/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），全文件横扫无遗漏；函数级/结构横扫/真实进程级三条回归先红后绿（修复前真实 stderr 明文泄漏邮箱/Bearer/密钥红 → 修复后全脱敏绿）；check-log-sanitize 新门禁 0 违例。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态契约叙述同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-11 增补验收场景并绑定新测试。

@@ -286,8 +286,13 @@ test("SupplierStore JSON export/import and StateStore.pruneStaleBreakers respect
 test("official thinking profiles, DSH reasoningEfforts normalization, and non-reasoning false emission", async () => {
   const qwen = inferOfficialThinkingProfile("qwen4-max");
   assert.equal(qwen.supportsReasoning, true);
-  assert.deepEqual(qwen.supportedLevels, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+  // R44 (派单 131-C)：供应商对 qwen4-max 传 minimal 实测返回 HTTP 400
+  // （level "minimal" not supported, valid levels: low, medium, high），官方档位必须移除 minimal。
+  assert.deepEqual(qwen.supportedLevels, ["off", "low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(qwen.defaultSelectedLevels, ["off", "low", "high", "xhigh"]);
+  assert.ok(qwen.note?.includes("不支持 minimal"));
+  const qwenDefaults = inferModelDefaults("qwen4-max");
+  assert.ok(qwenDefaults.reasoningEfforts !== false && !("minimal" in qwenDefaults.reasoningEfforts));
 
   const glm54 = inferOfficialThinkingProfile("glm-5.4");
   assert.equal(glm54.supportsReasoning, true);

@@ -394,7 +394,7 @@ test("quality-first dynamic model selection with inferred specialties", () => {
     availableModels: [
       { modelName: "deepseek-v4.1-flash-1017", suppliers: ["tp1"], thinkingOptionIds: ["low", "high", "max"], highestThinkingOptionId: "max" },
       { modelName: "kimi-k2.7-code", suppliers: ["tp2"], thinkingOptionIds: ["low", "medium", "high", "max"], highestThinkingOptionId: "max" },
-      { modelName: "qwen4-max", suppliers: ["tp3"], thinkingOptionIds: ["minimal", "low", "medium", "high", "xhigh", "max"], highestThinkingOptionId: "max" },
+      { modelName: "qwen4-max", suppliers: ["tp3"], thinkingOptionIds: ["low", "medium", "high", "xhigh", "max"], highestThinkingOptionId: "max" },
       { modelName: "glm-5.4", suppliers: ["tp4"], thinkingOptionIds: ["low", "high", "max"], highestThinkingOptionId: "max" },
     ],
     routingRoles: {},

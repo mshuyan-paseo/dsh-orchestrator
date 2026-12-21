@@ -1046,9 +1046,10 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
 
   // Expand qwen4-max parameters -> shows official supported levels -> custom toggle -> no-thinking -> reset default
   press(handle, "dsh-model-config-toggle-qwen4-max");
-  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+  for (const level of ["off", "low", "medium", "high", "xhigh", "max"]) {
     assert.ok(findByTestId(handle.tree, `dsh-model-thinking-qwen4-max-${level}`), `missing thinking chip ${level}`);
   }
+  assert.equal(findByTestId(handle.tree, "dsh-model-thinking-qwen4-max-minimal"), null);
   press(handle, "dsh-model-thinking-qwen4-max-medium");
   assert.ok(textContent(handle.tree).includes("medium"));
   press(handle, "dsh-model-no-thinking-qwen4-max");
@@ -1882,4 +1883,3 @@ test("export JSON does not toast after the component unmounts", async () => {
 
   assert.ok(!clientMocks.toasts.some((t) => t.message.includes("已生成并复制")), "no toast should be shown after unmount");
 });
-

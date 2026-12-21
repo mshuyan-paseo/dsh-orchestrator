@@ -328,8 +328,11 @@ export function inferOfficialThinkingProfile(modelId: string): OfficialThinkingP
       matched: true,
       sourceLabel: "Qwen4-Max（百炼官方）",
       supportsReasoning: true,
-      supportedLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      // R44（派单 131-C）：供应商对 qwen4-max 传 minimal 实测返回 HTTP 400
+      // （level "minimal" not supported, valid levels: low, medium, high），官方档位移除 minimal。
+      supportedLevels: ["off", "low", "medium", "high", "xhigh", "max"],
       defaultSelectedLevels: ["off", "low", "high", "xhigh"],
+      note: "支持 off / low / medium / high / xhigh / max（不支持 minimal）",
     };
   }
   if (/^(?:qwen-(?:audio|image)|wan\d)/i.test(id)) {
