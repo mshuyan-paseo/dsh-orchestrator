@@ -296,7 +296,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
-### Unreleased
+### v0.9.9（2026-12-21）
 
 - 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
 - 派单 122（R41）：① `inferOfficialThinkingProfile("glm-5.4")` 收敛为仅 `["low", "high", "max"]`（不支持关闭思考或 `medium`）；② 新增 `SupplierStore.resolveThinkingOptionFor`，在 `session.open` 与 `configure`（`target === "thinking"`）将未声明 `"off"` 托管思考模型的 `"off"` 映射为最低已声明开启档位（如 `"low"`），其他未声明档位（如 `"medium"`）映射为最高档；③ `buildManagedProvidersPatchObject` 按最小安全原则写入 provider 级 `reasoning` 默认值（仅当全部模型均为思考模型、存在未声明 `"off"` 模型且有公共非 `"off"` 交集时写入，避免误伤非思考模型及不含 `max` 的 `qwen4-max`）。先红后绿证据见 `artifacts/dsh-provider-cleanup/red-baseline-dsh-r41.log`（不入 Git）。
