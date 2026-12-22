@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-21`（派单 131-C / R44：`qwen4-max` 官方档位移除供应商不支持的 `minimal`、显式 `minimal` 安全映射为最高已声明档；派单 122 / R41：`glm-5.4` 仅声明 `low/high/max`、未声明 `off` 的思考模型安全映射 `off`→最低开启档与未声明档位→最高档、provider 级 `reasoning` 最小安全默认；派单 120-C：DSH-01..06 + G1-MASTER-04）
+- 最后更新：`2026-12-22`（派单 134-C：DSH-01 零空闲子进程取舍文档化、DSH-02 诊断日志主目录路径脱敏、DSH-03 底线内 API 直调精简、OVERVIEW 陈旧 cage 版本修正；前次：派单 131-C / R44）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -14,12 +14,16 @@
   1. 真实 dsh ≥0.3.0 下，托管 overlay 以 `@deepseek-ai/dsh-llm-pi-ai/provider` row 插入且最后声明生效，用户自有 adapter 配置不被改写（dsh 0.3.0 组合规则）。
   2. 补丁文件只含占位 `DSH_ORCH_PROXY_KEY`，真实密钥仅存于代理内存路由；磁盘 patch 不含 secret 头。
   3. 派单 100-C DSH-1（audit-98-g2 高价值优化，真实线上案例 `[tokenplan,qwen4-max]`）：畸形模型元组确定性快速失败——`checkManagedModelSelection` 对「`[` 开头 `]` 结尾 + 含逗号 + JSON 非法或解析结果非二元非空字符串数组」返回 malformed；`openSetup` 早于 `ensureInner()` 零进程开销拒绝（0 次内层连接启动）、`session.configure` 转发前统一拦截，报错列出收到的畸形串并指引正确格式 `["供应商","模型"]`；普通模型 ID（不以方括号包裹）与合法元组行为 100% 不变。
+  4. 派单 134-C DSH-03（旧宿主兼容精简）：`registerProvider` / `registerUsageSource` / `notifications` 在声明底线 `>=0.22.0` 内必然在位（notifications 至迟 0.21.3、usage-sources v0.11.0、registerProvider 为 dsh-managed 核心能力），`index.server.ts` 直调 fail-fast——缺失底线内必有 API 的宿主/替身加载即失败，绝不 `?.`/三元静默降级掩盖契约违规（对齐 antigravity/sw）；全部 server 测试替身忠实提供这三个 API。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/dsh-patch.test.ts` :: `buildManagedSessionPatchOverlay keeps headers in memory routes but strips them from the patch file on disk`
   - `tests/upstream-proxy.test.ts` :: `blocks SSRF`
   - `tests/dsh-patch.test.ts` :: `DSH-1: checkManagedModelSelection rejects malformed tuples`
   - `tests/managed-provider.test.ts` :: `DSH-1: a malformed model tuple fails open and configure fast`
+  - `tests/server-entry.test.ts` :: `DSH-03: a server missing registerProvider fails the load instead of silently skipping`
+  - `tests/server-entry.test.ts` :: `DSH-03: a server missing registerUsageSource fails the load instead of silently skipping`
+  - `tests/server-entry.test.ts` :: `DSH-03 wiring: index.server.ts calls the three baseline APIs directly`
 
 ### REQ-02：额度/限流自动熔断与切源续跑
 - 状态：`active`
@@ -155,6 +159,7 @@
   1. Bearer/URL userinfo/key=value/长秘密串脱敏先于 200 字符截断；首条+每第10节流、成功重置。
   2. server/ 与 index.server.ts 全部错误日志出口收敛到 sanitizeLogText（脱敏+限长），不得有原始错误对象直接进日志；静态不变量扫描零命中（派单 65-B / R2-G2-02）。
   3. 派单 100-C DSH-2（新门禁 G1-12 检出的 6 处真实未脱敏出口根治）：生成启动器（dsh-launcher.ts LAUNCHER_BODY）内全部 6 处错误回调 `process.stderr.write`（taskkill 失败/spawn 失败/transcript 清理/projcache 清理/会话清理/总清理）整段诊断经自包含零三方依赖 `sanitizeLogText`——邮箱/Bearer/URL 凭据/密钥键值/≥32 位长秘密串先脱敏再限长 200（含 targetCmd/victim 等拼接段）；固定文案出口保持原样；全文件横扫无遗漏，真实进程级注入（spawn ENOENT 携带敏感文件名）验证 stderr 零明文泄漏。
+  4. 派单 134-C DSH-02（诊断日志主目录路径脱敏）：`server/log-sanitize.ts` 新增纯函数 `redactHomePath(text, homeDir?)`——`os.homedir()` 前缀按平台大小写规则归一为 `~`（Windows 大小写不敏感、`\`/`/` 分隔符互通、仅匹配完整前缀不误伤相似用户名），并对其他 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 路径段安全脱敏；`managed-provider.ts` base connect 完成/宽限降级两条 `cmd=` 诊断与 `dsh-launcher.ts` 内嵌同构零依赖 `redactHomePath` 的 spawn 失败/transcript/projcache 路径诊断整段（含 err.message 内路径）经其脱敏，OS 用户名不再进入 daemon 日志。`redactHomePath` 绝不并入全局 `redactLogSecrets`/`sanitizeLogText`（Windows 下 tmpdir 位于 homedir 内部，全局改写误伤既有临时目录断言），既有单测零破坏。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/log-sanitize.test.ts` :: `sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial`
@@ -164,6 +169,11 @@
   - `tests/dsh-launcher.test.ts` :: `DSH-2: every error-bearing stderr write in the launcher body is wrapped`
   - `tests/dsh-launcher.test.ts` :: `DSH-2: real launcher spawn-failure stderr is sanitized end-to-end`
   - `tests/model-fetcher.test.ts` :: `DSH-04: redactSecretFromError strips URL userinfo, sensitive query params, and common key prefixes while keeping valid JSON`
+  - `tests/log-home-redaction.test.ts` :: `DSH-02-U1: redactHomePath 将主目录前缀归一为 ~`
+  - `tests/log-home-redaction.test.ts` :: `DSH-02-U2: base connect 完成/宽限降级日志的 cmd 归一为 ~`
+  - `tests/log-home-redaction.test.ts` :: `DSH-02-U3: 真实 launcher spawn 失败 stderr 的 targetCmd 与错误文本归一为 ~`
+  - `tests/log-home-redaction.test.ts` :: `DSH-02-U4: launcher body 内嵌同构 redactHomePath`
+  - `tests/log-home-redaction.test.ts` :: `DSH-02-U5 wiring: managed-provider 两条 baseCmd 诊断均经 redactHomePath`
 
 ### REQ-12：dist-tags 超时监听移除与 /models 在途取消
 - 状态：`active`
@@ -180,12 +190,15 @@
 
 ## 非目标与显式取舍
 
+- **DSH-01 显式架构取舍（派单 134-C 文档化，维持现设计）**：托管模式坚持「零空闲子进程」deferred connect——connect() 不预热 base，闭源 `dsh` 子进程仅在首次 session.open 时按需启动。实测重载后首开 ~25s 中 base connect 占 78%（19.65s，外部 dsh CLI 进程启动主导，插件侧串行开销仅 ~0.5s），热开 ~5s。可经 connect 后背景预热 ensureInner 把首开降至 ~5s，但代价是每次重载即使不开会话也常驻一个 dsh 连接进程——与零空闲子进程设计冲突，用户取舍为**有意保留按需启动，不加后台预热**（audit-133-g1 DSH-01 可选优化结论）。
 - 有意不实现 `installation.update`：3 台 Windows 安装布局不同，代执行升级会切断运行中 DSH 会话（含编排自身），用户已批准（派单 44-Y / 50-G2 排除清单）。
 - 不伪造数值剩余额度/进度条（供应商接口无数值余量），用量面板 windows 恒 []。
 - 不向 DSH worker/背景/嵌套子会话注入编排 prompt；仅用户面根会话注入。
 - 除用户显式手动导出外，不改写用户 `~/.dsh` 配置/凭据。
 
 ## 需求变更记录
+
+- `2026-12-22`（派单 134-C，DSH-01/02/03 + OVERVIEW 修正，audit-133-g1 立项，基线 dev `9cd48654` / v0.9.10，仅推 dev 不发版）：① DSH-01：维持「零空闲子进程」deferred connect 架构（不加后台预热），本档案「非目标与显式取舍」补充显式取舍说明（首开 ~25s 中 base connect 占 78%/19.65s、热开 ~5s）。② DSH-02：`server/log-sanitize.ts` 新增 `redactHomePath`（home 前缀→~ 归一 + 其他用户 home 段脱敏，绝不并入全局脱敏漏斗），`managed-provider.ts` 两条 baseCmd 诊断与 `dsh-launcher.ts` 内嵌同构函数的 spawn/transcript/projcache 路径诊断整段脱敏；REQ-11 增补验收场景 4 与 5 条绑定。③ DSH-03：`index.server.ts` 直调 `server.registerProvider(...)`、`userNotifications: server.notifications`、`server.registerUsageSource(...)`，移除过时旧宿主降级注释；横扫补齐 `view-model-contracts.test.ts` 替身的 registerUsageSource/notifications；REQ-01 增补验收场景 4 与 3 条绑定。④ OVERVIEW.md 修正陈旧「cage runs 0.22.1」事实描述为四机均 0.22.2（`requirements.paseo` 暂维持 `>=0.22.0` 与当前 sync-gates 一致，由后续 134-D 统一抬升）。先红后绿：旧代码 8 红（DSH-02 五条 + DSH-03 三条）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后全门禁绿 + verify:ui 复跑稳定。
 
 - `2026-12-21`（派单 131-C / R44，基线 dev `2682aa5` / v0.9.9，仅推 dev 不发版）：① `shared/suppliers.ts`：`inferOfficialThinkingProfile("qwen4-max")` 的 `supportedLevels` 移除供应商不支持的 `minimal`（实测 HTTP 400：level "minimal" not supported, valid levels: low, medium, high），收敛为 `["off", "low", "medium", "high", "xhigh", "max"]`，`defaultSelectedLevels` 不变，新增 `note`「支持 off / low / medium / high / xhigh / max（不支持 minimal）」；全局 `ALL_THINKING_LEVELS`、`MODEL_THINKING_ORDER`、`THINKING_LEVELS`、`o*` / `gpt-*` 与通用 `^qwen` 的 `minimal` 全部保留。② 显式 `"minimal"` 经 `SupplierStore.resolveThinkingOptionFor` 与 `session.open` / `configure` 安全映射为最高已声明档 `"max"`（复用 R41 未声明档位映射，零新增生产逻辑）。③ `tests/supplier-store.test.ts`、`tests/dynamic-model-lock.test.ts` 断言/夹具同步，`tests/dsh-030-contract.test.ts` 新增 R44 回归，`tests/ui-e2e/verify-ui.mjs` 新增未展开零 minimal 芯片与「显示全部 7 档」开关显式断言（先红后绿日志 `artifacts/self-check-0222/fix-131c-qwen-minimal/red-baseline.log`，不入 Git），`REQ-07` 补验收场景与绑定。
 - `2026-12-21`（派单 122 / R41，基线 dev `c4170b3` / v0.9.8，仅推 dev 不发版）：① `shared/suppliers.ts`：`inferOfficialThinkingProfile("glm-5.4")` 收敛为 `supportedLevels` / `defaultSelectedLevels` 仅 `["low", "high", "max"]` 并更新 `note`。② `server/supplier-store.ts` & `server/managed-provider.ts`：新增 `SupplierStore.resolveThinkingOptionFor`，托管思考模型未声明 `"off"` 时在 `session.open` 与 `configure`（`target === "thinking"`）将 `"off"` 映射为最低已声明开启档（如 `"low"`），其余未声明档位（如 `"medium"`）映射为最高已声明档；`buildManagedProvidersPatchObject` 新增最小安全 provider 级 `reasoning` 写入策略（仅当全部模型均为思考模型、存在未声明 `"off"` 模型且存在公共非 `"off"` 档位交集时按 `high`/`low`/… 优先级写入）。③ `tests/supplier-store.test.ts`、`tests/dsh-030-contract.test.ts`、`tests/dynamic-model-lock.test.ts` 同步并新增对抗回归（先红后绿日志 `artifacts/dsh-provider-cleanup/red-baseline-dsh-r41.log`，不入 Git），`REQ-07` 补绑新测试。

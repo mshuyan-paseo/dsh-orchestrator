@@ -43,6 +43,12 @@ function fakeServer(initial: OrchestratorSettingsValues = DEFAULT_SETTINGS) {
       else rpcs.set(contract.name, handler);
     },
     registerProvider: () => undefined,
+    // DSH-03（派单 134-C）：server 替身忠实提供底线 >=0.22.0 内必然在位的全部三个 API
+    // （registerProvider / registerUsageSource / notifications），入口直调 fail-fast。
+    registerUsageSource: () => undefined,
+    notifications: {
+      send: async () => ({ status: "sent", notificationId: "n-view-model" }),
+    },
   } as unknown as PluginServerContext;
   return { server, hooks, rpcs, subscriptions };
 }

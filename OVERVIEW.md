@@ -11,7 +11,7 @@ cap; dispatch 100-C DSH-2), so launcher diagnostics never leak credential materi
 
 ## Provider contract (Paseo 0.22.0+)
 
-The plugin requires Paseo `>=0.22.0` (three Windows hosts run `0.22.2`, `cage` runs `0.22.1`;
+The plugin requires Paseo `>=0.22.0` (all four hosts run `0.22.2`;
 `@getpaseo/plugin` and `@getpaseo/client` are pinned at `0.22.2`) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
@@ -295,12 +295,18 @@ version starts emitting replay notifications, and re-measure the ordering first.
 ## SDK 0.22.2 pin (dispatch 120-C)
 
 The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.2`, while
-`requirements.paseo` stays `>=0.22.0` so `cage` (`0.22.1`) remains supported. Legacy
+`requirements.paseo` stays `>=0.22.0` for now, aligned with the current shared `sync-gates.mjs`;
+dispatch 134-D will raise it to `>=0.22.2` uniformly once all three fix tracks land. All four
+hosts already run `0.22.2` (dispatch 134-C corrected the stale "cage runs 0.22.1" narrative). Legacy
 `readLocalCredentialText` / `legacyLocalCredential` / `pid.sockPath` paths are retired in sync
 with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temporary type-only
 `zod-aot` dependency remains removed (upstream `0.22.1+` inlines `CompiledSchema`).
 
 ## Version notes
+
+### Unreleased
+
+- 派单 134-C（DSH-01/02/03，audit-133-g1 立项，仅推 dev 不发版）：① DSH-01 维持「零空闲子进程」deferred connect 架构（不加后台预热），REQUIREMENTS.md 非目标与显式取舍补充显式取舍说明（重载后首开 ~25s 中 base connect 占 78%/19.65s、热开 ~5s，为避免空跑常驻闭源 dsh 子进程有意保留按需启动）。② DSH-02 `server/log-sanitize.ts` 新增 `redactHomePath`（OS 主目录前缀按平台大小写规则归一为 `~`，兼容 `\`/`/` 分隔符，其他用户 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 段安全脱敏），base connect 完成/宽限降级两条 `cmd=` 诊断与生成启动器 spawn/transcript/projcache 路径诊断整段（含 err.message 内路径）经其脱敏，OS 用户名不再进入 daemon 日志；绝不并入全局 `redactLogSecrets`/`sanitizeLogText`（Windows tmpdir 位于 homedir 内部，防误伤既有临时目录断言）。③ DSH-03 `index.server.ts` 直调 `registerProvider`/`registerUsageSource`/`notifications`（底线 >=0.22.0 内必然在位），移除过时旧宿主降级注释，测试替身横扫补齐。④ 修正陈旧「cage runs 0.22.1」事实描述为四机均 0.22.2（`requirements.paseo` 暂维持 >=0.22.0，由 134-D 统一抬升）。先红后绿证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。
 
 ### v0.9.10（2026-12-21）
 

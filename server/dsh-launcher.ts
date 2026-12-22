@@ -601,6 +601,25 @@ function sanitizeLogText(text, cap = 200) {
   return clean.length > cap ? clean.slice(0, cap) + "…" : clean;
 }
 
+// 派单 134-C DSH-02：OS 主目录前缀归一为 ~ 记法（与 server/log-sanitize.ts redactHomePath 同构，
+// 零依赖自包含）。仅作用于 targetCmd/victim/target 等路径诊断拼接段（含 err.message 内的路径），
+// 绝不并入全局 sanitizeLogText——Windows 下 tmpdir 位于 homedir 内部，全局改写会误伤既有
+// 临时目录路径断言。Windows 大小写不敏感、\ 与 / 分隔符互通；其他用户 home 段同样脱敏。
+function redactHomePath(text) {
+  const home = homedir().replace(/[\\/]+$/, "");
+  let out = String(text);
+  if (home) {
+    const esc = (s) => s.replace(/[.*+?^\$\{\}()|[\]\\]/g, "\\$&");
+    const pattern = home.split(/[\\/]/).map(esc).join("[\\\\/]");
+    const flags = process.platform === "win32" ? "gi" : "g";
+    out = out.replace(new RegExp(pattern + "(?=[\\\\/]|$)", flags), "~");
+  }
+  return out
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, "~")
+    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, "~")
+    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, "~");
+}
+
 function hasPathSeparator(value) {
   return value.includes("/") || value.includes("\\");
 }
@@ -1099,7 +1118,7 @@ process.on("SIGTERM", () => forwardSignal("SIGTERM"));
 process.on("SIGINT", () => forwardSignal("SIGINT"));
 
 child.on("error", (err) => {
-  process.stderr.write(sanitizeLogText("dsh-launcher: failed to spawn " + targetCmd + ": " + err.message) + "\n");
+  process.stderr.write(sanitizeLogText(redactHomePath("dsh-launcher: failed to spawn " + targetCmd + ": " + err.message)) + "\n");
   process.exit(1);
 });
 
@@ -1195,7 +1214,7 @@ async function cleanupEphemeralDshSessionArtifacts(dshHome, nativeSessionId, dea
       try {
         if (await ephemeralRemoveTree(victim, deadline)) deleted = true;
       } catch (err) {
-        process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral transcript cleanup failed for " + victim + ": " + (err && err.message ? err.message : String(err))) + "\n");
+        process.stderr.write(sanitizeLogText(redactHomePath("dsh-launcher: ephemeral transcript cleanup failed for " + victim + ": " + (err && err.message ? err.message : String(err)))) + "\n");
       }
     }
   }
@@ -1215,7 +1234,7 @@ async function cleanupEphemeralDshSessionArtifacts(dshHome, nativeSessionId, dea
       try {
         if (await ephemeralUnlinkFile(target, deadline)) deleted = true;
       } catch (err) {
-        process.stderr.write(sanitizeLogText("dsh-launcher: ephemeral projcache cleanup failed for " + target + ": " + (err && err.message ? err.message : String(err))) + "\n");
+        process.stderr.write(sanitizeLogText(redactHomePath("dsh-launcher: ephemeral projcache cleanup failed for " + target + ": " + (err && err.message ? err.message : String(err)))) + "\n");
       }
     }
   }

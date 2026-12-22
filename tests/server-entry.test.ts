@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, URL } from "node:url";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
@@ -1898,4 +1900,68 @@ test("dsh_dispatch model parameter description carries no hardcoded example mode
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });
   }
+});
+
+// DSH-03（派单 134-C，audit-133-g1 旧宿主兼容精简）：registerProvider / registerUsageSource /
+// notifications 在声明底线 >=0.22.0 内必然在位（notifications 至迟 0.21.3、usage-sources v0.11.0、
+// registerProvider 为 dsh-managed 核心能力），入口必须直调——缺失底线内必有 API 的宿主/替身
+// 加载即失败（fail-fast），绝不 ?. 静默跳过掩盖契约违规。旧代码 ?. 静默吞掉 → 红。
+test("DSH-03: a server missing registerProvider fails the load instead of silently skipping", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-dsh03-provider-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  try {
+    const fake = fakeServer();
+    const broken = { ...(fake.server as object), registerProvider: undefined } as unknown as PluginServerContext;
+    const daemon = {
+      async switchAgentModelInPlace() {},
+      async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>) {
+        return fn(new FakePaseo().asApi(), new AbortController().signal);
+      },
+      async dispose() {},
+    };
+    assert.throws(
+      () => createServerContribution({ createDaemonClient: () => daemon as never, createAclCleanupScheduler: noopAclCleanupScheduler })(broken),
+      /registerProvider/,
+      "缺失底线内必有的 registerProvider 必须加载即失败，不得静默跳过",
+    );
+  } finally {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("DSH-03: a server missing registerUsageSource fails the load instead of silently skipping", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-dsh03-usage-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  try {
+    const fake = fakeServer();
+    const broken = { ...(fake.server as object), registerUsageSource: undefined } as unknown as PluginServerContext;
+    const daemon = {
+      async switchAgentModelInPlace() {},
+      async withPaseoApi<T>(fn: (api: PaseoApi, signal: AbortSignal) => Promise<T>) {
+        return fn(new FakePaseo().asApi(), new AbortController().signal);
+      },
+      async dispose() {},
+    };
+    assert.throws(
+      () => createServerContribution({ createDaemonClient: () => daemon as never, createAclCleanupScheduler: noopAclCleanupScheduler })(broken),
+      /registerUsageSource/,
+      "缺失底线内必有的 registerUsageSource 必须加载即失败，不得静默跳过",
+    );
+  } finally {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("DSH-03 wiring: index.server.ts calls the three baseline APIs directly (no optional-chain/ternary degradation)", () => {
+  const source = readFileSync(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
+  assert.ok(!source.includes("registerProvider?."), "registerProvider 必须直调（底线 >=0.22.0 内必然在位）");
+  assert.ok(!source.includes("registerUsageSource?."), "registerUsageSource 必须直调（底线内必然在位）");
+  assert.ok(!source.includes("server.notifications ?"), "notifications 不得三元降级（至迟 0.21.3 已在位）");
+  assert.ok(/userNotifications: server\.notifications/.test(source), "notifications 直读透传");
 });

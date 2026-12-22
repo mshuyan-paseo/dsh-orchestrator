@@ -17,7 +17,7 @@ import type {
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
-import { sanitizeLogText } from "./log-sanitize.ts";
+import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -1337,7 +1337,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 const elapsedMs = Date.now() - startedAt;
                 if (deferredMode || elapsedMs > 5_000) {
                   console.info(
-                    `[dsh-orchestrator] dsh-managed base connect completed in ${elapsedMs}ms (deferred=${deferredMode}, cmd=${baseCmd})`,
+                    `[dsh-orchestrator] dsh-managed base connect completed in ${elapsedMs}ms (deferred=${deferredMode}, cmd=${redactHomePath(baseCmd)})`,
                   );
                 }
                 attachInner(inner);
@@ -2835,7 +2835,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       deferredMode = true;
       advertisedCapabilitiesSet = new Set(deferredCapabilities);
       console.warn(
-        `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${startupTimeoutMs}, cmd=${baseCmd})`,
+        `[dsh-orchestrator] dsh-managed connect exceeded ${connectGraceMs}ms grace window; switching to deferred handshake (startupTimeoutMs=${startupTimeoutMs}, cmd=${redactHomePath(baseCmd)})`,
       );
       return {
         version: 1,
