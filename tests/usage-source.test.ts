@@ -200,6 +200,34 @@ test("B-DSH-2: pool health view counts breakers honestly and the report never le
   }
 });
 
+// 派单 143-A DSH03：面板“当前活跃路由”语义是实际调度模型（DeepSeek），不是旧手动默认。
+test("DSH03: 有启用供应商但无可用 DeepSeek 调度模型时路由如实显示未找到，不冒充无启用供应商", () => {
+  const base: DshPoolHealthView = {
+    observedAt: 1_765_000_000_000,
+    totalSupplierCount: 2,
+    enabledSupplierCount: 2,
+    modelChannelCount: 2,
+    availableChannelCount: 2,
+    trippedChannelCount: 0,
+    availableSupplierCount: 2,
+    defaultModelName: null,
+    defaultModelAvailableSuppliers: 0,
+    defaultModelTotalSuppliers: 0,
+    degraded: false,
+  };
+  const withoutDeepSeek = buildDshUsageReport(base);
+  assert.equal(withoutDeepSeek.status, "available");
+  if (withoutDeepSeek.status !== "available") return;
+  const route = (withoutDeepSeek.details ?? []).find((detail) => detail.id === "pool_route");
+  assert.equal(route?.label, "当前活跃路由");
+  assert.equal(route?.value, "无可用 DeepSeek 调度模型");
+
+  const emptyPool = buildDshUsageReport({ ...base, totalSupplierCount: 0, enabledSupplierCount: 0, modelChannelCount: 0, availableChannelCount: 0, availableSupplierCount: 0 });
+  assert.equal(emptyPool.status, "available");
+  if (emptyPool.status !== "available") return;
+  assert.equal((emptyPool.details ?? []).find((detail) => detail.id === "pool_route")?.value, "无启用供应商");
+});
+
 test("B-DSH-2: invalid input and read failures degrade to unavailable without blocking the panel", async () => {
   const source = createDshUsageSource({
     isEnabled: () => true,

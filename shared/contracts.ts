@@ -82,7 +82,13 @@ export const SnapshotSchema = z.object({
   availabilityReason: AvailabilityReasonSchema,
   availableCount: z.number().int().nonnegative(),
   availableSuppliers: z.array(z.string()),
-  effectiveThinkingOptionId: z.string(),
+  /**
+   * 派单 143-A DSH06：默认目标档位；明确不支持推理的模型为 null（绝不写名义 high）。
+   * 可空只放宽旧值域，推理模型仍返回原有具体档位字符串。
+   */
+  effectiveThinkingOptionId: z.string().nullable(),
+  /** 派单 143-A DSH06：推理是否启用；false=模型明确不支持推理。可选以兼容旧快照夹具。 */
+  thinkingEnabled: z.boolean().optional(),
   availableModels: z.array(AvailableModelSchema),
   suppliers: z.array(SupplierStatusSchema),
   recentJobs: z.array(JobSummarySchema),

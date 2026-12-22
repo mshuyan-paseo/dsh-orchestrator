@@ -2127,16 +2127,20 @@ test("followup ignores a legacy model switch request and keeps the fixed DeepSee
 
 test("a failed followup rolls back the resolved DeepSeek target and thinking switch", async () => {
   const newestDeepSeek = "deepseek-v4.1-flash-1214";
+  // 派单 143-A DSH02：既有 DeepSeek 任务不可再被解析到另一型号；用仍受支持的旧 qwen 任务走
+  // 迁移到 DeepSeek 的路径，继续验证失败返工对目标/等级/计数的完整回滚。
+  const legacyModel = "qwen4-max";
+  const legacyId = JSON.stringify(["tp1", legacyModel]);
   const harness = await createEngineHarness({
     models: [thinkingModelEntry("tp2", newestDeepSeek, ["low", "high", "max"])],
   });
   try {
-    const terminal = makeTerminalJob("rollback-selection", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    const terminal = makeTerminalJob("rollback-selection", { targetModel: legacyModel, requestedThinkingOptionId: "high" });
     if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
-      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.modelId = legacyId;
       terminal.phase.runtime.supplier = "tp1";
     }
-    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedModelIds = [legacyId];
     terminal.triedSuppliers = ["tp1"];
     harness.store.upsertJob(terminal);
     await harness.store.save();
@@ -2151,7 +2155,7 @@ test("a failed followup rolls back the resolved DeepSeek target and thinking swi
       /definite spawn rejection/,
     );
     const unchanged = harness.store.getJob(terminal.jobId)!;
-    assert.equal(unchanged.targetModel, FLASH_MODEL);
+    assert.equal(unchanged.targetModel, legacyModel);
     assert.equal(unchanged.requestedThinkingOptionId, "high");
     assert.equal(unchanged.followupCount, 0);
     assert.equal(unchanged.prompt, "original prompt");
@@ -2340,6 +2344,9 @@ test("followup first hop resets triedModelIds so a recovered source is failover-
 test("in-place switch then definite send rejection keeps the actually-applied runtime on the terminal record", async () => {
   const newestDeepSeek = "deepseek-v4.1-flash-1214";
   const newestId = (supplier: string) => JSON.stringify([supplier, newestDeepSeek]);
+  // 派单 143-A DSH02：旧 qwen 任务返工仍原地迁移到 DeepSeek，借此继续验证已应用运行时在发送拒绝后的保留。
+  const legacyModel = "qwen4-max";
+  const legacyId = JSON.stringify(["tp1", legacyModel]);
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
@@ -2347,12 +2354,12 @@ test("in-place switch then definite send rejection keeps the actually-applied ru
     ],
   });
   try {
-    const terminal = makeTerminalJob("applied-runtime-send", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    const terminal = makeTerminalJob("applied-runtime-send", { targetModel: legacyModel, requestedThinkingOptionId: "high" });
     if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
-      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.modelId = legacyId;
       terminal.phase.runtime.supplier = "tp1";
     }
-    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedModelIds = [legacyId];
     terminal.triedSuppliers = ["tp1"];
     harness.store.upsertJob(terminal);
     await harness.store.save();
@@ -2399,6 +2406,9 @@ test("in-place switch then definite send rejection keeps the actually-applied ru
 test("in-place switch then write-ahead save failure keeps the actually-applied runtime on the terminal record", async () => {
   const newestDeepSeek = "deepseek-v4.1-flash-1214";
   const newestId = (supplier: string) => JSON.stringify([supplier, newestDeepSeek]);
+  // 派单 143-A DSH02：旧 qwen 任务返工仍原地迁移到 DeepSeek，借此继续验证写前落盘失败时保留已应用运行时。
+  const legacyModel = "qwen4-max";
+  const legacyId = JSON.stringify(["tp1", legacyModel]);
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
@@ -2406,12 +2416,12 @@ test("in-place switch then write-ahead save failure keeps the actually-applied r
     ],
   });
   try {
-    const terminal = makeTerminalJob("applied-runtime-save", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
+    const terminal = makeTerminalJob("applied-runtime-save", { targetModel: legacyModel, requestedThinkingOptionId: "high" });
     if (terminal.phase.kind === "terminal" && terminal.phase.runtime) {
-      terminal.phase.runtime.modelId = flashId("tp1");
+      terminal.phase.runtime.modelId = legacyId;
       terminal.phase.runtime.supplier = "tp1";
     }
-    terminal.triedModelIds = [flashId("tp1")];
+    terminal.triedModelIds = [legacyId];
     terminal.triedSuppliers = ["tp1"];
     harness.store.upsertJob(terminal);
     await harness.store.save();

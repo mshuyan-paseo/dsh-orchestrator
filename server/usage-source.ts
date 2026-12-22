@@ -45,11 +45,14 @@ export interface DshPoolHealthView {
   trippedChannelCount: number;
   /** 至少有一条可用通道的供应商数。 */
   availableSupplierCount: number;
-  /** 当前生效的自动默认模型名；无启用供应商时为 null。 */
+  /**
+   * 当前实际调度模型名（派单 143-A DSH03：唯一 resolveSchedulingModel 产出的 DeepSeek；
+   * 字段名为兼容既有调用保留，语义不再是手动新会话默认）。无可用 DeepSeek 时为 null。
+   */
   defaultModelName: string | null;
-  /** 默认模型的可用供应商数。 */
+  /** 当前实际调度模型的可用供应商数。 */
   defaultModelAvailableSuppliers: number;
-  /** 默认模型的供应商总数。 */
+  /** 当前实际调度模型的供应商总数。 */
   defaultModelTotalSuppliers: number;
   /** 状态存储是否处于降级保护（池状态可能滞后）。 */
   degraded: boolean;
@@ -115,7 +118,9 @@ export function buildDshUsageReport(view: DshPoolHealthView): UsageReport {
       label: "当前活跃路由",
       value: view.defaultModelName
         ? `${view.defaultModelName}（可用 ${view.defaultModelAvailableSuppliers}/${view.defaultModelTotalSuppliers} 供应商）`
-        : "无启用供应商",
+        : view.enabledSupplierCount > 0
+          ? "无可用 DeepSeek 调度模型"
+          : "无启用供应商",
     },
     {
       id: "pool_note",

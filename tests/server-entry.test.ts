@@ -1864,6 +1864,113 @@ test("B-DSH-2: entry registers the pool usage source default-off and the setting
   }
 });
 
+// 派单 143-A DSH03：原生用量面板“当前活跃路由”必须报告实际调度模型（唯一 resolveSchedulingModel
+// 产出的 DeepSeek），而不是供应商设置里保留给手动新会话的旧 defaultModel=qwen4-max。
+test("DSH03: 旧 defaultModel=qwen4-max 时用量面板活跃路由报告实际调度 DeepSeek，指定旧版 DeepSeek 时跟随指定", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-usage-route-"));
+  assert.ok(home.startsWith(tmpdir()), "测试临时目录必须位于系统临时目录下");
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const supplierStore = new SupplierStore({
+    providersFilePath: join(home, "providers.json"),
+    secretsFilePath: join(home, "secrets.json"),
+  });
+  try {
+    await supplierStore.load();
+    const modelIds = ["qwen4-max", "glm-5.3", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"];
+    await supplierStore.upsertSupplier({
+      supplier: {
+        id: "tp-a",
+        displayName: "TP A",
+        enabled: true,
+        api: "openai-completions",
+        baseURL: "https://tp-a.invalid/v1",
+        compatPreset: "deepseek_official",
+        compat: compatForPreset("deepseek_official"),
+        headers: {},
+        models: modelIds.map((modelId) => {
+          const model = inferModelDefaults(modelId);
+          return {
+            id: model.id,
+            name: model.name,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            input: model.input,
+            reasoningEfforts: model.reasoningEfforts,
+          };
+        }),
+      },
+      apiKey: "sk-entry-usage-route-test",
+    });
+    await supplierStore.updateRoutingRoles({
+      defaultModel: "qwen4-max",
+      fastModel: "qwen4-max",
+      complexModel: "qwen4-max",
+      schedulingModel: "",
+    } as never);
+    assert.equal(supplierStore.resolveEffectiveDefaultModelName(), "qwen4-max", "手动默认仍为旧 qwen4-max");
+
+    const paseo = new FakePaseo();
+    const api = paseo.asApi();
+    class EntryDaemon {
+      async switchAgentModelInPlace(): Promise<void> {}
+      async withPaseoApi<T>(fn: (paseoApi: PaseoApi, signal: AbortSignal) => Promise<T>): Promise<T> {
+        return fn(api, new AbortController().signal);
+      }
+      async dispose(): Promise<void> {}
+    }
+    const fake = fakeServer();
+    const cleanup = createServerContribution({
+      createDaemonClient: () => new EntryDaemon() as never,
+      createAclCleanupScheduler: noopAclCleanupScheduler,
+      supplierStore,
+    })(fake.server);
+    try {
+      fake.setReady({ usagePanelEnabled: true });
+      await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+      const source = fake.getUsageSource() as {
+        fetch: (input: { mode: "pool" }) => Promise<{ status: string; details?: Array<{ id: string; label?: string; value: string }> }>;
+      };
+      const routeValue = async (): Promise<string> => {
+        const report = await source.fetch({ mode: "pool" });
+        assert.equal(report.status, "available");
+        const route = (report.details ?? []).find((detail) => detail.id === "pool_route");
+        assert.equal(route?.label, "当前活跃路由");
+        return route?.value ?? "";
+      };
+
+      // 自动调度：目录现有最新 DeepSeek 为 1214；旧 defaultModel=qwen4-max 不得出现在活跃路由。
+      const autoRoute = await routeValue();
+      assert.match(autoRoute, /deepseek-v4\.1-flash-1214/);
+      assert.match(autoRoute, /可用 1\/1 供应商/);
+      assert.equal(autoRoute.includes("qwen"), false, `活跃路由误报旧手动默认：${autoRoute}`);
+      assert.equal(autoRoute.includes("glm"), false);
+      assert.equal(supplierStore.resolveEffectiveDefaultModelName(), "qwen4-max", "报告不得改写手动默认");
+
+      // 设置显式指定可用旧版 DeepSeek：面板随真实调度解析报告 1017，而不是最新的 1214。
+      await supplierStore.updateRoutingRoles({
+        defaultModel: "qwen4-max",
+        fastModel: "qwen4-max",
+        complexModel: "qwen4-max",
+        schedulingModel: "deepseek-v4.1-flash-1017",
+      } as never);
+      const specifiedRoute = await routeValue();
+      assert.match(specifiedRoute, /deepseek-v4\.1-flash-1017/);
+      assert.equal(specifiedRoute.includes("1214"), false, `指定旧版 DeepSeek 未生效：${specifiedRoute}`);
+      assert.equal(supplierStore.resolveEffectiveDefaultModelName(), "qwen4-max");
+    } finally {
+      await cleanup();
+    }
+  } finally {
+    await supplierStore.dispose();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    const realHome = join(home);
+    assert.ok(realHome.startsWith(tmpdir()));
+    await rm(realHome, { recursive: true, force: true });
+  }
+});
+
 // 派单 141：dsh_dispatch / dsh_followup 不再暴露 model 入参（旧调用多余键被剥离且不报错）；
 // 描述只保留 DeepSeek 固定模型 + 推理等级决策，不写死带日期的模型名。覆盖池状态工具可用/禁用两态。
 test("dsh_dispatch/followup schemas drop model and descriptions carry only fixed-DeepSeek thinking guidance", async () => {

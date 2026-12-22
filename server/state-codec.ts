@@ -29,6 +29,11 @@ export interface RuntimeBinding {
    * level as unknown and re-applies config on an explicit follow-up change instead of guessing.
    */
   thinkingOptionId?: string;
+  /**
+   * 派单 143-A DSH06：推理是否真正启用。false 表示所选模型明确不支持推理（此时不写
+   * thinkingOptionId）；缺省见于旧状态文件，按未知/兼容处理，不把缺省误当未启用。
+   */
+  thinkingEnabled?: boolean;
 }
 
 export interface FollowupEntry {
@@ -169,10 +174,12 @@ function asRuntime(raw: unknown): RuntimeBinding | null {
   const record = asRecord(raw);
   if (!record || !asString(record.childAgentId) || !asString(record.modelId)) return null;
   const thinkingOptionId = asOptionalString(record.thinkingOptionId);
+  const thinkingEnabled = typeof record.thinkingEnabled === "boolean" ? record.thinkingEnabled : undefined;
   return {
     childAgentId: asString(record.childAgentId), providerId: asString(record.providerId),
     modelId: asString(record.modelId), supplier: asString(record.supplier, "default"),
     ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    ...(thinkingEnabled !== undefined ? { thinkingEnabled } : {}),
   };
 }
 

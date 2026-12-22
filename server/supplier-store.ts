@@ -28,7 +28,7 @@ import {
   type ThinkingLevelKey,
 } from "../shared/suppliers.ts";
 import { LEGACY_MANUAL_DEFAULT_MODEL } from "../shared/settings.ts";
-import { resolveHighestThinkingOption, type RawProviderModel } from "./models.ts";
+import { resolveHighestThinkingOption, resolveSchedulingModel, type RawProviderModel } from "./models.ts";
 import { defaultStateFilePath } from "./state-store.ts";
 
 export interface SupplierStoreOptions {
@@ -453,6 +453,16 @@ export class SupplierStore {
     return enabledNames[0]!;
   }
 
+  /**
+   * 派单 143-A DSH03：实际调度模型名（原生用量面板“当前活跃路由”的唯一权威口径）。
+   * 与调度器 #resolveSchedulingTarget 使用同一实时目录 + schedulingModel 偏好规则；
+   * 绝不复用 resolveEffectiveDefaultModelName（那是保留给手动新会话的旧默认，可能仍是 qwen4-max）。
+   */
+  resolveSchedulingModelName(): string | null {
+    const preferred = this.hasActiveManagedSuppliers() ? this.getDocument().routingRoles.schedulingModel : "";
+    return resolveSchedulingModel(this.buildRawProviderModels(), { preferred }).modelName;
+  }
+
   buildProviderCatalog(): ProviderCatalog {
     const defaultModelName = this.resolveEffectiveDefaultModelName();
     const models: ProviderModel[] = [];
@@ -502,6 +512,14 @@ export class SupplierStore {
 
   buildRawProviderModels(): RawProviderModel[] {
     const catalog = this.buildProviderCatalog();
+    const thinkingSupportedByEntry = new Map<string, boolean>();
+    for (const supplier of this.#document.suppliers) {
+      if (!supplier.enabled) continue;
+      for (const model of supplier.models) {
+        // DSH06：只有真实 store 明确知道 reasoningEfforts:false 才声明不支持推理。
+        thinkingSupportedByEntry.set(modelKey(supplier.id, model.id), normalizeReasoningEffortsForDsh(model.reasoningEfforts) !== false);
+      }
+    }
     return catalog.models.map((item) => ({
       id: item.id,
       label: item.label,
@@ -510,6 +528,7 @@ export class SupplierStore {
       metadata: (item.metadata ?? null) as Record<string, unknown> | null,
       thinkingOptions: item.thinkingOptions,
       defaultThinkingOptionId: item.defaultThinkingOptionId ?? null,
+      thinkingSupported: thinkingSupportedByEntry.get(item.id) ?? true,
     }));
   }
 

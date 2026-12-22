@@ -80,7 +80,10 @@ export type DispatchResult =
       model: string;
       modelName: string;
       targetModel: string;
-      thinkingOptionId: string;
+      /** 实际应用/映射后的推理档位；模型明确不支持推理时为 null（不再名义写 high）。 */
+      thinkingOptionId: string | null;
+      /** 派单 143-A DSH06：推理是否启用。明确不支持推理的模型为 false，其余为 true。 */
+      thinkingEnabled: boolean;
       autoAccept: boolean;
       isProbe: boolean;
     }
@@ -103,7 +106,10 @@ export type FollowupResult =
       model: string;
       modelName: string;
       targetModel: string;
-      thinkingOptionId: string;
+      /** 实际应用/映射后的推理档位；模型明确不支持推理时为 null（不再名义写 high）。 */
+      thinkingOptionId: string | null;
+      /** 派单 143-A DSH06：推理是否启用。明确不支持推理的模型为 false，其余为 true。 */
+      thinkingEnabled: boolean;
       autoAccept: boolean;
       isProbe: boolean;
       followupCount: number;
@@ -118,6 +124,14 @@ export type FollowupResult =
   | { status: "no_models"; targetModel: string; discoveryError: string | null; message: string }
   | { status: "persistence_degraded"; error: string; message: string }
   | { status: "followup_limit_reached"; jobId: string; limit: number; message: string }
+  | {
+      /** 派单 143-A DSH02：既有 DeepSeek 任务钉定的原型号已不在实时目录，明确失败且不换型号。 */
+      status: "pinned_model_unavailable";
+      jobId: string;
+      targetModel: string;
+      availableDeepSeekModels: string[];
+      message: string;
+    }
   | { status: "rate_limited"; limit: number; message: string };
 
 export interface EngineDeps {
@@ -148,8 +162,11 @@ interface FollowupUpdate {
   prompt: string;
   /** Present only when the caller explicitly switched the job's model on this follow-up. */
   targetModel?: string;
-  /** Present only when the caller explicitly adjusted the job's reasoning level on this follow-up. */
-  requestedThinkingOptionId?: ThinkingLevel;
+  /**
+   * Present only when the caller explicitly adjusted the job's reasoning level on this follow-up.
+   * null clears a stale nominal request when the chosen model explicitly does not support reasoning.
+   */
+  requestedThinkingOptionId?: ThinkingLevel | null;
 }
 
 type JobRollback = Pick<
@@ -164,6 +181,14 @@ const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
 const MAX_NOTIFY_ATTEMPTS = 20;
 const MAX_FOLLOWUPS = 3;
+
+/**
+ * 派单 143-A DSH06：运行时/落盘记录的真实推理状态。明确不支持推理（resolve 返回 null）时
+ * 省略 thinkingOptionId 并写 thinkingEnabled=false，绝不写名义 high；其余保持具体档位。
+ */
+function thinkingRuntimeFields(resolved: string | null): { thinkingOptionId?: string; thinkingEnabled: boolean } {
+  return resolved === null ? { thinkingEnabled: false } : { thinkingOptionId: resolved, thinkingEnabled: true };
+}
 const MAX_INFLIGHT = 6;
 const MAX_LIST_PAGES = 20;
 
@@ -286,7 +311,10 @@ function applyFollowupUpdate(job: ManagedJob, update?: FollowupUpdate): void {
   // Explicit model/thinking switches land in the same durable write as the counters, so the shared
   // JobRollback snapshot protects them and a failed follow-up restores the original selection.
   if (update.targetModel !== undefined) job.targetModel = update.targetModel;
-  if (update.requestedThinkingOptionId !== undefined) job.requestedThinkingOptionId = update.requestedThinkingOptionId;
+  if (update.requestedThinkingOptionId !== undefined) {
+    if (update.requestedThinkingOptionId === null) delete job.requestedThinkingOptionId;
+    else job.requestedThinkingOptionId = update.requestedThinkingOptionId;
+  }
 }
 
 function buildExecutionPrompt(originalPrompt: string, history: ManagedJob["followupHistory"]): string {
@@ -740,7 +768,8 @@ export class DshOrchestrator {
       idempotencyKey: `dsh-orch:spawn:${params.job.jobId}:${params.attempt.attempt}`,
       config: {
         provider: `${params.attempt.providerId}/${params.candidate.modelId}`,
-        thinkingOptionId,
+        // DSH06：明确不支持推理的模型不携带任何 thinkingOptionId，由 provider 层按无档位开启。
+        ...(thinkingOptionId !== null ? { thinkingOptionId } : {}),
         ...(params.settings.autoAccept ? { providerOptions: { auto_accept: true } } : {}),
       },
       labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": params.job.jobId, "dsh-orchestrator.attempt": attempt },
@@ -789,32 +818,43 @@ export class DshOrchestrator {
 
   /**
    * Single entry for every scheduling model decision (派单 141). New dispatch and follow-up ask
-   * for the live DeepSeek resolution (user-selected available DeepSeek, else newest). Failover
-   * additionally pins the currently running job's DeepSeek model when it is still in the live
-   * catalog, so quota/rate-limit switching only moves between suppliers of that same model.
-   * A legacy qwen/glm job target is never DeepSeek, so it resolves to DeepSeek on failover.
+   * for the live DeepSeek resolution (user-selected available DeepSeek, else newest).
+   *
+   * 派单 143-A DSH02：既有 DeepSeek 任务通过 `pinModel=job.targetModel` 钉定型号——
+   * - 命中（精确优先、大小写不敏感兜底）：返回规范化后的原型号名，调用方只在该型号的供应商间
+   *   选择/切源，目录新增更新 DeepSeek 或设置改选其他型号都不会替换它；
+   * - 未命中：modelName=null 且 pinnedUnavailable=true，调用方必须明确失败并说明，绝不回落到
+   *   目录里其他 DeepSeek；旧 qwen/glm/空/其他厂商目标不是 DeepSeek，不传 pinModel，保持迁移规则。
    */
   #resolveSchedulingTarget(
     models: readonly CatalogFetchResult["models"][number][],
-    options?: { currentModel?: string | null },
+    options?: { pinModel?: string | null },
   ): SchedulingModelResolution {
     const resolution = resolveSchedulingModel(models, { preferred: this.#schedulingPreference() });
-    const current = options?.currentModel?.trim() ?? "";
-    if (current && isDeepSeekModelName(current) && resolution.availableDeepSeekModels.length > 0) {
-      const exact = resolution.availableDeepSeekModels.find((name) => name === current);
-      const pinned = exact ?? resolution.availableDeepSeekModels.find((name) => name.toLowerCase() === current.toLowerCase());
-      if (pinned) return { ...resolution, modelName: pinned };
-    }
-    return resolution;
+    const current = options?.pinModel?.trim() ?? "";
+    if (!current || !isDeepSeekModelName(current)) return resolution;
+    const exact = resolution.availableDeepSeekModels.find((name) => name === current);
+    const pinned = exact ?? resolution.availableDeepSeekModels.find((name) => name.toLowerCase() === current.toLowerCase());
+    if (pinned) return { ...resolution, modelName: pinned, pinnedModel: pinned, pinnedUnavailable: false };
+    return { ...resolution, modelName: null, pinnedModel: current, pinnedUnavailable: true };
   }
 
   /** Stable target label for no_models diagnostics: desired DeepSeek name, else family sentinel. */
   #schedulingErrorTarget(resolution: SchedulingModelResolution): string {
     return resolution.modelName
+      ?? resolution.pinnedModel
       ?? (isDeepSeekModelName(resolution.requested) ? resolution.requested : DEFAULT_TARGET_MODEL);
   }
 
   #schedulingNoModelsMessage(resolution: SchedulingModelResolution, discoveryError: string | null, afterRefresh: boolean): string {
+    if (resolution.pinnedUnavailable) {
+      const pinned = sanitizePromptConfigText(resolution.pinnedModel ?? this.#schedulingErrorTarget(resolution));
+      const others = resolution.availableDeepSeekModels.length > 0
+        ? `；实时目录中现有其他 DeepSeek 模型（${resolution.availableDeepSeekModels.map((name) => sanitizePromptConfigText(name)).join("、")}）`
+        : "";
+      const discovery = discoveryError ? `（模型目录刷新报错：${discoveryError}）` : "";
+      return `原任务钉定的 DeepSeek 模型 ${pinned} ${afterRefresh ? "刷新后仍" : ""}不可用：已不在 DSH 实时模型目录中${discovery}${others}。既有 DeepSeek 任务只会在同一型号的供应商间切源，不会静默更换为其他型号，也不会回落到其他厂商；本次未继续执行，请恢复该型号或由主 Agent 发起新任务。`;
+    }
     const prefix = afterRefresh ? "刷新后仍然" : "";
     const catalogState = discoveryError
       ? `无法读取 DSH 实时模型目录（${discoveryError}）`
@@ -952,6 +992,8 @@ export class DshOrchestrator {
       const { extra: job, picked, epoch } = begun;
       const epochStale = (): boolean => this.#disposed || epoch !== this.#resetEpoch;
       const thinkingOptionId = resolveSchedulingThinkingOption(effectiveRequestedThinking, picked.candidate);
+      // DSH06：明确不支持推理时任务记录也不保留名义 high 请求档，只以 runtime.thinkingEnabled=false 落盘。
+      if (thinkingOptionId === null) delete job.requestedThinkingOptionId;
       try {
         await this.#store.save(picked.now);
       } catch (error) {
@@ -991,7 +1033,7 @@ export class DshOrchestrator {
         }
         job.phase = {
           kind: "running",
-          runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier, thinkingOptionId },
+          runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier, ...thinkingRuntimeFields(thinkingOptionId) },
           activeAttempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
           resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
         };
@@ -1005,7 +1047,7 @@ export class DshOrchestrator {
         return {
           status: "dispatched", jobId: job.jobId, agentId: handle.id, supplier: picked.candidate.supplier,
           modelId: picked.candidate.modelId, model: picked.candidate.modelName, modelName: picked.candidate.modelName,
-          targetModel: picked.candidate.modelName, thinkingOptionId, autoAccept: settings.autoAccept, isProbe: picked.isProbe,
+          targetModel: picked.candidate.modelName, thinkingOptionId, thinkingEnabled: thinkingOptionId !== null, autoAccept: settings.autoAccept, isProbe: picked.isProbe,
         };
       } catch (error) {
         if (epochStale()) {
@@ -1439,7 +1481,8 @@ export class DshOrchestrator {
     attempt: number;
     breakerTripCount: number;
     isProbe: boolean;
-    thinkingOptionId: string;
+    /** Resolved level, or null when the candidate explicitly does not support reasoning. */
+    thinkingOptionId: string | null;
     messageId: string;
     messageText: string;
     afterSeq: number | null;
@@ -1472,7 +1515,8 @@ export class DshOrchestrator {
       // Reusing the child must really apply BOTH a new model and a new reasoning level. A
       // thinking-only change (same model) still needs the in-place config apply; never ignore it.
       const appliedThinking = runtimeOf(job)?.thinkingOptionId;
-      const thinkingChanged = appliedThinking !== undefined && appliedThinking !== params.thinkingOptionId;
+      const desiredThinking = params.thinkingOptionId ?? undefined;
+      const thinkingChanged = appliedThinking !== undefined && appliedThinking !== desiredThinking;
       if (params.switchedSupplier || thinkingChanged || params.forceConfigApply) {
         try {
           const switched = await raceTimeout(
@@ -1487,7 +1531,7 @@ export class DshOrchestrator {
             providerId: params.providerId,
             modelId: candidate.modelId,
             supplier: candidate.supplier,
-            thinkingOptionId: params.thinkingOptionId,
+            ...thinkingRuntimeFields(params.thinkingOptionId),
           };
         } catch (error) {
           if (isAbortError(error) && !this.#disposed) {
@@ -1509,7 +1553,7 @@ export class DshOrchestrator {
           providerId: params.providerId,
           modelId: candidate.modelId,
           supplier: candidate.supplier,
-          thinkingOptionId: params.thinkingOptionId,
+          ...thinkingRuntimeFields(params.thinkingOptionId),
         },
         resumeMessageId: params.messageId,
         afterSeq: params.afterSeq,
@@ -1671,7 +1715,7 @@ export class DshOrchestrator {
           providerId: spec.providerId,
           modelId: candidate.modelId,
           supplier: candidate.supplier,
-          thinkingOptionId: resolvedThinking,
+          ...thinkingRuntimeFields(resolvedThinking),
         },
         resumeMessageId: null,
         afterSeq: null,
@@ -1731,7 +1775,7 @@ export class DshOrchestrator {
               providerId: spec.providerId,
               modelId: candidate.modelId,
               supplier: candidate.supplier,
-              thinkingOptionId: resolvedThinking,
+              ...thinkingRuntimeFields(resolvedThinking),
             },
             resumeMessageId: null,
             afterSeq: null,
@@ -1801,9 +1845,10 @@ export class DshOrchestrator {
     const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
     if (epochStale()) return;
     if (params.signal?.aborted && params.cancelOnAbort === false) return;
-    // 派单 141：切源也走唯一调度解析。旧 qwen/glm 目标不是 DeepSeek，会被解析成 DeepSeek；
-    // 正在使用的 DeepSeek 目标若仍在实时目录中则被固定，只在它的多个供应商间按优先级/熔断切源。
-    const scheduling = this.#resolveSchedulingTarget(refreshed.models, { currentModel: params.targetModel });
+    // 派单 141 + 143-A DSH02：切源也走唯一调度解析。旧 qwen/glm 目标不是 DeepSeek，会被解析成
+    // DeepSeek（迁移规则保持）；既有 DeepSeek 目标以 pinModel 钉定，只在它的多个供应商间按
+    // 优先级/熔断切源；原型号已不在实时目录时 pinnedUnavailable，明确失败而不换到其他型号。
+    const scheduling = this.#resolveSchedulingTarget(refreshed.models, { pinModel: params.targetModel });
     const resolvedTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
     if (scheduling.modelName && params.job.targetModel !== scheduling.modelName) {
       // 把迁移后的实际调度模型写回任务；后续对账/返工/摘要不再宣称旧的 qwen/glm 目标。
@@ -1814,7 +1859,9 @@ export class DshOrchestrator {
       ? filterMatchingCandidates(refreshed.models, scheduling.modelName, this.#effectiveSupplierPriority(params.settings))
       : [];
     if (!candidates.length) {
-      const reason = !scheduling.modelName
+      const reason = scheduling.pinnedUnavailable
+        ? this.#schedulingNoModelsMessage(scheduling, refreshed.error, true)
+        : !scheduling.modelName
         ? `${refreshed.error ? `无法刷新 DSH 实时模型目录（${refreshed.error}）` : "刷新后 DSH 实时模型目录中没有可用的 DeepSeek 模型"}；DSH 调度固定只使用 DeepSeek，不会改用其他模型`
         : refreshed.error
           ? `无法刷新 DSH 模型目录（${refreshed.error}）`
@@ -1941,11 +1988,14 @@ export class DshOrchestrator {
       if (context.signal?.aborted) return { status: "canceled", message: "返工任务在读取 DSH 模型列表后已被取消。" };
       if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
 
-      // 派单 141：返工同样只走 DeepSeek 调度解析，input.model 为废弃兼容入参并被忽略。
-      // 旧任务记录里的 qwen/glm 目标不是 DeepSeek，因此这里会解析为当前应使用的 DeepSeek，
-      // 随后通过 followupUpdate 与原地切换改写为新模型；运行中的回合在此函数更早处已被拒绝阻断。
-      // 推理等级省略时沿用原任务等级（缺失/auto 归一为默认 high），显式入参可提高等级。
-      let scheduling = this.#resolveSchedulingTarget(catalog.models);
+      // 派单 141 + 143-A DSH02：返工同样只走 DeepSeek 调度解析，input.model 为废弃兼容入参并被忽略。
+      // 既有 DeepSeek 任务以 job.targetModel 钉定：返工只调整推理等级，目录出现更新版本也不换型号；
+      // 原型号下架则明确失败并说明。旧任务记录里的 qwen/glm 目标不是 DeepSeek，不传 pinModel，
+      // 仍按旧迁移规则解析为当前应使用的 DeepSeek，随后经 followupUpdate 与原地切换改写为新模型；
+      // 运行中的回合在此函数更早处已被拒绝阻断。推理等级省略时沿用原任务等级（缺失/auto 归一为
+      // 默认 high），显式入参可提高等级。
+      const pinnedModel = job.targetModel && isDeepSeekModelName(job.targetModel) ? job.targetModel : null;
+      let scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
       let targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
       const requestedThinking: ThinkingLevel = normalizeSchedulingRequestedThinking(input.thinkingOptionId ?? job.requestedThinkingOptionId);
       const explicitConfig = Boolean(input.thinkingOptionId) || job.targetModel !== targetModel;
@@ -1959,11 +2009,20 @@ export class DshOrchestrator {
         if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
         if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
         if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-        scheduling = this.#resolveSchedulingTarget(catalog.models);
+        scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
         targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
         candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
       }
       if (!candidates.length) {
+        if (scheduling.pinnedUnavailable) {
+          return {
+            status: "pinned_model_unavailable",
+            jobId,
+            targetModel: scheduling.pinnedModel ?? pinnedModel ?? targetModel,
+            availableDeepSeekModels: [...scheduling.availableDeepSeekModels],
+            message: this.#schedulingNoModelsMessage(scheduling, catalog.error, catalogRefreshed),
+          };
+        }
         return {
           status: "no_models", targetModel, discoveryError: catalog.error,
           message: this.#schedulingNoModelsMessage(scheduling, catalog.error, false),
@@ -1977,9 +2036,9 @@ export class DshOrchestrator {
         followupCount: round,
         followupHistory: history,
         prompt,
-        // 始终把解析出的实际 DeepSeek 目标与归一后的等级落到任务记录（旧 qwen/glm 记录就此迁移）。
+        // 始终把解析出的实际 DeepSeek 目标落到任务记录（旧 qwen/glm 记录就此迁移）。
+        // 推理等级由实际被选中候选的能力决定：明确不支持推理时在循环内写 null 清除名义档位（DSH06）。
         targetModel,
-        requestedThinkingOptionId: requestedThinking,
       };
       const childAgentId = job.phase.runtime?.childAgentId ?? "";
       let canReuse = Boolean(childAgentId);
@@ -2042,11 +2101,20 @@ export class DshOrchestrator {
               if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
               if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
               if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-              scheduling = this.#resolveSchedulingTarget(catalog.models);
+              scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
               targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
               followupUpdate.targetModel = targetModel;
               candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
               if (!candidates.length) {
+                if (scheduling.pinnedUnavailable) {
+                  return {
+                    status: "pinned_model_unavailable",
+                    jobId,
+                    targetModel: scheduling.pinnedModel ?? pinnedModel ?? targetModel,
+                    availableDeepSeekModels: [...scheduling.availableDeepSeekModels],
+                    message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true),
+                  };
+                }
                 return {
                   status: "no_models", targetModel, discoveryError: catalog.error,
                   message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true),
@@ -2059,6 +2127,8 @@ export class DshOrchestrator {
           const { picked } = admitted;
           excluded.add(picked.candidate.modelId);
           const thinkingOptionId = resolveSchedulingThinkingOption(requestedThinking, picked.candidate);
+          // DSH06：请求档位仅对真正支持推理的候选落盘；明确不支持时清除名义 high/max。
+          followupUpdate.requestedThinkingOptionId = thinkingOptionId === null ? null : requestedThinking;
           const switchedSupplier = picked.candidate.modelId !== preferredModelId;
           const messageId = `dsh-orch:followup:${jobId}:${round}:${picked.candidate.modelId}`;
           const resetTriedModelIds = firstHop;
@@ -2081,7 +2151,7 @@ export class DshOrchestrator {
               return {
                 status: "dispatched", jobId, agentId: childAgentId, supplier: picked.candidate.supplier,
                 modelId: picked.candidate.modelId, model: picked.candidate.modelName, modelName: picked.candidate.modelName,
-                targetModel: picked.candidate.modelName, thinkingOptionId, autoAccept: settings.autoAccept,
+                targetModel: picked.candidate.modelName, thinkingOptionId, thinkingEnabled: thinkingOptionId !== null, autoAccept: settings.autoAccept,
                 isProbe: picked.isProbe, followupCount: round, reusedChild: true, switchedSupplier,
               };
             }
@@ -2105,7 +2175,7 @@ export class DshOrchestrator {
             return {
               status: "dispatched", jobId, agentId: replacement.newChildAgentId ?? "", supplier: picked.candidate.supplier,
               modelId: picked.candidate.modelId, model: picked.candidate.modelName, modelName: picked.candidate.modelName,
-              targetModel: picked.candidate.modelName, thinkingOptionId, autoAccept: settings.autoAccept,
+              targetModel: picked.candidate.modelName, thinkingOptionId, thinkingEnabled: thinkingOptionId !== null, autoAccept: settings.autoAccept,
               isProbe: picked.isProbe, followupCount: round, reusedChild: false, switchedSupplier,
             };
           }
@@ -2213,7 +2283,8 @@ export class DshOrchestrator {
       if (!isManaged && matched === undefined && catalogModels.length === 0) {
         // Catalog unavailable: no thinking auto-fill for manual sessions.
       } else {
-        // Managed children use the scheduling resolver (job-pinned level; missing/auto → high).
+        // Managed children use the scheduling resolver (job-pinned level; missing/auto → high;
+        // explicitly non-reasoning models → null = 未启用, omit the option entirely).
         // Manual DSH sessions keep the historical semantics: omitted/auto locks to the selected
         // model's highest reasoning level, an explicit concrete level is validated against it.
         let requestedThinking: string = isManaged ? DEFAULT_THINKING_OPTION : DEFAULT_MANUAL_THINKING_OPTION;
@@ -2227,7 +2298,12 @@ export class DshOrchestrator {
         const resolvedThinking = isManaged
           ? resolveSchedulingThinkingOption(requestedThinking, matched)
           : resolveThinkingOptionForCandidate(requestedThinking, matched);
-        if (nextConfig.thinkingOptionId !== resolvedThinking) {
+        if (resolvedThinking === null) {
+          if (nextConfig.thinkingOptionId !== undefined) {
+            delete nextConfig.thinkingOptionId;
+            changed = true;
+          }
+        } else if (nextConfig.thinkingOptionId !== resolvedThinking) {
           nextConfig.thinkingOptionId = resolvedThinking;
           changed = true;
         }
@@ -2524,6 +2600,8 @@ ${reason}
         }
       : undefined);
     const effectiveThinkingOptionId = resolveSchedulingThinkingOption(DEFAULT_THINKING_OPTION, referenceCandidate);
+    // DSH06：明确不支持推理的模型如实返回 null + thinkingEnabled=false，绝不名义写 high。
+    const thinkingEnabled = effectiveThinkingOptionId !== null;
     const hasActiveProbe = !isDegraded && availableCandidates.length === 0 && candidates.some((candidate) =>
       this.#store.effectiveState(candidate.modelId, now) === "half-open" &&
       isProbeLeaseActive(this.#store.current.breakers[candidate.modelId], now),
@@ -2542,6 +2620,7 @@ ${reason}
       availableCount: availableCandidates.length,
       availableSuppliers,
       effectiveThinkingOptionId,
+      thinkingEnabled,
       availableModels,
       suppliers: this.#store.buildSupplierStatuses(candidates, now, targetModel),
       recentJobs: this.#store.listRecentJobs(10), discoveryError: catalog.error,

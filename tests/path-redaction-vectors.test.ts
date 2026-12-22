@@ -24,7 +24,9 @@ const { vectors } = JSON.parse(
 ) as { vectors: Vector[] };
 
 const display = (text: string): string => sanitizeDisplayText(text);
-const log = (text: string): string => sanitizeLogText(redactHomePath(text));
+// 派单 143-A DSH07：显式透传 cap 给真实日志出口。旧 helper 固定用默认 cap=200，再对结果
+// slice(0,500) 只是截短已截到 201 字的结果，从未真正触及 500 字边界。
+const log = (text: string, cap?: number): string => sanitizeLogText(redactHomePath(text), cap);
 /** 主目录类样例：含 Users/home 段（含 file:// 与 \\?\ 形态），日志级也必须达标。 */
 const isHomeVector = (v: Vector): boolean => /Users[\\/]|\/home\/|\/Users\//.test(v.input);
 const CAPS = [200, 500];
@@ -57,15 +59,29 @@ for (const v of vectors) {
 
   test(`140-A 样例 ${v.id}：长前缀跨 ${CAPS.join("/")} 字截断边界仍不残留`, () => {
     for (const cap of CAPS) {
-      const long = `${"x".repeat(cap - 20)} ${v.input}`;
+      // 前缀让路径起点落在 cap 边界之内；尾部填充保证脱敏/压缩后总长仍超过 cap，真实触发截断。
+      // 填充用短词+空格，避免被 LONG_SECRET_RUN（连续 32+ 凭据样式字符）先行归并而缩短到 cap 以下。
+      const prefix = "wx ".repeat(Math.ceil((cap - 20) / 3)).slice(0, cap - 20);
+      const suffix = " zz".repeat(cap);
+      const long = `${prefix} ${v.input}${suffix}`;
       const cappedDisplay = display(long).slice(0, cap);
       assertNoForbidden(cappedDisplay, v, `display cap=${cap}`);
       // 未截断全文：引导/功能文案必须保留（脱敏不得吞掉路径后的散文）。
       assertRequired(display(long), v, `display full cap=${cap}`);
-      if (isHomeVector(v)) {
-        const cappedLog = log(long).slice(0, cap);
-        assertNoForbidden(cappedLog, v, `log cap=${cap}`);
-      }
+      assert.equal(display(cappedDisplay), cappedDisplay, `display cap=${cap}: 截断后再脱敏结果不变`);
+
+      // 日志出口：真实调用 sanitizeLogText(redactHomePath(long), cap)，断言它确实截到 cap。
+      const cappedLog = log(long, cap);
+      assert.equal(cappedLog.length, cap + 1, `log cap=${cap}: 必须输出 cap 个字符加省略号（真实触及 ${cap} 字边界）`);
+      assert.ok(cappedLog.endsWith("…"), `log cap=${cap}: 超过 cap 必须以省略号截断`);
+      if (isHomeVector(v)) assertNoForbidden(cappedLog, v, `log cap=${cap}`);
+      assert.equal(log(cappedLog, cap), cappedLog, `log cap=${cap}: 截断结果重复脱敏幂等`);
+
+      // 不截断的完整日志（显式大 cap）仍保留全部引导/功能文案，供对照证明上面的长度来自真实 cap。
+      const fullLog = log(long, long.length + 1024);
+      assertRequired(fullLog, v, `log full cap=${cap}`);
+      assert.ok(fullLog.length > cap, `log full cap=${cap}: 原始脱敏文本确实超过 cap，截断并非空断言`);
+      if (isHomeVector(v)) assertNoForbidden(fullLog, v, `log full cap=${cap}`);
     }
   });
 }

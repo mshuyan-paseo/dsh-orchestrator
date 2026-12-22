@@ -13,6 +13,12 @@ export interface RawProviderModel {
   metadata?: Record<string, unknown> | null;
   thinkingOptions?: readonly { id: string; label?: string | null }[];
   defaultThinkingOptionId?: string | null;
+  /**
+   * 派单 143-A DSH06：显式能力声明。仅当真实供应商目录明确知道该模型不提供可选推理档位
+   * （管理供应商 `reasoningEfforts: false`）时为 false；缺省表示能力未知（外部宿主目录可能
+   * 只是未广告 thinkingOptions），不得与“声明的空档位”混为一谈。
+   */
+  thinkingSupported?: boolean;
 }
 
 export const DSH_PROVIDER_ID = "dsh";
@@ -30,6 +36,8 @@ export interface DshModelCandidate {
   label: string;
   thinkingOptionIds: string[];
   defaultThinkingOptionId?: string | null;
+  /** false = 明确声明不支持推理（无档位）；缺省/true = 支持或能力未知。 */
+  thinkingSupported?: boolean;
 }
 
 /** Resolves the highest official reasoning level a model advertises, from max down to off. */
@@ -78,6 +86,13 @@ export interface SchedulingModelResolution {
   requested: string;
   /** All DeepSeek model names present in the live catalog, newest first (diagnostics / UI). */
   availableDeepSeekModels: string[];
+  /**
+   * 派单 143-A DSH02：当调用方为既有 DeepSeek 任务钉定 currentModel 且该型号在实时目录中
+   * 精确/大小写不敏感命中时，记录规范化后的钉定名；命中失败时 modelName 为 null 且
+   * pinnedUnavailable=true，调用方必须明确失败而不是回落到目录里其他 DeepSeek。
+   */
+  pinnedModel?: string | null;
+  pinnedUnavailable?: boolean;
 }
 
 /**
@@ -121,12 +136,16 @@ export function resolveSchedulingModel(
  * - 目标档位由模型实际声明 → 直接使用；
  * - 未声明 → 在已声明且属于官方顺序的档位中取与目标距离最近的一档，等距时取更高档
  *   （例如仅 low/high/max 的 DeepSeek：medium→high、xhigh→max、off/minimal→low）；
- * - 模型没有任何可识别声明时：优先其声明的默认档，否则保留规范化后的请求档。
+ * - 明确声明不支持推理（`thinkingSupported === false`，对应真实 store 的
+ *   `reasoningEfforts: false`）→ 返回 null，表示推理未启用；不得伪造 `high`/任何名义档位；
+ * - 能力未知（未带声明）且没有任何可识别档位时：优先其声明的默认档，否则保留规范化后的请求档
+ *   （保持 R51 对外部宿主持有未知空档位目录的旧语义）。
  */
 export function resolveSchedulingThinkingOption(
   requested: string | null | undefined,
-  candidate?: Pick<DshModelCandidate, "modelName" | "thinkingOptionIds" | "defaultThinkingOptionId">,
-): string {
+  candidate?: Pick<DshModelCandidate, "modelName" | "thinkingOptionIds" | "defaultThinkingOptionId" | "thinkingSupported">,
+): string | null {
+  if (candidate?.thinkingSupported === false) return null;
   const trimmed = typeof requested === "string" ? requested.trim() : "";
   const target = !trimmed || trimmed === "auto" ? "high" : trimmed;
   const supported = Array.isArray(candidate?.thinkingOptionIds)
@@ -245,6 +264,7 @@ export function parseDshModelEntry(entry: RawProviderModel): DshModelCandidate {
     modelName,
     label: (typeof entry.label === "string" && entry.label.trim()) || modelName,
     thinkingOptionIds,
+    thinkingSupported: entry.thinkingSupported !== false,
     ...(entry.defaultThinkingOptionId !== undefined ? { defaultThinkingOptionId: entry.defaultThinkingOptionId } : {}),
   };
 }

@@ -184,7 +184,7 @@ export class LocalDaemonClient {
   async switchAgentModelInPlace(
     agentId: string,
     modelId: string,
-    thinkingOptionId: string,
+    thinkingOptionId: string | null,
     options?: { timeoutMs?: number },
   ): Promise<void> {
     if (this.#disposed) throw new Error("LocalDaemonClient has been disposed.");
@@ -222,6 +222,8 @@ export class LocalDaemonClient {
 
     const work = async () => {
       try {
+        // 派单 143-A DSH06：null/空表示模型明确不支持推理——只切模型，不发送任何 thinkingOptionId。
+        const effectiveThinking = typeof thinkingOptionId === "string" && thinkingOptionId.trim() ? thinkingOptionId.trim() : null;
         const client = await this.#openClient(
           Math.min(4_000, timeoutMs),
           () => aborted,
@@ -240,13 +242,13 @@ export class LocalDaemonClient {
         const canApplyAtomically =
           hasApplyFn && (serverInfo === null || serverInfo.features?.agentConfigApply === true);
         if (canApplyAtomically) {
-          await client.applyAgentConfig(agentId, { modelId, thinkingOptionId });
+          await client.applyAgentConfig(agentId, { modelId, ...(effectiveThinking !== null ? { thinkingOptionId: effectiveThinking } : {}) });
         } else {
           await client.setAgentModel(agentId, modelId);
           if (this.#disposed || aborted) {
             throw new Error("switchAgentModelInPlace aborted");
           }
-          await client.setAgentThinkingOption(agentId, thinkingOptionId);
+          if (effectiveThinking !== null) await client.setAgentThinkingOption(agentId, effectiveThinking);
         }
       } finally {
         await closeLocalClient();
