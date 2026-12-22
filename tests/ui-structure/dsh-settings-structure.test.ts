@@ -287,17 +287,17 @@ test("manager: full list with tools panel collapsed", async () => {
   await unmountStructure(r);
 });
 
-test("manager: routing-role selects each occupy a divided card slot in full data (R4 S3)", async () => {
+test("manager: the single scheduling-model select occupies one divided card slot; legacy role selects are gone (R51)", async () => {
   resetHarness();
   stubLoads();
   const r = await renderManager();
-  // Full data has two enabled models => the routing-role block renders all three role selects.
-  // Target the host row nodes (type "SettingsSelect"), not the composite wrappers that share testID.
-  const fields = ["defaultModel", "fastModel", "complexModel"];
+  // 派单 141：旧默认/快速/复杂三角色合并为唯一“调度模型（DeepSeek）”选择；即使当前只有非
+  // DeepSeek 模型也保留该控件并给出明确提示（本夹具仅含 qwen/glm，故显示无 DeepSeek 提示）。
+  const fields = ["schedulingModel"];
   const roleSelects = r.root.findAll(
     (n) => String(n.type) === "SettingsSelect" && typeof n.props.testID === "string" && (n.props.testID as string).startsWith("dsh-role-"),
   );
-  assert.equal(roleSelects.length, fields.length, "all three routing-role selects render in full data");
+  assert.equal(roleSelects.length, fields.length, "exactly one scheduling-model select renders");
   const byTestID = new Map(roleSelects.map((n) => [n.props.testID as string, n]));
   const slots: any[] = [];
   for (const field of fields) {
@@ -310,6 +310,13 @@ test("manager: routing-role selects each occupy a divided card slot in full data
     slots.push(slot);
   }
   assert.equal(new Set(slots).size, fields.length, "each role select occupies a DISTINCT card slot (not shared)");
+  const scheduling = byTestID.get("dsh-role-schedulingModel")!;
+  assert.equal(scheduling.props.label, "调度模型（DeepSeek）");
+  assert.deepEqual(scheduling.props.options, [{ value: "", label: "自动（DeepSeek 最新版本）" }], "无 DeepSeek 时仅保留自动项，绝不列 qwen/glm");
+  assert.ok(String(scheduling.props.hint).includes("未发现可用的 DeepSeek 模型"));
+  for (const legacy of ["defaultModel", "fastModel", "complexModel"]) {
+    assert.equal(byTestID.has(`dsh-role-${legacy}`), false, `legacy role ${legacy} must not render`);
+  }
   clean(r, "manager-routing-roles");
   await unmountStructure(r);
 });
@@ -354,7 +361,7 @@ test("manager: edit draft editor open on full registry", async () => {
   await press(r, "dsh-edit-supplier-s1");
   assert.ok(r.root.findByProps({ testID: "dsh-supplier-editor" }));
   // R4 S3: the routing-role block must be present (regression guard for the P5 keyed-array fix).
-  assert.ok(r.root.findAllByProps({ testID: "dsh-role-defaultModel" }).length > 0, "routing-role select must render in the editor scenario");
+  assert.ok(r.root.findAllByProps({ testID: "dsh-role-schedulingModel" }).length > 0, "scheduling-model select must render in the editor scenario");
   clean(r, "manager-edit-draft");
   await unmountStructure(r);
 });

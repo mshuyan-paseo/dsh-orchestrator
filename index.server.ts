@@ -391,11 +391,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
           prompt: z.string().trim().min(1).max(100_000).describe("给 DSH 子代理的清晰完整任务描述与验收标准"),
           cwd: z.string().trim().min(1).optional().describe("可选工作子目录，省略则继承当前会话目录；传入工作区子目录时会自动向子代理声明目标绝对路径"),
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
-          // The model list lives in dsh_pool_status; only point there when the session can call it.
-          // B1-5 (dispatch 44-Y): no hardcoded example model names — they go stale as the
-          // catalog changes; point at the authoritative live list instead.
-          model: z.string().trim().min(1).optional().describe("可选目标模型名（" + (allowedToolNames.includes("dsh_pool_status") ? "从 dsh_pool_status 的 availableModels 中" : "从当前可用模型中") + "按质量优先、速度其次自主选择，以实时目录为准、不要凭记忆猜测模型名），省略则由插件自动选择默认模型"),
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max）；优先保证质量、其次保证速度，编码实现与复杂问题建议直接选高/最高档，省略则自动使用所选模型的最高推理等级"),
+          // 派单 141：调度模型由服务端 resolveSchedulingModel 锁定为 DeepSeek，工具不再暴露 model。
+          // 旧调用仍可能夹带 model：zod object 默认剥离未知键，引擎亦显式忽略，不报错且不改变模型。
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），由你按任务复杂度自主决定：只读检索/机械修改 low 或 high，方案已定的实现/写测/常规排障 high，根因不明的疑难/并发与状态机/架构决策/高风险评审 max，拿不准用 high；省略或 auto 默认 high，模型未声明该档时安全映射到最接近的已声明档"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });
@@ -408,8 +406,8 @@ export function createServerContribution(options?: ServerContributionOptions) {
         input: z.object({
           jobId: z.string().trim().min(1).describe("原 DSH 任务的 jobId（见完成回调正文）"),
           prompt: z.string().trim().min(1).max(100_000).describe("具体的验收反馈、偏差说明或需要补充验证的要求"),
-          model: z.string().trim().min(1).optional().describe("可选切换目标模型名，省略则沿用原任务模型"),
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选调整推理等级，省略则沿用原任务等级"),
+          // 同上：返工也固定 DeepSeek，不暴露 model；历史调用传入的 model 会被忽略且不报错。
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选调整推理等级（只提高档位，不更换模型）：按任务复杂度选 low/high/max 等实际声明档，省略则沿用原任务等级（旧任务缺失或 auto 时默认 high）"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.followupJob(input, context, latest)),
       });
@@ -419,13 +417,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
         name: "dsh_pool_status",
         title: "查看 DSH 供应商熔断池状态",
         description:
-          "查看当前 DSH 自动默认模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
-          "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；同时返回当前生效推理等级 effectiveThinkingOptionId 与全部可用模型 availableModels（含供应商数量、官方推理档位与最高档）。" +
+          "查看当前 DeepSeek 调度模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
+          "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；同时返回默认生效推理等级 effectiveThinkingOptionId（high）与目录 availableModels（仅供查看供应商/档位元数据，不是选型清单）。" +
+          "调度模型固定为 DeepSeek：设置指定可用 DeepSeek 时优先，否则自动取最新版本；你只需按任务选择推理等级，不选择模型。" +
           "默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。" +
-          "可传 model 查询指定模型的实时可用性与熔断状态，省略则查询插件自动默认模型。",
+          "可传 model 仅用于查询某个模型的熔断/可用状态，省略则查询 DeepSeek 调度模型；该查询参数不参与派发选型。",
         input: z.object({
           refreshModels: z.boolean().optional().describe("是否强制刷新 DSH 模型目录（默认 true；传 false 复用缓存）"),
-          model: z.string().trim().min(1).optional().describe("可选查询指定模型的实时可用性与熔断状态，省略则查询插件自动默认模型"),
+          model: z.string().trim().min(1).optional().describe("仅用于熔断查看：查询指定模型的实时可用性与熔断状态（不参与派发选型），省略则查询 DeepSeek 调度模型"),
         }),
         execute: (input, context) =>
           runGatedTool((latest) => engine.buildSnapshot(context.paseo, latest, { refreshModels: input.refreshModels ?? true, cwd: context.agent.cwd, model: input.model })),

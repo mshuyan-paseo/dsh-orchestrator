@@ -89,16 +89,18 @@ export interface ManagedJob {
   cwd: string;
   /**
    * Model name this job is pinned to. Optional for backward compatibility: state written before
-   * per-job model selection may omit it, and the engine falls back to the live catalog default
-   * (`#resolveDefaultModel` → `resolveDefaultTargetModel`, honoring the managed store's
-   * `routingRoles.defaultModel` preference when active). Settings no longer carry a targetModel.
+   * per-job model selection may omit it. Dispatch 141: the live target always comes from
+   * `resolveSchedulingModel` (DeepSeek-only: active `routingRoles.schedulingModel` when available,
+   * else newest DeepSeek); legacy qwen/glm values persisted here are migrated on the next
+   * follow-up/failover without interrupting a healthy running turn. Settings no longer carry a targetModel.
    */
   targetModel?: string;
   /**
    * Reasoning level requested for this job. Optional for backward compatibility: when omitted the
-   * engine falls back to `DEFAULT_THINKING_OPTION` (shared/settings.ts), resolved against the
-   * selected model's advertised levels. Settings no longer carry a thinkingOptionId. Pinned at
-   * dispatch/follow-up so failover and recovery never drift back to the live global default.
+   * engine falls back to `DEFAULT_THINKING_OPTION` = `"high"` (shared/settings.ts) and maps it to
+   * the selected model's nearest declared level via `resolveSchedulingThinkingOption` (ties toward
+   * the higher level). Settings no longer carry a thinkingOptionId. Pinned at dispatch/follow-up so
+   * failover and recovery keep the job's requested level rather than drifting to a live default.
    */
   requestedThinkingOptionId?: ThinkingLevel;
   attempts: number;

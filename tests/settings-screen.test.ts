@@ -1070,11 +1070,23 @@ test("SupplierManagerSection supports add, fetch models, select, save, role rout
   assert.equal(registryCallbacks.at(-1)?.mutated, true);
   assert.equal(registryCallbacks.at(-1)?.active, true);
 
-  // Update routing role selector
-  changeSelect(handle, "dsh-role-fastModel", "deepseek-v4.1-flash-1017");
+  // 派单 141：三个旧角色合并为一个只列 DeepSeek + 自动的“调度模型（DeepSeek）”选择。
+  for (const legacyRole of ["defaultModel", "fastModel", "complexModel"]) {
+    assert.equal(findByTestId(handle.tree, `dsh-role-${legacyRole}`), null, `legacy role selector ${legacyRole} must be gone`);
+  }
+  const schedulingSelect = findByTestId(handle.tree, "dsh-role-schedulingModel")!;
+  assert.equal(schedulingSelect.props.label, "调度模型（DeepSeek）");
+  assert.deepEqual(schedulingSelect.props.options, [
+    { value: "", label: "自动（DeepSeek 最新版本）" },
+    { value: "deepseek-v4.1-flash-1017", label: "deepseek-v4.1-flash-1017" },
+  ], "只列已启用的 DeepSeek 模型，qwen 不得进入选项");
+  changeSelect(handle, "dsh-role-schedulingModel", "deepseek-v4.1-flash-1017");
   await flush();
   handle.tree = handle.rerender();
-  assert.ok(clientMocks.rpcCalls.some((c) => c.name === updateRoutingRoles.name));
+  const roleCall = clientMocks.rpcCalls.find((c) => c.name === updateRoutingRoles.name);
+  assert.ok(roleCall);
+  assert.equal((roleCall?.input as { routingRoles: { schedulingModel?: string; defaultModel?: string } }).routingRoles.schedulingModel, "deepseek-v4.1-flash-1017");
+  assert.equal((roleCall?.input as { routingRoles: { defaultModel?: string } }).routingRoles.defaultModel, "", "保存调度模型不得改写旧 defaultModel");
 
   // Manual export requires explicit confirmation before calling export-to-local-dsh RPC
   press(handle, "dsh-supplier-tools-toggle");
@@ -1854,7 +1866,11 @@ test("write controls and role selectors are disabled when registry has loadError
   assert.equal(findByTestId(handle.tree, "dsh-move-up-tp-b")?.props.disabled, true, "move up should be disabled");
   assert.equal(findByTestId(handle.tree, "dsh-move-down-tp-a")?.props.disabled, true, "move down should be disabled");
   assert.equal(findByTestId(handle.tree, "dsh-delete-supplier-tp-a")?.props.disabled, true, "delete should be disabled");
-  assert.equal(findByTestId(handle.tree, "dsh-role-defaultModel")?.props.disabled, true, "role selector should be disabled");
+  const schedulingSelect = findByTestId(handle.tree, "dsh-role-schedulingModel");
+  assert.equal(schedulingSelect?.props.disabled, true, "scheduling-model selector should be disabled");
+  assert.equal(findByTestId(handle.tree, "dsh-role-defaultModel"), null);
+  assert.ok(String(schedulingSelect?.props.hint).includes("未发现可用的 DeepSeek 模型"), "无 DeepSeek 时必须给出清楚提示");
+  assert.ok(String(schedulingSelect?.props.hint).includes("不会改用其他模型"));
   handle.instance.unmount();
 });
 

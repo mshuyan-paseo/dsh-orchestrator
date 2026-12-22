@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-22`（派单 140-A 补充：双层路径脱敏（日志级主目录整段/显示级全路径）+ 20 条统一验收样例夹具 + 139 横扫出口并入；前次：派单 140-A 主体）
+- 最后更新：`2026-12-22`（派单 141 / R51：调度模型由程序固定为 DeepSeek，AI 只按任务选推理等级；设置页三角色合并为单一“调度模型（DeepSeek）”；并保留派单 140-A 补充：双层路径脱敏（日志级主目录整段/显示级全路径）+ 20 条统一验收样例夹具 + 139 横扫出口并入；前次：派单 140-A 主体）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -111,7 +111,7 @@
 ### REQ-07：推理等级选择与托管默认
 - 状态：`active`
 - 来源：历史提交与文档还原（待用户核对）；OVERVIEW「Thinking default」与 dsh 0.3.0 契约；派单 122（R41，2026-12-21）；派单 131-C（R44，2026-12-21）。
-- 原始需求：用户可为任务选推理等级；未选时自动用所选模型最高档；非推理模型不转发任何 thought_level。对于不支持关闭思考的常开思考模型（如 `glm-5.4`），默认与全部档位必须持续开启思考且绝不透传 `off` 或 `medium`。供应商明确不支持的档位（如 `qwen4-max` 的 `minimal`，实测 HTTP 400）不得出现在官方档位声明中，显式请求须安全映射为最高已声明档。
+- 原始需求：用户可为任务选推理等级；未选时自动用所选模型最高档；非推理模型不转发任何 thought_level。对于不支持关闭思考的常开思考模型（如 `glm-5.4`），默认与全部档位必须持续开启思考且绝不透传 `off` 或 `medium`。供应商明确不支持的档位（如 `qwen4-max` 的 `minimal`，实测 HTTP 400）不得出现在官方档位声明中，显式请求须安全映射为最高已声明档。派单 141 起：以上“省略/auto=最高档”规则只适用于手动新建/原有托管会话；dsh_dispatch / dsh_followup 等调度任务固定 DeepSeek，省略档位默认 `high` 并取最近已声明档，完整口径见 REQ-13。
 - 验收场景与真实宿主契约：
   1. dsh 0.3.0 对 `reasoningEfforts:false` 模型不暴露 thought_level，托管 open/reset 不转发/应用 thinking。
   2. 派单 122（R41）：`inferOfficialThinkingProfile("glm-5.4")` 仅声明 `["low", "high", "max"]`；托管思考模型未声明 `"off"` 时，`session.open` 与 `configure`（`target === "thinking"`）将 `"off"` 映射为最低已声明开启档（如 `"low"`），将其他未声明档位（如 `"medium"`）映射为最高已声明档；`buildManagedProvidersPatchObject` 仅当供应商全部模型均为思考模型、存在未声明 `"off"` 模型且所有模型存在公共非 `"off"` 交集时写入 provider 级 `reasoning` 安全默认值（`high`/`low` 优先，绝不误伤非思考模型或不含 `"max"` 的 `qwen4-max`）。
@@ -230,6 +230,47 @@
   - `tests/g2-behavior.test.ts` :: `G2-5 fetchUpstreamModels abort cancels in-flight request promptly`
   - `tests/fix65b-c3.test.ts` :: `R2-G2-01 fetchUpstreamModels abort cancels in-flight RETRY request promptly`
 
+### REQ-13：调度固定 DeepSeek，只按任务选择推理等级（派单 141 / R51）
+- 状态：`active`
+- 来源：用户原始要求（派单 141，R51，2026-12-22）：跨主机协同插件（CHO）与 DSH 智能调度插件（dsh）调度 DSH 时统一使用 DeepSeek；推理等级由 AI 根据任务自行决定；AI 不再自行选择模型。
+- 原始需求：调度 DSH 时由程序锁定 DeepSeek 系列模型（实时目录解析，不写死带日期版本名），AI 只根据任务选择推理等级，不再自行选择或改选模型；设置页提供单一“调度模型（DeepSeek）”选择，旧持久化字段与手动会话布局保持兼容。
+- 验收场景与真实宿主契约：
+  1. 唯一调度模型解析 `resolveSchedulingModel`：目录同时含 qwen/glm/deepseek 时派发必为 DeepSeek；多个 DeepSeek 按确定自然版本规则取最新且与目录顺序无关；设置 `routingRoles.schedulingModel` 指定了当前可用的 DeepSeek 时优先，指定不可用或非 DeepSeek 时忽略并取最新；实时目录无 DeepSeek 返回 `no_models`，目标 DeepSeek 全部供应商熔断/耗尽返回 `all_exhausted`，两者均不得改用其他模型或落盘假任务。
+  2. `dsh_dispatch` / `dsh_followup` 公开入参去掉可选 `model`；旧调用仍传 `model`（如 qwen/glm）时被忽略且不报错，实际模型不变；派发/返工成功返回体额外写明 `model` / `modelName` / `targetModel`（实际 DeepSeek 模型名），保留 `modelId` 复合目录 ID 兼容；实际落点子代理的 provider 与配置均为该 DeepSeek。
+  3. 派发、返工、重启恢复后的返工/切源全部经同一解析入口：旧任务记录 targetModel 为 qwen/glm 时，下次返工复用原会话并原地切到 DeepSeek，保留上下文与 followup 历史；健康运行中的旧回合不被打断、不迁移；旧任务遇到额度失败时切源解析为 DeepSeek，新任务仅在同一个 DeepSeek 模型的多个供应商间按现有优先级/熔断/半开探针切源。
+  4. 调度推理等级由 `resolveSchedulingThinkingOption` 按模型实际声明档位给出：省略/空/auto 默认 `high`（不支持取最近已声明档，等距取更高档）；显式入参 low/high/max 生效；DeepSeek 仅声明 low/high/max 时 medium→high、xhigh→max、minimal/off→low；请求值仍按请求记录、实际透传/落点为安全映射后的声明档。手动新建 DSH 会话省略/auto 仍取所选模型最高档、显式档位仍校验，逻辑不变。
+  5. 提示词、dsh_dispatch / dsh_followup / dsh_pool_status 工具描述只保留固定 DeepSeek 与推理等级决策口径：范围明确的只读检索/机械修改用 low 或 high；方案已定的实现/写测/常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准 high；省略默认 high（不支持取最近已声明档）。不再罗列其他模型擅长项、不再说可改选其他模型、不写死带日期模型名；动态上下文只展示当前解析到的 DeepSeek 与其已声明档位。统一口径文本为 `SCHEDULING_THINKING_POLICY`，与 CHO 提示词逐字一致并由两仓各一条测试锁定。
+  6. 设置页：旧默认/快速/复杂三角色合并为一个“调度模型（DeepSeek）”选择，含“自动（DeepSeek 最新版本）”，只列已启用供应商的 DeepSeek 模型；无 DeepSeek 时仍显示该行并给出“未发现可用的 DeepSeek 模型…不会改用其他模型”的清楚提示，仅保留自动项。真实浏览器（真实 React/DOM + 真实 SupplierStore 落盘）在 1280 桌面与 390×844 宽均完成选择、保存、重开页面保留断言；390 宽无裁切、document 与滚动壳体无横向溢出。
+  7. 旧设置兼容：`routingRoles.defaultModel/fastModel/complexModel` 继续原样读取、更新、导出与落盘，不迁移不丢弃；新增 `routingRoles.schedulingModel`（空=自动，只接受 DeepSeek 名称）。旧 `defaultModel` 仍是手动新会话/托管目录默认来源（空时旧规则仍优先 qwen4-max 再 isDefault/首个），调度器不再读取它；旧客户端只提交三字段或旧导出包缺 schedulingModel 时，merge/更新保留已有调度选择，不覆盖新字段。`buildProviderCatalog`/`resolveEffectiveDefaultModelName` 手动默认保持不变。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/deepseek-only.test.ts` :: `派发固定选 DeepSeek：目录含 qwen/glm/deepseek 时传旧 model 不改变结果、不报错且返回实际模型`
+  - `tests/deepseek-only.test.ts` :: `多个 DeepSeek 版本按确定规则取最新：语义版本优先、同版本较新日期胜出且与目录顺序无关`
+  - `tests/deepseek-only.test.ts` :: `用户在设置中指定可用 DeepSeek 时生效，否则自动取最新；调度选择不占用手动默认字段`
+  - `tests/deepseek-only.test.ts` :: `无可用 DeepSeek 返回 no_models 并说明原因，有 qwen/glm 也不改用其他模型`
+  - `tests/deepseek-only.test.ts` :: `DeepSeek 全部供应商耗尽返回 all_exhausted，不落到仍可用的 qwen/glm`
+  - `tests/deepseek-only.test.ts` :: `推理等级按入参生效、省略为 high、auto 归一到 high、未声明档位按最近已声明档安全映射`
+  - `tests/deepseek-only.test.ts` :: `旧 qwen/glm 任务下次返工切到 DeepSeek，保留子会话并只按推理等级升级`
+  - `tests/deepseek-only.test.ts` :: `插件重启后从磁盘恢复旧 qwen 任务：健康运行中的回合不被打断，下次返工才切到 DeepSeek`
+  - `tests/deepseek-only.test.ts` :: `重启恢复遇旧 qwen 任务额度失败时切源到 DeepSeek；正常运行中的 DeepSeek 只在同模型供应商间切源`
+  - `tests/deepseek-only.test.ts` :: `提示词、工具描述与状态说明只保留 DeepSeek 推理等级决策，不再要求 AI 自选或改选模型`
+  - `tests/deepseek-only.test.ts` :: `旧设置文档与导出包兼容：旧三字段与自定义数据不丢，缺失新字段时读取/合并导入均安全`
+  - `tests/dynamic-model-lock.test.ts` :: `dispatchJob ignores a legacy model argument, locks the newest DeepSeek and only honors thinkingOptionId`
+  - `tests/dynamic-model-lock.test.ts` :: `followupJob only adjusts reasoning level on the fixed DeepSeek model and keeps original job pin when omitted`
+  - `tests/dynamic-model-lock.test.ts` :: `dynamic prompt context shows only DeepSeek resolution and its declared thinking levels; legacy roles stop steering scheduling`
+  - `tests/errors-and-models.test.ts` :: `scheduling defaults follow DeepSeek metadata while manual new-session defaults stay unchanged`
+  - `tests/errors-and-models.test.ts` :: `DeepSeek family matching uses token boundaries and version comparison is natural and deterministic`
+  - `tests/errors-and-models.test.ts` :: `prompt and tool descriptions guide thinking-level-only selection under the fixed DeepSeek model`
+  - `tests/errors-and-models.test.ts` :: `scheduling prompt ignores non-DeepSeek catalogs and never recommends other models`
+  - `tests/server-entry.test.ts` :: `dispatch/followup drop legacy model and keep only thinkingOptionId; pool_status can still query a specific model`
+  - `tests/server-entry.test.ts` :: `dsh_dispatch/followup schemas drop model and descriptions carry only fixed-DeepSeek thinking guidance`
+  - `tests/prompt-boundary.test.ts` :: `buildOrchestratorPrompt and buildDispatchToolDescription survive malicious model names / thinking ids`
+  - `tests/settings-screen.test.ts` :: `SupplierManagerSection supports add, fetch models, select, save, role routing, manual export confirm, and delete`
+  - `tests/ui-structure/dsh-settings-structure.test.ts` :: `manager: the single scheduling-model select occupies one divided card slot; legacy role selects are gone (R51)`
+  - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：无 DeepSeek 模型时桌面与 390 宽都给出清楚提示，只渲染“自动”选项且不横向溢出`
+  - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：真实浏览器桌面选择调度模型→保存→重开保留，只列 DeepSeek 与自动`
+  - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：390×844 窄屏真实选择另一个 DeepSeek→保存→重开保留，无裁切无横向溢出`
+
 ## 非目标与显式取舍
 
 - **DSH-01 显式架构取舍（派单 134-C 文档化，维持现设计）**：托管模式坚持「零空闲子进程」deferred connect——connect() 不预热 base，闭源 `dsh` 子进程仅在首次 session.open 时按需启动。实测重载后首开 ~25s 中 base connect 占 78%（19.65s，外部 dsh CLI 进程启动主导，插件侧串行开销仅 ~0.5s），热开 ~5s。可经 connect 后背景预热 ensureInner 把首开降至 ~5s，但代价是每次重载即使不开会话也常驻一个 dsh 连接进程——与零空闲子进程设计冲突，用户取舍为**有意保留按需启动，不加后台预热**（audit-133-g1 DSH-01 可选优化结论）。
@@ -241,6 +282,7 @@
 ## 需求变更记录
 
 - `2026-12-22`（派单 140-A 补充，139 横扫出口并入 + 统一验收样例，基线 dev `42588d2`，仅推 dev 不发版）：双层路径脱敏（日志级主目录整段归一 ~/显示级全路径遮罩）+ 20 条合成样例仓内夹具逐条验收（mustNotContain/mustContain/幂等/跨 200/500 截断边界）；discoveryError、state-store 展示摘要、settings-gate、failRequest/failPrompt、engine 通知正文并入显示级；launcher 内嵌同构升级；非主目录绝对路径界面零残留、日志保留排障、功能数据（backupDir/URL/MIME 等）显式保留。先红后绿：样例旧实现 38/60 红落盘 `artifacts/self-check-133/fix-140a/red-vectors-dsh.log`；实现后样例 60/60 绿 + 全套门禁绿（server-entry legacy prune 2s 预算全套并行首败、隔离复跑绿，负载抖动如实记录）。REQ-11 增补验收场景 7 与 3 条样例绑定；DSH-02-U1/U4、M1-W1 旧契约按整段遮罩更强契约升级。
+- `2026-12-22`（派单 141 / R51，基线 `origin/dev` `42588d2` / v0.9.10，仅本地分支 `feat/dsh-deepseek-only` 提交，不推送不合并不发版）：新增 REQ-13“调度固定 DeepSeek，只按任务选择推理等级”。① `shared/settings.ts` 新增 `SCHEDULING_MODEL_FAMILY=deepseek`、`DEFAULT_THINKING_OPTION=high`、`LEGACY_MANUAL_DEFAULT_MODEL=qwen4-max`、`DEFAULT_MANUAL_THINKING_OPTION=auto` 与两仓共用的 `SCHEDULING_THINKING_POLICY` 口径文本；`DEFAULT_TARGET_MODEL` 保留导出名但语义收敛为 DeepSeek 族标识，未写死任何带日期模型名。② `server/models.ts` 新增唯一 `resolveSchedulingModel`（实时目录只取 DeepSeek 族；设置指定可用 DeepSeek 优先，否则按自然版本比较取最新，与目录顺序无关）与调度专用 `resolveSchedulingThinkingOption`（省略/auto→high，不支持取最近已声明档、等距取更高档）；旧 `resolveThinkingOptionForCandidate` 与新增 `resolveManualDefaultModel` 仅供手动会话，手动“auto=最高档”及旧 qwen4-max 默认顺序未变。③ `server/engine.ts` 派发、返工、重启恢复后的返工/切源全部经 `#resolveSchedulingTarget`：旧 `model` 入参忽略且不报错，成功返回体新增 `model/modelName/targetModel` 实际 DeepSeek 模型名并保留 `modelId`；旧 qwen/glm 任务记录下次返工复用原会话原地切换并写回新目标，健康运行中的旧回合不打断；切源固定同一 DeepSeek 模型仅在供应商间切换，旧任务失败切源迁移 DeepSeek；无 DeepSeek→`no_models`、全耗尽→`all_exhausted`，绝不回落其他模型；托管子代理档位用新映射，手动新建分支逻辑与默认不变。④ `server/prompt.ts` / `index.server.ts` 去掉 `dsh_dispatch`/`dsh_followup` 的 `model` 入参，提示词、工具描述、状态工具说明只保留固定 DeepSeek 与推理等级口径，删除旧静态日期模型、其他模型擅长项与“改选/更擅长”话术；动态上下文仅展示解析到的 DeepSeek 及声明档位。⑤ `shared/suppliers.ts` / `server/supplier-store.ts` / `shared/contracts.ts` / `client/supplier-manager.tsx`：旧 `routingRoles.defaultModel/fastModel/complexModel` 原样保留并继续服务手动默认/导出，新增专用 `routingRoles.schedulingModel`（空=自动，只接受 DeepSeek）；更新 RPC 入参字段可选，旧客户端三字段更新与旧导出包 merge 导入不覆盖新选择；设置页三角色合并为单一“调度模型（DeepSeek）”（自动+已启用 DeepSeek，无 DeepSeek 清楚提示且仅自动项）。⑥ 先红后绿：旧代码上新增 `tests/deepseek-only.test.ts` 11/11 行为红（派发落 qwen、旧任务不迁移、默认 max、提示缺新口径、新设置字段丢失），实现后 11/11 绿；`tests/dynamic-model-lock.test.ts` 按新契约重写并保留手动保护，`errors-and-models/server-entry/prompt-boundary/rpc-boundary-leak-140a/settings-screen/settings-helpers/supplier-header-redaction/dsh-patch/ui-structure` 旧断言同步；真实浏览器 `verify:ui` 18/18（新增桌面/390 无 DeepSeek 提示、桌面选择保存重开、390 选择保存重开与几何/零溢出断言）。红绿与门禁日志见 `artifacts/r51-dsh-deepseek/`（不入 Git），报告 `report-141.md`。
 - `2026-12-22`（派单 137-A 验收返工，基线 dev `87677ab` / v0.9.10，仅推 dev 不发版，ASC/ag 冻结零触碰）：M1 顺序缺陷根治——137-A 新增的 16 处 `redactHomePath(sanitizeLogText(...))` 为先截断后脱敏，自定义/长主目录路径跨 200 字截断边界时 home 前缀被截断致匹配失败、漏出用户名残片（如 `D:\MyU…`）并浪费诊断预算；统一翻转为 `sanitizeLogText(redactHomePath(...))`（对照 dsh-launcher.ts:1121/1217/1237 既有正确顺序），7 文件 16 处逐文件 grep 零倒序残留。先红后绿：87677ab 上 M1-U10 跨边界回归红（机制实证残片 `D:\MyU…` 可见 + 16 处倒序）落盘 `artifacts/self-check-133/fix-137a/red-baseline-dsh-order.log`（不入 Git），翻转后 M1 13/13 绿 + 全套门禁绿。REQ-11 场景 5 增补顺序契约与 M1-U10 绑定。
 - `2026-12-22`（派单 140-A，R46 终审 audit-138-z1 立项 DSH-F1 必修/DSH-F2/DSH-F3，基线 dev `4391701` / v0.9.10，仅推 dev 不发版）：① DSH-F1 RPC/工具边界统一脱敏收口——新增 `server/rpc-boundary.ts`（wrapPluginHandler/sanitizeRpcError/sanitizeDisplayText/RPC_BOUNDARY_MARKER），`index.server.ts` 全部 15 RPC + statusUpdates 订阅注册经统一包装（取消类错误原样透传、name/code/固定文案保留、store 内部原始错误不改写），成功返回展示文本（testSupplierConnection.error/upsertSupplier.warning/breaker.lastError/job.lastError/settings read_error/工具 gate 提示）构造点先脱敏后截断；契约测试逐 RPC 注入私有路径标记（fs 故障双替身/方法级抛错/上游 500 响应体/熔断 lastError 种子）+ 结构性标记断言（新增未包装自动红）。② DSH-F2 managed-provider `redactSessionErrorText` 统一漏斗补主目录脱敏，覆盖 shortFailureReason 日志/lastError/设置页 hint 与 failRequest/failPrompt/failManagedOpen 宿主 session 错误文本；engine errorMessage 仅主目录脱敏保持分类输入稳定。③ DSH-F3 OVERVIEW/REQUIREMENTS 两处 `teardown.mjs` 笔误改 `teardown.ts`，两份文档 43 处仓库文件引用程序化核对全部存在（2 处命中为运行期路径模板与工作区级跨仓引用，非笔误）。④ verify:ui 桥接 reset/clear 改经真实 createServerContribution 注册边界 handler，新增 fs 故障注入真实浏览器点击流用例（失败 toast 零主目录/用户名且错误码可读 + 故障清除后重建恢复闭环）；测试夹具默认临时 store 隔离（修复过程中发现并纠正未注入夹具误写真实 ~/.paseo state.json 的隔离缺陷，5 个测试残留 job 已精确清除、40 个合法历史 job 与 providers.json 零改动）。先红后绿：契约层旧代码 18/19 红（全部真泄漏，1 条固定文案保护绿）落盘 `artifacts/self-check-133/fix-140a/red-baseline-dsh.log`；UI 层旧桥 13 绿 + 新用例红（toast 逐字渲染 `C:\Users\Administrator\…`）落盘 `red-ui-dsh.log`；修复后契约 23/23 绿 + verify:ui 15/15 绿 + 全套门禁绿。REQ-11 增补验收场景 6 与 15 条绑定。
 

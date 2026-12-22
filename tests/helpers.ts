@@ -8,6 +8,7 @@ import { DshOrchestrator } from "../server/engine.ts";
 import { resolveCommandOnWindowsPath } from "../server/dsh-launcher.ts";
 import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type ManagedJob } from "../server/state-store.ts";
+import type { SupplierStore } from "../server/supplier-store.ts";
 import type { TimelineLikeEntry } from "../server/timeline.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 
@@ -331,6 +332,7 @@ export async function createEngineHarness(
     withPaseoApi?: WithPaseoApi;
     catalogTtlMs?: number;
     corruptState?: boolean;
+    supplierStore?: SupplierStore;
   } = {},
 ): Promise<EngineHarness> {
   const dir = await mkdtemp(join(tmpdir(), "dsh-engine-test-"));
@@ -372,6 +374,7 @@ export async function createEngineHarness(
     ...(options.onChanged ? { onChanged: options.onChanged } : {}),
     notifyRetryDelaysMs: options.notifyRetryDelaysMs ?? [5, 5],
     ...(options.userNotifications ? { userNotifications: options.userNotifications } : {}),
+    ...(options.supplierStore ? { supplierStore: options.supplierStore } : {}),
     rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
   });
 

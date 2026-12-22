@@ -13,7 +13,7 @@
  */
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ import { createServerContribution } from '../../index.server.ts';
 import { SupplierStore } from '../../server/supplier-store.ts';
 import { StateStore, QUOTA_RESET_POLICY, RATE_LIMIT_COOLDOWN_MS } from '../../server/state-store.ts';
 import { DEFAULT_SETTINGS } from '../../shared/settings.ts';
-import { inferModelDefaults } from '../../shared/suppliers.ts';
+import { compareDeepSeekModelNames, inferModelDefaults, isDeepSeekModelName } from '../../shared/suppliers.ts';
 import { FakePaseo } from '../helpers.ts';
 
 const REAL_API_KEY = 'sk-test-secret-key-1234567890abcd';
@@ -74,7 +74,14 @@ const buildLiveSnapshot = (requestedModel) => {
     }
   }
   const availableModels = [...modelMap.values()];
-  const targetModel = requestedModel?.trim() || doc.routingRoles?.defaultModel || availableModels[0]?.modelName || 'qwen4-max';
+  // 与真实引擎一致（派单 141）：自动目标只解析 DeepSeek（设置指定可用 DeepSeek 优先，否则最新）；
+  // requestedModel 仅用于熔断查看器的特定模型查询。旧 defaultModel 不再影响自动调度目标。
+  const schedulingPreference = doc.routingRoles?.schedulingModel?.trim() ?? '';
+  const deepSeekNames = availableModels.map((m) => m.modelName).filter(isDeepSeekModelName).sort(compareDeepSeekModelNames);
+  const preferredDeepSeek = schedulingPreference && isDeepSeekModelName(schedulingPreference)
+    ? deepSeekNames.find((name) => name === schedulingPreference) ?? deepSeekNames.find((name) => name.toLowerCase() === schedulingPreference.toLowerCase())
+    : undefined;
+  const targetModel = requestedModel?.trim() || preferredDeepSeek || deepSeekNames[0] || 'deepseek';
   const candidates = enabledSuppliers
     .filter((s) => s.models.some((m) => m.id === targetModel))
     .map((s) => ({
@@ -95,7 +102,9 @@ const buildLiveSnapshot = (requestedModel) => {
     availabilityReason: candidates.length === 0 ? 'no_models' : availableCandidates.length > 0 ? 'available' : 'all_exhausted',
     availableCount: availableCandidates.length,
     availableSuppliers: [...new Set(availableCandidates.map((c) => c.supplier))],
-    effectiveThinkingOptionId: availableModels.find((m) => m.modelName === targetModel)?.highestThinkingOptionId ?? 'auto',
+    effectiveThinkingOptionId: availableModels.find((m) => m.modelName === targetModel)?.thinkingOptionIds.includes('high')
+      ? 'high'
+      : availableModels.find((m) => m.modelName === targetModel)?.highestThinkingOptionId ?? 'high',
     availableModels,
     suppliers: statuses,
     recentJobs: stateStore.listRecentJobs(10),
@@ -422,6 +431,188 @@ try {
     assert.deepEqual(await supplierIds(), ['tokenplan-alpha', 'tokenplan-beta']);
   });
 
+  await test('派单 141：无 DeepSeek 模型时桌面与 390 宽都给出清楚提示，只渲染“自动”选项且不横向溢出', async () => {
+    const readScheduling = () => page.evaluate(() => {
+      const row = document.querySelector('div[data-testid="dsh-role-schedulingModel"]');
+      const select = document.querySelector('select[data-testid="dsh-role-schedulingModel"]');
+      const rRow = row?.getBoundingClientRect();
+      const rSelect = select?.getBoundingClientRect();
+      const shell = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+      return {
+        rowText: row?.textContent ?? '',
+        options: select ? [...select.querySelectorAll('option')].map((o) => ({ value: o.value, label: o.textContent })) : [],
+        value: select?.value ?? null,
+        rowRect: rRow ? { left: rRow.left, right: rRow.right, width: rRow.width, height: rRow.height } : null,
+        selectRect: rSelect ? { left: rSelect.left, right: rSelect.right, width: rSelect.width, height: rSelect.height } : null,
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: shell?.scrollWidth ?? 0,
+        shellClientWidth: shell?.clientWidth ?? 0,
+      };
+    });
+    const assertNoDeepSeekHint = (view, label, maxWidth) => {
+      assert.ok(view.rowRect && view.rowRect.height > 0, `${label}: scheduling row has pixels ${JSON.stringify(view.rowRect)}`);
+      assert.ok(view.rowRect.left >= -1 && view.rowRect.right <= maxWidth + 1, `${label}: row bounds ${JSON.stringify(view.rowRect)}`);
+      assert.ok(view.rowText.includes('调度模型（DeepSeek）'), `${label}: label visible`);
+      assert.ok(view.rowText.includes('未发现可用的 DeepSeek 模型'), `${label}: explicit no-DeepSeek hint ${view.rowText}`);
+      assert.ok(view.rowText.includes('不会改用其他模型'), `${label}: explains no fallback to other models`);
+      assert.deepEqual(view.options, [{ value: '', label: '自动（DeepSeek 最新版本）' }], `${label}: only 自动 option without DeepSeek`);
+      assert.equal(view.value, '', `${label}: defaults to auto`);
+      assert.ok(view.selectRect && view.selectRect.height > 0 && view.selectRect.left >= -1 && view.selectRect.right <= maxWidth + 1, `${label}: select visible in viewport ${JSON.stringify(view.selectRect)}`);
+      assert.ok(view.docScrollWidth <= maxWidth, `${label}: no document horizontal overflow ${view.docScrollWidth}`);
+      assert.ok(view.shellScrollWidth <= view.shellClientWidth + 1, `${label}: no shell horizontal overflow`);
+    };
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForSelector('select[data-testid="dsh-role-schedulingModel"]');
+    assertNoDeepSeekHint(await readScheduling(), 'desktop', 1280);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(100);
+    assertNoDeepSeekHint(await readScheduling(), 'mobile390', 390);
+    // 旧三角色控件不存在。
+    for (const legacy of ['defaultModel', 'fastModel', 'complexModel']) {
+      assert.equal(await page.locator(`select[data-testid="dsh-role-${legacy}"]`).count(), 0, `legacy role ${legacy} must be removed`);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForTimeout(100);
+  });
+
+  await test('派单 141：真实浏览器桌面选择调度模型→保存→重开保留，只列 DeepSeek 与自动', async () => {
+    // 通过真实 SupplierStore 给现有供应商追加模型（含 qwen 和两个 DeepSeek 版本），再重开页面读取。
+    const alpha = store.getDocument().suppliers.find((s) => s.id === 'tokenplan-alpha');
+    assert.ok(alpha, 'fixture supplier exists');
+    await store.upsertSupplier({
+      supplier: {
+        ...alpha,
+        models: [
+          ...alpha.models,
+          inferModelDefaults('qwen4-max'),
+          inferModelDefaults('deepseek-v4.1-flash-1017'),
+          inferModelDefaults('deepseek-v4.1-flash-1214'),
+        ],
+      },
+    });
+    await page.reload();
+    await page.waitForSelector('select[data-testid="dsh-role-schedulingModel"]');
+    await quietRpc();
+    const readSelect = () => page.evaluate(() => {
+      const row = document.querySelector('div[data-testid="dsh-role-schedulingModel"]');
+      const select = document.querySelector('select[data-testid="dsh-role-schedulingModel"]');
+      const r = row?.getBoundingClientRect();
+      return {
+        options: select ? [...select.querySelectorAll('option')].map((o) => ({ value: o.value, label: o.textContent })) : [],
+        value: select?.value ?? null,
+        rowText: row?.textContent ?? '',
+        rect: r ? { left: r.left, right: r.right, height: r.height } : null,
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.scrollWidth ?? 0,
+        shellClientWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.clientWidth ?? 0,
+      };
+    });
+    const waitStoredSchedulingModel = async (expected) => {
+      for (let i = 0; i < 120; i += 1) {
+        if (store.getDocument().routingRoles.schedulingModel === expected) return;
+        await delay(50);
+      }
+      throw new Error(`store did not persist schedulingModel=${expected}`);
+    };
+    const expectedOptions = [
+      { value: '', label: '自动（DeepSeek 最新版本）' },
+      { value: 'deepseek-v4.1-flash-1017', label: 'deepseek-v4.1-flash-1017' },
+      { value: 'deepseek-v4.1-flash-1214', label: 'deepseek-v4.1-flash-1214' },
+    ];
+    let view = await readSelect();
+    assert.deepEqual(view.options, expectedOptions, '只列 DeepSeek（含自动），qwen/custom 不得出现');
+    assert.ok(!view.options.some((o) => o.value.includes('qwen') || o.value.includes('custom') || o.value.includes('beta')));
+    assert.ok(view.rowText.includes('调度固定使用 DeepSeek'));
+    assert.ok(!view.rowText.includes('未发现可用的 DeepSeek 模型'));
+    assert.equal(view.value, '', '未选择时显示自动');
+
+    await page.locator('select[data-testid="dsh-role-schedulingModel"]').selectOption('deepseek-v4.1-flash-1017');
+    await waitStoredSchedulingModel('deepseek-v4.1-flash-1017');
+    await quietRpc();
+    assert.equal(await page.locator('select[data-testid="dsh-role-schedulingModel"]').inputValue(), 'deepseek-v4.1-flash-1017');
+    const saved = store.getDocument().routingRoles;
+    assert.equal(saved.schedulingModel, 'deepseek-v4.1-flash-1017');
+    assert.equal(saved.defaultModel, '', '旧 defaultModel 未被调度选择污染');
+    assert.equal(saved.fastModel, '');
+    assert.equal(saved.complexModel, '');
+    const persisted = JSON.parse(await readFile(join(tempDir, 'providers.json'), 'utf8'));
+    assert.equal(persisted.routingRoles.schedulingModel, 'deepseek-v4.1-flash-1017', '真实落盘文件包含调度模型');
+    assert.deepEqual(persisted.routingRoles, { defaultModel: '', fastModel: '', complexModel: '', schedulingModel: 'deepseek-v4.1-flash-1017' });
+
+    // 重开页面：从真实磁盘存储重新加载，选择保留。
+    await page.reload();
+    await page.waitForSelector('select[data-testid="dsh-role-schedulingModel"]');
+    await quietRpc();
+    view = await readSelect();
+    assert.equal(view.value, 'deepseek-v4.1-flash-1017', '桌面重开后保留用户选择的 DeepSeek');
+    assert.deepEqual(view.options, expectedOptions, '重开后仍只列 DeepSeek 与自动');
+    assert.ok(view.rect && view.rect.height > 0 && view.rect.left >= -1 && view.rect.right <= 1281);
+    assert.ok(view.docScrollWidth <= 1280 && view.shellScrollWidth <= view.shellClientWidth + 1);
+  });
+
+  await test('派单 141：390×844 窄屏真实选择另一个 DeepSeek→保存→重开保留，无裁切无横向溢出', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForSelector('select[data-testid="dsh-role-schedulingModel"]');
+    await page.waitForTimeout(100);
+    const before = await page.evaluate(() => {
+      const row = document.querySelector('div[data-testid="dsh-role-schedulingModel"]');
+      const select = document.querySelector('select[data-testid="dsh-role-schedulingModel"]');
+      const rRow = row?.getBoundingClientRect();
+      const rSelect = select?.getBoundingClientRect();
+      return {
+        value: select?.value ?? null,
+        options: select ? [...select.querySelectorAll('option')].map((o) => o.value) : [],
+        row: rRow ? { left: rRow.left, right: rRow.right, height: rRow.height } : null,
+        select: rSelect ? { left: rSelect.left, right: rSelect.right, height: rSelect.height } : null,
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.scrollWidth ?? 0,
+        shellClientWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.clientWidth ?? 0,
+      };
+    });
+    assert.equal(before.value, 'deepseek-v4.1-flash-1017', '切到 390 宽仍保留桌面保存的选择');
+    assert.deepEqual(before.options, ['', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214']);
+    assert.ok(before.row && before.row.height > 0 && before.row.left >= -1 && before.row.right <= 391, `mobile row clipped: ${JSON.stringify(before.row)}`);
+    assert.ok(before.select && before.select.height > 0 && before.select.left >= -1 && before.select.right <= 391, `mobile select clipped: ${JSON.stringify(before.select)}`);
+    assert.ok(before.docScrollWidth <= 390 && before.shellScrollWidth <= before.shellClientWidth + 1, `mobile overflow: ${JSON.stringify(before)}`);
+
+    await page.locator('select[data-testid="dsh-role-schedulingModel"]').selectOption('deepseek-v4.1-flash-1214');
+    for (let i = 0; i < 120; i += 1) {
+      if (store.getDocument().routingRoles.schedulingModel === 'deepseek-v4.1-flash-1214') break;
+      await delay(50);
+    }
+    assert.equal(store.getDocument().routingRoles.schedulingModel, 'deepseek-v4.1-flash-1214', '390 宽真实选择已写入真实 Store');
+    await quietRpc();
+    assert.equal(await page.locator('select[data-testid="dsh-role-schedulingModel"]').inputValue(), 'deepseek-v4.1-flash-1214');
+
+    await page.reload();
+    await page.waitForSelector('select[data-testid="dsh-role-schedulingModel"]');
+    await quietRpc();
+    await page.waitForTimeout(100);
+    const after = await page.evaluate(() => {
+      const row = document.querySelector('div[data-testid="dsh-role-schedulingModel"]');
+      const select = document.querySelector('select[data-testid="dsh-role-schedulingModel"]');
+      const rRow = row?.getBoundingClientRect();
+      const rSelect = select?.getBoundingClientRect();
+      return {
+        value: select?.value ?? null,
+        row: rRow ? { left: rRow.left, right: rRow.right, height: rRow.height } : null,
+        select: rSelect ? { left: rSelect.left, right: rSelect.right, height: rSelect.height } : null,
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.scrollWidth ?? 0,
+        shellClientWidth: document.querySelector('[data-testid="settings-detail-scroll-body"]')?.clientWidth ?? 0,
+      };
+    });
+    assert.equal(after.value, 'deepseek-v4.1-flash-1214', '390 宽重开后保留手机端保存的选择');
+    assert.ok(after.row && after.row.height > 0 && after.row.left >= -1 && after.row.right <= 391, `mobile reload row clipped: ${JSON.stringify(after.row)}`);
+    assert.ok(after.select && after.select.left >= -1 && after.select.right <= 391, `mobile reload select clipped: ${JSON.stringify(after.select)}`);
+    assert.ok(after.docScrollWidth <= 390 && after.shellScrollWidth <= after.shellClientWidth + 1, `mobile reload overflow: ${JSON.stringify(after)}`);
+    const persisted = JSON.parse(await readFile(join(tempDir, 'providers.json'), 'utf8'));
+    assert.equal(persisted.routingRoles.schedulingModel, 'deepseek-v4.1-flash-1214');
+    for (const legacy of ['defaultModel', 'fastModel', 'complexModel']) assert.ok(Object.hasOwn(persisted.routingRoles, legacy), `legacy field ${legacy} stays persisted`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForTimeout(100);
+  });
+
   await test('真实 StateStore 熔断态渲染（supplier_unavailable 短冷却 / quota / half-open + lastError）与真实点击清除熔断', async () => {
     const modelName = 'shared-breaker-model';
     await store.upsertSupplier({
@@ -502,6 +693,13 @@ try {
     });
 
     await page.locator('[data-testid="dsh-refresh-models"]').click();
+    // 派单 141：旧 defaultModel 不再决定自动调度目标；熔断查看器通过真实的模型查看筛选
+    // 选择 shared-breaker-model，随后 clear-breaker 的 viewModel 与该查询一致。
+    await page.waitForFunction((targetModelName) => {
+      const select = document.querySelector('select[data-testid="dsh-breaker-model-filter"]');
+      return select && [...select.options].some((option) => option.value === targetModelName);
+    }, modelName);
+    await page.locator('select[data-testid="dsh-breaker-model-filter"]').selectOption(modelName);
     await page.waitForSelector('[data-testid="dsh-supplier-sup-unavail"]');
     await page.waitForSelector('[data-testid="dsh-supplier-sup-quota"]');
     await page.waitForSelector('[data-testid="dsh-supplier-sup-half"]');

@@ -573,13 +573,14 @@ test("buildSnapshot nextResetAt scopes to targetModel open breakers and ignores 
     const rateModelId = targetModelId("tp1");
     const quotaModelId = targetModelId("tp2");
     const expiredModelId = targetModelId("tp3");
-    const otherModelId = '["tp4","deepseek-chat"]';
+    // 派单 141 后 deepseek-chat 属于 DeepSeek 族会参与自动选型；这里要测的是无关模型，改用非 DeepSeek。
+    const otherModelId = '["tp4","other-model"]';
 
     harness.paseo.models = [
       { id: rateModelId, label: TARGET_MODEL, metadata: { group: "tp1" } },
       { id: quotaModelId, label: TARGET_MODEL, metadata: { group: "tp2" } },
       { id: expiredModelId, label: TARGET_MODEL, metadata: { group: "tp3" } },
-      { id: otherModelId, label: "deepseek-chat", metadata: { group: "tp4" } },
+      { id: otherModelId, label: "other-model", metadata: { group: "tp4" } },
     ];
 
     const rateReset = now + 120_000;
@@ -597,7 +598,7 @@ test("buildSnapshot nextResetAt scopes to targetModel open breakers and ignores 
     };
 
     harness.store.current.breakers[otherModelId] = {
-      ...baseEntry, modelId: otherModelId, supplier: "tp4", modelName: "deepseek-chat",
+      ...baseEntry, modelId: otherModelId, supplier: "tp4", modelName: "other-model",
       tripKind: "quota", resetAt: otherEarlierReset,
     };
     harness.store.current.breakers[expiredModelId] = {
@@ -1535,7 +1536,8 @@ test("buildSnapshot exposes authoritative availability fields from live candidat
     assert.deepEqual(snap.availableSuppliers, ["tp1"]);
     assert.ok(snap.suppliers.some((status) => status.modelId === removedId && status.state === "open"));
 
-    // Explicitly requesting an unlisted model means no_models, while auto-default falls back to catalog, and empty catalog yields no_models.
+    // Explicitly requesting an unlisted model means no_models; automatic resolution is DeepSeek-only,
+    // so a catalog holding only qwen/glm-style unrelated models also yields no_models (never falls back).
     harness.paseo.models = [{ id: '["tp9","other-model"]', label: "other-model", metadata: { group: "tp9" } }];
     snap = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: TARGET_MODEL });
     assert.equal(snap.canDispatch, false);
@@ -1544,9 +1546,10 @@ test("buildSnapshot exposes authoritative availability fields from live candidat
     assert.deepEqual(snap.availableSuppliers, []);
 
     snap = await harness.engine.buildSnapshot(harness.api, harness.settings);
-    assert.equal(snap.targetModel, "other-model");
-    assert.equal(snap.canDispatch, true);
-    assert.deepEqual(snap.availableSuppliers, ["tp9"]);
+    assert.equal(snap.targetModel, TARGET_MODEL, "自动目标仍是 DeepSeek 族标识，不落 other-model");
+    assert.equal(snap.canDispatch, false);
+    assert.equal(snap.availabilityReason, "no_models");
+    assert.deepEqual(snap.availableSuppliers, []);
   } finally {
     await harness.cleanup();
   }
@@ -1659,34 +1662,42 @@ test("followup force-refreshes a stale catalog once and dispatches to a supplier
   }
 });
 
-test("dispatchJob resolves auto thinking to each selected model's highest official level", async () => {
+test("dispatchJob locks DeepSeek even when legacy qwen/glm models are requested, and omitted thinking defaults to high", async () => {
+  const newestDeepSeek = "deepseek-v4.1-flash-1214";
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", "qwen4-max", ["off", "low", "high", "xhigh"]),
       thinkingModelEntry("tp2", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp3", newestDeepSeek, ["low", "high", "max"]),
     ],
   });
   try {
     const createdConfig = (index: number) =>
       (harness.paseo.created[index] as { config?: { thinkingOptionId?: string } } | undefined)?.config;
 
-    const qwen = await harness.engine.dispatchJob(
-      { title: "qwen", prompt: "p", model: "qwen4-max" },
+    const first = await harness.engine.dispatchJob(
+      { title: "legacy-qwen-arg", prompt: "p", model: "qwen4-max" },
       toolContext(harness.paseo),
       harness.settings,
     );
-    assert.equal(qwen.status, "dispatched");
-    if (qwen.status === "dispatched") assert.equal(qwen.thinkingOptionId, "xhigh");
-    assert.equal(createdConfig(0)?.thinkingOptionId, "xhigh");
+    assert.equal(first.status, "dispatched");
+    if (first.status === "dispatched") {
+      assert.equal(first.modelId, JSON.stringify(["tp3", newestDeepSeek]));
+      assert.equal(first.thinkingOptionId, "high");
+    }
+    assert.equal(createdConfig(0)?.thinkingOptionId, "high");
 
-    const glm = await harness.engine.dispatchJob(
-      { title: "glm", prompt: "p", model: "glm-5.3" },
+    const second = await harness.engine.dispatchJob(
+      { title: "legacy-glm-arg-auto", prompt: "p", model: "glm-5.3", thinkingOptionId: "auto" },
       toolContext(harness.paseo),
       harness.settings,
     );
-    assert.equal(glm.status, "dispatched");
-    if (glm.status === "dispatched") assert.equal(glm.thinkingOptionId, "max");
-    assert.equal(createdConfig(1)?.thinkingOptionId, "max");
+    assert.equal(second.status, "dispatched");
+    if (second.status === "dispatched") {
+      assert.equal(second.modelId, JSON.stringify(["tp3", newestDeepSeek]));
+      assert.equal(second.thinkingOptionId, "high");
+    }
+    assert.equal(createdConfig(1)?.thinkingOptionId, "high");
 
     assert.equal(harness.paseo.created.length, 2);
     assert.equal(
@@ -1698,7 +1709,7 @@ test("dispatchJob resolves auto thinking to each selected model's highest offici
   }
 });
 
-test("buildSnapshot returns every available model, auto effective thinking and deduped suppliers", async () => {
+test("buildSnapshot returns every available model, default-high effective thinking and deduped DeepSeek suppliers", async () => {
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
@@ -1720,18 +1731,20 @@ test("buildSnapshot returns every available model, auto effective thinking and d
     assert.deepEqual(target?.suppliers, ["tp1", "tp2"]);
     assert.deepEqual(target?.thinkingOptionIds, ["off", "low", "high", "xhigh"]);
     assert.equal(target?.highestThinkingOptionId, "xhigh");
-    assert.equal(snapshot.effectiveThinkingOptionId, "xhigh");
-    assert.deepEqual(snapshot.availableSuppliers, ["tp1", "tp2"]);
+    // 自动目标只解析 DeepSeek：带版本的 deepseek-v4.1-flash-1017 比裸族标识更新，成为唯一 DeepSeek 目标。
+    assert.equal(snapshot.targetModel, "deepseek-v4.1-flash-1017");
+    assert.equal(snapshot.effectiveThinkingOptionId, "high", "省略默认 high，不再自动用最高档 max/xhigh");
+    assert.deepEqual(snapshot.availableSuppliers, ["tp1"]);
 
     const qwenSnapshot = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "qwen4-max" });
-    assert.equal(qwenSnapshot.effectiveThinkingOptionId, "xhigh");
+    assert.equal(qwenSnapshot.effectiveThinkingOptionId, "high");
     const glmSnapshot = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "glm-5.3" });
-    assert.equal(glmSnapshot.effectiveThinkingOptionId, "max");
+    assert.equal(glmSnapshot.effectiveThinkingOptionId, "high");
     const deepseekSnapshot = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "deepseek-v4.1-flash-1017" });
-    assert.equal(deepseekSnapshot.effectiveThinkingOptionId, "max");
+    assert.equal(deepseekSnapshot.effectiveThinkingOptionId, "high");
     // No catalog match with auto still resolves to a concrete level, never the literal "auto".
     const missingSnapshot = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "not-in-catalog" });
-    assert.equal(missingSnapshot.effectiveThinkingOptionId, "max");
+    assert.equal(missingSnapshot.effectiveThinkingOptionId, "high");
     assert.equal(missingSnapshot.availableModels.length, 3);
   } finally {
     await harness.cleanup();
@@ -1837,7 +1850,8 @@ test("B-P2-3: handleBeforeAgentCreate never injects max into manual dsh sessions
       harness.api,
       harness.settings,
     );
-    assert.equal(managed?.config.thinkingOptionId, "max");
+    // 托管/调度子代理走派单 141 新默认：缺失档位归一为 high（手动空目录仍保持 undefined 不注入）。
+    assert.equal(managed?.config.thinkingOptionId, "high");
   } finally {
     await harness.cleanup();
   }
@@ -1877,25 +1891,33 @@ test("dispatch honors an explicit model and thinkingOptionId and pins them on th
   }
 });
 
-test("dispatch falls back an unsupported thinking level to the selected model's official highest", async () => {
+test("dispatch maps an unsupported thinking level to the nearest declared DeepSeek level", async () => {
+  const newestDeepSeek = "deepseek-v4.1-flash-1214";
   const harness = await createEngineHarness({
-    models: [thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"])],
+    models: [
+      thinkingModelEntry("tp1", "glm-5.3", ["low", "high", "max"]),
+      thinkingModelEntry("tp2", newestDeepSeek, ["low", "high", "max"]),
+    ],
   });
   const originalWarn = console.warn;
   console.warn = () => undefined;
   try {
-    // glm-5.3 does not advertise xhigh; the explicit request must safely fall back to max.
+    // DeepSeek declares low/high/max only: xhigh is equidistant to high/max, safely maps to higher max；
+    // legacy model argument naming glm must not steer dispatch away from DeepSeek.
     const result = await harness.engine.dispatchJob(
-      { title: "glm", prompt: "p", model: "glm-5.3", thinkingOptionId: "xhigh" },
+      { title: "deepseek-xhigh", prompt: "p", model: "glm-5.3", thinkingOptionId: "xhigh" },
       toolContext(harness.paseo),
       harness.settings,
     );
     assert.equal(result.status, "dispatched");
-    if (result.status === "dispatched") assert.equal(result.thinkingOptionId, "max");
+    if (result.status === "dispatched") {
+      assert.equal(result.modelId, JSON.stringify(["tp2", newestDeepSeek]));
+      assert.equal(result.thinkingOptionId, "max");
+    }
     assert.equal((harness.paseo.created[0] as { config?: { thinkingOptionId?: string } }).config?.thinkingOptionId, "max");
     const job = harness.store.getJob(result.jobId)!;
-    assert.equal(job.targetModel, "glm-5.3");
-    // The requested level is pinned as asked; only the concrete delivery falls back.
+    assert.equal(job.targetModel, newestDeepSeek);
+    // The requested level is pinned as asked; only the concrete delivery is mapped to a declared level.
     assert.equal(job.requestedThinkingOptionId, "xhigh");
   } finally {
     console.warn = originalWarn;
@@ -1908,10 +1930,11 @@ test("dispatch with omitted model/thinking pins the settings defaults onto the j
   try {
     const result = await harness.engine.dispatchJob({ title: "default", prompt: "p" }, toolContext(harness.paseo), harness.settings);
     assert.equal(result.status, "dispatched");
-    if (result.status === "dispatched") assert.equal(result.thinkingOptionId, "xhigh");
+    if (result.status === "dispatched") assert.equal(result.thinkingOptionId, DEFAULT_THINKING_OPTION);
     const job = harness.store.getJob(result.jobId)!;
     assert.equal(job.targetModel, DEFAULT_TARGET_MODEL);
     assert.equal(job.requestedThinkingOptionId, DEFAULT_THINKING_OPTION);
+    assert.equal(DEFAULT_THINKING_OPTION, "high");
   } finally {
     await harness.cleanup();
   }
@@ -2071,7 +2094,7 @@ test("followup thinking-only change on the same model really applies to the reus
   }
 });
 
-test("followup explicit model switch applies the new model with the inherited thinking", async () => {
+test("followup ignores a legacy model switch request and keeps the fixed DeepSeek model with inherited thinking", async () => {
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
@@ -2081,31 +2104,31 @@ test("followup explicit model switch applies the new model with the inherited th
   try {
     const { jobId, childId } = await completedFlashJob(harness);
     const followup = await harness.engine.followupJob(
-      { jobId, prompt: "redo on qwen", model: "qwen4-max" },
+      { jobId, prompt: "legacy model arg must be ignored", model: "qwen4-max" },
       toolContext(harness.paseo),
       harness.settings,
     );
     assert.equal(followup.status, "dispatched");
     if (followup.status === "dispatched") {
-      assert.equal(followup.modelId, targetModelId("tp2"));
+      assert.equal(followup.modelId, flashId("tp1"));
+      assert.equal(followup.model, FLASH_MODEL);
       assert.equal(followup.thinkingOptionId, "high");
-      assert.equal(followup.switchedSupplier, true);
+      assert.equal(followup.switchedSupplier, false, "同一模型同一来源无需切换");
     }
-    assert.equal(harness.daemon.switched.length, 1);
-    assert.equal(harness.daemon.switched[0]?.agentId, childId);
-    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
-    assert.equal(harness.daemon.switched[0]?.thinkingOptionId, "high");
+    assert.equal(harness.daemon.switched.length, 0);
+    assert.equal(harness.paseo.sends.at(-1)?.agentId, childId, "复用原 DeepSeek 子会话");
     const after = harness.store.getJob(jobId)!;
-    assert.equal(after.targetModel, "qwen4-max");
+    assert.equal(after.targetModel, FLASH_MODEL);
     assert.equal(after.requestedThinkingOptionId, "high");
   } finally {
     await harness.cleanup();
   }
 });
 
-test("a failed followup rolls back an explicit model/thinking switch", async () => {
+test("a failed followup rolls back the resolved DeepSeek target and thinking switch", async () => {
+  const newestDeepSeek = "deepseek-v4.1-flash-1214";
   const harness = await createEngineHarness({
-    models: [thinkingModelEntry("tp2", "qwen4-max", ["off", "low", "high", "xhigh"])],
+    models: [thinkingModelEntry("tp2", newestDeepSeek, ["low", "high", "max"])],
   });
   try {
     const terminal = makeTerminalJob("rollback-selection", { targetModel: FLASH_MODEL, requestedThinkingOptionId: "high" });
@@ -2121,7 +2144,7 @@ test("a failed followup rolls back an explicit model/thinking switch", async () 
     harness.paseo.spawnError = new Error("definite spawn rejection");
     await assert.rejects(
       () => harness.engine.followupJob(
-        { jobId: terminal.jobId, prompt: "switch and fail", model: "qwen4-max", thinkingOptionId: "xhigh" },
+        { jobId: terminal.jobId, prompt: "migrate and raise thinking, then fail", model: "qwen4-max", thinkingOptionId: "xhigh" },
         toolContext(harness.paseo),
         harness.settings,
       ),
@@ -2175,14 +2198,14 @@ test("buildSnapshot queries a specific model's availability while returning the 
       consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
     };
     const defaultSnap = await harness.engine.buildSnapshot(harness.api, harness.settings);
-    assert.equal(defaultSnap.targetModel, "qwen4-max");
+    assert.equal(defaultSnap.targetModel, FLASH_MODEL, "自动目标只解析 DeepSeek，不选 qwen4-max");
     assert.equal(defaultSnap.canDispatch, true);
 
     const glmSnap = await harness.engine.buildSnapshot(harness.api, harness.settings, { model: "glm-5.3" });
     assert.equal(glmSnap.targetModel, "glm-5.3");
     assert.equal(glmSnap.canDispatch, false);
     assert.equal(glmSnap.availabilityReason, "all_exhausted");
-    assert.equal(glmSnap.effectiveThinkingOptionId, "max");
+    assert.equal(glmSnap.effectiveThinkingOptionId, "high", "显式查看其他模型时默认档位仍为 high（该模型已声明）");
     assert.equal(glmSnap.availableModels.length, 3);
     assert.deepEqual(glmSnap.availableModels.map((model) => model.modelName), ["qwen4-max", "glm-5.3", FLASH_MODEL]);
   } finally {
@@ -2315,10 +2338,12 @@ test("followup first hop resets triedModelIds so a recovered source is failover-
 });
 
 test("in-place switch then definite send rejection keeps the actually-applied runtime on the terminal record", async () => {
+  const newestDeepSeek = "deepseek-v4.1-flash-1214";
+  const newestId = (supplier: string) => JSON.stringify([supplier, newestDeepSeek]);
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
-      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", newestDeepSeek, ["low", "high", "max"]),
     ],
   });
   try {
@@ -2354,12 +2379,12 @@ test("in-place switch then definite send rejection keeps the actually-applied ru
     // The daemon really applied the new model to the reused child before the send rejection.
     assert.equal(harness.daemon.switched.length, 1);
     assert.equal(harness.daemon.switched[0]?.agentId, "child-terminal");
-    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
+    assert.equal(harness.daemon.switched[0]?.modelId, newestId("tp2"));
     const after = harness.store.getJob(terminal.jobId)!;
     assert.equal(after.phase.kind, "terminal");
     if (after.phase.kind === "terminal") {
       assert.equal(after.phase.runtime?.childAgentId, "child-terminal");
-      assert.equal(after.phase.runtime?.modelId, targetModelId("tp2"));
+      assert.equal(after.phase.runtime?.modelId, newestId("tp2"));
       assert.equal(after.phase.runtime?.supplier, "tp2");
       assert.equal(after.phase.runtime?.thinkingOptionId, "high");
     }
@@ -2372,10 +2397,12 @@ test("in-place switch then definite send rejection keeps the actually-applied ru
 });
 
 test("in-place switch then write-ahead save failure keeps the actually-applied runtime on the terminal record", async () => {
+  const newestDeepSeek = "deepseek-v4.1-flash-1214";
+  const newestId = (supplier: string) => JSON.stringify([supplier, newestDeepSeek]);
   const harness = await createEngineHarness({
     models: [
       thinkingModelEntry("tp1", FLASH_MODEL, ["off", "low", "high", "max"]),
-      thinkingModelEntry("tp2", TARGET_MODEL, ["off", "low", "high", "xhigh"]),
+      thinkingModelEntry("tp2", newestDeepSeek, ["low", "high", "max"]),
     ],
   });
   try {
@@ -2409,12 +2436,12 @@ test("in-place switch then write-ahead save failure keeps the actually-applied r
       /disk full/,
     );
     assert.equal(harness.daemon.switched.length, 1);
-    assert.equal(harness.daemon.switched[0]?.modelId, targetModelId("tp2"));
+    assert.equal(harness.daemon.switched[0]?.modelId, newestId("tp2"));
     const after = harness.store.getJob(terminal.jobId)!;
     assert.equal(after.phase.kind, "terminal");
     if (after.phase.kind === "terminal") {
       assert.equal(after.phase.runtime?.childAgentId, "child-terminal");
-      assert.equal(after.phase.runtime?.modelId, targetModelId("tp2"));
+      assert.equal(after.phase.runtime?.modelId, newestId("tp2"));
       assert.equal(after.phase.runtime?.supplier, "tp2");
       assert.equal(after.phase.runtime?.thinkingOptionId, "high");
     }

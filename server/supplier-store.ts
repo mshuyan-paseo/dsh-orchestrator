@@ -6,12 +6,14 @@ import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/pro
 import {
   clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
+  isDeepSeekModelName,
   ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
   normalizeReasoningEffortsForDsh,
   redactSecretHeaders,
   resolveRedactedHeaders,
+  RoutingRolesSchema,
   sameUrlOrigin,
   selectedThinkingLevels,
   SupplierExportBundleSchema,
@@ -19,12 +21,13 @@ import {
   type ManagedModelConfig,
   type ManagedSupplierConfig,
   type RoutingRoles,
+  type RoutingRolesUpdate,
   type SupplierExportBundle,
   type SupplierPublicView,
   type SupplierRegistryDocument,
   type ThinkingLevelKey,
 } from "../shared/suppliers.ts";
-import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
+import { LEGACY_MANUAL_DEFAULT_MODEL } from "../shared/settings.ts";
 import { resolveHighestThinkingOption, type RawProviderModel } from "./models.ts";
 import { defaultStateFilePath } from "./state-store.ts";
 
@@ -64,6 +67,10 @@ function pruneRoutingRoles(doc: SupplierRegistryDocument): void {
   }
   if (doc.routingRoles.complexModel && !remainingModelIds.has(doc.routingRoles.complexModel)) {
     doc.routingRoles.complexModel = "";
+  }
+  const scheduling = doc.routingRoles.schedulingModel.trim();
+  if (scheduling && (!remainingModelIds.has(scheduling) || !isDeepSeekModelName(scheduling))) {
+    doc.routingRoles.schedulingModel = "";
   }
 }
 
@@ -440,7 +447,9 @@ export class SupplierStore {
     if (enabledNames.length === 0) return null;
     const configured = this.#document.routingRoles.defaultModel.trim();
     if (configured && seen.has(configured)) return configured;
-    if (seen.has(DEFAULT_TARGET_MODEL)) return DEFAULT_TARGET_MODEL;
+    // 手动新建会话的历史默认不变：旧 defaultModel 为空时仍优先 qwen4-max（若目录存在），
+    // 否则第一个启用的模型。调度器已改走 schedulingModel + resolveSchedulingModel。
+    if (seen.has(LEGACY_MANUAL_DEFAULT_MODEL)) return LEGACY_MANUAL_DEFAULT_MODEL;
     return enabledNames[0]!;
   }
 
@@ -658,14 +667,21 @@ export class SupplierStore {
     });
   }
 
-  async updateRoutingRoles(routingRoles: RoutingRoles): Promise<SupplierRegistryDocument> {
+  async updateRoutingRoles(routingRoles: Partial<RoutingRoles> | RoutingRolesUpdate): Promise<SupplierRegistryDocument> {
     return this.#enqueueMutation(async () => {
       const nextDoc = this.getDocument();
-      nextDoc.routingRoles = {
-        defaultModel: routingRoles.defaultModel.trim(),
-        fastModel: routingRoles.fastModel.trim(),
-        complexModel: routingRoles.complexModel.trim(),
-      };
+      const current = nextDoc.routingRoles;
+      const next = { ...current };
+      // 省略字段保留已存值：旧三字段客户端 / 旧导出包不会误清空新增的 schedulingModel。
+      if (routingRoles.defaultModel !== undefined) next.defaultModel = routingRoles.defaultModel.trim();
+      if (routingRoles.fastModel !== undefined) next.fastModel = routingRoles.fastModel.trim();
+      if (routingRoles.complexModel !== undefined) next.complexModel = routingRoles.complexModel.trim();
+      if (routingRoles.schedulingModel !== undefined) {
+        const scheduling = routingRoles.schedulingModel.trim();
+        // 调度模型只允许 DeepSeek；其它名字永远不能成为有效选择（旧字段仍原样保留）。
+        next.schedulingModel = scheduling && isDeepSeekModelName(scheduling) ? scheduling : "";
+      }
+      nextDoc.routingRoles = RoutingRolesSchema.parse(next);
       await this.#persist(nextDoc, this.getSecretsSnapshot());
       return this.getDocument();
     });
@@ -750,11 +766,16 @@ export class SupplierStore {
       }
 
       if (params.routingRoles) {
-        nextDoc.routingRoles = {
-          defaultModel: params.routingRoles.defaultModel?.trim() ?? nextDoc.routingRoles.defaultModel,
-          fastModel: params.routingRoles.fastModel?.trim() ?? nextDoc.routingRoles.fastModel,
-          complexModel: params.routingRoles.complexModel?.trim() ?? nextDoc.routingRoles.complexModel,
-        };
+        const current = nextDoc.routingRoles;
+        const next = { ...current };
+        if (params.routingRoles.defaultModel !== undefined) next.defaultModel = params.routingRoles.defaultModel.trim();
+        if (params.routingRoles.fastModel !== undefined) next.fastModel = params.routingRoles.fastModel.trim();
+        if (params.routingRoles.complexModel !== undefined) next.complexModel = params.routingRoles.complexModel.trim();
+        if (params.routingRoles.schedulingModel !== undefined) {
+          const scheduling = params.routingRoles.schedulingModel.trim();
+          next.schedulingModel = scheduling && isDeepSeekModelName(scheduling) ? scheduling : "";
+        }
+        nextDoc.routingRoles = RoutingRolesSchema.parse(next);
       }
 
       // 导入尤其是 mode: "replace" 后，清理指向已不存在 model.id 的路由角色。
@@ -773,10 +794,25 @@ export class SupplierStore {
       throw new Error("导入内容不是合法的 JSON 格式");
     }
     const bundle = SupplierExportBundleSchema.parse(parsed);
+    const rawRoutingRoles = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as { routingRoles?: unknown }).routingRoles
+      : undefined;
+    const carriesSchedulingModel = Boolean(
+      rawRoutingRoles && typeof rawRoutingRoles === "object" && !Array.isArray(rawRoutingRoles)
+      && Object.prototype.hasOwnProperty.call(rawRoutingRoles, "schedulingModel"),
+    );
+    // 旧导出包没有 schedulingModel：仅传递它真实携带的旧三字段，merge 导入时保留本机现有调度选择。
+    const incomingRoles: Partial<RoutingRoles> = carriesSchedulingModel
+      ? bundle.routingRoles
+      : {
+          defaultModel: bundle.routingRoles.defaultModel,
+          fastModel: bundle.routingRoles.fastModel,
+          complexModel: bundle.routingRoles.complexModel,
+        };
     return this.importSuppliers({
       suppliers: bundle.suppliers,
       secrets: bundle.secrets,
-      routingRoles: bundle.routingRoles,
+      routingRoles: incomingRoles,
       mode,
       stripExternalApiKeyEnv: true,
     });

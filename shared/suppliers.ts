@@ -4,6 +4,56 @@ import { MODEL_THINKING_ORDER } from "./settings.ts";
 export const REDACTED_SECRET_PLACEHOLDER = "[REDACTED]" as const;
 
 /**
+ * DeepSeek 系列判定（派单 141）：只认模型名中的独立 deepseek 族标识，大小写不敏感；
+ * 允许 `deepseek`、`deepseek-v4.1-flash-1214`、`DeepSeek-V3` 及带路径/供应商前缀的写法，
+ * 不把 `notdeepseek` 之类的名字误判为 DeepSeek。不含任何写死的版本号或日期。
+ */
+export function isDeepSeekModelName(modelName: string): boolean {
+  return typeof modelName === "string" && /(?:^|[-_./:\s])deepseek(?:$|[-_./:\s\d])/i.test(modelName.trim());
+}
+
+function tokenizeNaturalName(value: string): string[] {
+  return value.toLowerCase().match(/\d+|\D+/g) ?? [];
+}
+
+/** Natural ascending comparison: numeric runs compare as numbers, text runs lexicographically. */
+function naturalCompareNames(left: string, right: string): number {
+  const a = tokenizeNaturalName(left);
+  const b = tokenizeNaturalName(right);
+  const length = Math.max(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    const x = a[index];
+    const y = b[index];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) {
+      const xn = x.replace(/^0+(?=\d)/, "");
+      const yn = y.replace(/^0+(?=\d)/, "");
+      if (xn.length !== yn.length) return xn.length - yn.length;
+      if (xn !== yn) return xn < yn ? -1 : 1;
+      continue;
+    }
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  // Case-only differences still get a deterministic order independent of catalog order.
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Sort comparator for auto-updating DeepSeek model names: negative means `left` is newer /
+ * preferred and should come first. Numeric runs compare naturally, so v4.10 > v4.9 and
+ * v4.1-flash-1214 > v4.1-flash-1017; a higher dotted version always wins over an older one,
+ * and a trailing build/date stamp breaks ties within the same version. The rule is total,
+ * deterministic and independent of the live catalog's enumeration order.
+ */
+export function compareDeepSeekModelNames(left: string, right: string): number {
+  const ascending = naturalCompareNames(left, right);
+  return ascending === 0 ? 0 : -ascending;
+}
+
+/**
  * 禁止出现在会被拼入提示词、工具描述、通知等配置来源字符串中的字符：
  * 换行（\r、\n）、所有 ASCII/Latin-1 控制字符、反引号。
  * 这些字符会破坏 prompt 结构或被利用为注入向量。
@@ -489,23 +539,59 @@ export const ManagedSupplierConfigSchema = z.object({
 });
 export type ManagedSupplierConfig = z.infer<typeof ManagedSupplierConfigSchema>;
 
+const routingRoleText = (label: string) =>
+  z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: `${label}不能包含换行、控制字符或反引号`,
+  });
+
+const schedulingModelText = z
+  .string()
+  .trim()
+  .default("")
+  .refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+    message: "调度模型不能包含换行、控制字符或反引号",
+  })
+  .refine((value) => value === "" || isDeepSeekModelName(value), {
+    message: "调度模型只能选择 DeepSeek 系列模型",
+  });
+
+/**
+ * 供应商注册表的持久化路由字段（派单 141）。
+ * - `defaultModel/fastModel/complexModel` 是历史持久化字段，继续原样读取、导出，不迁移、不丢弃；
+ *   其中 `defaultModel` 仍是手动新建托管 DSH 会话的默认模型来源，行为保持不变。
+ * - `schedulingModel` 是新增的专用调度模型选择：只允许空（自动）或 DeepSeek 系列模型名，
+ *   仅由 dsh_dispatch / dsh_followup / 切源与恢复路径使用。旧文档缺失该字段时默认空（自动）。
+ */
 export const RoutingRolesSchema = z.object({
-  defaultModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
-    message: "默认模型不能包含换行、控制字符或反引号",
-  }),
-  fastModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
-    message: "快速模型不能包含换行、控制字符或反引号",
-  }),
-  complexModel: z.string().trim().default("").refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
-    message: "复杂模型不能包含换行、控制字符或反引号",
-  }),
+  defaultModel: routingRoleText("默认模型"),
+  fastModel: routingRoleText("快速模型"),
+  complexModel: routingRoleText("复杂模型"),
+  schedulingModel: schedulingModelText,
 });
 export type RoutingRoles = z.infer<typeof RoutingRolesSchema>;
+
+/** RPC 更新入参：每个字段都可省略，省略表示保留已存值（兼容旧三字段客户端与旧导出包）。 */
+export const RoutingRolesUpdateSchema = z.object({
+  defaultModel: routingRoleText("默认模型").optional(),
+  fastModel: routingRoleText("快速模型").optional(),
+  complexModel: routingRoleText("复杂模型").optional(),
+  schedulingModel: z
+    .string()
+    .trim()
+    .refine((value) => !PROMPT_CONFIG_TEXT_PATTERN.test(value), {
+      message: "调度模型不能包含换行、控制字符或反引号",
+    })
+    .refine((value) => value === "" || isDeepSeekModelName(value), {
+      message: "调度模型只能选择 DeepSeek 系列模型",
+    })
+    .optional(),
+});
+export type RoutingRolesUpdate = z.infer<typeof RoutingRolesUpdateSchema>;
 
 export const SupplierRegistryDocumentSchema = z.object({
   version: z.literal(1).default(1),
   suppliers: z.array(ManagedSupplierConfigSchema).default([]),
-  routingRoles: RoutingRolesSchema.default({ defaultModel: "", fastModel: "", complexModel: "" }),
+  routingRoles: RoutingRolesSchema.default({ defaultModel: "", fastModel: "", complexModel: "", schedulingModel: "" }),
 });
 export type SupplierRegistryDocument = z.infer<typeof SupplierRegistryDocumentSchema>;
 
@@ -528,7 +614,7 @@ export const SupplierExportBundleSchema = z.object({
   exportedAt: z.number(),
   includeSecrets: z.boolean().default(false),
   suppliers: z.array(ManagedSupplierConfigSchema),
-  routingRoles: RoutingRolesSchema.default({ defaultModel: "", fastModel: "", complexModel: "" }),
+  routingRoles: RoutingRolesSchema.default({ defaultModel: "", fastModel: "", complexModel: "", schedulingModel: "" }),
   secrets: z.record(z.string(), z.string()).optional(),
 });
 export type SupplierExportBundle = z.infer<typeof SupplierExportBundleSchema>;

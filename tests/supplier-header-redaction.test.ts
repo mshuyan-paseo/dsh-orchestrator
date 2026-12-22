@@ -94,8 +94,8 @@ test("DSH-L1: getRegistryState redacts secret headers in both suppliers and docu
   assert.equal(serialized.includes("sk-header-secret-abc123"), false, "registry RPC payload must not leak secret headers");
   assert.equal(serialized.includes("token-secret-def456"), false);
   assert.equal(serialized.includes("auth-secret-ghi789"), false);
-  // routingRoles remain untouched for the client role selectors.
-  assert.deepEqual(state.document.routingRoles, { defaultModel: "", fastModel: "", complexModel: "" });
+  // routingRoles 保留旧三字段并新增独立调度模型字段（默认自动为空）；脱敏不改变任何路由值。
+  assert.deepEqual(state.document.routingRoles, { defaultModel: "", fastModel: "", complexModel: "", schedulingModel: "" });
 });
 
 test("DSH-L1: edit->save round trip with [REDACTED] placeholders preserves stored header values", async (t) => {

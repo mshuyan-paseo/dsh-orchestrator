@@ -35,6 +35,7 @@ import {
   compatForPreset,
   inferModelDefaults,
   inferOfficialThinkingProfile,
+  isDeepSeekModelName,
   reasoningEffortsFromLevels,
   selectedThinkingLevels,
   slugifySupplierId,
@@ -498,19 +499,29 @@ export function SupplierManagerSection({
   const isLocked = pendingOps.save > 0 || pendingOps.delete > 0 || pendingOps.import > 0 || pendingOps.export > 0;
 
   const suppliers = registry?.suppliers ?? [];
-  const enabledModelOptions = useMemo(() => {
+  // 派单 141：设置页只保留一个“调度模型（DeepSeek）”选择。旧 defaultModel/fastModel/complexModel
+  // 仍保存在 registry.document.routingRoles 中且不被本控件改写；旧 defaultModel 继续服务手动新会话。
+  const deepSeekModelOptions = useMemo(() => {
     const seen = new Set<string>();
-    const options: { label: string; value: string }[] = [{ label: "自动决策（默认）", value: "" }];
+    const options: { label: string; value: string }[] = [{ label: "自动（DeepSeek 最新版本）", value: "" }];
     for (const s of suppliers) {
       if (!s.enabled) continue;
       for (const m of s.models) {
-        if (seen.has(m.id)) continue;
+        if (seen.has(m.id) || !isDeepSeekModelName(m.id)) continue;
         seen.add(m.id);
         options.push({ label: m.name === m.id ? m.id : `${m.name} (${m.id})`, value: m.id });
       }
     }
     return options;
   }, [suppliers]);
+  const storedSchedulingModel = registry?.document.routingRoles?.schedulingModel?.trim() ?? "";
+  const schedulingModelValue = storedSchedulingModel && deepSeekModelOptions.some((option) => option.value === storedSchedulingModel)
+    ? storedSchedulingModel
+    : "";
+  const hasAvailableDeepSeekModel = deepSeekModelOptions.length > 1;
+  const schedulingModelHint = hasAvailableDeepSeekModel
+    ? "调度固定使用 DeepSeek（dsh_dispatch / dsh_followup 不再接受模型选择）；自动 = 设置指定可用 DeepSeek 时优先，否则取实时目录最新版本"
+    : "未发现可用的 DeepSeek 模型：DSH 调度固定只使用 DeepSeek，不会改用其他模型；请在下方供应商中添加并启用 DeepSeek 模型";
 
   const openAddDraft = () => {
     draftSessionRef.current += 1;
@@ -1807,48 +1818,39 @@ export function SupplierManagerSection({
           </View>,
         ]}
 
-        {enabledModelOptions.length > 1 && registry && [
-          <Text key="roles-heading" style={{ color, fontWeight: "600", fontSize: 13 }}>调度模型角色（用于新会话默认及主代理智能委派）</Text>,
-          ...(
-              [
-                ["defaultModel", "默认主力模型", "未指定模型时优先使用的通用模型"],
-                ["fastModel", "轻量快速模型", "主代理做只读检索、快速修改时推荐使用的模型"],
-                ["complexModel", "复杂高难模型", "主代理遇跨模块架构/深层 Bug 时推荐的模型"],
-              ] as const
-            ).map(([field, label, hint]) => (
-              <RoutingRoleSelect
-                key={field}
-                field={field}
-                testID={`dsh-role-${field}`}
-                label={label}
-                hint={hint}
-                value={registry.document.routingRoles[field]}
-                options={enabledModelOptions}
-                disabled={isLocked || hasRegistryLoadError}
-                onValueChange={(value) => {
-                  if (hasRegistryLoadError) return;
-                  if (isLockedNow() || isPendingNow("save")) return;
-                  const nextRoles: RoutingRoles = {
-                    ...registry.document.routingRoles,
-                    [field]: value,
-                  };
-                  beginOp("save");
-                  void rpcUpdateRoles({ routingRoles: nextRoles })
-                    .then((res) => {
-                      if (!mountedRef.current) return;
-                      applyRegistry(res.registry);
-                      toast.show(`已更新${label}`, { variant: "success" });
-                    })
-                    .catch((err) => {
-                      if (mountedRef.current) toast.error(err instanceof Error ? err.message : "更新角色失败");
-                    })
-                    .finally(() => {
-                      if (mountedRef.current) endOp("save");
-                    });
-                }}
-              />
-            )),
-        ]}
+        {registry && (
+          <RoutingRoleSelect
+            key="schedulingModel"
+            field="schedulingModel"
+            testID="dsh-role-schedulingModel"
+            label="调度模型（DeepSeek）"
+            hint={schedulingModelHint}
+            value={schedulingModelValue}
+            options={deepSeekModelOptions}
+            disabled={isLocked || hasRegistryLoadError}
+            onValueChange={(value) => {
+              if (hasRegistryLoadError) return;
+              if (isLockedNow() || isPendingNow("save")) return;
+              const nextRoles: RoutingRoles = {
+                ...registry.document.routingRoles,
+                schedulingModel: value,
+              };
+              beginOp("save");
+              void rpcUpdateRoles({ routingRoles: nextRoles })
+                .then((res) => {
+                  if (!mountedRef.current) return;
+                  applyRegistry(res.registry);
+                  toast.show("已更新调度模型（DeepSeek）", { variant: "success" });
+                })
+                .catch((err) => {
+                  if (mountedRef.current) toast.error(err instanceof Error ? err.message : "更新调度模型失败");
+                })
+                .finally(() => {
+                  if (mountedRef.current) endOp("save");
+                });
+            }}
+          />
+        )}
 
         <View style={{ marginTop: 12, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, gap: 8 }}>
           <Pressable

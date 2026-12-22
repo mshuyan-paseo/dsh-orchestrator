@@ -12,7 +12,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { buildOrchestratorPrompt } from "../server/prompt.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
-import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
+import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, getSupplierRegistry, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
 import { compatForPreset, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
@@ -448,7 +448,7 @@ test("dsh_pool_status refreshes the catalog by default and reuses cache when dis
   }
 });
 
-test("dispatch/followup accept optional model and thinkingOptionId; pool_status can query a specific model", async () => {
+test("dispatch/followup drop legacy model and keep only thinkingOptionId; pool_status can still query a specific model", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-selection-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -477,11 +477,17 @@ test("dispatch/followup accept optional model and thinkingOptionId; pool_status 
     const followup = opened.tools.find((tool) => tool.name === "dsh_followup")!;
     const statusTool = opened.tools.find((tool) => tool.name === "dsh_pool_status")!;
 
-    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", model: "glm-5.3", thinkingOptionId: "high" }).success, true);
+    const legacyDispatch = dispatch.input.safeParse({ title: "t", prompt: "p", model: "glm-5.3", thinkingOptionId: "high" });
+    assert.equal(legacyDispatch.success, true, "旧调用夹带 model 不得报错中断");
+    assert.equal("model" in (legacyDispatch as { data?: Record<string, unknown> }).data!, false, "公开入参不再暴露/保留 model");
+    assert.equal((legacyDispatch as { data?: { thinkingOptionId?: string } }).data?.thinkingOptionId, "high");
     assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", thinkingOptionId: "bogus" }).success, false);
-    assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p", model: "   " }).success, false);
     assert.equal(dispatch.input.safeParse({ title: "t", prompt: "p" }).success, true);
-    assert.equal(followup.input.safeParse({ jobId: "j", prompt: "p", model: "glm-5.3", thinkingOptionId: "max" }).success, true);
+    assert.equal("model" in (dispatch.input as unknown as { shape: Record<string, unknown> }).shape, false);
+    const legacyFollowup = followup.input.safeParse({ jobId: "j", prompt: "p", model: "glm-5.3", thinkingOptionId: "max" });
+    assert.equal(legacyFollowup.success, true);
+    assert.equal("model" in (legacyFollowup as { data?: Record<string, unknown> }).data!, false);
+    assert.equal("model" in (followup.input as unknown as { shape: Record<string, unknown> }).shape, false);
     assert.equal(followup.input.safeParse({ jobId: "j", prompt: "p", thinkingOptionId: "nope" }).success, false);
     assert.equal(statusTool.input.safeParse({ model: "glm-5.3" }).success, true);
 
@@ -491,22 +497,25 @@ test("dispatch/followup accept optional model and thinkingOptionId; pool_status 
     };
     assert.equal(glmStatus.structuredContent.targetModel, "glm-5.3");
     assert.equal(glmStatus.structuredContent.canDispatch, true);
-    assert.equal(glmStatus.structuredContent.effectiveThinkingOptionId, "max");
+    assert.equal(glmStatus.structuredContent.effectiveThinkingOptionId, "high", "默认档位改为 high，不再自动选最高档");
     assert.equal(glmStatus.structuredContent.availableModels.length, 2);
 
     const defaultStatus = (await statusTool.execute({}, context)) as { structuredContent: { targetModel: string } };
     assert.equal(defaultStatus.structuredContent.targetModel, DEFAULT_TARGET_MODEL);
 
-    // End-to-end: dispatching with an explicit model pins it and creates the child on that model.
+    // End-to-end: a legacy explicit glm model is ignored; dispatch locks DeepSeek and reports the actual model.
     const dispatched = (await dispatch.execute(
       { title: "glm task", prompt: "do work", model: "glm-5.3", thinkingOptionId: "high" },
       context,
-    )) as { structuredContent: { status: string; jobId: string; modelId: string; thinkingOptionId: string } };
+    )) as { structuredContent: { status: string; jobId: string; modelId: string; model: string; modelName: string; targetModel: string; thinkingOptionId: string } };
     assert.equal(dispatched.structuredContent.status, "dispatched");
-    assert.equal(dispatched.structuredContent.modelId, JSON.stringify(["tp2", "glm-5.3"]));
+    assert.equal(dispatched.structuredContent.modelId, JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]));
+    assert.equal(dispatched.structuredContent.model, DEFAULT_TARGET_MODEL);
+    assert.equal(dispatched.structuredContent.modelName, DEFAULT_TARGET_MODEL);
+    assert.equal(dispatched.structuredContent.targetModel, DEFAULT_TARGET_MODEL);
     assert.equal(dispatched.structuredContent.thinkingOptionId, "high");
     const created = paseo.created[0] as { config?: { provider?: string; thinkingOptionId?: string } };
-    assert.equal(created.config?.provider, `dsh-managed/${JSON.stringify(["tp2", "glm-5.3"])}`);
+    assert.equal(created.config?.provider, `dsh-managed/${JSON.stringify(["tp1", DEFAULT_TARGET_MODEL])}`);
     assert.equal(created.config?.thinkingOptionId, "high");
   } finally {
     await cleanup();
@@ -698,6 +707,7 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
 
     const modelA = inferModelDefaults("custom-fast-1");
     const modelB = inferModelDefaults("qwen4-max");
+    const modelC = inferModelDefaults("deepseek-v4.1-flash-1214");
     const upsertRpc = fake.rpcs.get(upsertSupplier.name)!;
     const upsertRes = await upsertRpc(
       {
@@ -713,6 +723,7 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
           models: [
             { id: modelA.id, name: modelA.name, contextWindow: modelA.contextWindow, maxTokens: modelA.maxTokens, input: modelA.input, reasoningEfforts: modelA.reasoningEfforts },
             { id: modelB.id, name: modelB.name, contextWindow: modelB.contextWindow, maxTokens: modelB.maxTokens, input: modelB.input, reasoningEfforts: modelB.reasoningEfforts },
+            { id: modelC.id, name: modelC.name, contextWindow: modelC.contextWindow, maxTokens: modelC.maxTokens, input: modelC.input, reasoningEfforts: modelC.reasoningEfforts },
           ],
         },
         apiKey: "sk-layer1-secret",
@@ -725,7 +736,7 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
     assert.equal(paseo.refreshCalls, 1);
 
     await fake.rpcs.get(updateRoutingRoles.name)!(
-      { routingRoles: { defaultModel: "qwen4-max", fastModel: "custom-fast-1", complexModel: "qwen4-max" } },
+      { routingRoles: { defaultModel: "qwen4-max", fastModel: "custom-fast-1", complexModel: "qwen4-max", schedulingModel: modelC.id } },
       { paseo: api },
     );
 
@@ -739,14 +750,22 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
     const acpWritten = await readFile(join(dshHome, "profiles", "acp", "cordis.patch.yml"), "utf8");
     assert.ok(acpWritten.includes("tp-layer1"));
 
-    // 3. Re-enable orchestration (refresh settingsGate via getSnapshot) -> next agent.open.before injects dynamic models & roles cleanly
+    // 3. Re-enable orchestration -> next agent.open.before injects only the fixed DeepSeek scheduling
+    //    model and its declared thinking levels; legacy roles remain persisted but stop steering prompts.
     fake.setReady({ enabled: true });
     await fake.rpcs.get(getSnapshot.name)!({}, { paseo: api });
+    const registryAfterRoles = await fake.rpcs.get(getSupplierRegistry.name)!({}, { paseo: api });
+    assert.equal(registryAfterRoles.document.routingRoles.schedulingModel, modelC.id);
+    assert.equal(registryAfterRoles.document.routingRoles.defaultModel, "qwen4-max");
+    assert.equal(registryAfterRoles.document.routingRoles.fastModel, "custom-fast-1");
     const enabledOpen = await fake.hooks.get("agent.open.before")!({ request: openRequest("claude") });
     assert.ok(enabledOpen);
     const joinedPrompt = (enabledOpen.appendSystemPrompt as string[]).join("\n");
-    assert.ok(joinedPrompt.includes("custom-fast-1"));
-    assert.ok(joinedPrompt.includes("qwen4-max"));
+    assert.ok(joinedPrompt.includes(modelC.id));
+    assert.ok(joinedPrompt.includes("推理等级自主决策（调度模型固定为 DeepSeek"));
+    assert.ok(joinedPrompt.includes("已采用设置指定的可用 DeepSeek"));
+    assert.ok(!joinedPrompt.includes("custom-fast-1"));
+    assert.ok(!joinedPrompt.includes("qwen4-max"));
   } finally {
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
@@ -1845,10 +1864,9 @@ test("B-DSH-2: entry registers the pool usage source default-off and the setting
   }
 });
 
-// Dispatch 44-Y / B1-5: the dsh_dispatch `model` parameter description must not hardcode
-// example model names (they go stale as the catalog changes); it points at the authoritative
-// live list instead. Covers both the pool-status-available and pool-status-blocked variants.
-test("dsh_dispatch model parameter description carries no hardcoded example model names", async () => {
+// 派单 141：dsh_dispatch / dsh_followup 不再暴露 model 入参（旧调用多余键被剥离且不报错）；
+// 描述只保留 DeepSeek 固定模型 + 推理等级决策，不写死带日期的模型名。覆盖池状态工具可用/禁用两态。
+test("dsh_dispatch/followup schemas drop model and descriptions carry only fixed-DeepSeek thinking guidance", async () => {
   const home = await mkdtemp(join(tmpdir(), "dsh-entry-desc-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -1869,29 +1887,40 @@ test("dsh_dispatch model parameter description carries no hardcoded example mode
   const fake = fakeServer();
   const cleanup = createServerContribution({ createDaemonClient: () => new EntryDaemon() as never, createAclCleanupScheduler: noopAclCleanupScheduler })(fake.server);
   try {
-    const modelDescription = async (disabledTools: string[] = []): Promise<string> => {
+    const toolDescriptions = async (disabledTools: string[] = []) => {
       const request = { ...openRequest(), capabilities: { tools: true, disabledTools, appendSystemPrompt: true, mcpServers: false } };
       const opened = (await fake.hooks.get("agent.open.before")!({ request }, { paseo: api, signal: new AbortController().signal })) as {
-        tools: Array<{ name: string; input: unknown }>;
+        tools: Array<{ name: string; description?: string; input: unknown }>;
       };
       const dispatch = opened.tools.find((tool) => tool.name === "dsh_dispatch")!;
-      const shape = (dispatch.input as { shape: { model: { description?: string } } }).shape;
-      return shape.model.description ?? "";
+      const followup = opened.tools.find((tool) => tool.name === "dsh_followup")!;
+      return {
+        dispatch,
+        followup,
+        dispatchShape: (dispatch.input as { shape: Record<string, unknown> }).shape,
+        followupShape: (followup.input as { shape: Record<string, unknown> }).shape,
+      };
     };
 
     for (const disabled of [[], ["dsh_pool_status"]]) {
-      const description = await modelDescription(disabled);
-      assert.ok(description.length > 0, "model parameter keeps a description");
-      assert.ok(!description.includes("kimi-k2.7-code"), "no stale example model name");
-      assert.ok(!description.includes("deepseek-v4.1-flash-1017"), "no stale example model name");
-      assert.ok(!description.includes("glm-5.4"), "no hardcoded example model name");
-      assert.ok(!/如\s*qwen4-max/.test(description), "no hardcoded example list");
-      assert.ok(description.includes("自主选择"), "keeps the quality-first self-selection guidance");
-      assert.ok(description.includes("省略"), "keeps the omit-for-default guidance");
+      const { dispatch, followup, dispatchShape, followupShape } = await toolDescriptions(disabled);
+      assert.equal("model" in dispatchShape, false, "dsh_dispatch must not expose model");
+      assert.equal("model" in followupShape, false, "dsh_followup must not expose model");
+      assert.ok("thinkingOptionId" in dispatchShape && "thinkingOptionId" in followupShape);
+      const description = dispatch.description ?? "";
+      const followupDescription = followup.description ?? "";
+      assert.ok(description.includes("调度模型固定为 DeepSeek"));
+      assert.ok(description.includes("省略时默认 high"));
+      assert.ok(description.includes("旧调用若传入 model 会被忽略且不会报错"));
+      assert.ok(!/1017|1214|kimi-k2\.7-code|glm-5\.4|qwen4-max/.test(description), "no hardcoded/stale model names");
+      assert.ok(!description.includes("可选 model") && !description.includes("自主选择"));
+      assert.ok(followupDescription.includes("调度模型同样固定为 DeepSeek"));
+      assert.ok(followupDescription.includes("只提高推理等级、不更换模型"));
+      assert.ok(!followupDescription.includes("可选 model") && !followupDescription.includes("更擅长"));
       if (disabled.includes("dsh_pool_status")) {
         assert.ok(!description.includes("dsh_pool_status"), "no pointer to a tool the session cannot call");
       } else {
-        assert.ok(description.includes("dsh_pool_status") && description.includes("availableModels"), "points at the authoritative live list");
+        assert.ok(description.includes("dsh_pool_status") && description.includes("effectiveThinkingOptionId"), "points at the authoritative live DeepSeek status");
       }
     }
   } finally {

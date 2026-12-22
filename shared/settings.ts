@@ -10,8 +10,31 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const DELEGATION_MODES = ["cost_first", "balanced", "heavy_only"] as const;
 export type DelegationMode = (typeof DELEGATION_MODES)[number];
 
-export const DEFAULT_TARGET_MODEL = "qwen4-max";
-export const DEFAULT_THINKING_OPTION: ThinkingLevel = "auto";
+/**
+ * 调度模型族（派单 141）：DSH 调度只允许 DeepSeek 系列，具体模型名从实时目录解析，
+ * 不写死任何带日期后缀的版本名。此常量仅作“期望的 DeepSeek 族”标识与无模型时的错误目标名。
+ */
+export const SCHEDULING_MODEL_FAMILY = "deepseek";
+/** 旧调度默认常量名保留导出以兼容调用方；语义已收敛为 DeepSeek 族标识。 */
+export const DEFAULT_TARGET_MODEL = SCHEDULING_MODEL_FAMILY;
+
+/**
+ * 手动新建 DSH 会话（非调度子代理）沿用的历史默认模型：`routingRoles.defaultModel`
+ * 为空且目录中存在该模型时，托管目录仍把它标记为默认。调度器不再读取它作为目标模型。
+ */
+export const LEGACY_MANUAL_DEFAULT_MODEL = "qwen4-max";
+
+/** 调度任务省略推理等级时的默认值（派单 141）：high，模型未声明时取最接近的已声明档。 */
+export const DEFAULT_THINKING_OPTION: ThinkingLevel = "high";
+/** 手动会话省略/auto 时仍沿用原有语义：自动取所选模型最高档，不随调度默认值变化。 */
+export const DEFAULT_MANUAL_THINKING_OPTION: ThinkingLevel = "auto";
+
+/**
+ * 调度推理等级的唯一口径文本（派单 141 §3.1.6 / §3.2.1）。DSH 提示词与工具描述直接使用；
+ * cross-host-orchestrator 的提示词逐字保留同一段，两仓测试各有一条断言防止口径漂移。
+ */
+export const SCHEDULING_THINKING_POLICY =
+  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。";
 export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 
 /**

@@ -4,7 +4,7 @@ import { THINKING_LEVELS } from "./settings.ts";
 import {
   DiscoveredModelSchema,
   ManagedSupplierConfigSchema,
-  RoutingRolesSchema,
+  RoutingRolesUpdateSchema,
   SupplierPublicViewSchema,
   SupplierRegistryDocumentSchema,
 } from "./suppliers.ts";
@@ -224,7 +224,7 @@ export const reorderSupplier = defineRpc({
 export const updateRoutingRoles = defineRpc({
   name: "dsh-orchestrator.suppliers.routing-roles",
   input: z.object({
-    routingRoles: RoutingRolesSchema,
+    routingRoles: RoutingRolesUpdateSchema,
   }),
   output: z.object({
     registry: SupplierRegistryStateSchema,

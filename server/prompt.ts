@@ -1,7 +1,8 @@
 import type { PluginSessionOpenCapabilities } from "@getpaseo/plugin/server";
 import type { AvailableModel } from "../shared/contracts.ts";
 import type { RoutingRoles } from "../shared/suppliers.ts";
-import { DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
+import { SCHEDULING_THINKING_POLICY, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { isDshProvider } from "./models.ts";
 
 /** Orchestrator tools the plugin can attach to a session, in injection order. */
@@ -51,17 +52,6 @@ export function shouldInjectOrchestrator(
   return !(typeof parentLabel === "string" && parentLabel.trim().length > 0);
 }
 
-/**
- * Complexity-tiered model/thinking selection reference shared by the orchestrator prompt and the
- * dispatch tool description. DSH suppliers have ample quota, so the main session should pick by
- * task complexity rather than worry about call cost.
- */
-const MODEL_SELECTION_TIERS =
-  "确定性高的只读摸底 / 跨目录检索 / 简单机械修改：`model: \"deepseek-v4.1-flash-1017\", thinkingOptionId: \"high\"`（质量有把握前提下提速）；" +
-  "中等功能实现 / 重构 / 写单测 / 常规排障：`model: \"qwen4-max\", thinkingOptionId: \"xhigh\"`（质量优先，避免降档返工）；" +
-  "复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：`model: \"qwen4-max\", thinkingOptionId: \"max\"`（最高质量）；" +
-  "其他已启用的编程/通用模型可作备选，或某模型全源受限时切换。";
-
 const CONTROL_CHARACTERS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/g;
 
 /**
@@ -87,94 +77,40 @@ export function quotePromptJsonLiteral(value: string): string {
   return JSON.stringify(sanitizePromptConfigText(value));
 }
 
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /**
- * Generic suffix tokens must keep strict separator boundaries on BOTH sides: "max" must never hit
- * "minimax-*" and "mini" must never hit "gemini-*". Pure-letter family words (qwen/deepseek/glm/
- * kimi/claude/gemini/llama/minimax/gpt/o/...) additionally allow a version digit right after the
- * family prefix, so "qwen" matches "qwen4-max" / "qwen3-coder-plus" while the leading boundary
- * stays strict for every token.
+ * 派单 141：调度模型由程序固定为 DeepSeek，提示词只提供“当前实时解析到哪个 DeepSeek 模型、
+ * 它实际声明了哪些推理档位”以及统一的等级决策口径。绝不列其他模型的擅长项，也不引导 AI
+ * 自选/改选模型；模型名来自实时目录并做单行清洗，不含写死的日期后缀。
  */
-const GENERIC_SUFFIX_TOKENS = new Set(["max", "mini", "flash", "pro", "reasoner", "lite", "turbo", "plus", "air", "nano", "ultra"]);
-
-function matchesModelToken(modelName: string, token: string): boolean {
-  const normalized = token.toLowerCase();
-  const familyPrefix = /^[a-z]+$/.test(normalized) && !GENERIC_SUFFIX_TOKENS.has(normalized);
-  const tailBoundary = familyPrefix ? "(?:$|[-_./\\s]|\\d)" : "(?:$|[-_./\\s])";
-  const pattern = new RegExp(`(?:^|[-_./\\s])${escapeRegExp(normalized)}${tailBoundary}`);
-  return pattern.test(modelName.toLowerCase());
-}
-
-function pickRoleModel(
-  configured: string | undefined,
-  models: readonly AvailableModel[],
-  preferredFallbacks: readonly string[],
-): AvailableModel | undefined {
-  const clean = configured?.trim();
-  if (clean) {
-    const exact = models.find((m) => m.modelName === clean) ?? models.find((m) => m.modelName.toLowerCase() === clean.toLowerCase());
-    if (exact) return exact;
-  }
-  for (const fallback of preferredFallbacks) {
-    const hit = models.find((m) => m.modelName === fallback) ?? models.find((m) => matchesModelToken(m.modelName, fallback));
-    if (hit) return hit;
-  }
-  return models[0];
-}
-
-function qualityThinkingForMedium(m: AvailableModel): string {
-  if (m.thinkingOptionIds.includes("xhigh")) return "xhigh";
-  if (m.thinkingOptionIds.includes("max")) return "max";
-  if (m.thinkingOptionIds.includes("high")) return "high";
-  return m.highestThinkingOptionId || "high";
-}
-
-export function inferModelSpecialty(modelName: string): string {
-  if (/^deepseek-v4(?:\.\d+)?-flash/i.test(modelName)) return "高速只读摸底、跨目录检索、简单机械修改";
-  if (/^deepseek-v4(?:\.\d+)?-pro|^deepseek-(?:reasoner|r1)/i.test(modelName)) return "深度推理、复杂排障与算法分析";
-  if (/^deepseek-chat/i.test(modelName)) return "轻量通用文本与快速问答";
-  if (/^kimi-k(?:2\.7|3)|^kimi-k2/i.test(modelName)) return "多文件编码实现、重构与前端/工程落地";
-  if (/^qwen4-max/i.test(modelName)) return "复杂跨模块架构、棘手深层 Bug、严苛逻辑推理";
-  if (/^qwen/i.test(modelName)) return "通用编码实现、重构与排障";
-  if (/^glm-5/i.test(modelName)) return "通用编码实现、单测编写与常规排障";
-  if (/^minimax-m2/i.test(modelName)) return "长上下文理解与常规编码";
-  if (/^(?:o[134]|gpt-[56])/i.test(modelName)) return "高难推理、代码审查与复杂调试";
-  return "通用任务执行";
-}
-
-function buildDynamicModelSelectionTiers(context?: DynamicPromptContext): string {
+function buildSchedulingGuidance(context?: DynamicPromptContext): string {
+  const decisionPolicy = `推理等级由你根据任务复杂度自主决定（只决定 \`thinkingOptionId\`，不选择模型）：${SCHEDULING_THINKING_POLICY}`;
   const models = context?.availableModels;
-  if (!models || models.length === 0) return MODEL_SELECTION_TIERS;
-
-  const roles = context?.routingRoles;
-  const defaultM = pickRoleModel(roles?.defaultModel, models, [DEFAULT_TARGET_MODEL, "qwen", "deepseek"]);
-  const fastM = pickRoleModel(roles?.fastModel, models, ["deepseek-v4.1-flash-1017", "flash", "mini"]) ?? defaultM!;
-  const codingM = roles?.defaultModel?.trim()
-    ? defaultM!
-    : (pickRoleModel(undefined, models, ["kimi-k2.7-code", "kimi-k2", DEFAULT_TARGET_MODEL, "glm-5", "qwen"]) ?? defaultM!);
-  const complexM = pickRoleModel(roles?.complexModel, models, ["qwen4-max", "max", "reasoner"]) ?? defaultM!;
-
-  const highOrBest = (m: AvailableModel) =>
-    m.thinkingOptionIds.includes("high") ? "high" : m.highestThinkingOptionId || "high";
-  const maxOrBest = (m: AvailableModel) => m.highestThinkingOptionId || "high";
-
-  const modelSummary = models
-    .map((m) => {
-      const safeModelName = sanitizePromptConfigText(m.modelName);
-      const safeHighest = sanitizePromptConfigText(m.highestThinkingOptionId);
-      const safeThinkingIds = m.thinkingOptionIds.map(sanitizePromptConfigText).filter(Boolean);
-      const safeSpecialty = inferModelSpecialty(safeModelName);
-      return `\`${safeModelName}\`（${m.suppliers.length} 源，最高 \`${safeHighest}\`）[档位: ${safeThinkingIds.length ? safeThinkingIds.join("/") : safeHighest || "auto"}；擅长: ${safeSpecialty}]`;
-    })
-    .join("、");
-
-  return (
-    `复杂跨模块架构 / 棘手深层 Bug / 严苛算法边界：\`model: ${quotePromptJsonLiteral(complexM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(maxOrBest(complexM))}\`（最高质量）；` +
-    `中等功能实现 / 重构 / 写单测 / 常规排障：\`model: ${quotePromptJsonLiteral(codingM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(qualityThinkingForMedium(codingM))}\`（质量优先，避免降档返工）；` +
-    `确定性高的只读摸底 / 跨目录检索 / 简单机械修改：\`model: ${quotePromptJsonLiteral(fastM.modelName)}, thinkingOptionId: ${quotePromptJsonLiteral(highOrBest(fastM))}\`（质量有把握前提下提速）。` +
-    `当前已启用模型：${modelSummary}，请按任务特性自主选用最匹配模型，某模型全源受限时可改选其他可用模型。`
-  );
+  const deepSeekModels = (models ?? [])
+    .filter((model) => isDeepSeekModelName(model.modelName))
+    .slice()
+    .sort((left, right) => compareDeepSeekModelNames(left.modelName, right.modelName));
+  const fixed =
+    "调度模型固定为 DeepSeek，由插件从实时模型目录解析：设置中指定了可用 DeepSeek 时优先使用，否则自动取最新版本（不写死带日期的模型名）。你只决定推理等级，不选择也不能改选模型；旧调用若传入 model 会被忽略且不会报错，返回值会写明实际使用的模型。";
+  if (!models || models.length === 0) {
+    return `${fixed}具体模型以派发时的实时目录为准。${decisionPolicy}`;
+  }
+  if (deepSeekModels.length === 0) {
+    return `${fixed}当前实时目录未发现可用的 DeepSeek 模型：派发会返回 \`no_models\`，不会改用其他模型，请由主会话直接接手。${decisionPolicy}`;
+  }
+  const preferred = context?.routingRoles?.schedulingModel?.trim() ?? "";
+  const chosen =
+    deepSeekModels.find((model) => model.modelName === preferred) ??
+    deepSeekModels.find((model) => model.modelName.toLowerCase() === preferred.toLowerCase()) ??
+    deepSeekModels[0]!;
+  const safeName = sanitizePromptConfigText(chosen.modelName);
+  const safeLevels = chosen.thinkingOptionIds.map(sanitizePromptConfigText).filter(Boolean);
+  const levelText = safeLevels.length ? safeLevels.join("/") : "以模型实际声明为准";
+  const sourceText = preferred && isDeepSeekModelName(preferred)
+    ? chosen.modelName.toLowerCase() === preferred.toLowerCase()
+      ? "已采用设置指定的可用 DeepSeek"
+      : "设置指定的 DeepSeek 当前不可用，已自动取实时目录最新版本"
+    : "未指定时自动取实时目录最新版本";
+  return `${fixed}当前实时解析到 \`${safeName}\`（${chosen.suppliers.length} 个供应商，已声明推理档位：${levelText}；${sourceText}）。${decisionPolicy}`;
 }
 
 export function buildDispatchToolDescription(
@@ -185,17 +121,16 @@ export function buildDispatchToolDescription(
   const permission = settings.autoAccept ? "自动批准权限 (auto_accept)" : "按默认权限流确认";
   // Only point at dsh_pool_status when the session can actually call it.
   const availability = allowedToolNames.includes("dsh_pool_status")
-    ? "当前各可用模型、供应商数量及支持档位以 dsh_pool_status 返回的 targetModel / effectiveThinkingOptionId / availableModels 为准；" +
-      "可随时调用 dsh_pool_status 获取权威实时可用性（canDispatch / availableCount / availableSuppliers / availabilityReason），" +
-      "派发前先看 canDispatch；"
-    : "派发结果会返回目标模型、生效推理等级与可用性；";
+    ? "当前 DeepSeek 调度模型、已声明档位与各供应商健康状态以 dsh_pool_status 返回的 targetModel / effectiveThinkingOptionId / suppliers 为准；" +
+      "可随时调用 dsh_pool_status 获取权威实时可用性（canDispatch / availableCount / availableSuppliers / availabilityReason），派发前先看 canDispatch；"
+    : "派发结果会写明实际使用的 DeepSeek 模型、生效推理等级与可用性；";
   return (
-    "将常规检索、编码实现、重构、排障或测试验证委托给低成本 DSH 子代理以节省主会话额度。" +
-    `插件会按供应商健康度选源、自动匹配所选模型的最高合理推理等级（${permission}），在 429 限流或配额耗尽时自动切源；` +
-    "DSH 配置的多个供应商额度充裕、无需顾虑调用费用，请根据任务复杂度自主传入可选 model 与 thinkingOptionId 选型（省略则自动使用默认模型及该模型最高推理档），优先保证质量，其次保证速度（宁可一次给足模型能力与思考深度，避免降档返工）。" +
-    `分级选型参考：${buildDynamicModelSelectionTiers(catalogContext)}` +
+    "将常规检索、编码实现、重构、排障或测试验证委托给 DSH 子代理以节省主会话额度。" +
+    `${buildSchedulingGuidance(catalogContext)}` +
+    `插件会按供应商健康度与优先级为同一 DeepSeek 模型选源（${permission}），在 429 限流或配额耗尽时只在该 DeepSeek 模型的其他可用供应商间自动切源。` +
+    "DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用，你只需根据任务复杂度选择 thinkingOptionId：宁可一次给足推理深度避免降档返工，但不要一律拉满；省略时默认 high。" +
     availability +
-    "若明确指定的模型返回 all_exhausted，可改选其他可用模型，全源耗尽会返回 all_exhausted 并附 <nextResetAt> 作为预计自动恢复参考，此时由主会话直接接手。" +
+    "若该 DeepSeek 模型的全部供应商耗尽会返回 all_exhausted 并附 <nextResetAt> 作为预计自动恢复参考；此时必须由主会话直接接手，绝不改选其他模型。" +
     "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
   );
 }
@@ -204,9 +139,10 @@ export function buildFollowupToolDescription(_settings: OrchestratorSettingsValu
   return (
     "对已结束的 DSH 任务（传入 jobId）发起验收返工或微调，优先复用原子代理上下文继续执行，" +
     "同时保留插件的自动切源、熔断保护与完成回调。" +
-    "可按需传入可选 model / thinkingOptionId 调整该任务的模型与推理等级（省略则沿用原任务选型）；" +
-    "无论复用还是切换子代理，新选型都会真实生效。DSH 供应商额度充裕、无需顾虑调用费用；返工时优先保证质量，其次保证速度、一次改对，必要时直接提高思考等级或切换更擅长该任务的模型。" +
-    "建议同一任务最多返工 1~2 轮；若仍不达标或明显超出其能力，请由主会话直接接手。"
+    "调度模型同样固定为 DeepSeek（实时目录解析，设置指定可用 DeepSeek 时优先，否则取最新版本）；旧调用传入的 model 会被忽略且不会报错，返回值写明实际使用的模型。" +
+    `返工只能调整推理等级：可按需传入 \`thinkingOptionId\` 提高该任务的等级，省略则沿用原任务等级（旧任务缺失/auto 时默认 high）。${SCHEDULING_THINKING_POLICY}` +
+    "返工升级只提高推理等级、不更换模型；已是该模型最高档仍不达标时，由主会话重审方案或直接接手，不要反复同配硬磨。" +
+    "建议同一任务最多返工 1~2 轮。"
   );
 }
 
@@ -334,7 +270,7 @@ export function buildOrchestratorPrompt(
 
   const channel = canFollowup ? "`dsh_dispatch` / `dsh_followup`" : "`dsh_dispatch`";
   const rework = canFollowup
-    ? "功能偏差或测试未过，调用 `dsh_followup`（实际工具名如 `mcp_paseo_dsh_followup`，传入 `jobId`）复用原上下文返工（同一任务建议最多 1~2 轮）；反复改不对或超出其能力时，立即由主会话直接接手。"
+    ? "功能偏差或测试未过，调用 `dsh_followup`（实际工具名如 `mcp_paseo_dsh_followup`，传入 `jobId`）复用原上下文返工（同一任务建议最多 1~2 轮）；返工升级只提高 `thinkingOptionId`，不更换模型；已是该模型最高档仍不达标时，立即由主会话重审方案或直接接手。"
     : "功能偏差或测试未过时不要重复派发同一任务，由主会话直接接手修正。";
   const poolCheck = canCheckPool
     ? "`dsh_pool_status` 是权威实时检查（默认强制刷新供应商目录，可用 `refreshModels: false` 复用缓存）：根据其返回的 `canDispatch`（以及 `availableCount` / `availableSuppliers` / `availabilityReason` / `availableModels`）判断当前是否可调用 DSH，不要仅凭历史印象猜测。"
@@ -342,16 +278,14 @@ export function buildOrchestratorPrompt(
   const recheck = canCheckPool
     ? "后续新任务需要委托前请先调用 `dsh_pool_status()` 检查 `canDispatch`：`true` 则正常派发，`false` 则主会话直接处理。"
     : "后续新任务可直接再次尝试派发，并按其返回判断是否可用。";
-  const modelSource = canCheckPool ? "从 `dsh_pool_status` 返回的 `availableModels` " : "";
-
   return [
     `【DSH 多 Agent 协作规范（当前模式：${tier.title}）】`,
-    `1. 分工原则：主会话模型能力强但额度有限、单价高；这里省的是主会话高单价额度。DSH 子代理是低成本执行代理，其本身额度充裕、无需顾虑调用费用。目标是在保证正确性的前提下，把耗上下文、耗工具轮次的调研与执行尽量委托出去，主会话专注理解意图、架构规划、验收把关与疑难兜底。为子代理选型时只按“优先保证质量，其次保证速度”决策。`,
+    `1. 分工原则：主会话模型能力强但额度有限、单价高；这里省的是主会话高单价额度。DSH 子代理是低成本执行代理，其本身额度充裕、无需顾虑调用费用。目标是在保证正确性的前提下，把耗上下文、耗工具轮次的调研与执行尽量委托出去，主会话专注理解意图、架构规划、验收把关与疑难兜底。DSH 调度模型固定为 DeepSeek，由插件按实时目录锁定；主会话只需按任务复杂度决定推理等级（见第 7 条）。`,
     `2. 触发分界线：\n   - 主会话直接做：${tier.direct}\n   - 默认优先委托 \`dsh_dispatch\`（实际工具名如 \`mcp_paseo_dsh_dispatch\`）：${tier.delegate}`,
     `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${describeBuiltinSubagentTools(provider)}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`,
     `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
     `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；${rework}`,
-    `6. 池状态与可用性检查：\n   - ${poolCheck}\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 ${channel}，以按任务自动选定模型与推理等级、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。${recheck}`,
-    `7. 模型与推理等级自动决策（优先保证质量，其次保证速度、不计 DSH 成本）：DSH 配置的多个供应商额度充裕，无需顾虑调用费用；请由你根据任务复杂度在 ${channel} 中${modelSource}自主决策 \`model\` 与 \`thinkingOptionId\`（省略参数则自动回退默认模型并采用该模型支持的最高推理档）。分级选型参考：${buildDynamicModelSelectionTiers(catalogContext)} 宁可一次给足模型与思考档位避免返工，仅对确定性高的只读摸底/检索/机械修改才选用快速模型提速。若你明确指定的某模型返回 \`all_exhausted\`，可改选其他可用模型再试一次；若所有可用模型都耗尽，立即由主会话直接接手，不要死循环重试。`,
+    `6. 池状态与可用性检查：\n   - ${poolCheck}\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 ${channel}，由插件自动锁定 DeepSeek 调度模型、按任务选择推理等级、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或 \`status: "no_models"\`（没有可用 DeepSeek，或其全部供应商耗尽）或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试，也绝不改用其他模型；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。${recheck}`,
+    `7. 推理等级自主决策（调度模型固定为 DeepSeek，只按任务选档位）：${buildSchedulingGuidance(catalogContext)} DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用；宁可一次给足推理档位避免返工，但不要一律拉满，拿不准用 high。若派发或返工返回 \`all_exhausted\`（该 DeepSeek 模型的全部供应商均已熔断或耗尽）或 \`no_models\`（实时目录没有可用 DeepSeek），立即由主会话直接接手，绝不改选其他模型，也不要死循环重试。`,
   ].join("\n");
 }

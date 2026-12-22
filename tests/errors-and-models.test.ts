@@ -12,7 +12,18 @@ import {
   parseRetryAfterMs,
   summarizeTimeline,
 } from "../server/errors.ts";
-import { ModelCatalogCache, filterMatchingCandidates, parseDshModelEntry, resolveDefaultTargetModel, resolveHighestThinkingOption, resolveThinkingOptionForCandidate, summarizeAvailableModels } from "../server/models.ts";
+import {
+  ModelCatalogCache,
+  filterMatchingCandidates,
+  parseDshModelEntry,
+  resolveDefaultTargetModel,
+  resolveHighestThinkingOption,
+  resolveManualDefaultModel,
+  resolveSchedulingModel,
+  resolveSchedulingThinkingOption,
+  resolveThinkingOptionForCandidate,
+  summarizeAvailableModels,
+} from "../server/models.ts";
 import {
   buildDispatchToolDescription,
   buildFollowupToolDescription,
@@ -22,7 +33,14 @@ import {
   shouldInjectOrchestrator,
 } from "../server/prompt.ts";
 import { SettingsGate } from "../server/settings-gate.ts";
-import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_TARGET_MODEL,
+  DEFAULT_THINKING_OPTION,
+  SCHEDULING_THINKING_POLICY,
+  type OrchestratorSettingsValues,
+} from "../shared/settings.ts";
+import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
 
 test("structured failure classification covers auth, 5xx, ambiguous and hard quota", () => {
   assert.equal(classifyStructuredUpstreamFailure({ httpStatus: 401, rawMessage: "invalid_api_key" }), "supplier_unavailable");
@@ -304,7 +322,7 @@ test("orchestrator prompt describes native subagent tools for the opening provid
   assert.ok(omittedProviderPrompt.includes(toolSelectionLine(fallbackDescription)), "omitted provider should use the generic fallback");
 });
 
-test("orchestrator prompt carries tiers, reset anchor and pool status guidance", () => {
+test("orchestrator prompt carries DeepSeek lock, reset anchor and pool status guidance", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /省额度优先/);
   assert.match(prompt, /canDispatch/);
@@ -312,47 +330,54 @@ test("orchestrator prompt carries tiers, reset anchor and pool status guidance",
   assert.match(prompt, /<nextResetAt>/);
   assert.match(prompt, /主会话/);
   assert.doesNotMatch(prompt, /之前禁止重试/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /自动匹配所选模型的最高合理推理等级/);
-  assert.doesNotMatch(buildDispatchToolDescription(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /effectiveThinkingOptionId/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableModels/);
-  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /按任务自动选定模型与推理等级/);
-  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /模型与推理等级自动决策/);
-  assert.doesNotMatch(buildOrchestratorPrompt(DEFAULT_SETTINGS), /thinkingOptionId=auto/);
-  assert.match(buildOrchestratorPrompt(DEFAULT_SETTINGS), /availableModels/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /canDispatch/);
-  assert.match(buildDispatchToolDescription(DEFAULT_SETTINGS), /availableSuppliers/);
+  const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
+  assert.match(dispatch, /固定为 DeepSeek/);
+  assert.match(dispatch, /省略时默认 high/);
+  assert.match(dispatch, /effectiveThinkingOptionId/);
+  assert.match(dispatch, /canDispatch/);
+  assert.match(dispatch, /availableSuppliers/);
+  assert.doesNotMatch(dispatch, /thinkingOptionId=auto/);
+  assert.match(prompt, /推理等级自主决策（调度模型固定为 DeepSeek/);
+  assert.match(prompt, /只决定 `thinkingOptionId`/);
+  assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
   assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
 });
 
-test("prompt and tool descriptions guide complexity-based model/thinking selection with ample quota", () => {
+test("prompt and tool descriptions guide thinking-level-only selection under the fixed DeepSeek model", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /无需顾虑调用费用/);
-  assert.match(prompt, /自主决策 `model` 与 `thinkingOptionId`/);
-  assert.match(prompt, /deepseek-v4\.1-flash-1017/);
-  assert.match(prompt, /qwen4-max/);
-  // The static fallback tiers no longer hardcode an outdated model name.
-  assert.doesNotMatch(prompt, /glm-5\.3/);
-  assert.match(prompt, /其他已启用的编程\/通用模型可作备选/);
-  assert.match(prompt, /xhigh/);
-  assert.match(prompt, /省略参数则自动回退默认模型并采用该模型支持的最高推理档/);
+  assert.ok(prompt.includes(SCHEDULING_THINKING_POLICY), "协作规范必须逐字携带与 CHO 一致的推理等级口径");
+  assert.match(prompt, /只决定 `thinkingOptionId`/);
+  assert.match(prompt, /省略时默认 high/);
+  assert.match(prompt, /绝不改选其他模型/);
   assert.match(prompt, /all_exhausted/);
   assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
+  // 不再写死任何带日期的模型名，也不列 qwen/glm 等其他模型或“改选/擅长项”旧口径。
+  assert.doesNotMatch(prompt, /1017|1214/);
+  for (const stale of ["qwen4-max", "glm-5", "kimi-k", "其他已启用的编程/通用模型可作备选", "可改选其他可用模型", "自主决策 `model`", "更擅长该任务的模型"]) {
+    assert.ok(!prompt.includes(stale), `stale prompt wording: ${stale}`);
+  }
 
   const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
   assert.match(dispatch, /无需顾虑调用费用/);
-  assert.match(dispatch, /model/);
+  assert.match(dispatch, /调度模型固定为 DeepSeek/);
   assert.match(dispatch, /thinkingOptionId/);
-  assert.match(dispatch, /deepseek-v4\.1-flash-1017/);
-  assert.match(dispatch, /省略则自动使用默认模型及该模型最高推理档/);
+  assert.ok(dispatch.includes(SCHEDULING_THINKING_POLICY));
+  assert.match(dispatch, /省略时默认 high/);
+  assert.match(dispatch, /旧调用若传入 model 会被忽略且不会报错/);
+  assert.doesNotMatch(dispatch, /1017|1214|qwen4-max|glm-5/);
+  assert.doesNotMatch(dispatch, /可选 model|可选目标模型|自主选择模型/);
   assert.doesNotMatch(dispatch, /thinkingOptionId=auto/);
-  assert.doesNotMatch(dispatch, /设置页/);
+  assert.doesNotMatch(dispatch, /默认模型及该模型最高推理档/);
 
   const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
-  assert.match(followup, /model/);
+  assert.ok(followup.includes(SCHEDULING_THINKING_POLICY));
+  assert.match(followup, /调度模型同样固定为 DeepSeek/);
   assert.match(followup, /thinkingOptionId/);
-  assert.match(followup, /沿用原任务选型/);
-  assert.match(followup, /真实生效/);
+  assert.match(followup, /省略则沿用原任务等级/);
+  assert.match(followup, /旧调用传入的 model 会被忽略且不会报错/);
+  assert.match(followup, /只提高推理等级、不更换模型/);
+  assert.doesNotMatch(followup, /可选 model|切换更擅长该任务的模型|真实生效/);
 });
 
 test("selectOrchestratorTools honours tools: false and disabledTools", () => {
@@ -380,7 +405,8 @@ test("prompt and dispatch description only describe the tools an open keeps", ()
   assert.doesNotMatch(noPool, /dsh_pool_status/);
   assert.match(noPool, /调用 `dsh_followup`/);
   assert.match(noPool, /派发结果|`dsh_dispatch` 的返回/);
-  assert.match(noPool, /自主决策 `model` 与 `thinkingOptionId`/);
+  assert.match(noPool, /只决定 `thinkingOptionId`/);
+  assert.match(noPool, /调度模型固定为 DeepSeek/);
   const dispatchNoPool = buildDispatchToolDescription(DEFAULT_SETTINGS, undefined, ["dsh_dispatch", "dsh_followup"]);
   assert.doesNotMatch(dispatchNoPool, /dsh_pool_status/);
   assert.match(dispatchNoPool, /all_exhausted/);
@@ -403,28 +429,48 @@ test("prompt and dispatch description only describe the tools an open keeps", ()
   assert.match(onlyStatus, /`dsh_pool_status`/);
 });
 
-test("highest thinking option and automatic catalog default follow DSH model metadata", () => {
-  assert.equal(DEFAULT_TARGET_MODEL, "qwen4-max");
-  assert.equal(DEFAULT_THINKING_OPTION, "auto");
-  assert.equal(resolveDefaultTargetModel([]), "qwen4-max");
+test("scheduling defaults follow DeepSeek metadata while manual new-session defaults stay unchanged", () => {
+  assert.equal(DEFAULT_TARGET_MODEL, "deepseek");
+  assert.equal(DEFAULT_THINKING_OPTION, "high");
+  assert.equal(resolveDefaultTargetModel([]), "deepseek");
   assert.equal(
     resolveDefaultTargetModel([
       { id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3", isDefault: true },
       { id: JSON.stringify(["tp2", "qwen4-max"]), label: "qwen4-max" },
     ]),
+    "deepseek",
+    "没有 DeepSeek 时调度解析不得回退 glm/qwen",
+  );
+  const deepseekOld = "deepseek-v4.1-flash-1017";
+  const deepseekNew = "deepseek-v4.1-flash-1214";
+  const schedulingCatalog = [
+    { id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3", isDefault: true },
+    { id: JSON.stringify(["tp2", deepseekOld]), label: deepseekOld },
+    { id: JSON.stringify(["tp1", deepseekNew]), label: deepseekNew },
+  ];
+  assert.equal(resolveDefaultTargetModel(schedulingCatalog), deepseekNew);
+  assert.deepEqual(resolveSchedulingModel(schedulingCatalog).availableDeepSeekModels, [deepseekNew, deepseekOld]);
+  assert.equal(resolveSchedulingModel(schedulingCatalog, { preferred: deepseekOld }).modelName, deepseekOld);
+  assert.equal(resolveSchedulingModel(schedulingCatalog, { preferred: "qwen4-max" }).modelName, deepseekNew);
+  assert.equal(resolveSchedulingModel(schedulingCatalog, { preferred: "deepseek-v9-not-installed" }).modelName, deepseekNew);
+  assert.equal(resolveSchedulingModel([{ id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3" }]).modelName, null);
+  assert.equal(resolveDefaultTargetModel(schedulingCatalog, deepseekOld), deepseekOld);
+
+  // 手动新建会话的旧默认解析未变：旧 defaultModel 优先，其次历史 qwen4-max，其次 isDefault/首个。
+  assert.equal(resolveManualDefaultModel([]), "qwen4-max");
+  assert.equal(
+    resolveManualDefaultModel([
+      { id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3", isDefault: true },
+      { id: JSON.stringify(["tp2", "qwen4-max"]), label: "qwen4-max" },
+    ]),
     "qwen4-max",
   );
-  assert.equal(
-    resolveDefaultTargetModel([
-      { id: JSON.stringify(["tp1", "deepseek-v4.1-flash-1017"]), label: "deepseek-v4.1-flash-1017" },
-      { id: JSON.stringify(["tp2", "glm-5.3"]), label: "glm-5.3", isDefault: true },
-    ]),
-    "glm-5.3",
-  );
-  assert.equal(
-    resolveDefaultTargetModel([{ id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3" }]),
-    "glm-5.3",
-  );
+  assert.equal(resolveManualDefaultModel(schedulingCatalog, "glm-5.3"), "glm-5.3");
+  assert.equal(resolveManualDefaultModel([
+    { id: JSON.stringify(["tp1", "glm-5.3"]), label: "glm-5.3", isDefault: true },
+    { id: JSON.stringify(["tp2", deepseekNew]), label: deepseekNew },
+  ]), "glm-5.3");
+
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "xhigh"] }), "xhigh");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["low", "high", "max"] }), "max");
   assert.equal(resolveHighestThinkingOption({ thinkingOptionIds: ["off", "low", "high", "max"] }), "max");
@@ -455,6 +501,27 @@ test("highest thinking option and automatic catalog default follow DSH model met
   assert.equal(resolveThinkingOptionForCandidate("high", noIds), "high");
   assert.equal(resolveThinkingOptionForCandidate("auto", noIds), "medium");
   assert.equal(resolveThinkingOptionForCandidate("auto", { supplier: "supplier-b", modelName: "unknown", thinkingOptionIds: [] as string[] }), "max");
+
+  // 调度专用档位解析：省略/auto 默认 high；未声明档位取最近已声明档，等距取更高档。
+  const deepseekSched = { supplier: "tp2", modelName: deepseekNew, thinkingOptionIds: ["low", "high", "max"] };
+  assert.equal(resolveSchedulingThinkingOption(undefined, deepseekSched), "high");
+  assert.equal(resolveSchedulingThinkingOption("", deepseekSched), "high");
+  assert.equal(resolveSchedulingThinkingOption("auto", deepseekSched), "high");
+  assert.equal(resolveSchedulingThinkingOption("low", deepseekSched), "low");
+  assert.equal(resolveSchedulingThinkingOption("high", deepseekSched), "high");
+  assert.equal(resolveSchedulingThinkingOption("max", deepseekSched), "max");
+  assert.equal(resolveSchedulingThinkingOption("medium", deepseekSched), "high");
+  assert.equal(resolveSchedulingThinkingOption("xhigh", deepseekSched), "max");
+  assert.equal(resolveSchedulingThinkingOption("minimal", deepseekSched), "low");
+  assert.equal(resolveSchedulingThinkingOption("off", deepseekSched), "low");
+  const highMax = { supplier: "tp1", modelName: "deepseek-x", thinkingOptionIds: ["high", "max"] };
+  assert.equal(resolveSchedulingThinkingOption("low", highMax), "high");
+  assert.equal(resolveSchedulingThinkingOption("max", highMax), "max");
+  const lowMax = { supplier: "tp1", modelName: "deepseek-y", thinkingOptionIds: ["low", "max"] };
+  assert.equal(resolveSchedulingThinkingOption(undefined, lowMax), "max", "high 未声明时等距取更高档");
+  const defaultOnly = { supplier: "tp1", modelName: "deepseek-z", thinkingOptionIds: [] as string[], defaultThinkingOptionId: "medium" };
+  assert.equal(resolveSchedulingThinkingOption(undefined, defaultOnly), "medium");
+  assert.equal(resolveSchedulingThinkingOption("xhigh", { modelName: "no-ids", thinkingOptionIds: [] as string[] }), "xhigh");
 });
 
 test("summarizeAvailableModels groups by model name with deduped suppliers and ordered thinking ids", () => {
@@ -575,61 +642,36 @@ test("the in-flight watchdog keeps the last-known-good catalog when a force refr
   assert.deepEqual(cache.peek().models.map((model) => model.id), ["m1"]);
 });
 
-test("role-model fallbacks match token boundaries: max never hits minimax, mini never hits gemini", () => {
-  const ctx = {
-    availableModels: [
-      { modelName: "gemini-2.5-pro", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
-      { modelName: "minimax-m2", suppliers: ["tp2"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
-      { modelName: "qwen4-mini", suppliers: ["tp3"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
-    ],
-    routingRoles: {},
-  };
-  const desc = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
-  // The complex tier's "max" fallback must not substring-match minimax-m2; with no token match it
-  // falls back to the first model (pickRoleModel's last resort), never to a substring hit.
-  assert.ok(desc.includes('严苛算法边界：`model: "gemini-2.5-pro"'));
-  assert.ok(!desc.includes('严苛算法边界：`model: "minimax-m2"'));
-  // The fast tier's "mini" fallback must not substring-match gemini, but boundary-matches qwen4-mini.
-  assert.ok(desc.includes('简单机械修改：`model: "qwen4-mini"'));
-  assert.ok(!desc.includes('简单机械修改：`model: "gemini-2.5-pro"'));
-
-  // Positive controls: a delimited "max" token still matches.
-  const positive = buildDispatchToolDescription(DEFAULT_SETTINGS, {
-    availableModels: [
-      { modelName: "custom-max-preview", suppliers: ["tp1"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" },
-      { modelName: "deepseek-reasoner", suppliers: ["tp2"], thinkingOptionIds: ["high"], highestThinkingOptionId: "high" },
-    ],
-    routingRoles: {},
-  });
-  assert.ok(positive.includes('严苛算法边界：`model: "custom-max-preview"'));
+test("DeepSeek family matching uses token boundaries and version comparison is natural and deterministic", () => {
+  for (const name of ["deepseek", "deepseek-v4.1-flash-1214", "DeepSeek-V3", "deepseek-reasoner", "pro/deepseek-ai/DeepSeek-R1"]) {
+    assert.equal(isDeepSeekModelName(name), true, name);
+  }
+  for (const name of ["qwen4-max", "glm-5.4", "kimi-k2.7-code", "minimax-m2", "notdeepseek", "deepseekless", "gemini-2.5-pro"]) {
+    assert.equal(isDeepSeekModelName(name), false, name);
+  }
+  const sortNewestFirst = (names: string[]) => [...names].sort(compareDeepSeekModelNames);
+  assert.deepEqual(
+    sortNewestFirst(["deepseek-v4.1-flash-1017", "deepseek-v4.0-pro-1231", "deepseek-v4.1-flash-1214"]),
+    ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017", "deepseek-v4.0-pro-1231"],
+  );
+  // 自然数值比较：v4.10 > v4.9，且更高版本优先于同系列的旧版本。
+  assert.deepEqual(sortNewestFirst(["deepseek-v4.9-flash-1231", "deepseek-v4.10-flash-0101"]), ["deepseek-v4.10-flash-0101", "deepseek-v4.9-flash-1231"]);
+  assert.equal(compareDeepSeekModelNames("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214"), 0);
 });
 
-test("qwen family fallback matches digit-suffixed models while generic suffixes stay strict", () => {
-  // Catalog with only qwen3-coder-plus: the "qwen" family fallback must hit it (family + digit).
+test("scheduling prompt ignores non-DeepSeek catalogs and never recommends other models", () => {
   const onlyQwen = buildDispatchToolDescription(DEFAULT_SETTINGS, {
     availableModels: [
       { modelName: "qwen3-coder-plus", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
-    ],
-    routingRoles: {},
-  });
-  assert.ok(onlyQwen.includes('model: "qwen3-coder-plus"'));
-
-  // Mixed catalog: "max" must still never hit minimax, and "mini" must never hit gemini/minimax.
-  // With qwen3-coder-plus first, every tier resolves to it (family match or first-model last
-  // resort) — a substring regression on "max"/"mini" would surface minimax-m2 or gemini instead.
-  const mixed = buildDispatchToolDescription(DEFAULT_SETTINGS, {
-    availableModels: [
-      { modelName: "qwen3-coder-plus", suppliers: ["tp3"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
-      { modelName: "minimax-m2", suppliers: ["tp1"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
       { modelName: "gemini-2.5-pro", suppliers: ["tp2"], thinkingOptionIds: ["low", "high"], highestThinkingOptionId: "high" },
     ],
     routingRoles: {},
   });
-  assert.ok(mixed.includes('严苛算法边界：`model: "qwen3-coder-plus"'));
-  assert.ok(!mixed.includes('严苛算法边界：`model: "minimax-m2"'));
-  assert.ok(mixed.includes('简单机械修改：`model: "qwen3-coder-plus"'));
-  assert.ok(!mixed.includes('简单机械修改：`model: "gemini-2.5-pro"'));
-  assert.ok(!mixed.includes('简单机械修改：`model: "minimax-m2"'));
+  assert.ok(onlyQwen.includes("未发现可用的 DeepSeek 模型"));
+  assert.ok(onlyQwen.includes("不会改用其他模型"));
+  assert.ok(!onlyQwen.includes("qwen3-coder-plus"));
+  assert.ok(!onlyQwen.includes("gemini-2.5-pro"));
+  assert.ok(onlyQwen.includes(SCHEDULING_THINKING_POLICY));
 });
 
 /** Minimal timeline harness for attempt-inspection judgment tests. */

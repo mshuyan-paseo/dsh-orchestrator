@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
-import { DEFAULT_TARGET_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
+import { DEFAULT_TARGET_MODEL, LEGACY_MANUAL_DEFAULT_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
+import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
 import { redactAbsolutePaths, sanitizeLogText } from "./log-sanitize.ts";
 
 export interface RawProviderModel {
@@ -68,6 +69,96 @@ export function resolveThinkingOptionForCandidate(
   }
   // "auto"/empty already returned above; an explicit level on a model without advertised ids is kept.
   return requested;
+}
+
+export interface SchedulingModelResolution {
+  /** The single DeepSeek model name chosen from the live catalog, or null when none is available. */
+  modelName: string | null;
+  /** Raw preferred value from settings (trimmed; may be empty or an unavailable/non-DeepSeek name). */
+  requested: string;
+  /** All DeepSeek model names present in the live catalog, newest first (diagnostics / UI). */
+  availableDeepSeekModels: string[];
+}
+
+/**
+ * 派单 141 的唯一“调度模型”解析函数：调度只能使用实时目录中的 DeepSeek 系列。
+ * 1. 设置中指定了 DeepSeek 且该模型当前可用（精确名优先、大小写不敏感兜底）→ 使用它；
+ * 2. 否则从实时目录全部 DeepSeek 模型中按确定规则取最新（见 compareDeepSeekModelNames）；
+ * 3. 目录没有任何 DeepSeek → modelName = null，调用方必须返回 no_models / all_exhausted，
+ *    绝不回退到 qwen/glm 等其他模型。
+ * 这里只决定“用哪个 DeepSeek 模型名”；同一模型下按供应商优先级、熔断、半开探测与切源
+ * 仍复用现有 filterMatchingCandidates + StateStore 选源规则。
+ */
+export function resolveSchedulingModel(
+  rawModels: readonly RawProviderModel[],
+  options?: { preferred?: string | null },
+): SchedulingModelResolution {
+  const requested = typeof options?.preferred === "string" ? options.preferred.trim() : "";
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawModels ?? []) {
+    if (!raw || typeof raw.id !== "string") continue;
+    const { modelName } = parseDshModelEntry(raw);
+    if (!modelName || seen.has(modelName) || !isDeepSeekModelName(modelName)) continue;
+    seen.add(modelName);
+    names.push(modelName);
+  }
+  names.sort(compareDeepSeekModelNames);
+  if (names.length === 0) return { modelName: null, requested, availableDeepSeekModels: [] };
+  if (requested && isDeepSeekModelName(requested)) {
+    const exact = names.find((name) => name === requested);
+    if (exact) return { modelName: exact, requested, availableDeepSeekModels: names };
+    const folded = names.find((name) => name.toLowerCase() === requested.toLowerCase());
+    if (folded) return { modelName: folded, requested, availableDeepSeekModels: names };
+  }
+  return { modelName: names[0]!, requested, availableDeepSeekModels: names };
+}
+
+/**
+ * 调度专用推理等级解析（派单 141 §3.1.6）。与旧的手动/托管会话解析器
+ * `resolveThinkingOptionForCandidate` 分离，确保手动会话“auto=最高档”的旧行为不变：
+ * - 省略 / 空 / auto → 目标 high；
+ * - 目标档位由模型实际声明 → 直接使用；
+ * - 未声明 → 在已声明且属于官方顺序的档位中取与目标距离最近的一档，等距时取更高档
+ *   （例如仅 low/high/max 的 DeepSeek：medium→high、xhigh→max、off/minimal→low）；
+ * - 模型没有任何可识别声明时：优先其声明的默认档，否则保留规范化后的请求档。
+ */
+export function resolveSchedulingThinkingOption(
+  requested: string | null | undefined,
+  candidate?: Pick<DshModelCandidate, "modelName" | "thinkingOptionIds" | "defaultThinkingOptionId">,
+): string {
+  const trimmed = typeof requested === "string" ? requested.trim() : "";
+  const target = !trimmed || trimmed === "auto" ? "high" : trimmed;
+  const supported = Array.isArray(candidate?.thinkingOptionIds)
+    ? [...new Set(candidate.thinkingOptionIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean))]
+    : [];
+  const declaredDefault = candidate?.defaultThinkingOptionId?.trim() || "";
+  if (supported.length === 0) {
+    return declaredDefault || target;
+  }
+  if (supported.includes(target)) return target;
+  const targetRank = (MODEL_THINKING_ORDER as readonly string[]).indexOf(target);
+  const effectiveTargetRank = targetRank === -1 ? (MODEL_THINKING_ORDER as readonly string[]).indexOf("high") : targetRank;
+  let best: string | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  let bestRank = -1;
+  for (const id of supported) {
+    const rank = (MODEL_THINKING_ORDER as readonly string[]).indexOf(id);
+    if (rank === -1) continue;
+    const distance = Math.abs(rank - effectiveTargetRank);
+    // 等距时取更高档（rank 更大），偏保守地保留推理深度。
+    if (distance < bestDistance || (distance === bestDistance && rank > bestRank)) {
+      best = id;
+      bestDistance = distance;
+      bestRank = rank;
+    }
+  }
+  if (best !== null) return best;
+  if (declaredDefault && supported.includes(declaredDefault)) return declaredDefault;
+  return resolveHighestThinkingOption({
+    thinkingOptionIds: supported,
+    ...(candidate?.defaultThinkingOptionId !== undefined ? { defaultThinkingOptionId: candidate.defaultThinkingOptionId } : {}),
+  });
 }
 
 /** Groups every catalog model by model name, merging suppliers and thinking levels in stable order. */
@@ -171,8 +262,22 @@ export function parseSupplierPriority(csv: string): string[] {
   return ordered;
 }
 
-/** Resolves the automatic fallback target model from the live DSH catalog. */
+/**
+ * Backward-compatible name for the automatic scheduling target. It now delegates to the single
+ * DeepSeek-only resolver: preferred is honored only when it is an available DeepSeek model, and
+ * when no DeepSeek exists the stable family sentinel (never another vendor's model) is returned.
+ */
 export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[], preferredDefaultModel?: string): string {
+  const resolved = resolveSchedulingModel(rawModels, { preferred: preferredDefaultModel });
+  return resolved.modelName ?? DEFAULT_TARGET_MODEL;
+}
+
+/**
+ * 手动新建 DSH 会话沿用的历史默认解析（派单 141 明确手动行为不变）：旧
+ * `routingRoles.defaultModel` 优先，其次 `qwen4-max`，其次目录标记的默认项，最后第一个模型。
+ * 调度路径绝不调用本函数。
+ */
+export function resolveManualDefaultModel(rawModels: readonly RawProviderModel[], preferredDefaultModel?: string): string {
   const candidates: DshModelCandidate[] = [];
   for (const raw of rawModels) {
     if (!raw || typeof raw.id !== "string") continue;
@@ -186,15 +291,15 @@ export function resolveDefaultTargetModel(rawModels: readonly RawProviderModel[]
     const foldedPreferred = candidates.find((c) => c.modelName.toLowerCase() === preferredLower);
     if (foldedPreferred) return foldedPreferred.modelName;
   }
-  const exact = candidates.find((c) => c.modelName === DEFAULT_TARGET_MODEL);
+  const exact = candidates.find((c) => c.modelName === LEGACY_MANUAL_DEFAULT_MODEL);
   if (exact) return exact.modelName;
-  const targetLower = DEFAULT_TARGET_MODEL.toLowerCase();
+  const targetLower = LEGACY_MANUAL_DEFAULT_MODEL.toLowerCase();
   const folded = candidates.find((c) => c.modelName.toLowerCase() === targetLower);
   if (folded) return folded.modelName;
   const flaggedDefault = rawModels.find((raw) => raw && typeof raw.id === "string" && raw.isDefault === true);
   if (flaggedDefault) return parseDshModelEntry(flaggedDefault).modelName;
   if (candidates.length > 0) return candidates[0]!.modelName;
-  return preferred || DEFAULT_TARGET_MODEL;
+  return preferred || LEGACY_MANUAL_DEFAULT_MODEL;
 }
 
 /** Exact trimmed match first; only a miss falls back to case-insensitive matching. */

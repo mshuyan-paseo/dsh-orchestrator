@@ -96,7 +96,8 @@ const makeSupplier = (id: string, baseURL: string): ManagedSupplierConfig => ({
   compatPreset: "qwen_compat" as const,
   compat: {},
   headers: {},
-  models: [{ id: "qwen4-max", name: "Qwen 4 Max", contextWindow: 1_000_000, maxTokens: 262_144, input: ["text"], reasoningEfforts: false }],
+  // 派单 141：新任务的调度夹具必须是实时目录中的 DeepSeek，才能走到 spawn 失败/超时出口。
+  models: [{ id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash", contextWindow: 1_000_000, maxTokens: 384_000, input: ["text"], reasoningEfforts: { low: "low", high: "high", max: "max" } }],
 });
 
 const daemonStub = () => ({ switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} });
@@ -361,7 +362,7 @@ test("DSH-F1 getSnapshot/statusUpdates：熔断 lastError 展示文本不得携�
   // 先等 readyPromise 的 store.load() 落定，再注入熔断，避免被加载覆盖。
   await fake.rpcs.get(contracts.getSupplierRegistry.name)!({}, { paseo: api });
   stateStore.recordFailure(
-    { modelId: '["tp","qwen4-max"]', supplier: "tp", modelName: "qwen4-max" },
+    { modelId: JSON.stringify(["tp", "deepseek-v4.1-flash-1214"]), supplier: "tp", modelName: "deepseek-v4.1-flash-1214" },
     "quota_exhausted",
     `quota exhausted while reading ${WIN_MARKER_PATH}`,
   );
@@ -459,7 +460,7 @@ test("DSH-F1 dsh_pool_status：工具返回的快照展示文本不得携带 hom
   t.after(cleanup);
   await fake.rpcs.get(contracts.getSupplierRegistry.name)!({}, { paseo: api });
   stateStore.recordFailure(
-    { modelId: '["tp","qwen4-max"]', supplier: "tp", modelName: "qwen4-max" },
+    { modelId: JSON.stringify(["tp", "deepseek-v4.1-flash-1214"]), supplier: "tp", modelName: "deepseek-v4.1-flash-1214" },
     "quota_exhausted",
     `quota exhausted while reading ${WIN_MARKER_PATH}`,
   );

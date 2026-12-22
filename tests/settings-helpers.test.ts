@@ -133,7 +133,7 @@ test("buildJobHint is one compact line: model (thinking) · supplier · time", (
 
   // Unparseable legacy modelId falls back to the snapshot's target model.
   const legacy = makeJob({ targetModel: undefined, modelId: "plain-model-id", updatedAt: SAMPLE_TS });
-  assert.equal(buildJobHint(legacy, makeSnapshot()), "qwen4-max · tp1 · 01-05 08:30");
+  assert.equal(buildJobHint(legacy, makeSnapshot()), `${DEFAULT_TARGET_MODEL} · tp1 · 01-05 08:30`);
 
   // Historical records without a pinned thinking level show the model only.
   assert.ok(!buildJobHint(simple, makeSnapshot()).includes("("));
@@ -173,25 +173,25 @@ test("mergeSnapshot dedupes timestamps only within the same model", () => {
 
 test("buildBreakerFilterOptions lists the auto-default entry, catalog models and an unlisted fallback", () => {
   const availableModels = makeSnapshot().availableModels;
-  const options = buildBreakerFilterOptions({ availableModels, inspectModel: "", defaultModel: "qwen4-max" });
+  const options = buildBreakerFilterOptions({ availableModels, inspectModel: "", defaultModel: DEFAULT_TARGET_MODEL });
   assert.deepEqual(options, [
-    { value: "", label: "自动默认（qwen4-max）" },
-    { value: "qwen4-max", label: "qwen4-max（1 个供应商）" },
+    { value: "", label: `自动默认（${DEFAULT_TARGET_MODEL}）` },
+    { value: DEFAULT_TARGET_MODEL, label: `${DEFAULT_TARGET_MODEL}（1 个供应商）` },
     { value: "glm-5.3", label: "glm-5.3（2 个供应商）" },
   ]);
 
   const withoutDefault = buildBreakerFilterOptions({ availableModels, inspectModel: "" });
   assert.deepEqual(withoutDefault[0], { value: "", label: "自动默认模型" });
 
-  const withFallback = buildBreakerFilterOptions({ availableModels, inspectModel: "custom-x", defaultModel: "qwen4-max" });
+  const withFallback = buildBreakerFilterOptions({ availableModels, inspectModel: "custom-x", defaultModel: DEFAULT_TARGET_MODEL });
   assert.deepEqual(withFallback.at(-1), { value: "custom-x", label: "custom-x（未在当前模型目录中）" });
 
   // A listed inspectModel must not duplicate the fallback entry.
-  const listed = buildBreakerFilterOptions({ availableModels, inspectModel: "glm-5.3", defaultModel: "qwen4-max" });
+  const listed = buildBreakerFilterOptions({ availableModels, inspectModel: "glm-5.3", defaultModel: DEFAULT_TARGET_MODEL });
   assert.equal(listed.length, 3);
 
-  const emptyCatalog = buildBreakerFilterOptions({ availableModels: [], inspectModel: "", defaultModel: "qwen4-max" });
-  assert.deepEqual(emptyCatalog, [{ value: "", label: "自动默认（qwen4-max）" }]);
+  const emptyCatalog = buildBreakerFilterOptions({ availableModels: [], inspectModel: "", defaultModel: DEFAULT_TARGET_MODEL });
+  assert.deepEqual(emptyCatalog, [{ value: "", label: `自动默认（${DEFAULT_TARGET_MODEL}）` }]);
 });
 
 test("delegationModeHint gives the one-line boundary for each tier", () => {

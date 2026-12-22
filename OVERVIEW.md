@@ -118,6 +118,64 @@ push.
   the error names the received string and the correct `["供应商","模型"]` format. Plain model ids
   and well-formed tuples behave exactly as before.
 
+## Fixed DeepSeek scheduling model and thinking-only decisions (dispatch 141 / R51)
+
+- **Program lock, not prompt-only**: every `dsh_dispatch` / `dsh_followup` model decision goes
+  through the single `resolveSchedulingModel` resolver in `server/models.ts`. It reads the live
+  catalog, keeps only the DeepSeek family (token-boundary match, no hardcoded dated version), uses
+  the user's `routingRoles.schedulingModel` when it is an available DeepSeek model, and otherwise
+  picks the newest DeepSeek by a deterministic natural version comparison (numeric runs compare
+  numerically, e.g. `v4.1-flash-1214` > `v4.1-flash-1017`, independent of catalog order). No
+  qwen/glm/other vendor is ever chosen as a fallback: a catalog without DeepSeek returns the
+  existing `no_models`, and when every supplier of the resolved DeepSeek model is open/exhausted
+  the result remains `all_exhausted`; both hand the task back to the main session with the reason.
+- **Public tools and legacy callers**: `dsh_dispatch` and `dsh_followup` no longer expose a `model`
+  input. Old callers that still send `model` (for example qwen/glm) are stripped by the schema and
+  ignored by the engine without error; the actual model never changes. Successful dispatch and
+  follow-up results keep the composite `modelId` and now also state the real DeepSeek name via
+  `model` / `modelName` / `targetModel`. Returned `thinkingOptionId` is the concrete level actually
+  passed to the child.
+- **One path for dispatch, rework, recovery and failover**: dispatch and follow-up resolve from the
+  live catalog; follow-up ignores any legacy `model` input and only adjusts reasoning level. A
+  persisted job whose `targetModel` is qwen/glm stays untouched while its old turn is healthy or
+  running (the running turn is never interrupted); on its next follow-up the engine resolves
+  DeepSeek, reuses the original child and switches it in place, writing the new target back to the
+  job. Failover (including after plugin restart) re-enters the same resolver: a legacy qwen/glm job
+  that fails on quota migrates to DeepSeek; a DeepSeek job pins its current DeepSeek model while it
+  remains in the refreshed catalog and only moves among that same model's suppliers using the
+  existing supplier priority, breaker, half-open probe and exclusion rules.
+- **Scheduling reasoning policy**: `resolveSchedulingThinkingOption` is separate from the manual
+  open path. For scheduling calls, omitted/empty/`auto` defaults to `high`; if the selected model
+  does not declare `high`, the nearest declared level is used, with ties resolved toward the higher
+  level. Explicit declared low/high/max values pass through; on a DeepSeek model declaring only
+  `low/high/max`, `medium→high`, `xhigh→max`, `minimal/off→low` (the job keeps the requested value,
+  only the concrete delivery/child config uses the mapped declared level). The canonical guidance
+  shared verbatim with cross-host-orchestrator is `SCHEDULING_THINKING_POLICY`: bounded read-only
+  search / mechanical edits use low or high; implementation with an agreed plan, writing tests and
+  routine troubleshooting use high; unclear root causes, concurrency/state machines, architecture
+  decisions and high-risk reviews use max; when unsure use high. Prompt, dispatch/follow-up tool
+  descriptions and pool-status description only carry this DeepSeek + reasoning-level guidance;
+  they no longer list other models' specialties, never suggest switching to other models and never
+  hardcode a dated model name. Dynamic prompt context shows only the resolved DeepSeek model and
+  its declared levels. Manual DSH sessions keep their existing behavior: free model choice,
+  omitted/`auto` → model's highest level, explicit level validation, and the old managed default
+  resolution (`resolveManualDefaultModel`: legacy `defaultModel` → `qwen4-max` → `isDefault` →
+  first enabled model).
+- **Settings and persisted compatibility**: the three old role selectors (default/fast/complex)
+  are merged into one “调度模型（DeepSeek）” select in the supplier manager. It lists “自动
+  （DeepSeek 最新版本）” plus only the enabled suppliers' DeepSeek models; when none exists the
+  row remains visible with a clear “未发现可用的 DeepSeek 模型…不会改用其他模型” hint and only the
+  auto option. Real-browser checks cover 1280 desktop and 390×844 mobile selection, save, reload
+  retention, no clipping and zero horizontal overflow. All three legacy routing fields remain in
+  the persisted schema, export bundle and round-trips unchanged (`defaultModel` still drives the
+  manual new-session default); the new `routingRoles.schedulingModel` defaults to empty (auto),
+  accepts only a DeepSeek name at RPC/schema level and is ignored if its model is unavailable.
+  Update RPC fields are optional so an old three-field client cannot clear the new choice, and a
+  legacy export bundle without `schedulingModel` merged into an existing store preserves it.
+- **Evidence**: `tests/deepseek-only.test.ts` was red 11/11 on the old code and green 11/11 after
+  implementation; real-browser `verify:ui` passes 18/18 including three new desktop/mobile cases;
+  logs and the dispatch report are under `artifacts/r51-dsh-deepseek/` (not committed).
+
 ## Ephemeral probe and session self-cleanup
 
 DSH leaves a header-only transcript shell (`sessions/<project-slug>/<sessionId>/session.v4.jsonl.zstd`)
@@ -215,6 +273,8 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
   an explicit `"minimal"` request maps to the highest declared level (`"max"`) through the same
   undeclared-level rule, and the settings UI renders no minimal chip until "显示全部 7 档" is
   clicked. The global level lists and the generic `^qwen` / `o*` / `gpt-*` profiles keep `minimal`.
+  This highest-default rule applies to manual/new managed sessions only; dispatched DSH
+  subagents follow the fixed-DeepSeek scheduling policy in the dispatch 141 section above.
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
   registered for provider`) gets the same hint appended. 0.3.0-rc.4 is a drop-in (package-level
@@ -307,6 +367,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 ### Unreleased
 
 - 派单 140-A 补充（139 只读横扫出口并入 DSH-F1 + 统一验收样例，仅推 dev 不发版）：路径脱敏升级双层——`server/log-sanitize.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫同语义）：引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths`（显示级）全部绝对路径遮罩（主目录类 `~`、其余 `[路径已隐藏]`）。显示级接线：RPC 边界/工具返回、discoveryError 两路、state-store 展示摘要（persistenceError/buildSupplierStatuses/listRecentJobs）、settings-gate、failRequest/failPrompt、engine 用户通知正文；持久化账本与直接 fs 错误日志保持日志级。launcher 内嵌 redactHomePath 同构升级。功能数据显式保留：exportToLocalDsh.backupDir（用户导出目标）、导出 bundle/baseURL/sourceProfile、正常 URL/MIME/命令/纯中文。统一验收：`tests/fixtures/path-redaction-vectors.json` 20 条合成样例仓内副本 + `tests/path-redaction-vectors.test.ts` 逐条 mustNotContain/mustContain/幂等 + 长前缀跨 200/500 截断边界（显示级全样例、日志级主目录类）。先红后绿证据 `artifacts/self-check-133/fix-140a/red-vectors-dsh.log`（38/60 红）→ 60/60 绿（不入 Git）。
+- 派单 141 / R51（仅本地提交，不推送不合并不发版，不动版本号/tag/生产）：DSH 调度统一固定 DeepSeek，AI 只按任务选推理等级。详见上文“Fixed DeepSeek scheduling model and thinking-only decisions (dispatch 141 / R51)”与 REQUIREMENTS.md REQ-13。要点：`shared/settings.ts` 增加 `SCHEDULING_MODEL_FAMILY`/`LEGACY_MANUAL_DEFAULT_MODEL`/`DEFAULT_MANUAL_THINKING_OPTION` 与统一 `SCHEDULING_THINKING_POLICY`，调度默认档改 `high`；`server/models.ts` 新增唯一 `resolveSchedulingModel`（实时目录 DeepSeek-only、用户指定可用 DeepSeek 优先、否则自然版本取最新）与 `resolveSchedulingThinkingOption`（未声明档最近映射、等距取更高档），保留手动 `resolveThinkingOptionForCandidate` 并拆出 `resolveManualDefaultModel`；`server/engine.ts` 派发/返工/重启恢复/切源全走 `#resolveSchedulingTarget`，忽略旧 `model` 入参且不报错，成功返回 `model/modelName/targetModel` 实际模型，旧 qwen/glm 任务返工或失败切源迁到 DeepSeek，运行中旧回合不打断，DeepSeek 切源只在同模型供应商间，无模型/全耗尽返回 `no_models`/`all_exhausted` 绝不回落其他模型；`server/prompt.ts` 与 `index.server.ts` 移除工具 `model` 入参并重写提示词/工具/状态说明；`shared/suppliers.ts`、`shared/contracts.ts`、`server/supplier-store.ts`、`client/supplier-manager.tsx` 保留旧三路由字段并新增只允许 DeepSeek 的 `routingRoles.schedulingModel`（旧客户端/旧导出包不覆盖），设置页三角色合并为单一“调度模型（DeepSeek）”并含无 DeepSeek 提示。先红后绿证据：旧代码新增 11 条行为测试全红（`artifacts/r51-dsh-deepseek/red-dsh.txt`），实现后新增 11/11 绿；真实浏览器 18/18（含桌面/390 宽选择保存重开与几何断言）；详细红绿、全量门禁结果见 `artifacts/r51-dsh-deepseek/report-141.md`（不入 Git）。
 - 派单 140-A（R46 终审 audit-138-z1 立项 DSH-F1 必修/DSH-F2/DSH-F3，仅推 dev 不发版）：① DSH-F1 RPC→toast 主目录泄漏按注册边界统一收口——新增 `server/rpc-boundary.ts`（`wrapPluginHandler`/`sanitizeRpcError`/`sanitizeDisplayText`/`RPC_BOUNDARY_MARKER`），`index.server.ts` 全部 15 个 RPC 与 `statusUpdates` 订阅注册经统一包装：抛错先脱敏（`redactHomePath`+`redactLogSecrets`）再离开插件进程，保留错误 name/code 与固定文案，取消类错误（AbortError/CanceledError/ABORT_ERR）原样透传不得变成普通失败，store 内部原始错误对象不改写（供程序判断）；宿主透传契约经 0.22.2 app.asar `plugin-process.js:19-21/:850` 第一手实证（describeError 仅取 message）。成功返回展示文本出口构造点收口：`testSupplierConnection.error`、`upsertSupplier.warning`、`state-store.recordFailure` 的 breaker.lastError 与 engine `errorMessage` 的 job.lastError（先脱敏后截断）、`settings-gate` read_error、工具 gate invalid_settings 提示；功能数据（导出 bundle/baseURL/sourceProfile）不脱敏。契约测试 `tests/rpc-boundary-leak-140a.test.ts` 逐 RPC/工具注入私有路径标记并断言零泄漏，结构性断言枚举全部契约的边界标记——新增 RPC 未走包装自动变红。② DSH-F2 `managed-provider.ts` 新增 `redactSessionErrorText` 统一漏斗（供应商密钥+sk-+主目录），`shortFailureReason` 补主目录脱敏覆盖日志/lastError/设置页 hint 三去向，`failRequest`/`failPrompt`/`failManagedOpen` 直接交给宿主的 session 错误文本一并收口；engine `errorMessage` 仅主目录脱敏（不并入凭据漏斗，保持 `classifySupplierFailure` 分类输入稳定）。③ DSH-F3 本文与 REQUIREMENTS.md 两处 `tests/ui-e2e/teardown.mjs` 笔误改真实文件名 `teardown.ts`，两份文档仓库文件引用程序化核对全部存在。④ `verify:ui` 桥接 reset-state/clear-breaker 改经真实 `createServerContribution` 注册边界 handler（注入同一对临时 store），新增 fs 故障注入真实浏览器点击流用例：运行时写降级 + 内存熔断 → 真实点击「隔离并重建」「全部清除」→ 两条失败 toast 零主目录/OS 用户名且 EACCES 错误码可读 → 故障清除后重建恢复闭环；测试夹具默认临时 store 隔离，绝不读写真实 `~/.paseo`。先红后绿证据见 `artifacts/self-check-133/fix-140a/`（不入 Git）：契约层旧代码 18/19 红、UI 层旧桥新用例红（toast 逐字渲染主目录），修复后契约 23/23 + verify:ui 15/15 + 全套门禁绿。
 - 派单 137-A（R46 集中根治，audit-136-z1 立项，仅推 dev 不发版）：① M1 必修——主目录路径脱敏全仓横扫根治：`dsh-ephemeral-cleanup`/`dsh-patch`/`state-store`/`dsh-sync`/`engine`/`managed-provider`/`models`/`index.server` 共 8 文件的路径诊断出口逐点包 `redactHomePath`（134-C 点名外的同类漏网一次统一修复），锁死 `#loadBlockedError`/`#runtimeWriteDegradedError` → `persistenceError` → 设置屏 hint 与 `discoveryError` → 设置屏 hint 两条 UI 展示链零 OS 用户名/主目录泄漏；维持不并入全局脱敏漏斗边界（Windows tmpdir⊂homedir）。② S1 `verify:ui` 移植 session-workbench SW-01 有界收尾（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，顶层 setup 抛错同样清理 server 句柄，不吞主失败、不翻退出码），新增 `tests/ui-e2e/teardown.ts` 与 `tests/teardown-bounded.test.ts`。③ O8 `verify:ui` 增补 390×844 供应商编辑器展开态真实点击与无裁切/零横向溢出几何断言；DOM 替身 VIEW_BASE 对齐真实宿主 react-native-web `view$raw` 的 `minWidth:0/minHeight:0`（0.22.2 web bundle 只读实证），消除窄屏假溢出。④ C1 `requirements.paseo` `>=0.22.0` → `>=0.22.2`（母版 137-M REQUIRED_PASEO 对齐，`sync-gates --apply` 同步门禁与共享连接模块）。先红后绿证据见 `artifacts/self-check-133/fix-137a/`（不入 Git）。验收返工：M1 全部 16 处包裹出口统一翻转为先脱敏后截断 `sanitizeLogText(redactHomePath(...))`——自定义/长主目录路径跨 200 字截断边界时先截断会截断 home 前缀致匹配失败、漏出用户名残片（对照 dsh-launcher 既有正确顺序，M1-U10 跨边界回归锁定，全仓零倒序残留）。
 - 派单 134-C（DSH-01/02/03，audit-133-g1 立项，仅推 dev 不发版）：① DSH-01 维持「零空闲子进程」deferred connect 架构（不加后台预热），REQUIREMENTS.md 非目标与显式取舍补充显式取舍说明（重载后首开 ~25s 中 base connect 占 78%/19.65s、热开 ~5s，为避免空跑常驻闭源 dsh 子进程有意保留按需启动）。② DSH-02 `server/log-sanitize.ts` 新增 `redactHomePath`（OS 主目录前缀按平台大小写规则归一为 `~`，兼容 `\`/`/` 分隔符，其他用户 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 段安全脱敏），base connect 完成/宽限降级两条 `cmd=` 诊断与生成启动器 spawn/transcript/projcache 路径诊断整段（含 err.message 内路径）经其脱敏，OS 用户名不再进入 daemon 日志；绝不并入全局 `redactLogSecrets`/`sanitizeLogText`（Windows tmpdir 位于 homedir 内部，防误伤既有临时目录断言）。③ DSH-03 `index.server.ts` 直调 `registerProvider`/`registerUsageSource`/`notifications`（底线 >=0.22.0 内必然在位），移除过时旧宿主降级注释，测试替身横扫补齐。④ 修正陈旧「cage runs 0.22.1」事实描述为四机均 0.22.2（`requirements.paseo` 暂维持 >=0.22.0，由 134-D 统一抬升）。先红后绿证据见 `artifacts/self-check-133/fix-134c-ag-dsh-sw/`（不入 Git）。

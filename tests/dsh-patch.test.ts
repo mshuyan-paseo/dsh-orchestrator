@@ -27,7 +27,7 @@ test("buildManagedSessionPatchOverlay keeps headers in memory routes but strips 
       proxyBaseUrl: "http://127.0.0.1:49999",
       document: {
         version: 1,
-        routingRoles: { defaultModel: "", fastModel: "", complexModel: "" },
+        routingRoles: { defaultModel: "", fastModel: "", complexModel: "", schedulingModel: "" },
         suppliers: [
           {
             id: "managed-supplier",
