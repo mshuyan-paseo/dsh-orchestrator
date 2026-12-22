@@ -866,7 +866,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       let connectionQueueTail: Promise<void> = Promise.resolve();
       let attemptStartedAt = connectStartedAt;
 
-      const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+      // 140-A（DSH-F2）：session 错误文本统一漏斗——供应商密钥 + sk- 形状 + 主目录归一，
+      // 覆盖日志、宿主 session 错误（failRequest/failPrompt）、lastError 三条去向；此处不截断，
+      // 由各去向自行限长（shortFailureReason oneLine 200 / 日志 sanitizeLogText 200）。
+      const redactSessionErrorText = (message: string): string => {
+        const secrets = options.supplierStore ? Object.values(options.supplierStore.getSecretsSnapshot()) : [];
+        let clean = redactSecretFromError(message, undefined, secrets);
+        clean = clean.replace(/sk-[A-Za-z0-9_-]{6,}/g, "sk-[REDACTED]");
+        return redactHomePath(clean);
+      };
+      const errorMessage = (err: unknown): string => redactSessionErrorText(err instanceof Error ? err.message : String(err));
 
       const closeInnerOnce = (inner: ProviderConnection): Promise<void> => {
         if (!innerClosePromise) {
@@ -883,13 +892,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
       const completeRequest = (requestId: string) => emitToAll({ type: "request.completed", requestId });
       const failRequest = (requestId: string, message: string) =>
-        emitToAll({ type: "request.failed", requestId, error: { message } });
+        // 140-A（DSH-F2）：宿主 session 错误出口——含绕过 errorMessage 的来源（inner event.error 等）
+        // 统一在此收口；幂等重复脱敏不影响已脱敏文本。
+        emitToAll({ type: "request.failed", requestId, error: { message: redactSessionErrorText(message) } });
       const failPrompt = (sessionId: string, clientMessageId: string, message: string) =>
         emitToAll({
           type: "session.prompt_result",
           sessionId,
           clientMessageId,
-          result: { type: "failed", error: { message } },
+          result: { type: "failed", error: { message: redactSessionErrorText(message) } },
         });
 
       // ---- B-DSH-1 (#13453): structured, redacted mid-stream session notices ----
@@ -951,10 +962,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         return `sessionId=${oneLine(record.sessionId, 80)} supplier=${oneLine(supplier, 60)} model=${oneLine(record.activeModelId, 120)} generation=${record.generation}`;
       };
       const shortFailureReason = (message: string): string => {
-        const secrets = options.supplierStore ? Object.values(options.supplierStore.getSecretsSnapshot()) : [];
-        let clean = redactSecretFromError(message, undefined, secrets);
-        clean = clean.replace(/sk-[A-Za-z0-9_-]{6,}/g, "sk-[REDACTED]");
-        return oneLine(clean, 200);
+        // 140-A（DSH-F2）：补主目录脱敏（先脱敏、后 oneLine 截断），与 errorMessage 共用漏斗。
+        return oneLine(redactSessionErrorText(message), 200);
       };
       const logSessionOpenStarted = (record: SessionRecord, model: unknown): void => {
         const supplier = supplierFromModelId(model);
@@ -1197,7 +1206,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       };
 
       const failManagedOpen = (record: SessionRecord, reason: string, cause?: unknown) => {
-        const causeText = cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : "";
+        const causeText = cause instanceof Error ? redactSessionErrorText(cause.message) : cause !== undefined ? redactSessionErrorText(String(cause)) : "";
         settleOpen(record, {
           kind: "failed",
           emitFailed: true,

@@ -147,7 +147,10 @@ const MAX_LIST_PAGES = 20;
 
 interface PickedAttempt { candidate: DshModelCandidate; isProbe: boolean; now: number; breakerTripCount: number }
 
-const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+// 140-A（DSH-F1/F2）：job.lastError / 通知 / 日志展示文本先归一主目录、后截断。
+// 仅做主目录脱敏（不并入凭据漏斗）——classifySupplierFailure 在 :970 消费本函数输出做文本分类，
+// 主目录归一不影响额度/限流关键词，凭据形状改写则可能干扰分类，故保持分类输入稳定。
+const errorMessage = (error: unknown): string => redactHomePath(error instanceof Error ? error.message : String(error)).slice(0, 500);
 const isAbortError = (error: unknown): boolean =>
   Boolean(error) && typeof error === "object" && ((error as { code?: unknown }).code === "ABORT_ERR" || (error as Error).name === "AbortError");
 const isWithin = (root: string, target: string): boolean => {

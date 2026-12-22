@@ -609,7 +609,9 @@ export class StateStore {
     opts?: { retryAfterMs?: number | null },
   ): number {
     const entry = this.#ensureEntry(candidate);
-    const lastError = errorMessage.slice(0, 500);
+    // 140-A（DSH-F1）：breaker.lastError → 设置屏 hint 逐字渲染（M1 同族展示出口），
+    // 先归一主目录、后截断；store 内部抛错仍保留原始错误供程序判断。
+    const lastError = redactHomePath(errorMessage).slice(0, 500);
 
     if (kind === "quota_exhausted") {
       const monthly = QUOTA_RESET_POLICY.nextResetAt(nowMs);

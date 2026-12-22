@@ -15,19 +15,28 @@ import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessBrowser } from './launch-browser.mjs';
 import { createBoundedTeardown } from './teardown.ts';
+import { createServerContribution } from '../../index.server.ts';
 import { SupplierStore } from '../../server/supplier-store.ts';
 import { StateStore, QUOTA_RESET_POLICY, RATE_LIMIT_COOLDOWN_MS } from '../../server/state-store.ts';
+import { DEFAULT_SETTINGS } from '../../shared/settings.ts';
 import { inferModelDefaults } from '../../shared/suppliers.ts';
+import { FakePaseo } from '../helpers.ts';
 
 const REAL_API_KEY = 'sk-test-secret-key-1234567890abcd';
 const REAL_SECRET_HEADER = 'header-secret-value-98765';
 const MASKED_KEY = 'sk-t****abcd'; // maskApiKey: first4 + **** + last4
 const BASE_URL = 'https://api.example.com/v1';
 const CROSS_ORIGIN_URL = 'https://other.example.com/v1';
+
+// 140-A（DSH-F1）：fs 故障注入开关——开启后 StateStore 的写盘测试替身抛出与生产同形的
+// EACCES 错误（message 含真实主目录路径），复现瞬时文件锁/权限失败经 RPC→宿主→toast 的泄漏链。
+let fsFault = false;
+const FAULT_HOME_PATH = join(homedir(), '.paseo', 'plugin-data', 'dsh-orchestrator', 'state.json');
+const fsFaultError = () => Object.assign(new Error(`EACCES: permission denied, open '${FAULT_HOME_PATH}'`), { code: 'EACCES' });
 
 // ---- Node side: REAL SupplierStore + REAL StateStore behind the RPC bridge ----
 // S1 (dispatch 137-A): every handle is created inside the main try below, so a setup
@@ -39,6 +48,11 @@ let server;
 let browser;
 let page;
 let url;
+// 140-A（DSH-F1）：reset-state/clear-breaker 经真实 createServerContribution 注册边界 handler
+// 路由（含统一脱敏包装），不再由桥重复实现 handler 逻辑——UI 泄漏断言绑定真实生产边界。
+let contributionCleanup;
+const boundaryRpcs = new Map();
+const uiPaseo = new FakePaseo();
 
 const fixtureModels = [inferModelDefaults('qwen4-max'), inferModelDefaults('deepseek-v4.1-flash-1017')];
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -120,26 +134,9 @@ async function dispatch(name, input) {
     case 'dsh-orchestrator.snapshot':
       return buildLiveSnapshot(input?.model);
     case 'dsh-orchestrator.clear-breaker':
-      await stateStore.saveBreakerMutation((draft) => {
-        const targets = input?.modelId !== undefined ? [draft[input.modelId]] : Object.values(draft);
-        for (const entry of targets) {
-          if (!entry) continue;
-          Object.assign(entry, {
-            state: 'closed',
-            tripKind: null,
-            trippedAt: null,
-            resetAt: null,
-            lastError: null,
-            consecutiveBurstTrips: 0,
-            probeInFlightJobId: null,
-            probeLeaseExpiresAt: null,
-          });
-        }
-      }, { allowRuntimeDegradedRetry: true });
-      return buildLiveSnapshot(input?.viewModel);
+      return boundaryRpcs.get('dsh-orchestrator.clear-breaker')(input ?? {}, { paseo: uiPaseo.asApi() });
     case 'dsh-orchestrator.reset-state':
-      await stateStore.resetAfterCorruption();
-      return buildLiveSnapshot(input?.viewModel);
+      return boundaryRpcs.get('dsh-orchestrator.reset-state')(input ?? {}, { paseo: uiPaseo.asApi() });
     default:
       throw new Error(`verify:ui fixture has no RPC impl for ${name}`);
   }
@@ -208,8 +205,35 @@ try {
     secretsFilePath: join(tempDir, 'secrets.json'),
   });
   await store.load();
-  stateStore = new StateStore(join(tempDir, 'state.json'));
+  stateStore = new StateStore(join(tempDir, 'state.json'), {
+    writeFile: async (path, data, encoding) => {
+      if (fsFault) throw fsFaultError();
+      await writeFile(path, data, encoding);
+    },
+  });
   await stateStore.load();
+
+  // 真实注册边界：注入同一对 store，捕获 handler 供 reset/clear 路由；其余 RPC 沿用既有桥。
+  const boundaryServer = {
+    registerSettings: () => ({
+      read: async () => ({ status: 'ready', revision: '1', values: { ...DEFAULT_SETTINGS } }),
+      subscribe: () => () => {},
+    }),
+    addHook: () => () => {},
+    handle: (contract, handler) => { boundaryRpcs.set(contract.name, handler); },
+    registerProvider: () => {},
+    registerUsageSource: () => {},
+    notifications: { send: async () => ({ status: 'sent', notificationId: 'ui-n' }) },
+  };
+  contributionCleanup = createServerContribution({
+    createDaemonClient: () => ({ switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} }),
+    supplierStore: store,
+    stateStore,
+    dshHome: tempDir,
+    recoveryDelaysMs: [60_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: () => ({ schedule: () => {}, runNow: async () => ({ removed: 0, skipped: 0, probeOk: true }), dispose: () => {} }),
+  })(boundaryServer);
 
   server = createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/rpc') {
@@ -614,6 +638,53 @@ try {
     assert.equal(stateStore.persistenceError, null);
   });
 
+  await test('140-A DSH-F1：重建状态/清除熔断失败 toast 主目录脱敏且仍可读（真实浏览器点击流）', async () => {
+    // 构造运行时写降级（reset 按钮渲染条件；clearBreaker 带 allowRuntimeDegradedRetry 可直达写盘故障）
+    // + 内存熔断（clear-all 按钮渲染条件），再开启 fs 故障。不用损坏隔离态：其 preflight 会先抛
+    // loadBlockedError（M1 已脱敏文案），覆盖不到写盘 fs 错误出口。
+    stateStore.recordFailure(
+      { modelId: JSON.stringify(['sup-quota', 'shared-breaker-model']), supplier: 'sup-quota', modelName: 'shared-breaker-model' },
+      'quota_exhausted',
+      'seed quota exhausted for 140-A',
+    );
+    fsFault = true;
+    try {
+      for (let i = 0; i < 3; i += 1) await stateStore.save().catch(() => undefined);
+      assert.ok(stateStore.persistenceError, 'three consecutive write failures must enter runtime degradation');
+      await page.locator('[data-testid="dsh-refresh-models"]').click();
+      await page.waitForSelector('[data-testid="dsh-reset-state-btn"]');
+      await page.waitForSelector('[data-testid="dsh-clear-all-breakers"]');
+      // 真实点击「隔离并重建」→ 确认 → fs 故障 → toast 渲染错误文本。
+      await page.locator('[data-testid="dsh-reset-state-btn"] button').click();
+      await page.waitForSelector('[data-testid="dsh-reset-state-confirm"]');
+      await page.locator('[data-testid="dsh-reset-state-confirm-yes"]').click();
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-toast-host] [role="alert"]')].some((n) => n.textContent.includes('EACCES')));
+      // 真实点击「全部清除」→ fs 故障 → 第二条错误 toast。
+      await page.locator('[data-testid="dsh-clear-all-breakers"] button').click();
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-toast-host] [role="alert"]')].filter((n) => n.textContent.includes('EACCES')).length >= 2);
+      const errToasts = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-toast-host] [role="alert"]')]
+          .filter((n) => n.textContent.includes('EACCES'))
+          .map((n) => ({ text: n.textContent, height: n.getBoundingClientRect().height })));
+      assert.ok(errToasts.length >= 2, `reset+clear failure toasts rendered: ${JSON.stringify(errToasts)}`);
+      for (const t of errToasts) {
+        assert.ok(t.height > 0, `failure toast must be pixel-visible: ${JSON.stringify(t)}`);
+        assert.ok(t.text.includes('EACCES'), `error code stays readable: ${t.text}`);
+        assert.ok(!t.text.includes(homedir()), `toast must never leak the OS home prefix: ${t.text}`);
+        assert.ok(!t.text.includes(basename(homedir())), `toast must never leak the OS username: ${t.text}`);
+        assert.ok(!t.text.includes(tempDir), `toast must never leak the raw fixture path: ${t.text}`);
+      }
+    } finally {
+      fsFault = false;
+    }
+    // 故障清除后真实点击重建恢复仍可用（降级态退出闭环不被包装破坏）。
+    await page.locator('[data-testid="dsh-reset-state-btn"] button').click();
+    await page.waitForSelector('[data-testid="dsh-reset-state-confirm"]');
+    await page.locator('[data-testid="dsh-reset-state-confirm-yes"]').click();
+    await page.waitForSelector('[data-testid="dsh-persistence-degraded"]', { state: 'detached' });
+    assert.equal(stateStore.persistenceError, null);
+  });
+
   await test('全程零页面错误', async () => {
     assert.deepEqual(pageErrors, []);
   });
@@ -642,8 +713,13 @@ try {
     server.closeAllConnections?.();
     await teardown.closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   }
-  if (stateStore) await teardown.closeWithTimeout('stateStore.dispose', async () => stateStore.dispose());
-  if (store) await teardown.closeWithTimeout('store.dispose', () => store.dispose());
+  // contribution.dispose 内部已密封 engine/store/supplierStore/proxy/daemon，避免二次 dispose。
+  if (contributionCleanup) {
+    await teardown.closeWithTimeout('contribution.dispose', () => contributionCleanup());
+  } else {
+    if (stateStore) await teardown.closeWithTimeout('stateStore.dispose', async () => stateStore.dispose());
+    if (store) await teardown.closeWithTimeout('store.dispose', () => store.dispose());
+  }
   if (tempDir) await teardown.closeWithTimeout('rm tempDir', () => rm(tempDir, { recursive: true, force: true }));
   teardown.report('[verify:ui]');
 }

@@ -15,6 +15,7 @@ import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
 import { createFailureThrottle, redactHomePath, sanitizeLogText } from "./server/log-sanitize.ts";
+import { sanitizeDisplayText, sanitizeRpcError, wrapPluginHandler } from "./server/rpc-boundary.ts";
 import { buildDshPoolHealthView, createDshUsageSource } from "./server/usage-source.ts";
 import {
   clearBreaker,
@@ -40,6 +41,8 @@ import { resolveRedactedHeaders, sameUrlOrigin } from "./shared/suppliers.ts";
 export interface ServerContributionOptions {
   createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
   supplierStore?: SupplierStore;
+  /** Test injection point for the durable state store (fault-injected fs doubles, dispatch 140-A). */
+  stateStore?: StateStore;
   dshHome?: string;
   recoveryDelaysMs?: readonly number[];
   notifyRetryDelaysMs?: readonly number[];
@@ -55,7 +58,7 @@ const RECOVERY_TIMEOUT_MS = 90_000;
 
 export function createServerContribution(options?: ServerContributionOptions) {
   return function contribute(server: PluginServerContext) {
-    const store = new StateStore();
+    const store = options?.stateStore ?? new StateStore();
     const supplierStore = options?.supplierStore ?? new SupplierStore();
     let disposed = false;
     const catalog = new ModelCatalogCache(30_000, {
@@ -286,7 +289,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
         await paseo.providers.refresh?.({ providers: [MANAGED_DSH_PROVIDER_ID as never] });
         catalogRefreshed = true;
       } catch (err) {
-        warning = err instanceof Error ? err.message : String(err);
+        // 140-A（DSH-F1）：warning 经 upsertSupplier 成功返回直进设置屏 toast，属展示文本出口，
+        // 构造点统一脱敏（主目录 + 凭据形状），功能字段 registry/catalogRefreshed 不受影响。
+        warning = sanitizeDisplayText(err instanceof Error ? err.message : String(err));
       }
       notifySubscribers();
       syncRecovery();
@@ -353,17 +358,26 @@ export function createServerContribution(options?: ServerContributionOptions) {
       const latestState = await settingsGate.refresh();
       if (disposed) return disposedResult;
       if (latestState.status !== "ready") {
+        // 140-A（DSH-F1）：设置无效/读取失败提示属工具返回展示文本，错误文本先脱敏再拼文案。
+        const safeError = latestState.error ? sanitizeDisplayText(latestState.error) : null;
         const invalid = {
           status: "invalid_settings" as const,
-          error: latestState.error,
-          message: latestState.error
-            ? `DSH 调度设置无效（${latestState.error}），无法按当前配置安全派发任务，请前往插件设置修复配置或由你直接处理当前任务。`
+          error: safeError,
+          message: safeError
+            ? `DSH 调度设置无效（${safeError}），无法按当前配置安全派发任务，请前往插件设置修复配置或由你直接处理当前任务。`
             : "DSH 调度设置尚未就绪，暂不按默认权限派发任务，请稍后重试或由你直接处理当前任务。",
         };
         return { text: JSON.stringify(invalid), structuredContent: invalid };
       }
       if (!latestState.values.enabled || !latestState.values.delegationEnabled) return { text: JSON.stringify({ status: "disabled", message: "DSH 智能调度已在设置中暂停，请由你直接处理当前任务。" }) };
-      const result = await action(latestState.values);
+      // 140-A（DSH-F1）：三个智能体工具共用的 gate 即工具抛错边界——action 上抛的原始错误
+      // （含 launcher/fs 主目录路径）统一收口；取消类错误由 sanitizeRpcError 原样透传。
+      let result: T;
+      try {
+        result = await action(latestState.values);
+      } catch (error) {
+        throw sanitizeRpcError(error);
+      }
       return { text: JSON.stringify(result), structuredContent: result };
     };
 
@@ -470,7 +484,16 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (!disposed) syncRecovery();
     });
 
-    server.handle(getSnapshot, async (input, context) => {
+    // 140-A（DSH-F1）：与 SDK server.handle 同型的注册入口——契约上下文类型原样保留，
+    // handler 统一经 wrapPluginHandler 包装；新增注册必须走此入口（契约测试断言边界标记）。
+    const handleSanitized: PluginServerContext["handle"] = (contract, handler) =>
+      server.handle(contract as never, wrapPluginHandler(handler as (input: any, context: any) => any) as never);
+
+    // 140-A（DSH-F1）：全部 RPC/订阅统一经 wrapPluginHandler 在注册边界收口抛错——
+    // 含主目录路径的 fs 错误（resetAfterCorruption/#persist/saveBreakerMutation 等）先脱敏
+    // 再离开插件进程；宿主 describeError 只透传 message（plugin-process.js:19-21/:850）。
+    // 契约测试枚举 shared/contracts 断言每个注册 handler 携带边界标记，新增未包装即红。
+    handleSanitized(getSnapshot, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const settings = (await settingsGate.refresh()).values;
@@ -478,7 +501,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return engine.buildSnapshot(context.paseo, settings, { refreshModels: input.refreshModels, model: input.model });
     });
 
-    server.handle(clearBreaker, async (input, context) => {
+    handleSanitized(clearBreaker, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const settings = (await settingsGate.refresh()).values;
@@ -486,7 +509,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel);
     });
 
-    server.handle(resetState, async (input, context) => {
+    handleSanitized(resetState, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       // Invalidate in-flight recovery coroutines FIRST (epoch bump + stale timer disarm) so a
@@ -502,14 +525,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return engine.buildSnapshot(context.paseo, settings, { refreshModels: false, model: input.viewModel });
     });
 
-    server.handle(getSupplierRegistry, async (_input, context) => {
+    handleSanitized(getSupplierRegistry, async (_input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
       return supplierStore.getRegistryState();
     });
 
-    server.handle(upsertSupplier, async (input, context) => {
+    handleSanitized(upsertSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -522,7 +545,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(deleteSupplier, async (input, context) => {
+    handleSanitized(deleteSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -534,7 +557,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(toggleSupplier, async (input, context) => {
+    handleSanitized(toggleSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -546,7 +569,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(reorderSupplier, async (input, context) => {
+    handleSanitized(reorderSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -558,7 +581,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(updateRoutingRoles, async (input, context) => {
+    handleSanitized(updateRoutingRoles, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -570,7 +593,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(fetchSupplierModels, async (input, context) => {
+    handleSanitized(fetchSupplierModels, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -583,7 +606,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       });
     });
 
-    server.handle(testSupplierConnection, async (input, context) => {
+    handleSanitized(testSupplierConnection, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -603,12 +626,13 @@ export function createServerContribution(options?: ServerContributionOptions) {
           ok: false,
           latencyMs: Math.max(0, Date.now() - started),
           modelCount: 0,
-          error: err instanceof Error ? err.message : String(err),
+          // 140-A（DSH-F1）：error 字段经客户端 toast/结果态逐字渲染，属成功返回展示文本出口。
+          error: sanitizeDisplayText(err instanceof Error ? err.message : String(err)),
         };
       }
     });
 
-    server.handle(importFromLocalDsh, async (input, context) => {
+    handleSanitized(importFromLocalDsh, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -631,7 +655,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(exportToLocalDsh, async (input, context) => {
+    handleSanitized(exportToLocalDsh, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -646,7 +670,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       });
     });
 
-    server.handle(exportSuppliersJson, async (input, context) => {
+    handleSanitized(exportSuppliersJson, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -661,7 +685,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(importSuppliersJson, async (input, context) => {
+    handleSanitized(importSuppliersJson, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       await refreshSupplierStoreIfUnloaded(context.paseo);
@@ -676,7 +700,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       };
     });
 
-    server.handle(statusUpdates, async (input, context) => {
+    handleSanitized(statusUpdates, async (input, context) => {
       await readyPromise;
       if (disposed || context.signal.aborted) return;
       let closed = false;

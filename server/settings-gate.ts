@@ -1,4 +1,5 @@
 import type { PluginSettings } from "@getpaseo/plugin/server";
+import { redactHomePath } from "./log-sanitize.ts";
 import {
   DEFAULT_SETTINGS,
   orchestratorSettingsSchema,
@@ -84,7 +85,8 @@ export class SettingsGate {
     } catch (error) {
       if (superseded()) return this.#state();
       this.#status = "read_error";
-      this.#error = `读取设置失败：${error instanceof Error ? error.message : String(error)}`;
+      // 140-A（DSH-F1）：read_error 文本经工具 gate 提示与设置面展示，主目录先归一。
+      this.#error = `读取设置失败：${redactHomePath(error instanceof Error ? error.message : String(error))}`;
     }
     return this.#state();
   }
