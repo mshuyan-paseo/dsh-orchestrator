@@ -373,10 +373,11 @@ test("M1-U10: 自定义主目录路径跨 200 字截断边界必须先脱敏后�
   padding = padding.slice(0, 193);
   const text = `${padding} ${tail}`; // home 前缀自第 194 字符开始，200 帽恰截在 home 前缀内部（D:\MyU…）
 
-  // 机制实证：倒序（先截断）把 home 前缀截断 → redactHomePath 匹配失败 → 用户名残片漏出。
+  // 派单 144-A：sanitizeLogText 的共享全路径脱敏已独立覆盖自定义 D:\MyUser（非通用 Users/home 形状），
+  // 即便不注入 customHome 也不再等旧“先截断后漏用户名残片”的前提；保留更强的正反断言。
   const truncatedFirst = redactHomePath(sanitizeLogText(text), customHome);
-  assert.ok(truncatedFirst.includes("MyU"), "机制：先截断必截断 home 前缀并留下用户名残片（缺陷前提）");
-  assert.ok(!truncatedFirst.includes("~"), "机制：先截断无法归一为 ~");
+  assert.ok(!truncatedFirst.includes("MyU"), "全局日志脱敏已先行遮住自定义主目录的用户名/尾段");
+  assert.ok(truncatedFirst.includes("[路径已隐"), "共享 mode=all 对非通用主目录路径从路径起点整段遮罩（截断只可能落在占位符尾部，不含任何用户名残片）");
   // 契约：先脱敏后截断 → 零用户名残片、~ 记法保留、200 字诊断预算不被 home 前缀浪费。
   const redactedFirst = sanitizeLogText(redactHomePath(text, customHome));
   assert.ok(!redactedFirst.includes("MyU"), "先脱敏后截断不得留用户名残片");

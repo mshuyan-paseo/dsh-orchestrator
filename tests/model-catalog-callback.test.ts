@@ -79,7 +79,8 @@ test("callback failure log redacts Bearer secrets before the 200-char cap", asyn
   });
   assert.equal(lines.length, 1, "first failure logs exactly one line");
   assert.ok(!lines[0]!.includes(secret), "Bearer secret must never reach the log");
-  assert.ok(lines[0]!.includes("Bearer [REDACTED]"), "Bearer token replaced with the redaction marker");
+  // 144-A：共享凭据规则把 Authorization 整值（含 Bearer 前缀与令牌）统一遮为 [REDACTED]，不再保留 Bearer 字样。
+  assert.ok(lines[0]!.includes("Authorization: [REDACTED]"), "Authorization/Bearer token replaced with the shared redaction marker");
   assert.ok(lines[0]!.length <= 320, "message still length-capped after redaction");
 });
 

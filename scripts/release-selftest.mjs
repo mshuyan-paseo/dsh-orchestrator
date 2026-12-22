@@ -12,6 +12,11 @@ import test from 'node:test';
 // to scripts/scripts/release.mjs from the template location and failed all 33 cases).
 const script = fileURLToPath(new URL('./release.mjs', import.meta.url));
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
+// M04 (dispatch 143-M): release.mjs stamps "today" with the LOCAL calendar date. Tests compute
+// the same local date (never toISOString(), which is UTC and flips to yesterday between 00:00
+// and 08:00 in UTC+8 or randomly at UTC midnight).
+const localDateStamp = (now = new Date()) =>
+  `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
 function fixture(t, options = {}) {
   const temp = realpathSync(tmpdir());
@@ -293,14 +298,20 @@ test('completes release when typecheck and test scripts pass', (t) => {
 });
 
 test('re-releasing an already released version skips workspace checks', (t) => {
-  const { run, git } = fixture(t, {
+  // Each gate script passes on its first invocation and fails afterwards. The first release runs
+  // both once; the repeat of the explicit same version must return before running any gate.
+  const once = (marker) =>
+    `node -e "const fs=require('fs');const p='.git/${marker}-runs';const n=fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0;fs.writeFileSync(p,String(n+1));process.exit(n===0?0:1)"`;
+  const { cwd, run, git } = fixture(t, {
     scripts: {
-      typecheck: 'node -e "process.exit(1)"',
-      test: 'node -e "process.exit(1)"',
+      typecheck: once('tc'),
+      test: once('t'),
     },
   });
-  const first = run('patch', ['--skip-checks']);
+  const first = run('patch');
   assert.equal(first.status, 0, first.stderr);
+  assert.equal(readFileSync(join(cwd, '.git', 'tc-runs'), 'utf8'), '1');
+  assert.equal(readFileSync(join(cwd, '.git', 't-runs'), 'utf8'), '1');
   const commit = git('rev-parse', 'HEAD');
   const tag = git('rev-parse', 'v0.2.4');
 
@@ -310,31 +321,28 @@ test('re-releasing an already released version skips workspace checks', (t) => {
   assert.equal(git('rev-parse', 'HEAD'), commit);
   assert.equal(git('rev-parse', 'v0.2.4'), tag);
   assert.equal(git('status', '--porcelain'), '');
+  assert.equal(readFileSync(join(cwd, '.git', 'tc-runs'), 'utf8'), '1', 'typecheck must not rerun for an already released version');
+  assert.equal(readFileSync(join(cwd, '.git', 't-runs'), 'utf8'), '1', 'test must not rerun for an already released version');
 });
 
-test('--skip-checks prints a loud warning and records [skip-checks] in the commit AND tag messages', (t) => {
-  const { run, git } = fixture(t, {
+test('M01: refuses --skip-checks outright even when every gate would pass, moving no ref', (t) => {
+  const { run, git, read, unchanged } = fixture(t, {
+    mainBranch: true,
     scripts: {
-      typecheck: 'node -e "process.exit(1)"',
-      'build:check': 'node -e "process.exit(1)"',
-      test: 'node -e "process.exit(1)"',
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
     },
   });
   const result = run('patch', ['--skip-checks']);
-  assert.equal(result.status, 0, result.stderr);
-  // Loud, uppercase, red-colored warning naming the bypass and the audit marker.
-  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
-  assert.match(result.stderr, /\[skip-checks\] WILL BE RECORDED/);
-  assert.ok(result.stderr.includes(String.fromCharCode(27) + '[31m'), 'warning must be ANSI red');
-  // The audit marker is mandatory in both the release commit and the annotated tag.
-  const commitMsg = git('log', '-1', '--format=%B');
-  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
-  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
-  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
-  assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+  assert.notEqual(result.status, 0, 'release must refuse --skip-checks');
+  assert.match(result.stderr, /--skip-checks is forbidden/);
+  assert.equal(result.stderr.includes('WARNING: --skip-checks BYPASSES'), false, 'the bypass warning must be retired');
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
 });
 
-test('the --skip-checks warning names every bypassed pre-release gate (O3)', (t) => {
+test('M01: refuses --skip-checks before creating a release with failing gates', (t) => {
   const { run } = fixture(t, {
     scripts: {
       typecheck: 'node -e "process.exit(1)"',
@@ -343,22 +351,9 @@ test('the --skip-checks warning names every bypassed pre-release gate (O3)', (t)
     },
   });
   const result = run('patch', ['--skip-checks']);
-  assert.equal(result.status, 0, result.stderr);
-  // O3 (dispatch 137-M): the loud warning must enumerate ALL gates runWorkspaceChecks
-  // bypasses, not just typecheck / build:check / test.
-  for (const gate of [
-    'typecheck',
-    'build:check',
-    'check-host-compile.mjs --managed-install',
-    'test',
-    'test:ui-structure',
-    'verify:ui',
-    'check-requirements.mjs',
-    'check-docs.mjs',
-    'check-log-sanitize.mjs',
-  ]) {
-    assert.ok(result.stderr.includes(gate), `the --skip-checks warning must name bypassed gate: ${gate}`);
-  }
+  assert.notEqual(result.status, 0, 'failing gates plus --skip-checks must still be refused');
+  assert.match(result.stderr, /--skip-checks is forbidden/);
+  assert.doesNotMatch(result.stderr, /WARNING: --skip-checks BYPASSES|\[skip-checks\] WILL BE RECORDED/);
 });
 
 test('a normal release carries no [skip-checks] marker and runs the gates', (t) => {
@@ -503,8 +498,8 @@ test('completes release when the check-requirements gate passes', (t) => {
   assert.equal(git('tag', '--list'), 'v0.2.4');
 });
 
-test('--skip-checks bypasses a failing check-requirements gate and records the audit marker', (t) => {
-  const { run, git } = fixture(t, {
+test('M01: --skip-checks never bypasses a failing check-requirements gate', (t) => {
+  const { run, read, unchanged } = fixture(t, {
     reqGate: 1,
     scripts: {
       typecheck: 'node -e "process.exit(1)"',
@@ -512,12 +507,10 @@ test('--skip-checks bypasses a failing check-requirements gate and records the a
     },
   });
   const result = run('patch', ['--skip-checks']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
-  const commitMsg = git('log', '-1', '--format=%B');
-  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
-  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
-  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  assert.notEqual(result.status, 0, '--skip-checks must never bypass a failing check-requirements gate');
+  assert.match(result.stderr, /--skip-checks is forbidden/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
 });
 
 // --- Dispatch 65-E (C1): Unreleased auto-promotion + single version-history source --------------
@@ -526,7 +519,7 @@ test('promotes Unreleased to the released version with today’s date, preserves
   const { git, run, readText } = fixture(t, { mainBranch: true });
   const result = run('patch');
   assert.equal(result.status, 0, result.stderr);
-  const date = new Date().toISOString().slice(0, 10);
+  const date = localDateStamp();
   const ov = readText('OVERVIEW.md');
   assert.ok(ov.includes(`### v0.2.4（${date}）`), 'Unreleased promoted to ### v0.2.4 with today’s date');
   assert.ok(!/^### Unreleased/m.test(ov), 'no Unreleased heading remains after release');
@@ -564,7 +557,7 @@ test('promotes Unreleased in root CHANGELOG.md when it is the single version-his
   });
   const result = run('patch');
   assert.equal(result.status, 0, result.stderr);
-  const date = new Date().toISOString().slice(0, 10);
+  const date = localDateStamp();
   const cl = readText('CHANGELOG.md');
   assert.ok(cl.includes(`## v0.2.4（${date}）`), 'CHANGELOG Unreleased promoted preserving ## level');
   assert.ok(!/^## Unreleased/m.test(cl), 'no Unreleased remains in CHANGELOG');
@@ -646,8 +639,8 @@ test('completes release when check-host-compile --managed-install passes, runnin
   assert.equal(readFileSync(join(cwd, '.git', 'gate-runs'), 'utf8'), 'H', 'host-compile ran exactly once WITH --managed-install');
 });
 
-test('--skip-checks bypasses a failing check-host-compile --managed-install gate and records the audit marker', (t) => {
-  const { run, git } = fixture(t, {
+test('M01: --skip-checks never bypasses a failing check-host-compile --managed-install gate', (t) => {
+  const { run, read, unchanged } = fixture(t, {
     hostCompileGate: 1,
     scripts: {
       typecheck: 'node -e "process.exit(1)"',
@@ -655,10 +648,8 @@ test('--skip-checks bypasses a failing check-host-compile --managed-install gate
     },
   });
   const result = run('patch', ['--skip-checks']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /WARNING: --skip-checks BYPASSES/);
-  const commitMsg = git('log', '-1', '--format=%B');
-  assert.match(commitMsg, /Release v0\.2\.4 \[skip-checks\]/);
-  const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
-  assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
+  assert.notEqual(result.status, 0, '--skip-checks must never bypass a failing check-host-compile gate');
+  assert.match(result.stderr, /--skip-checks is forbidden/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
 });

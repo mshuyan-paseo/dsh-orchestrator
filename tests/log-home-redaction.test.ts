@@ -25,7 +25,7 @@ const waitFor = async (cond: () => boolean, timeoutMs = 4000, stepMs = 10): Prom
   }
 };
 
-test("DSH-02-U1: redactHomePath 将主目录前缀归一为 ~（平台大小写/双分隔符），并脱敏其他用户 home 段；不并入全局脱敏", async () => {
+test("DSH-02-U1: redactHomePath 将主目录前缀归一为 ~（平台大小写/双分隔符），并脱敏其他用户 home 段；144-A 起日志全局同语义", async () => {
   const { redactHomePath, sanitizeLogText } = await import("../server/log-sanitize.ts");
   // 注入 homeDir 的确定性向量（跨平台可跑）。140-A 补充契约升级：主目录类绝对路径整段归一 ~
   // （统一验收样例要求文件名/尾段不得残留），强于旧前缀替换契约。
@@ -48,8 +48,9 @@ test("DSH-02-U1: redactHomePath 将主目录前缀归一为 ~（平台大小写/
   const cleaned = redactHomePath(real);
   assert.ok(cleaned.startsWith("~"), "真实主目录前缀归一为 ~");
   assert.ok(!cleaned.includes(homedir()), "脱敏后绝不残留原始主目录前缀");
-  // 分离不变量：全局 sanitizeLogText 不做 home 路径改写（防误伤 tmpdir 断言）。
-  assert.ok(sanitizeLogText("path " + join(homedir(), "x")).includes(homedir()), "redactHomePath 绝不并入全局 redactLogSecrets");
+  // 派单 144-A：所有日志出口统一接入共享全路径脱敏，旧的“全局日志不做 home 路径改写”假设已撤销。
+  const globallySanitized = sanitizeLogText("path " + join(homedir(), "x"));
+  assert.ok(!globallySanitized.includes(homedir()) && globallySanitized.includes("~"), "全局日志漏斗同样遮主目录并保留 ~ 记法");
 });
 
 test("DSH-02-U2: base connect 完成/宽限降级日志的 cmd 归一为 ~，不含原始主目录前缀", async (t) => {

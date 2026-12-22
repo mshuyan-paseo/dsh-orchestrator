@@ -69,7 +69,7 @@ function runWorkspaceChecks() {
   if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
   // G1-11: the real host-compile gate (--managed-install) is mandatory whenever synced into the repo;
-  // a non-zero exit blocks the release (only --skip-checks bypasses, with the loud audit warning).
+  // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
   const hostCompileGate = join(cwd, 'scripts', 'check-host-compile.mjs');
   if (existsSync(hostCompileGate)) {
     const result = spawnSync(process.execPath, [hostCompileGate, '--managed-install'], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
@@ -83,7 +83,7 @@ function runWorkspaceChecks() {
   if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure');
   if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui');
   // Dispatch 53 / R20: when the requirements gate is synced into the repo, run it before publishing;
-  // a non-zero exit blocks the release (only --skip-checks bypasses, with the loud audit warning).
+  // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
   const reqGate = join(cwd, 'scripts', 'check-requirements.mjs');
   if (existsSync(reqGate)) {
     const result = spawnSync(process.execPath, [reqGate, cwd], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
@@ -277,7 +277,7 @@ function publishLocalRefs(base, commit, tagRef, tagObject) {
   }
 }
 
-function release(input, { skipChecks } = {}) {
+function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
@@ -304,21 +304,10 @@ function release(input, { skipChecks } = {}) {
   // Dispatch 65-E (C1): promote Unreleased -> vX.Y.Z (or validate an existing entry) before checks/tree.
   prepareHistoryEdit(base, version, edits);
 
-  if (skipChecks) {
-    // v0.7.5 gate hygiene (D1-5): the emergency bypass must be loud and auditable.
-    // ANSI red + bold built from char codes (no escape-sequence ambiguity in this file).
-    const ESC = String.fromCharCode(27);
-    const RED_BOLD = ESC + '[31m' + ESC + '[1m';
-    const RESET = ESC + '[0m';
-    // O3 (dispatch 137-M): enumerate EVERY gate runWorkspaceChecks bypasses so the audit
-    // warning cannot understate the bypass (host-compile / UI / requirements / docs / log).
-    console.error(RED_BOLD + 'WARNING: --skip-checks BYPASSES ALL PRE-RELEASE GATES: typecheck / build:check / check-host-compile.mjs --managed-install / test (including test:ui-structure and verify:ui UI checks) / check-requirements.mjs / check-docs.mjs / check-log-sanitize.mjs!' + RESET);
-    console.error(RED_BOLD + 'THE AUDIT MARKER [skip-checks] WILL BE RECORDED IN THE RELEASE COMMIT AND ANNOTATED TAG.' + RESET);
-  } else {
-    runWorkspaceChecks();
-  }
+  // Dispatch 143-M M01: every pre-release gate is mandatory. No parameter can bypass them.
+  runWorkspaceChecks();
   const tree = createTree(base, edits);
-  const message = 'Release ' + tag + (skipChecks ? ' [skip-checks]' : '');
+  const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
   git(['-c', 'core.whitespace=cr-at-eol', 'diff', '--check', base, commit]);
   const tagger = git(['var', 'GIT_COMMITTER_IDENT']);
@@ -350,23 +339,31 @@ function prepareHistoryEdit(base, version, edits) {
   if (!unreleased.test(text)) {
     throw new Error('Release refused: ' + historyFile + ' has neither an Unreleased section nor a v' + version + ' entry; document the release first');
   }
-  const date = new Date().toISOString().slice(0, 10);
+  // Dispatch 143-M M04: "today" is the LOCAL calendar date (toISOString() is UTC and wrote
+  // yesterday's date between 00:00 and 08:00 in UTC+8).
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const rewritten = text.replace(unreleased, (_full, level) => level + ' v' + version + '（' + date + '）');
   edits.push([historyFile, rewritten]);
 }
 
 const args = process.argv.slice(2);
-const skipChecks = args.includes('--skip-checks');
-const positional = args.filter((a) => a !== '--skip-checks');
+if (args.includes('--skip-checks')) {
+  // Dispatch 143-M M01: reject outright before touching git, metadata or any gate.
+  console.error('Release failed: --skip-checks is forbidden; all pre-release gates are mandatory.');
+  process.exitCode = 1;
+} else {
+const positional = args;
 const argument = positional[0];
 if (!argument || positional.length !== 1 || argument === '--help' || argument === '-h') {
-  console.log('Usage: node scripts/release.mjs [--skip-checks] <X.Y.Z|patch|minor|major>');
+  console.log('Usage: node scripts/release.mjs <X.Y.Z|patch|minor|major>');
   process.exitCode = (argument === '--help' || argument === '-h') && positional.length <= 1 ? 0 : 1;
 } else {
   try {
-    release(argument, { skipChecks });
+    release(argument);
   } catch (error) {
     console.error('Release failed: ' + error.message);
     process.exitCode = 1;
   }
+}
 }

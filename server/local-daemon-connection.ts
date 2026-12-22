@@ -11,7 +11,8 @@
  * owner-IPC-first), dispatch 27 (R10 first fix group) and dispatch 34-S5
  * (0.22.0 migration; audit evidence: artifacts/r13-audit/report-32a.md §5).
  *
- * Hard constraint: this module depends ONLY on `node:` builtins — never on
+ * Hard constraint: this module depends ONLY on `node:` builtins plus the fleet's zero-dependency
+ * shared redaction module (`../shared/private-text-redaction.ts`, dispatch 144-M) — never on
  * `@getpaseo/*` — so every repository can compile it regardless of its SDK pin.
  * The repo-specific dialer (ws / @getpaseo/client transport) stays in each
  * plugin and consumes the resolution / retry helpers below.
@@ -31,6 +32,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { redactPrivateText } from "../shared/private-text-redaction.ts";
 
 // ---------------------------------------------------------------------------
 // PASEO_HOME resolution
@@ -570,62 +572,27 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeou
  */
 const TRUNCATION_MARKER = "…[truncated]";
 
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /**
- * S9 (dispatch 137-M): normalize private home-directory prefixes to `~` (dsh-orchestrator
- * server/log-sanitize.ts redactHomePath parity). The current user's home (os.homedir(), injectable
- * for deterministic tests) matches case-insensitively on Windows-style paths, `\`/`/` separators
- * interchangeable, and only as a FULL prefix (followed by a separator or end — a similar username
- * like Alice vs Alice2 is never partially matched). Other users' home segments are redacted too:
- * `X:\Users\<name>`, `/home/<name>`, `/Users/<name>`. Non-home text is untouched. Runs BEFORE the
- * long-secret-run rule and the length cap so a path fragment can never ride above the cap.
- */
-function redactHomePaths(text: string, homeDir?: string): string {
-  const home = (homeDir ?? homedir()).replace(/[\\/]+$/, "");
-  let out = text;
-  if (home) {
-    const winStyle = /^[A-Za-z]:[\\/]/.test(home) || process.platform === "win32";
-    const pattern = home.split(/[\\/]/).map(escapeRegExp).join("[\\\\/]");
-    out = out.replace(new RegExp(pattern + "(?=[\\\\/]|$)", winStyle ? "gi" : "g"), "~");
-  }
-  return out
-    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, "~")
-    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, "~")
-    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, "~");
-}
-
-/**
- * Pure inline zero-dependency log sanitizer (dispatch 53): fold newlines, redact credential material
- * (Bearer tokens, URL `user:pass@` userinfo, `api_key`/`token`/`secret`/`password` key=value pairs —
- * including JSON quoted keys such as {"token":"…"} — and secret-like runs >= 32 chars), redact private
- * home-directory paths (S9), THEN cap to strictly <= maxLen characters (default 800) with the
- * truncation marker counted WITHIN the cap (G1-14, capText parity). Applied to both the final-failure
- * and retry logs so a raw unlimited `error.stack` is never printed verbatim. `homeDir` is injectable
- * for deterministic tests (defaults to os.homedir()).
+ * Log sanitizer (dispatch 53 / 137-M S9 / 144-M): fold newlines, then delegate ALL redaction to the
+ * shared module `redactPrivateText` — private home-class paths become `~`, credentials use the
+ * historical `<REDACTED>` placeholder, emails are masked, and ordinary non-home diagnostic paths
+ * stay readable (mode "home"). The shared module redacts BEFORE capping and counts the
+ * `…[truncated]` marker WITHIN maxLen (default 800, strictly <= maxLen). Applied to both retry and
+ * final-failure logs so a raw unlimited `error.stack` is never printed verbatim. `homeDir` is
+ * injectable for deterministic tests (defaults to os.homedir()).
  */
 export function redactAndCapLog(value: unknown, maxLen = 800, homeDir?: string): string {
   let text = value instanceof Error ? (value.stack ?? value.message) : String(value);
   text = text.replace(/\r\n/g, "\n").replace(/[\r\n]+/g, " ");
-  text = text.replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, "://<REDACTED>@");
-  text = text.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <REDACTED>");
-  // S9 sibling sweep (dispatch 137-M): the key side tolerates the JSON closing quote and the value
-  // side accepts quoted strings (incl. escaped quotes / spaces), so {"token":"abc123short"} and
-  // {'password':'shortpw'} are redacted with their JSON shape preserved; the bare key=value form
-  // keeps the former token=<REDACTED> output. Unmatched quoted groups are undefined, which selects
-  // the quote style (or none) for the replacement.
-  text = text.replace(
-    /\b(api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|secret|password|passwd)(["']?)\s*([:=])\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+))/gi,
-    (_match: string, key: string, keyQuote: string, sep: string, dq: string | undefined, sq: string | undefined, _bare: string | undefined) => {
-      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
-      return `${key}${keyQuote}${sep}${quote}<REDACTED>${quote}`;
-    },
-  );
-  text = redactHomePaths(text, homeDir);
-  text = text.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, "<REDACTED>");
-  if (text.length <= maxLen) return text;
-  const keep = Math.max(0, maxLen - TRUNCATION_MARKER.length);
-  return `${text.slice(0, keep)}${TRUNCATION_MARKER}`;
+  return redactPrivateText(text, {
+    mode: "home",
+    homeDirs: [homeDir ?? homedir()],
+    homePlaceholder: "~",
+    credentialPlaceholder: "<REDACTED>",
+    redactEmails: true,
+    maxLength: maxLen,
+    truncationMarker: TRUNCATION_MARKER,
+  });
 }
 
 /**

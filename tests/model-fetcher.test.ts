@@ -644,7 +644,8 @@ test("DSH-04: redactSecretFromError strips URL userinfo, sensitive query params,
   const queryErr =
     "GET https://api.example.com/v1?api-version=2024-06-01&key=secret123&api_key=abc456&token=tok789&secret=sec000&auth=au111 failed";
   const redactedQuery = redactSecretFromError(queryErr);
-  assert.ok(redactedQuery.includes("api-version=2024-06-01"), `non-secret param preserved: ${redactedQuery}`);
+  // 144-A：共享 URL 规则整段隐藏查询串（比旧仅遮敏感参数更强），不再保留任何查询参数键值。
+  assert.ok(redactedQuery.includes("?[REDACTED]") && !redactedQuery.includes("api-version"), `query string hidden: ${redactedQuery}`);
   for (const leaked of ["secret123", "abc456", "tok789", "sec000", "au111"]) {
     assert.equal(redactedQuery.includes(leaked), false, `query secret ${leaked} must be redacted: ${redactedQuery}`);
   }

@@ -69,12 +69,40 @@ const overviewPath = join(opts.pluginDir, 'OVERVIEW.md');
 if (!existsSync(overviewPath)) errors.push(`OVERVIEW.md missing: ${overviewPath}`);
 else {
   const text = readFileSync(overviewPath, 'utf8');
-  // Present-tense body = everything before the FIRST historical heading: a "## Version notes /
-  // ## 版本说明" section OR any "## vX.Y.Z …" / "### vX.Y.Z …" version-history section. Date-led
-  // historical notes inside the body are excluded too.
-  const notesIdx = text.search(/^#{2,3}\s+(v\d+\.\d+\.\d+|Version notes|版本说明)/m);
-  const presentBody = notesIdx >= 0 ? text.slice(0, notesIdx) : text;
-  const lines = presentBody.split('\n');
+  // Dispatch 143-M M05: exclude only REAL historical sections, not "everything after the first
+  // version-looking heading". dsh-orchestrator keeps a stray `## v0.7.5 — …` historical note in
+  // the middle of OVERVIEW.md followed by a present-tense `## SDK 0.22.2 pin` section; the old
+  // slice-at-first-version-heading rule skipped that present-tense section entirely. Rules:
+  //  - `## Version notes` / `## 版本说明` / trailing `## Unreleased` start trailing history
+  //    (excluded to EOF);
+  //  - a `## vX.Y.Z …` / `### vX.Y.Z …` (or `## dev 变化`) heading starts a historical section
+  //    that ends at the next heading of the same or a higher level that is not itself historical;
+  //    the present-tense body therefore resumes after the stray historical note;
+  //  - line indexes stay identical to the original file so diagnostics keep exact line numbers;
+  //  - date-led historical notes inside the body are excluded too.
+  const TRAILING_HISTORY_RE = /^#{2,3}[ \t]+(?:Version[ \t]+notes\b|版本说明\b|Unreleased\b)/i;
+  const VERSION_HISTORY_RE = /^#{2,3}[ \t]+(?:\[?v\d+\.\d+\.\d+\b|dev[ \t]+变化)/i;
+  const HEADING_RE = /^(#{1,6})[ \t]+\S/;
+  let trailingHistory = false;
+  let versionHistoryLevel = 0;
+  const lines = text.split('\n').map((rawLine) => {
+    const line = rawLine.replace(/\r$/, '');
+    if (trailingHistory) return '';
+    if (TRAILING_HISTORY_RE.test(line)) {
+      trailingHistory = true;
+      return '';
+    }
+    if (VERSION_HISTORY_RE.test(line)) {
+      versionHistoryLevel = (line.match(/^#+/) || [''])[0].length;
+      return '';
+    }
+    if (versionHistoryLevel > 0) {
+      const hm = HEADING_RE.exec(line);
+      if (hm && hm[1].length <= versionHistoryLevel) versionHistoryLevel = 0;
+      else return '';
+    }
+    return line;
+  });
   // O4 (dispatch 137-M): bind each version literal to the @getpaseo/* mention it actually
   // belongs to. The former "first version after the FIRST mention" heuristic false-positived
   // when an unrelated version (zod / react / the Paseo floor) came first, and missed drift

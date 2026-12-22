@@ -735,7 +735,11 @@ export class DshOrchestrator {
       root = resolved.directory;
     }
     const target = params.cwd?.trim() ? resolve(params.context.agent.cwd, params.cwd.trim()) : params.context.agent.cwd;
-    if (!isWithin(root, target)) return { kind: "rejected", message: `拒绝越界目录：${target} 不在工作区根目录 ${root} 之内。` };
+    // 派单 144-A DSH04：判界仍用原始绝对路径；写入展示模板前仅对两个动态目录分别过共享显示级脱敏，
+    // 保留固定中文原因与两个占位，避免把整句（含“不在工作区根目录”）当作一条无引号路径吞掉。
+    if (!isWithin(root, target)) {
+      return { kind: "rejected", message: `拒绝越界目录：${redactAbsolutePaths(target)} 不在工作区根目录 ${redactAbsolutePaths(root)} 之内。` };
+    }
     return { kind: "ok", cwd: target, workspaceId: parentWorkspaceId, useWorkspace: Boolean(parentWorkspaceId && sameDirectory(root, target)) };
   }
 
@@ -897,7 +901,9 @@ export class DshOrchestrator {
     }
 
     const target = await this.#resolveTarget({ paseo: context.paseo, context, cwd: input.cwd, workspaceId: input.workspaceId });
-    if (target.kind === "rejected") return { status: "rejected", message: target.message };
+    // 派单 144-A DSH04：越界/跨工作区等拒绝原因进入工具成功结果前走显示级全路径脱敏；
+    // 判界逻辑已在上方用原始 path/root 完成，这里仅处理最终展示文本（保留固定原因与工作区 id）。
+    if (target.kind === "rejected") return { status: "rejected", message: redactAbsolutePaths(target.message) };
 
     let catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, signal: context.signal });
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");

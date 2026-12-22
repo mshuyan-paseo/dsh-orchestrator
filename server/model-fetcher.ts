@@ -1,6 +1,7 @@
 import { inferModelDefaults, isSecretBearingHeaderName, type DiscoveredModel } from "../shared/suppliers.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
 import { PLUGIN_VERSION } from "../shared/version.ts";
+import { redactPrivateText } from "../shared/private-text-redaction.ts";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
@@ -39,7 +40,9 @@ export function redactSecretFromError(
   secret?: string,
   extraSecrets?: readonly string[],
 ): string {
-  let clean = message;
+  // 派单 144-A（DSH01/05）：已知动态密钥先按原值精确替换（任意形态的供应商 key 都不是正则），
+  // 随后统一委托 shared/private-text-redaction.ts：绝对路径、凭据/URL/key=value 与邮箱全部隐藏。
+  let clean = String(message ?? "");
   if (secret && secret.trim().length >= 4) {
     clean = clean.replaceAll(secret.trim(), "[REDACTED]");
   }
@@ -51,22 +54,7 @@ export function redactSecretFromError(
       }
     }
   }
-  clean = clean
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi, "$1[REDACTED]@")
-    .replace(
-      /([?&](?:api[_-]?key|apikey|access[_-]?key|key|access[_-]?token|refresh[_-]?token|token|secret|auth(?:orization)?|password|passwd)=)[^&#\s"'<>)]+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(
-      /(?<![A-Za-z0-9_"])\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*=\s*(?!\[REDACTED\]|Bearer\b)[^&\s"'<>),;]+/gi,
-      "$1=[REDACTED]",
-    )
-    .replace(
-      /\b(?:sk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,})\b/g,
-      "[REDACTED]",
-    );
-  return clean;
+  return redactPrivateText(clean, { mode: "all", redactEmails: true, credentialPlaceholder: "[REDACTED]" });
 }
 
 export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
@@ -121,10 +109,10 @@ export function summarizeHttpErrorBody(
   apiKey?: string,
   extraSecrets?: readonly string[],
 ): string {
-  // Redact BEFORE any truncation: a secret straddling the slice boundary would otherwise leak
-  // a partial token that no later full-secret replacement can catch.
-  const redactedRaw = redactSecretFromError(bodyText, apiKey, extraSecrets);
-  const raw = redactedRaw.trim();
+  // 派单 144-A：先对原始响应做 JSON/HTML 结构判断与标题提取（脱敏前完成匹配，避免共享路径
+  // 扫描器把 </title> 等闭合标签误当绝对路径吞掉导致结构识别失败）；提取出的 detail 在出口
+  // 统一经 redactSecretFromError 脱敏后才返回，原文/密钥不会离开本函数。
+  const raw = bodyText.trim();
   let detail = raw.slice(0, 240);
   let extractedJson = false;
 
@@ -151,11 +139,12 @@ export function summarizeHttpErrorBody(
           ? `${headline} (${serverTag})`
           : headline;
     } else {
-      detail = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+      detail = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     }
   }
 
-  const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets);
+  // Redact BEFORE any length cap is returned to callers; raw detail never leaves this function.
+  const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets).slice(0, 240);
   const base = cleanDetail ? `上游返回 HTTP ${statusCode}：${cleanDetail}` : `上游返回 HTTP ${statusCode}`;
   if (TRANSIENT_GATEWAY_STATUSES.has(statusCode)) {
     return `${base}（上游网关临时不可用，可稍后重试；若该网关未开放 /models，也可直接手动添加模型 ID 或从 ~/.dsh 导入）`;

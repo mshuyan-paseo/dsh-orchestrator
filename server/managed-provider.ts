@@ -9,6 +9,7 @@ import type {
   ProviderConnectRequest,
   ProviderConnection,
   ProviderEvent,
+  ProviderError,
   ProviderInput,
   ProviderLaunch,
   ProviderOptionControl,
@@ -17,7 +18,7 @@ import type {
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
-import { redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -871,9 +872,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // 由各去向自行限长（shortFailureReason oneLine 200 / 日志 sanitizeLogText 200）。
       const redactSessionErrorText = (message: string): string => {
         const secrets = options.supplierStore ? Object.values(options.supplierStore.getSecretsSnapshot()) : [];
-        let clean = redactSecretFromError(message, undefined, secrets);
-        clean = clean.replace(/sk-[A-Za-z0-9_-]{6,}/g, "sk-[REDACTED]");
-        return redactHomePath(clean);
+        // 派单 144-A：动态供应商密钥原值精确替换 + 共享模块统一脱敏（路径/凭据/邮箱）；不再保留本地 sk- 正则。
+        return preserveDiagnosticCodes(message, redactSecretFromError(message, undefined, secrets));
       };
       const errorMessage = (err: unknown): string => redactSessionErrorText(err instanceof Error ? err.message : String(err));
 
@@ -884,9 +884,36 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         return innerClosePromise;
       };
 
+      // 派单 144-A DSH01（audit-142-z1 §3.3）：内层 ProviderEvent 的原始错误不得绕过漏斗。
+      // 所有离开包装器的事件在 emitToAll 唯一出口按类型净化 ProviderError：message 与 diagnostic
+      // 经 redactSessionErrorText（供应商密钥原值 + 共享全路径/凭据/邮箱），错误码 code 与事件结构原样保留；
+      // 只处理错误/诊断字段，用户正文、timeline、cwd/config 等功能/协议字段绝不改写。
+      const sanitizeProviderError = (error: ProviderError): ProviderError => {
+        const safe: ProviderError = { ...error, message: redactSessionErrorText(error.message ?? "") };
+        if (typeof error.diagnostic === "string") safe.diagnostic = redactSessionErrorText(error.diagnostic);
+        return safe;
+      };
+      const sanitizeProviderEventForHost = (event: ProviderEvent): ProviderEvent => {
+        switch (event.type) {
+          case "request.failed":
+          case "session.runtime_failed":
+            return { ...event, error: sanitizeProviderError(event.error) };
+          case "session.closed":
+            return event.error ? { ...event, error: sanitizeProviderError(event.error) } : event;
+          case "session.prompt_result":
+            return event.result.type === "failed"
+              ? { ...event, result: { ...event.result, error: sanitizeProviderError(event.result.error) } }
+              : event;
+          case "session.turn":
+            return event.error ? { ...event, error: sanitizeProviderError(event.error) } : event;
+          default:
+            return event;
+        }
+      };
       const emitToAll = (event: ProviderEvent) => {
+        const safeEvent = sanitizeProviderEventForHost(event);
         for (const listener of Array.from(listeners)) {
-          listener(event);
+          listener(safeEvent);
         }
       };
 

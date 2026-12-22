@@ -78,7 +78,10 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // tests/native-ui.mjs) so their definitions anchor without a meaningless REMINDER.
 const DEF_RE = /\b(?:test|it|xit|xtest|check)\s*(?:\.\s*\w+)?\s*\(/;
 // R26 U1 dual-marker classification (comment-stripped content). Keep in sync with sync-gates.mjs.
-const REAL_RE = /playwright(?:-core)?|puppeteer|launch-chromium|launch-browser|launch-edge|msedge|getBoundingClientRect|scrollHeight|clientHeight|offsetHeight|getComputedStyle|reportLayoutHeight|reportContentHeight|resolveSheetCanvasScrollContentHeight/;
+// Dispatch 143-M M06: bare `msedge` removed (a browser channel / tool fingerprint data word is
+// NOT real-browser evidence). `launch-edge` stays an explicit launcher API name. Keep in sync
+// with sync-gates.mjs REAL_RE.
+const REAL_RE = /playwright(?:-core)?|puppeteer|launch-chromium|launch-browser|launch-edge|getBoundingClientRect|scrollHeight|clientHeight|offsetHeight|getComputedStyle|reportLayoutHeight|reportContentHeight|resolveSheetCanvasScrollContentHeight/;
 const STATIC_RE = /react-test-renderer|scripts\/ui-structure\/|tests\/client-harness\/|findAllByType\(/;
 // R26 U1 high-precision UI keyword list (dispatch 82-C A4): scanned ONLY on REQ title, 原始需求 and
 // 验收场景与真实宿主契约 — never on 自动化验证 binding paths. Calibrated against all 10 repos.

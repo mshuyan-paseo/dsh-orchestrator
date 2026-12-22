@@ -13,7 +13,7 @@
 // - 功能数据（会被回传或用于操作的路径/id）不经本模块——成功返回中的展示文本用
 //   sanitizeDisplayText 在构造点收口，导出 bundle 等功能字段原样保留。
 
-import { redactAbsolutePaths, redactLogSecrets } from "./log-sanitize.ts";
+import { preserveDiagnosticCodes, redactAbsolutePaths, redactLogSecrets } from "./log-sanitize.ts";
 
 /** 标记已走统一脱敏包装的 handler；契约测试据此让「新增 RPC 未走包装」自动变红。 */
 export const RPC_BOUNDARY_MARKER = Symbol("dsh-orchestrator.rpc-boundary-sanitized");
@@ -32,7 +32,7 @@ export function isCancellationError(error: unknown): boolean {
 
 /** 先脱敏（全部绝对路径 + 凭据形状）、不截断的显示级漏斗；用于 warning/error 等成功返回展示字段与 RPC 抛错。 */
 export function sanitizeDisplayText(text: string): string {
-  return redactLogSecrets(redactAbsolutePaths(text));
+  return preserveDiagnosticCodes(text, redactLogSecrets(redactAbsolutePaths(text)));
 }
 
 /**

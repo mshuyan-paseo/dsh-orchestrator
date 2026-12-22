@@ -25,10 +25,21 @@
  * runtime-assets, and declaration files. The shared server/local-daemon-connection.ts template
  * (redactAndCapLog) passes normally.
  *
+ * Dispatch 143-M additions:
+ *   M02  dual-package repos (agent-evolver) also walk the ROOT CLI src/ tree with the same rule.
+ *   M03  the whitelist is no longer name-only: every declared sanitizer is executed in an isolated
+ *        child with combined path/email/credential sentinels. A leaking function FAILs. A
+ *        function that cannot be executed directly must declare a behavior test in package.json
+ *        paseoGates.sanitizerTests[name] = { file, needle } (active test definition, literal
+ *        needle, file mentions the sanitizer name); missing/invalid declaration FAILs.
+ *   M07  String.raw`…` generated script bodies are masked as CODE (comments/strings stripped),
+ *        not blanked as inert template text.
+ *
  * Exit: 0 pass; 1 any violation / missing sanitizer declaration.
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const EXCLUDE_DIR = new Set(['node_modules', 'dist', 'scripts', 'tests', 'test', '__tests__', '.git', 'coverage']);
@@ -57,8 +68,31 @@ function maskNonCode(src) {
   const n = src.length;
   const blank = (a, b) => { for (let k = a; k < b; k++) { if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; } };
   let i = 0;
+  function isStringRawTag(backtickPos) {
+    const before = src.slice(Math.max(0, backtickPos - 48), backtickPos);
+    return /String\s*\.\s*raw\s*$/.test(before);
+  }
   function skipString(quote) {
-    const start = i; i++;
+    const start = i;
+    // Dispatch 143-M M07: a String.raw`…` template is a GENERATED SCRIPT BODY (dsh-launcher.ts),
+    // not inert prose. Its literal text is scanned as code (comments/strings masked recursively),
+    // so a bare err.message / raw process.stderr.write regression inside the generated launcher
+    // is visible to the gate. Ordinary template literals keep the legacy blanking behavior.
+    if (quote === '`' && isStringRawTag(start)) {
+      let j = start + 1;
+      while (j < n) {
+        const c = src[j];
+        if (c === '\\') { j += 2; continue; }
+        if (c === '`') break;
+        j++;
+      }
+      const content = src.slice(start + 1, j);
+      const maskedContent = maskNonCode(content);
+      for (let k = 0; k < maskedContent.length && start + 1 + k < n; k++) out[start + 1 + k] = maskedContent[k];
+      i = Math.min(n, j + 1);
+      return;
+    }
+    i++;
     while (i < n) {
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
@@ -273,6 +307,169 @@ function analyzeFile(file, sanitizers) {
   return violations;
 }
 
+/* ------------------------------------------------------------------ */
+/* M03 (dispatch 143-M): whitelisted names must PROVE redaction semantics                    */
+/* ------------------------------------------------------------------ */
+
+const SENTINEL_INPUT = "EACCES: permission denied, open 'C:\\Users\\SentinelUser\\Private Dir\\secret.txt'; contact sentinel.person@example.invalid; Authorization: Bearer sentinelBearerToken0123456789; token=\"sentinelTokenValue123\"";
+const SENTINEL_PATH_MARKERS = ['SentinelUser', 'Private Dir', 'secret.txt'];
+const SENTINEL_EMAIL_MARKERS = ['sentinel.person@example.invalid'];
+const SENTINEL_CREDENTIAL_MARKERS = ['sentinelBearerToken0123456789', 'sentinelTokenValue123'];
+const TEST_DEF_RE = /\b(?:test|it|xit|xtest|check)\s*(?:\.\s*\w+)?\s*\(/;
+const TEST_SKIP_PATTERNS = [/\b(?:test|it|describe)\s*\.\s*skip(?:If)?\s*\(/, /skip:\s*true/, /\b(?:xit|xtest)\s*\(/];
+
+// Inline worker: import one exported production sanitizer (Node 24 type stripping) and call it
+// with the combined path/email/credential sentinel. A resolve hook maps TS NodeNext style
+// `.js` imports to the real `.ts` sibling so root CLI modules become executable too.
+const PROBE_WORKER = String.raw`
+import { registerHooks } from 'node:module';
+import { existsSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, resolve as resolvePath } from 'node:path';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try { return nextResolve(specifier, context); } catch (error) {
+      if ((specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/')) && context.parentURL) {
+        const base = dirname(fileURLToPath(context.parentURL));
+        const tries = [];
+        if (specifier.endsWith('.js')) tries.push(specifier.slice(0, -3) + '.ts', specifier.slice(0, -3) + '.tsx', specifier.slice(0, -3) + '.mjs');
+        tries.push(specifier + '.ts', specifier + '.tsx', specifier + '.mjs', specifier + '.js', specifier + '/index.ts', specifier + '/index.js');
+        for (const rel of tries) {
+          const abs = resolvePath(base, rel);
+          if (existsSync(abs)) return { url: pathToFileURL(abs).href, shortCircuit: true };
+        }
+      }
+      throw error;
+    }
+  },
+});
+const [file, name] = process.argv.slice(1);
+const SAMPLE = "EACCES: permission denied, open 'C:\\Users\\SentinelUser\\Private Dir\\secret.txt'; contact sentinel.person@example.invalid; Authorization: Bearer sentinelBearerToken0123456789; token=\"sentinelTokenValue123\"";
+const finish = (obj) => { console.log(JSON.stringify(obj)); process.exit(0); };
+try {
+  const mod = await import(pathToFileURL(resolvePath(file)).href);
+  const fn = mod[name];
+  if (typeof fn !== 'function') finish({ ok: false, reason: 'not an exported function' });
+  const results = [];
+  for (const input of [SAMPLE, new Error(SAMPLE)]) {
+    try {
+      let out = fn(input);
+      if (out && typeof out.then === 'function') out = await out;
+      if (typeof out === 'string') results.push(out);
+    } catch (error) { /* a sanitizer may accept only one of the two input shapes */ }
+  }
+  if (results.length === 0) finish({ ok: false, reason: 'returned non-string or threw for both string and Error sentinel inputs' });
+  const leaks = [];
+  if (results.some((out) => /SentinelUser|Private Dir|secret\.txt/.test(out))) leaks.push('path');
+  if (results.some((out) => out.includes('sentinel.person@example.invalid'))) leaks.push('email');
+  if (results.some((out) => out.includes('sentinelBearerToken0123456789') || out.includes('sentinelTokenValue123'))) leaks.push('credential');
+  finish({ ok: true, leaks, sample: results[0].slice(0, 160) });
+} catch (error) {
+  finish({ ok: false, reason: String(error && error.message ? error.message : error).slice(0, 220) });
+}
+`;
+
+function probeSanitizer(absFile, name) {
+  const r = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', PROBE_WORKER, absFile, name], {
+    encoding: 'utf8', timeout: 8000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+  });
+  if (r.error || r.status !== 0) return { ok: false, reason: `probe process failed (${r.error ? r.error.message : 'exit ' + r.status})` };
+  const line = String(r.stdout ?? '').trim().split('\n').filter(Boolean).pop();
+  try {
+    const parsed = JSON.parse(line);
+    return parsed;
+  } catch {
+    return { ok: false, reason: 'probe produced no parsable result' };
+  }
+}
+
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Validate a declared behavior test for a non-directly-executable sanitizer:
+ *   package.json paseoGates.sanitizerTests[name] = { file, needle }
+ * `file` is an existing repo test file, `needle` is a literal title of an active (non-skipped)
+ * test definition, and the file must mention the sanitizer by name. Anything less is a failure.
+ */
+function validateSanitizerTest(name, declaration, pluginDir, dualRoot) {
+  if (declaration === undefined) {
+    return { ok: false, reason: `package.json paseoGates.sanitizerTests["${name}"] missing (declare { file, needle } pointing to the behavior test)` };
+  }
+  if (declaration === null || typeof declaration !== 'object' || Array.isArray(declaration)
+      || typeof declaration.file !== 'string' || !declaration.file.trim()
+      || typeof declaration.needle !== 'string' || !declaration.needle.trim()) {
+    return { ok: false, reason: `paseoGates.sanitizerTests["${name}"] must be { file, needle } with non-empty strings` };
+  }
+  const repoRoot = dualRoot ?? pluginDir;
+  const bases = dualRoot ? [dualRoot, pluginDir] : [pluginDir];
+  let abs = null;
+  for (const base of bases) {
+    const cand = resolve(base, declaration.file);
+    const rel = relative(repoRoot, cand);
+    if (isAbsolute(rel) || rel.startsWith('..')) continue;
+    if (existsSync(cand) && statSync(cand).isFile()) { abs = cand; break; }
+  }
+  if (!abs) return { ok: false, reason: `declared behavior test file not found inside the repo: ${declaration.file}` };
+  const src = readFileSync(abs, 'utf8');
+  if (!src.includes(declaration.needle)) return { ok: false, reason: `declared behavior test needle not found literally in ${declaration.file}: ${declaration.needle}` };
+  if (!new RegExp(`\\b${escapeRe(name)}\\b`).test(src)) return { ok: false, reason: `declared behavior test ${declaration.file} does not mention the sanitizer name ${name}` };
+  const lines = src.split('\n');
+  const hitIdxs = lines.map((l, i) => (l.includes(declaration.needle) ? i : -1)).filter((i) => i >= 0);
+  const anchors = hitIdxs.filter((i) => TEST_DEF_RE.test(lines[i]) || (i > 0 && TEST_DEF_RE.test(lines[i - 1])) || (i < lines.length - 1 && TEST_DEF_RE.test(lines[i + 1])));
+  if (anchors.length === 0) return { ok: false, reason: `declared behavior test needle is not anchored to an active test definition in ${declaration.file}` };
+  for (const idx of anchors) {
+    const window = lines.slice(Math.max(0, idx - 2), idx + 3).join('\n');
+    if (TEST_SKIP_PATTERNS.some((re) => re.test(window))) return { ok: false, reason: `declared behavior test is skipped in ${declaration.file}` };
+  }
+  return { ok: true, file: declaration.file };
+}
+
+function evaluateSanitizers({ sanitizers, pkg, pluginDir, dualRoot, rootPkg, files }) {
+  const declarations = {
+    ...(pkg.paseoGates?.sanitizerTests ?? {}),
+    ...(dualRoot ? (rootPkg?.paseoGates?.sanitizerTests ?? {}) : {}),
+  };
+  const checks = [];
+  for (const name of sanitizers) {
+    const defRe = new RegExp(`^\\s*export\\s+(?:async\\s+)?(?:function|const|let|var)\\s+${escapeRe(name)}\\b`, 'm');
+    const candidates = files.filter((entry) => defRe.test(readFileSync(entry.abs, 'utf8')));
+    const attempts = [];
+    for (const cand of candidates) {
+      const probe = probeSanitizer(cand.abs, name);
+      attempts.push({ file: cand.label, ...probe });
+      if (probe.ok && probe.leaks.length === 0) break;
+    }
+    const passAttempt = attempts.find((a) => a.ok && a.leaks.length === 0);
+    if (passAttempt) {
+      checks.push({ name, status: 'executed-pass', file: passAttempt.file });
+      continue;
+    }
+    const leaking = attempts.filter((a) => a.ok);
+    if (leaking.length > 0) {
+      const leaks = [...new Set(leaking.flatMap((a) => a.leaks))];
+      checks.push({
+        name, status: 'executed-leaks', leaks, files: leaking.map((a) => a.file),
+        problem: `sanitizer ${name} leaks ${leaks.join('/')} sentinel(s) when executed (${leaking.map((a) => a.file).join(', ')})`,
+      });
+      continue;
+    }
+    const why = candidates.length === 0
+      ? 'no exported production definition found for direct execution'
+      : `direct execution unavailable (${attempts.map((a) => `${a.file}: ${a.reason}`).join('; ')})`;
+    const declaration = validateSanitizerTest(name, declarations[name], pluginDir, dualRoot);
+    if (declaration.ok) {
+      checks.push({ name, status: 'declared-behavior-test', reason: why, declaration: declarations[name], file: declaration.file });
+    } else {
+      checks.push({ name, status: 'missing-or-invalid-behavior-test', reason: why, declarationError: declaration.reason, problem: `sanitizer ${name} is not directly executable (${why}) and ${declaration.reason}` });
+    }
+  }
+  return checks;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+
 const opts = parseArgs(process.argv.slice(2));
 const pkgPath = join(opts.pluginDir, 'package.json');
 if (!existsSync(pkgPath)) { console.error(`[check-log-sanitize] FAIL package.json missing: ${pkgPath}`); process.exit(1); }
@@ -282,15 +479,49 @@ if (!Array.isArray(sanitizers)) {
   console.error(`[check-log-sanitize] FAIL ${pkg.name ?? opts.pluginDir}: package.json must declare paseoGates.sanitizers (array of this repo's genuine sanitizer names)`);
   process.exit(1);
 }
-const files = walkFiles(opts.pluginDir);
+
+// M02 (dispatch 143-M): dual-package repos (agent-evolver) also scan the ROOT CLI src/ tree.
+let dualRoot = null;
+let rootPkg = null;
+if (basename(opts.pluginDir) === 'paseo-plugin') {
+  const candidateRoot = dirname(opts.pluginDir);
+  const rootPkgPath = join(candidateRoot, 'package.json');
+  if (existsSync(rootPkgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(rootPkgPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed.name === 'agent-evolver') { dualRoot = candidateRoot; rootPkg = parsed; }
+    } catch { /* not a dual-package root */ }
+  }
+}
+const scanRoots = [{ dir: opts.pluginDir, base: dualRoot ?? opts.pluginDir }];
+if (dualRoot) {
+  const rootSrc = join(dualRoot, 'src');
+  if (existsSync(rootSrc) && statSync(rootSrc).isDirectory()) scanRoots.push({ dir: rootSrc, base: dualRoot });
+}
+const files = [];
+for (const root of scanRoots) {
+  for (const abs of walkFiles(root.dir)) {
+    files.push({ abs, label: relative(root.base, abs).replace(/\\/g, '/') });
+  }
+}
+
 const all = [];
-for (const f of files) for (const v of analyzeFile(f, sanitizers)) all.push({ ...v, file: relative(opts.pluginDir, f) });
-if (all.length) {
-  if (opts.json) console.log(JSON.stringify({ status: 'FAIL', pluginDir: opts.pluginDir, sanitizers, violations: all }, null, 2));
-  else for (const v of all) console.error(`[check-log-sanitize] FAIL ${v.file}:${v.line} ${v.kinds.join(', ')} :: ${v.snippet}`);
+for (const entry of files) {
+  for (const v of analyzeFile(entry.abs, sanitizers)) all.push({ ...v, file: entry.label });
+}
+const sanitizerChecks = evaluateSanitizers({ sanitizers, pkg, pluginDir: opts.pluginDir, dualRoot, rootPkg, files });
+const sanitizerProblems = sanitizerChecks.filter((c) => c.problem).map((c) => c.problem);
+
+if (all.length || sanitizerProblems.length) {
+  if (opts.json) {
+    console.log(JSON.stringify({ status: 'FAIL', pluginDir: opts.pluginDir, sanitizers, violations: all, sanitizerChecks }, null, 2));
+  } else {
+    for (const v of all) console.error(`[check-log-sanitize] FAIL ${v.file}:${v.line} ${v.kinds.join(', ')} :: ${v.snippet}`);
+    for (const p of sanitizerProblems) console.error(`[check-log-sanitize] FAIL ${p}`);
+  }
   process.exit(1);
 }
 const summary = `[check-log-sanitize] PASS ${pkg.name ?? opts.pluginDir} (files=${files.length} sanitizers=${sanitizers.length})`;
-if (opts.json) console.log(JSON.stringify({ status: 'PASS', pluginDir: opts.pluginDir, files: files.length, sanitizers, summary }, null, 2));
+if (opts.json) console.log(JSON.stringify({ status: 'PASS', pluginDir: opts.pluginDir, files: files.length, sanitizers, sanitizerChecks, summary }, null, 2));
 else console.log(summary);
 process.exit(0);

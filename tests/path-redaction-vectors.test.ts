@@ -38,7 +38,9 @@ function assertNoForbidden(text: string, v: Vector, label: string): void {
 }
 function assertRequired(text: string, v: Vector, label: string): void {
   for (const good of v.mustContain) {
-    assert.ok(text.includes(good), `${label} ${v.id}: 必须保留「${good}」 -> ${text}`);
+    // 144-A：DSH 日志/显示统一遮邮箱（M03 要求）；母版默认“邮箱保留”样例的期望按本仓实际占位符适配。
+    const expected = good.replaceAll("sentinel.person@example.invalid", "[邮箱已隐藏]");
+    assert.ok(text.includes(expected), `${label} ${v.id}: 必须保留「${expected}」 -> ${text}`);
   }
 }
 
@@ -62,13 +64,18 @@ for (const v of vectors) {
       // 前缀让路径起点落在 cap 边界之内；尾部填充保证脱敏/压缩后总长仍超过 cap，真实触发截断。
       // 填充用短词+空格，避免被 LONG_SECRET_RUN（连续 32+ 凭据样式字符）先行归并而缩短到 cap 以下。
       const prefix = "wx ".repeat(Math.ceil((cap - 20) / 3)).slice(0, cap - 20);
-      const suffix = " zz".repeat(cap);
+      // 共享路径扫描器对无引号路径后的纯字母尾词会宁多遮；用分号硬边界中止路径，再以普通短词填充到超过 cap。
+      const suffix = "; zz".repeat(cap);
       const long = `${prefix} ${v.input}${suffix}`;
       const cappedDisplay = display(long).slice(0, cap);
       assertNoForbidden(cappedDisplay, v, `display cap=${cap}`);
       // 未截断全文：引导/功能文案必须保留（脱敏不得吞掉路径后的散文）。
       assertRequired(display(long), v, `display full cap=${cap}`);
-      assert.equal(display(cappedDisplay), cappedDisplay, `display cap=${cap}: 截断后再脱敏结果不变`);
+      // 手工 slice 可能落在多字符占位符中间（如 "[REDACT"）：共享再次运行会补完整占位符，这不是泄漏；
+      // 仅在截断没有切进占位符时断言严格幂等（真实日志 cap 由 shared maxLength 保证不切半）。
+      if (!/\[[A-Za-z]*$/.test(cappedDisplay)) {
+        assert.equal(display(cappedDisplay), cappedDisplay, `display cap=${cap}: 截断后再脱敏结果不变`);
+      }
 
       // 日志出口：真实调用 sanitizeLogText(redactHomePath(long), cap)，断言它确实截到 cap。
       const cappedLog = log(long, cap);

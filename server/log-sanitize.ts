@@ -1,25 +1,42 @@
-// Dispatch 51-B (G2-3 / G2-6): single zero-dependency log hygiene helper shared by the
-// orchestrator's error/warn sites. Redacts credential material BEFORE any length cap so a
-// secret straddling the cap boundary can never leak a partial token, and provides a simple
-// consecutive-failure throttle (first + every 10th, reset on success).
+// Dispatch 51-B (G2-3 / G2-6): single log hygiene helper shared by the orchestrator's error/warn
+// sites. Dispatch 144-A (DSH01/05): path, credential and email redaction has ONE authority,
+// shared/private-text-redaction.ts; the local path/credential regexes were removed. Known dynamic
+// supplier secrets are still exact-replaced in redactSecretFromError before delegating. Redaction
+// always happens BEFORE any length cap; first + every 10th failure throttle is unchanged.
 
 import { homedir } from "node:os";
+import { redactPaths, redactPrivateText, type RedactPrivateTextOptions } from "../shared/private-text-redaction.ts";
 
-const LONG_SECRET_RUN = /\b[A-Za-z0-9+/=_-]{32,}\b/g;
+const LOG_OPTIONS: RedactPrivateTextOptions = {
+  mode: "all",
+  redactEmails: true,
+  credentialPlaceholder: "[REDACTED]",
+};
 
-/** Redacts Bearer tokens, URL userinfo/query, key=value secret pairs and long secret-like runs. */
-export function redactLogSecrets(text: string): string {
-  return text
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1[REDACTED]@")
-    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[REDACTED]")
-    .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, "$1=[REDACTED]")
-    .replace(LONG_SECRET_RUN, "[REDACTED]");
+/** Redacts absolute paths (mode all), credentials/URLs/key-values, emails and long secret-like runs. */
+export function redactLogSecrets(text: unknown): string {
+  return redactPrivateText(String(text ?? ""), { ...LOG_OPTIONS, homeDirs: [homedir()] });
 }
 
-/** Redact first, then cap to `cap` chars (default 200) with an ellipsis. */
-export function sanitizeLogText(text: string, cap = 200): string {
-  const clean = redactLogSecrets(text);
+/**
+ * 派单 144-A：共享路径扫描器对无引号绝对路径后的普通词宁多遮不漏，可能一并吞掉尾部的
+ * Node/errno 失败原因（如 spawn ~）。判断错误类型/保留诊断在脱敏前基于原始文本完成：
+ * 仅补回被吞掉的标准错误码（不是路径/凭据规则，不恢复任何路径、密钥或邮箱原文）。
+ */
+export function preserveDiagnosticCodes(original: unknown, redacted: string): string {
+  let clean = redacted;
+  const text = original;
+  const raw = text instanceof Error ? text.message : typeof text === "string" ? text : String(text ?? "");
+  const ERRNO_CODES = ["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "EEXIST", "ENOSPC", "EBUSY", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "EMFILE", "ENFILE", "EROFS", "EBADF"];
+  const missing = [...new Set((raw.match(/\b(?:E[A-Z0-9_]{3,}|ERR_[A-Z0-9_]+)\b/g) ?? []).filter((code) => ERRNO_CODES.includes(code) || code.startsWith("ERR_")))].filter((code) => !clean.includes(code));
+  if (missing.length > 0) clean += ` [${missing.join(" ")}]`;
+  return clean;
+}
+
+/** Redact first, then cap to `cap` chars (default 200) plus the ellipsis marker (legacy cap+1 shape). */
+export function sanitizeLogText(text: unknown, cap = 200): string {
+  const clean = preserveDiagnosticCodes(text, redactLogSecrets(text));
+  if (cap <= 0) return "";
   return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;
 }
 
@@ -42,95 +59,12 @@ export function createFailureThrottle(): FailureThrottle {
   };
 }
 
-/**
- * 路径遮罩统一扫描器（派单 140-A 补充，与 MFO/RWS/SW 139 横扫同语义，自包含零依赖）：
- * - 绝对路径起点：file://、UNC/\\?\（双反斜杠）、盘符（正反斜杠，排除 URL 协议头）、
- *   POSIX 绝对路径（至少两段，排除 MIME/相对斜杠/URL）。
- * - 引号内整段遮罩（Node fs 错误形状 `open '<path>'`，路径可含空格/中文）。
- * - 无引号路径跨空格延伸：后续段含路径分隔符/带扩展名文件名/中文目录名即连同空格一并遮掉，
- *   遇普通词（now/failed/ENOENT 等）、明确分隔符、URL 协议头或行尾停止；宁多遮不漏。
- * - 全角标点（，。；：！？、）与 ASCII 逗号/分号/引号/尖括号/竖线为硬边界，路径后的引导散文保留。
- * - 先脱敏后截断；占位符不可能再次匹配（幂等）。
- * mode="home"：仅遮主目录类（当前 home + 其他用户 X:\Users\<name>、/home/<name>、/Users/<name>，
- *   含 file:// 与 \\?\ 形态），非主目录绝对路径保留用于排障（日志级）。
- * mode="all"：全部绝对路径遮罩（显示级：界面/工具返回）。主目录类占位 `~`，其余 `[路径已隐藏]`。
- */
-const PATH_PLACEHOLDER = "[路径已隐藏]";
-const PATH_BOUNDARY = String.raw`\s'"<>|，。；：！？、`;
-const ABS_PATH_SOURCE = String.raw`file:\/\/[^${PATH_BOUNDARY}]+|\\\\[^${PATH_BOUNDARY}]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^${PATH_BOUNDARY}]*|(?<![\/:\w])\/[A-Za-z0-9._~\-一-鿿]+(?:\/[^${PATH_BOUNDARY}]*)+`;
-const QUOTED_ABS_PATH_RE = /(['"])(file:\/\/[^'"]*|\\\\[^'"]*|[A-Za-z]:[\\/][^'"]*|\/[^'"]*)\1/g;
-const PATH_SEGMENT_RE = /^[^\s,;:!?()[\]{}"'<>|，。；：！？、（）【】《》]+/;
-const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
-
-function looksLikePathContinuation(segment: string): boolean {
-  if (URL_SCHEME_RE.test(segment)) return false;
-  return /[\\/]/.test(segment) || /\.[A-Za-z0-9]{1,10}/.test(segment) || /[一-鿿]/.test(segment);
-}
-
-function isHomeClassPath(span: string, home: string): boolean {
-  const normalizedHome = home.replace(/[\\/]+$/, "").replace(/\//g, "\\");
-  const normalizedSpan = span.replace(/\//g, "\\");
-  if (normalizedHome) {
-    const winStyle = /^[A-Za-z]:\\/.test(normalizedHome) || process.platform === "win32";
-    const a = winStyle ? normalizedSpan.toLowerCase() : normalizedSpan;
-    const b = winStyle ? normalizedHome.toLowerCase() : normalizedHome;
-    if (a === b || a.startsWith(b + "\\")) return true;
-  }
-  return /[\\/]Users[\\/]/i.test(span) || /\/home\//.test(span) || /\/Users\//.test(span);
-}
-
-function redactPathsCore(text: string, homeDir: string | undefined, mode: "home" | "all"): string {
-  const home = (homeDir ?? homedir()).replace(/[\\/]+$/, "");
-  // 1) 引号内整段（fs 错误形状）：内容形如绝对路径即整段遮罩，保留引号。
-  let out = text.replace(QUOTED_ABS_PATH_RE, (match, quote: string, content: string) => {
-    const homeClass = isHomeClassPath(content, home);
-    if (mode === "home" && !homeClass) return match;
-    return quote + (homeClass ? "~" : PATH_PLACEHOLDER) + quote;
-  });
-  // 2) 无引号扫描：起点匹配后跨空格延伸（后续段仍像路径才继续）。
-  const startRe = new RegExp(ABS_PATH_SOURCE, "g");
-  let result = "";
-  let last = 0;
-  let match: RegExpExecArray | null;
-  while ((match = startRe.exec(out)) !== null) {
-    const start = match.index;
-    let end = start + match[0].length;
-    for (;;) {
-      const rest = out.slice(end);
-      const spaces = /^ +/.exec(rest);
-      if (!spaces) break;
-      const segment = PATH_SEGMENT_RE.exec(rest.slice(spaces[0].length));
-      if (!segment || !looksLikePathContinuation(segment[0])) break;
-      end += spaces[0].length + segment[0].length;
-    }
-    const span = out.slice(start, end);
-    const homeClass = isHomeClassPath(span, home);
-    if (mode === "home" && !homeClass) {
-      startRe.lastIndex = end;
-      continue;
-    }
-    result += out.slice(last, start) + (homeClass ? "~" : PATH_PLACEHOLDER);
-    last = end;
-    startRe.lastIndex = end;
-  }
-  return result + out.slice(last);
-}
-
-/**
- * 日志级主目录脱敏（DSH-02 起，140-A 补充升级为整段遮罩）：主目录类绝对路径整段归一 `~`
- * （含引号整段、无引号跨空格、UNC/\\?\ 主目录形态、file:// 主目录形态、全角硬边界）；
- * 非主目录绝对路径保留用于排障。homeDir 可注入供确定性单测。
- * 注意：本函数绝不并入 redactLogSecrets / sanitizeLogText 全局漏斗——Windows 下
- * os.tmpdir() 位于 os.homedir() 内部，全局改写会误伤既有测试对临时目录路径的断言。
- */
+/** 日志级主目录脱敏：主目录类绝对路径整段归一 `~`，非主目录绝对路径保留排障（homeDir 可注入）。 */
 export function redactHomePath(text: string, homeDir?: string): string {
-  return redactPathsCore(text, homeDir, "home");
+  return redactPaths(String(text ?? ""), { mode: "home", homeDirs: [homeDir ?? homedir()] });
 }
 
-/**
- * 显示级全路径脱敏（140-A 补充）：全部绝对路径整段遮罩（主目录类 `~`，其余 `[路径已隐藏]`），
- * 用于界面/工具返回/RPC 抛错与展示字段。正常 URL、MIME、相对斜杠、命令与纯中文不误伤；幂等。
- */
+/** 显示级全路径脱敏：全部绝对路径整段遮罩（主目录类 `~`，其余 `[路径已隐藏]`）；幂等。 */
 export function redactAbsolutePaths(text: string, homeDir?: string): string {
-  return redactPathsCore(text, homeDir, "all");
+  return redactPaths(String(text ?? ""), { mode: "all", homeDirs: [homeDir ?? homedir()] });
 }

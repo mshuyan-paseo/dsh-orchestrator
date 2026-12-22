@@ -13,7 +13,9 @@ test("redacts Bearer, URL userinfo, URL query, key=value and long secret runs", 
   assert.ok(!out.includes("token=T2"), "token pair removed");
   assert.ok(!out.includes("password=P3"), "password pair removed");
   assert.ok(!out.includes("Z".repeat(40)), "long secret run removed");
-  assert.ok(out.includes("Bearer [REDACTED]"));
+  // 144-A：共享凭据规则对 Authorization 整值（含 Bearer 前缀）统一遮罩；不再保留本地占位句式。
+  assert.ok(out.includes("Authorization: [REDACTED]"));
+  assert.ok(out.includes("[REDACTED]"));
 });
 
 test("sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial", () => {

@@ -1,5 +1,5 @@
 {
- "note": "合成样例，不含真实数据。对每条：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项；重复脱敏一次结果不变；另在每条前补长文本，使路径依次跨越本仓截断边界，仍不得残留。",
+ "note": "合成样例，不含真实数据。母版由 scripts/templates/private-text-redaction.ts 提供；每条对原文、跨截断边界与重复执行验证：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项。前 20 条为派单 139 统一样例原文（返工 1 校验其内容散列不变）；其后为派单 142 Z1/Z2 报告中的漏项、凭据/邮箱样例与保留样例。可选 options 透传 redactPrivateText。",
  "vectors": [
   {
    "id": "win-quoted",
@@ -196,6 +196,2486 @@
    "mustNotContain": [],
    "mustContain": [
     "超过 10 MB 的上限"
+   ]
+  },
+  {
+   "id": "z1-ag04-apostrophe-quoted",
+   "input": "open 'E:\\Users\\O'Brien\\secret.txt'",
+   "mustNotContain": [
+    "O'Brien",
+    "secret.txt"
+   ],
+   "mustContain": [
+    "open"
+   ]
+  },
+  {
+   "id": "z1-ag04-unquoted-tail",
+   "input": "C:\\Users\\bob smith\\My Documents now",
+   "mustNotContain": [
+    "bob",
+    "smith",
+    "My Documents",
+    "Documents now"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "z1-ag04-nonhome-tail",
+   "input": "failed reading D:\\Confidential Reports now",
+   "mustNotContain": [
+    "Confidential Reports",
+    "Reports now"
+   ],
+   "mustContain": [
+    "failed reading"
+   ]
+  },
+  {
+   "id": "z1-ag04-forward-unc",
+   "input": "failed reading //server/share/secret.txt",
+   "mustNotContain": [
+    "server",
+    "share",
+    "secret.txt"
+   ],
+   "mustContain": [
+    "failed reading"
+   ]
+  },
+  {
+   "id": "z1-ag04-forward-unc-quoted",
+   "input": "open \"//server/share/secret.txt\" now",
+   "mustNotContain": [
+    "server",
+    "share",
+    "secret.txt"
+   ],
+   "mustContain": [
+    "open",
+    "now"
+   ]
+  },
+  {
+   "id": "z1-dsh05-posix-spaces",
+   "input": "cannot open /home/bob/My Documents",
+   "mustNotContain": [
+    "bob",
+    "My Documents",
+    "Documents"
+   ],
+   "mustContain": [
+    "cannot open"
+   ]
+  },
+  {
+   "id": "z1-dsh05-win-spaces",
+   "input": "cannot open D:\\Confidential Reports",
+   "mustNotContain": [
+    "Confidential Reports",
+    "Reports"
+   ],
+   "mustContain": [
+    "cannot open"
+   ]
+  },
+  {
+   "id": "z1-cho-scandir-home",
+   "input": "EACCES: permission denied, scandir 'C:\\Users\\alice\\.paseo\\shared\\work'",
+   "mustNotContain": [
+    "alice",
+    ".paseo",
+    "shared\\work"
+   ],
+   "mustContain": [
+    "EACCES: permission denied",
+    "scandir"
+   ]
+  },
+  {
+   "id": "z1-cho-archive-warning",
+   "input": "failed to archive workspace: EACCES: permission denied, readdir 'D:\\Projects\\Secret Client\\notes.txt'",
+   "mustNotContain": [
+    "Secret Client",
+    "notes.txt"
+   ],
+   "mustContain": [
+    "failed to archive workspace",
+    "EACCES: permission denied"
+   ]
+  },
+  {
+   "id": "z1-asc01-apostrophe-quoted",
+   "input": "ENOENT: no such file or directory, open 'C:\\Users\\O'Brien\\secret-dir\\report.txt'",
+   "mustNotContain": [
+    "O'Brien",
+    "secret-dir",
+    "report.txt"
+   ],
+   "mustContain": [
+    "ENOENT: no such file or directory",
+    "open"
+   ]
+  },
+  {
+   "id": "z1-asc01-apostrophe-unquoted",
+   "input": "ENOENT: cannot open C:\\Users\\O'Brien\\secret-dir\\report.txt now",
+   "mustNotContain": [
+    "O'Brien",
+    "secret-dir",
+    "report.txt"
+   ],
+   "mustContain": [
+    "ENOENT: cannot open"
+   ]
+  },
+  {
+   "id": "z1-asc02-enoent-colon-posix",
+   "input": "open failed ENOENT:/opt/private-dir/secret.txt",
+   "mustNotContain": [
+    "private-dir",
+    "secret.txt"
+   ],
+   "mustContain": [
+    "open failed",
+    "ENOENT:"
+   ]
+  },
+  {
+   "id": "z1-asc02-detail-colon-home",
+   "input": "detail:/home/alice/.ssh/id_rsa denied",
+   "mustNotContain": [
+    "alice",
+    ".ssh",
+    "id_rsa"
+   ],
+   "mustContain": [
+    "detail:"
+   ]
+  },
+  {
+   "id": "z1-asc02-file-single-slash",
+   "input": "cannot open file:/home/alice/private.txt",
+   "mustNotContain": [
+    "alice",
+    "private.txt"
+   ],
+   "mustContain": [
+    "cannot open"
+   ]
+  },
+  {
+   "id": "z1-asc02-drive-after-word",
+   "input": "failed at logC:\\private\\a.txt",
+   "mustNotContain": [
+    "private",
+    "a.txt"
+   ],
+   "mustContain": [
+    "failed at log"
+   ]
+  },
+  {
+   "id": "z1-asc03-antigravity-diagnostic",
+   "input": "antigravity conversation scan failed: cannot access C:\\Users\\alice\\.antigravity\\conversation_summaries.db: EACCES: permission denied, scandir 'C:\\Users\\alice\\.antigravity'",
+   "mustNotContain": [
+    "alice",
+    ".antigravity",
+    "conversation_summaries.db"
+   ],
+   "mustContain": [
+    "antigravity conversation scan failed",
+    "EACCES: permission denied",
+    "scandir"
+   ]
+  },
+  {
+   "id": "z1-asc03-dsh-sqlite-diagnostic",
+   "input": "dsh: SQLite session backend detected at C:\\Users\\alice\\.dsh\\session.db: refusing to delete existing database; scanning postponed",
+   "mustNotContain": [
+    "alice",
+    ".dsh",
+    "session.db"
+   ],
+   "mustContain": [
+    "SQLite session backend detected at",
+    "refusing to delete",
+    "scanning postponed"
+   ]
+  },
+  {
+   "id": "z1-asc03-quoted-url-preserved",
+   "input": "failed to fetch \"https://github.com/org/repo.git\": connection timed out",
+   "mustNotContain": [],
+   "mustContain": [
+    "\"https://github.com/org/repo.git\"",
+    "connection timed out"
+   ]
+  },
+  {
+   "id": "z1-rpt-posix-socket",
+   "input": "connect failed EACCES /run/user/1000/paseo.sock",
+   "mustNotContain": [
+    "run/user",
+    "paseo.sock"
+   ],
+   "mustContain": [
+    "connect failed",
+    "EACCES"
+   ]
+  },
+  {
+   "id": "z1-diagnostic-errno-after-space",
+   "input": "cannot access C:\\Users\\alice\\.dsh\\session.db EACCES: permission denied",
+   "mustNotContain": [
+    "alice",
+    ".dsh",
+    "session.db"
+   ],
+   "mustContain": [
+    "cannot access",
+    "EACCES: permission denied"
+   ]
+  },
+  {
+   "id": "z2-sw-apostrophe-quoted",
+   "input": "custom failure at 'C:\\Users\\O'Brien\\My Docs\\a.txt'",
+   "mustNotContain": [
+    "O'Brien",
+    "My Docs",
+    "a.txt"
+   ],
+   "mustContain": [
+    "custom failure at"
+   ]
+  },
+  {
+   "id": "z2-rws-mfo-apostrophe-double",
+   "input": "custom failure at \"C:\\Users\\O'Brien\\My Docs\\a.txt\"",
+   "mustNotContain": [
+    "O'Brien",
+    "My Docs",
+    "a.txt"
+   ],
+   "mustContain": [
+    "custom failure at"
+   ]
+  },
+  {
+   "id": "z2-rws-mfo-program-files-x86",
+   "input": "failed to launch C:\\Program Files (x86)\\SecretApp\\bin\\run.exe now",
+   "mustNotContain": [
+    "Program Files",
+    "Files (x86)",
+    "SecretApp",
+    "run.exe"
+   ],
+   "mustContain": [
+    "failed to launch"
+   ]
+  },
+  {
+   "id": "z2-sw-annual-report-tail",
+   "input": "failed reading C:\\Users\\bob smith\\My Docs\\annual report now",
+   "mustNotContain": [
+    "bob",
+    "smith",
+    "My Docs",
+    "annual report"
+   ],
+   "mustContain": [
+    "failed reading"
+   ]
+  },
+  {
+   "id": "z2-sw-dse-final-draft",
+   "input": "failed reading D:\\Secret Area\\Annual Report\\final draft now",
+   "mustNotContain": [
+    "Secret Area",
+    "Annual Report",
+    "final draft"
+   ],
+   "mustContain": [
+    "failed reading"
+   ]
+  },
+  {
+   "id": "z2-sw-posix-apostrophe-unquoted",
+   "input": "/home/o'brien/private/notes.txt now",
+   "mustNotContain": [
+    "o'brien",
+    "private/notes.txt",
+    "notes.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "z2-sw-posix-apostrophe-quoted",
+   "input": "open '/home/o'brien/private/notes.txt' failed",
+   "mustNotContain": [
+    "o'brien",
+    "private/notes.txt",
+    "notes.txt"
+   ],
+   "mustContain": [
+    "open",
+    "failed"
+   ]
+  },
+  {
+   "id": "z2-ae-git-apostrophe-quoted",
+   "input": "git failed in 'D:\\Bob's Projects\\Annual Report\\notes.txt'",
+   "mustNotContain": [
+    "Bob's",
+    "Projects",
+    "Annual Report",
+    "notes.txt"
+   ],
+   "mustContain": [
+    "git failed in"
+   ]
+  },
+  {
+   "id": "z2-ae-content-quoted",
+   "input": "手册引用 \"C:\\Users\\O'Brien\\My Docs\\a.txt\" 结束",
+   "mustNotContain": [
+    "O'Brien",
+    "My Docs",
+    "a.txt"
+   ],
+   "mustContain": [
+    "手册引用",
+    "结束"
+   ]
+  },
+  {
+   "id": "z2-ae-local-repo-unquoted",
+   "input": "本地规则仓库尚未初始化：D:\\Bob's Projects\\rules",
+   "mustNotContain": [
+    "Bob's",
+    "Projects",
+    "rules"
+   ],
+   "mustContain": [
+    "本地规则仓库尚未初始化"
+   ]
+  },
+  {
+   "id": "z2-ae-program-files-x86-team-rules",
+   "input": "本地规则仓库尚未初始化：D:\\Program Files (x86)\\team rules",
+   "mustNotContain": [
+    "Program Files",
+    "Files (x86)",
+    "x86",
+    "team rules"
+   ],
+   "mustContain": [
+    "本地规则仓库尚未初始化"
+   ]
+  },
+  {
+   "id": "z2-ae02-home-source-quoted",
+   "input": "open \"D:\\Evolver Data\\私有 目录\\private\\reports\\x.json\" failed",
+   "mustNotContain": [
+    "Evolver Data",
+    "私有 目录",
+    "private",
+    "reports",
+    "x.json"
+   ],
+   "mustContain": [
+    "open",
+    "failed"
+   ],
+   "options": {
+    "mode": "all",
+    "homeDirs": [
+     "D:\\Evolver Data\\私有 目录"
+    ],
+    "homePlaceholder": "<HOME>"
+   }
+  },
+  {
+   "id": "z2-ae02-home-source-unquoted",
+   "input": "cannot read D:\\Evolver Data\\私有 目录\\private\\reports\\latest.json now",
+   "mustNotContain": [
+    "Evolver Data",
+    "私有 目录",
+    "private",
+    "reports",
+    "latest.json"
+   ],
+   "mustContain": [
+    "cannot read"
+   ],
+   "options": {
+    "mode": "home",
+    "homeDirs": [
+     "D:\\Evolver Data\\私有 目录"
+    ],
+    "homePlaceholder": "<HOME>"
+   }
+  },
+  {
+   "id": "z2-cce-reject-path-with-dots",
+   "input": "路径段不得以点号或空格结尾…已拒绝：E:\\私有目录\\年度 报告.\\秘密.txt",
+   "mustNotContain": [
+    "私有目录",
+    "年度 报告",
+    "秘密.txt"
+   ],
+   "mustContain": [
+    "已拒绝"
+   ]
+  },
+  {
+   "id": "z2-cce-rpc-log-two-paths",
+   "input": "[rpc] resolve fail E:\\私有目录\\年度 报告.\\秘密.txt :: …已拒绝：E:\\私有目录\\年度 报告.\\秘密.txt",
+   "mustNotContain": [
+    "私有目录",
+    "年度 报告",
+    "秘密.txt"
+   ],
+   "mustContain": [
+    "[rpc] resolve fail",
+    "::",
+    "已拒绝"
+   ]
+  },
+  {
+   "id": "z2-cce-ui-missing-file",
+   "input": "无法在文件管理器中定位\n目录或文件不存在，或无法访问（ENOENT）：C:\\Users\\bob smith\\My Docs\\missing.txt",
+   "mustNotContain": [
+    "bob",
+    "smith",
+    "My Docs",
+    "missing.txt"
+   ],
+   "mustContain": [
+    "无法在文件管理器中定位",
+    "ENOENT",
+    "无法访问"
+   ]
+  },
+  {
+   "id": "cred-basic",
+   "input": "Authorization: Basic dXNlclNlbnRpbmVsOnNlY3JldFNlbnRpbmVs",
+   "mustNotContain": [
+    "dXNlclNlbnRpbmVs",
+    "c2VjcmV0"
+   ],
+   "mustContain": [
+    "Authorization:"
+   ]
+  },
+  {
+   "id": "cred-url-userinfo-query",
+   "input": "see https://alice:syntheticPass@example.invalid/private?token=syntheticQuery#frag",
+   "mustNotContain": [
+    "alice",
+    "syntheticPass",
+    "syntheticQuery"
+   ],
+   "mustContain": [
+    "https://",
+    "example.invalid",
+    "#frag"
+   ]
+  },
+  {
+   "id": "cred-url-token-userinfo",
+   "input": "push https://ghp_syntheticToken0123456789@github.com/org/repo.git",
+   "mustNotContain": [
+    "ghp_syntheticToken",
+    "syntheticToken0123456789"
+   ],
+   "mustContain": [
+    "https://",
+    "github.com/org/repo.git"
+   ]
+  },
+  {
+   "id": "cred-prefix-sk",
+   "input": "key sk-syntheticToken1234567890 rejected",
+   "mustNotContain": [
+    "sk-syntheticToken",
+    "syntheticToken1234567890"
+   ],
+   "mustContain": [
+    "key",
+    "rejected"
+   ]
+  },
+  {
+   "id": "cred-prefix-pat-and-gitlab",
+   "input": "token leak github_pat_syntheticTokenAbc123456 and glpat-syntheticGitlab123456",
+   "mustNotContain": [
+    "github_pat_synthetic",
+    "syntheticTokenAbc123456",
+    "glpat-synthetic",
+    "syntheticGitlab123456"
+   ],
+   "mustContain": [
+    "token leak",
+    "and"
+   ]
+  },
+  {
+   "id": "cred-prefix-google-api-key",
+   "input": "maps key AIzaSyntheticGoogleApiKey1234567890 denied",
+   "mustNotContain": [
+    "AIzaSynthetic",
+    "SyntheticGoogleApiKey"
+   ],
+   "mustContain": [
+    "maps key",
+    "denied"
+   ]
+  },
+  {
+   "id": "cred-jwt",
+   "input": "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZW50aW5lbCJ9.syntheticSignature012345 denied",
+   "mustNotContain": [
+    "eyJhbGci",
+    "eyJzdWIi",
+    "syntheticSignature"
+   ],
+   "mustContain": [
+    "JWT",
+    "denied"
+   ]
+  },
+  {
+   "id": "cred-kv-double-quoted",
+   "input": "config error token=\"syntheticSecret123\" rejected",
+   "mustNotContain": [
+    "syntheticSecret123"
+   ],
+   "mustContain": [
+    "config error",
+    "token=",
+    "rejected"
+   ]
+  },
+  {
+   "id": "cred-kv-single-quoted",
+   "input": "config error password='syntheticSecret456' rejected",
+   "mustNotContain": [
+    "syntheticSecret456"
+   ],
+   "mustContain": [
+    "config error",
+    "password=",
+    "rejected"
+   ]
+  },
+  {
+   "id": "cred-kv-json",
+   "input": "config {\"token\":\"syntheticSecret789\"} loaded",
+   "mustNotContain": [
+    "syntheticSecret789"
+   ],
+   "mustContain": [
+    "\"token\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "cred-kv-bare",
+   "input": "config error token=syntheticSecret000 rejected",
+   "mustNotContain": [
+    "syntheticSecret000"
+   ],
+   "mustContain": [
+    "token=[REDACTED]",
+    "rejected"
+   ]
+  },
+  {
+   "id": "cred-kv-quoted-with-spaces",
+   "input": "config token = \"synthetic Secret 123\" accepted",
+   "mustNotContain": [
+    "synthetic",
+    "Secret 123"
+   ],
+   "mustContain": [
+    "token",
+    "accepted"
+   ]
+  },
+  {
+   "id": "cred-kv-escaped-json",
+   "input": "log {\\\"token\\\":\\\"syntheticEscaped456\\\"} end",
+   "mustNotContain": [
+    "syntheticEscaped456"
+   ],
+   "mustContain": [
+    "log",
+    "end"
+   ]
+  },
+  {
+   "id": "cred-kv-escaped-value-quote",
+   "input": "log token=\"synthetic\\\"Quoted789\" end",
+   "mustNotContain": [
+    "synthetic",
+    "Quoted789"
+   ],
+   "mustContain": [
+    "log",
+    "token=",
+    "end"
+   ]
+  },
+  {
+   "id": "cred-kv-single-escaped",
+   "input": "password='synth\\'eticSecret999' rejected",
+   "mustNotContain": [
+    "synth",
+    "eticSecret999"
+   ],
+   "mustContain": [
+    "password=",
+    "rejected"
+   ]
+  },
+  {
+   "id": "cred-header-api-key",
+   "input": "header X-Api-Key: syntheticHeaderKey123 sent",
+   "mustNotContain": [
+    "syntheticHeaderKey123"
+   ],
+   "mustContain": [
+    "X-Api-Key",
+    "sent"
+   ]
+  },
+  {
+   "id": "cred-cookie",
+   "input": "Cookie: session=syntheticCookieValue123; Path=/",
+   "mustNotContain": [
+    "syntheticCookieValue123"
+   ],
+   "mustContain": [
+    "Cookie:",
+    "Path=/"
+   ]
+  },
+  {
+   "id": "cred-bearer-authorization",
+   "input": "upstream rejected Authorization: Bearer syntheticBearerToken1234567890",
+   "mustNotContain": [
+    "syntheticBearerToken"
+   ],
+   "mustContain": [
+    "upstream rejected",
+    "Authorization:"
+   ]
+  },
+  {
+   "id": "cred-env-quoted",
+   "input": "export API_KEY=\"syntheticEnvKey123\"",
+   "mustNotContain": [
+    "syntheticEnvKey123"
+   ],
+   "mustContain": [
+    "export API_KEY"
+   ]
+  },
+  {
+   "id": "email-optional-on",
+   "input": "contact sentinel.person@example.invalid for access",
+   "mustNotContain": [
+    "sentinel.person@example.invalid"
+   ],
+   "mustContain": [
+    "contact",
+    "for access",
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "email-default-kept",
+   "input": "mail sentinel.person@example.invalid ok",
+   "mustNotContain": [],
+   "mustContain": [
+    "sentinel.person@example.invalid",
+    "ok"
+   ]
+  },
+  {
+   "id": "m03-combined-sentinels",
+   "input": "EACCES: permission denied, open 'C:\\Users\\SentinelUser\\Private Dir\\secret.txt'; contact sentinel.person@example.invalid; Authorization: Bearer sentinelBearerToken0123456789; token=\"sentinelTokenValue123\"",
+   "mustNotContain": [
+    "SentinelUser",
+    "Private Dir",
+    "secret.txt",
+    "sentinel.person@example.invalid",
+    "sentinelBearerToken0123456789",
+    "sentinelTokenValue123"
+   ],
+   "mustContain": [
+    "EACCES: permission denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "keep-relative-paths",
+   "input": "see ./config/app.json and ../logs/run.log for details",
+   "mustNotContain": [],
+   "mustContain": [
+    "./config/app.json",
+    "../logs/run.log",
+    "for details"
+   ]
+  },
+  {
+   "id": "keep-date-ratio",
+   "input": "generated 2026/12/22 at ratio 16/9 and date 12/22/2026",
+   "mustNotContain": [],
+   "mustContain": [
+    "2026/12/22",
+    "16/9",
+    "12/22/2026"
+   ]
+  },
+  {
+   "id": "keep-diagnostic-code",
+   "input": "EACCES: permission denied, open failed",
+   "mustNotContain": [],
+   "mustContain": [
+    "EACCES: permission denied",
+    "open failed"
+   ]
+  },
+  {
+   "id": "keep-time-and-date",
+   "input": "at 12:30:45 on 2026-12-22",
+   "mustNotContain": [],
+   "mustContain": [
+    "12:30:45",
+    "2026-12-22"
+   ]
+  },
+  {
+   "id": "keep-tilde-prose",
+   "input": "约 3~5 个文件 and ~/ not a path",
+   "mustNotContain": [],
+   "mustContain": [
+    "3~5",
+    "~/ not a path"
+   ]
+  },
+  {
+   "id": "keep-placeholder-idempotent",
+   "input": "[路径已隐藏] 打开失败，请检查权限",
+   "mustNotContain": [],
+   "mustContain": [
+    "[路径已隐藏]",
+    "请检查权限"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-upper-token-bare",
+   "input": "TOKEN=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "TOKEN=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-upper-token-single",
+   "input": "TOKEN='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "TOKEN='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-upper-token-double",
+   "input": "TOKEN=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "TOKEN=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-upper-token-json",
+   "input": "{\"TOKEN\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"TOKEN\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-upper-token-colon",
+   "input": "TOKEN: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "TOKEN: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-simple-upper-token-space",
+   "input": "run --TOKEN s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--TOKEN [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-lower-token-bare",
+   "input": "token=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "token=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-lower-token-single",
+   "input": "token='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "token='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-lower-token-double",
+   "input": "token=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "token=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-lower-token-json",
+   "input": "{\"token\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"token\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-simple-lower-token-colon",
+   "input": "token: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "token: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-simple-lower-token-space",
+   "input": "run --token s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--token [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-paseo-token-bare",
+   "input": "PASEO_TOKEN=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "PASEO_TOKEN=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-paseo-token-single",
+   "input": "PASEO_TOKEN='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "PASEO_TOKEN='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-paseo-token-double",
+   "input": "PASEO_TOKEN=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "PASEO_TOKEN=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-paseo-token-json",
+   "input": "{\"PASEO_TOKEN\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"PASEO_TOKEN\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-paseo-token-colon",
+   "input": "PASEO_TOKEN: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "PASEO_TOKEN: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-paseo-token-space",
+   "input": "run --PASEO_TOKEN s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--PASEO_TOKEN [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-openai-api-key-bare",
+   "input": "OPENAI_API_KEY=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "OPENAI_API_KEY=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-openai-api-key-single",
+   "input": "OPENAI_API_KEY='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "OPENAI_API_KEY='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-openai-api-key-double",
+   "input": "OPENAI_API_KEY=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "OPENAI_API_KEY=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-openai-api-key-json",
+   "input": "{\"OPENAI_API_KEY\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"OPENAI_API_KEY\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-openai-api-key-colon",
+   "input": "OPENAI_API_KEY: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "OPENAI_API_KEY: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-openai-api-key-space",
+   "input": "run --OPENAI_API_KEY s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--OPENAI_API_KEY [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-db-password-bare",
+   "input": "DB_PASSWORD=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "DB_PASSWORD=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-db-password-single",
+   "input": "DB_PASSWORD='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "DB_PASSWORD='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-db-password-double",
+   "input": "DB_PASSWORD=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "DB_PASSWORD=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-db-password-json",
+   "input": "{\"DB_PASSWORD\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"DB_PASSWORD\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-db-password-colon",
+   "input": "DB_PASSWORD: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "DB_PASSWORD: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-db-password-space",
+   "input": "run --DB_PASSWORD s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--DB_PASSWORD [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-gh-token-bare",
+   "input": "GH_TOKEN=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "GH_TOKEN=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-gh-token-single",
+   "input": "GH_TOKEN='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "GH_TOKEN='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-gh-token-double",
+   "input": "GH_TOKEN=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "GH_TOKEN=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-gh-token-json",
+   "input": "{\"GH_TOKEN\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"GH_TOKEN\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-gh-token-colon",
+   "input": "GH_TOKEN: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "GH_TOKEN: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-gh-token-space",
+   "input": "run --GH_TOKEN s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--GH_TOKEN [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-bare",
+   "input": "client_secret=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "client_secret=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-single",
+   "input": "client_secret='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "client_secret='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-double",
+   "input": "client_secret=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "client_secret=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-json",
+   "input": "{\"client_secret\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"client_secret\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-colon",
+   "input": "client_secret: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "client_secret: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-client-secret-space",
+   "input": "run --client_secret s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--client_secret [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-camel-bare",
+   "input": "clientSecret=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "clientSecret=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-camel-single",
+   "input": "clientSecret='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "clientSecret='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-camel-double",
+   "input": "clientSecret=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "clientSecret=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-camel-json",
+   "input": "{\"clientSecret\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"clientSecret\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-client-secret-camel-colon",
+   "input": "clientSecret: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "clientSecret: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-client-secret-camel-space",
+   "input": "run --clientSecret s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--clientSecret [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-access-token-camel-bare",
+   "input": "accessToken=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "accessToken=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-access-token-camel-single",
+   "input": "accessToken='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "accessToken='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-access-token-camel-double",
+   "input": "accessToken=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "accessToken=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-access-token-camel-json",
+   "input": "{\"accessToken\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"accessToken\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-access-token-camel-colon",
+   "input": "accessToken: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "accessToken: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-access-token-camel-space",
+   "input": "run --accessToken s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--accessToken [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-my-api-key-bare",
+   "input": "my-api-key=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "my-api-key=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-my-api-key-single",
+   "input": "my-api-key='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "my-api-key='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-my-api-key-double",
+   "input": "my-api-key=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "my-api-key=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-my-api-key-json",
+   "input": "{\"my-api-key\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"my-api-key\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-my-api-key-colon",
+   "input": "my-api-key: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "my-api-key: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-my-api-key-space",
+   "input": "run --my-api-key s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--my-api-key [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-x-auth-token-bare",
+   "input": "X-Auth-Token=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "X-Auth-Token=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-x-auth-token-single",
+   "input": "X-Auth-Token='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "X-Auth-Token='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-x-auth-token-double",
+   "input": "X-Auth-Token=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "X-Auth-Token=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-x-auth-token-json",
+   "input": "{\"X-Auth-Token\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"X-Auth-Token\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-x-auth-token-colon",
+   "input": "X-Auth-Token: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "X-Auth-Token: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-x-auth-token-space",
+   "input": "run --X-Auth-Token s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--X-Auth-Token [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-aws-secret-access-key-bare",
+   "input": "AWS_SECRET_ACCESS_KEY=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "AWS_SECRET_ACCESS_KEY=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-aws-secret-access-key-single",
+   "input": "AWS_SECRET_ACCESS_KEY='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "AWS_SECRET_ACCESS_KEY='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-aws-secret-access-key-double",
+   "input": "AWS_SECRET_ACCESS_KEY=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "AWS_SECRET_ACCESS_KEY=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-aws-secret-access-key-json",
+   "input": "{\"AWS_SECRET_ACCESS_KEY\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"AWS_SECRET_ACCESS_KEY\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-aws-secret-access-key-colon",
+   "input": "AWS_SECRET_ACCESS_KEY: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "AWS_SECRET_ACCESS_KEY: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-aws-secret-access-key-space",
+   "input": "run --AWS_SECRET_ACCESS_KEY s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--AWS_SECRET_ACCESS_KEY [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-passwd-bare",
+   "input": "passwd=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "passwd=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-passwd-single",
+   "input": "passwd='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "passwd='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-passwd-double",
+   "input": "passwd=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "passwd=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-passwd-json",
+   "input": "{\"passwd\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"passwd\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-passwd-colon",
+   "input": "passwd: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "passwd: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-passwd-space",
+   "input": "run --passwd s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--passwd [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-kv-pwd-bare",
+   "input": "pwd=s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "pwd=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-pwd-single",
+   "input": "pwd='s3cr3t-val-0001' next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "pwd='[REDACTED]'",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-pwd-double",
+   "input": "pwd=\"s3cr3t-val-0001\" next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "pwd=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-kv-pwd-json",
+   "input": "{\"pwd\":\"s3cr3t-val-0001\"} loaded",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "\"pwd\":\"[REDACTED]\"",
+    "loaded"
+   ]
+  },
+  {
+   "id": "rw1-kv-pwd-colon",
+   "input": "pwd: s3cr3t-val-0001 next",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "pwd: [REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-cli-pwd-space",
+   "input": "run --pwd s3cr3t-val-0001 --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--pwd [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-cli-space-single-quoted-value",
+   "input": "run --client-secret 's3cr3t-val-0001' --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--client-secret '[REDACTED]'",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-cli-space-double-quoted-value",
+   "input": "run --accessToken \"s3cr3t-val-0001\" --verbose",
+   "mustNotContain": [
+    "s3cr3t-val-0001",
+    "s3cr3t"
+   ],
+   "mustContain": [
+    "--accessToken \"[REDACTED]\"",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-keep-token-usage",
+   "input": "token usage: 1200 tokens",
+   "mustNotContain": [],
+   "mustContain": [
+    "token usage: 1200 tokens"
+   ]
+  },
+  {
+   "id": "rw1-keep-token-usage-and-max-tokens",
+   "input": "token usage: 1200 tokens, max_tokens: 4096",
+   "mustNotContain": [],
+   "mustContain": [
+    "token usage: 1200 tokens",
+    "max_tokens: 4096"
+   ]
+  },
+  {
+   "id": "rw1-keep-max-tokens",
+   "input": "max_tokens: 4096",
+   "mustNotContain": [],
+   "mustContain": [
+    "max_tokens: 4096"
+   ]
+  },
+  {
+   "id": "rw1-keep-tokenizer",
+   "input": "tokenizer=cl100k_base",
+   "mustNotContain": [],
+   "mustContain": [
+    "tokenizer=cl100k_base"
+   ]
+  },
+  {
+   "id": "rw1-keep-token-limit-cli",
+   "input": "run --token-limit 4096",
+   "mustNotContain": [],
+   "mustContain": [
+    "--token-limit 4096"
+   ]
+  },
+  {
+   "id": "rw1-keep-token-limit-assignment",
+   "input": "token-limit: 4096",
+   "mustNotContain": [],
+   "mustContain": [
+    "token-limit: 4096"
+   ]
+  },
+  {
+   "id": "rw1-keep-secretary",
+   "input": "secretary: Kate",
+   "mustNotContain": [],
+   "mustContain": [
+    "secretary: Kate"
+   ]
+  },
+  {
+   "id": "rw1-keep-passwordless",
+   "input": "passwordless login",
+   "mustNotContain": [],
+   "mustContain": [
+    "passwordless login"
+   ]
+  },
+  {
+   "id": "rw1-keep-token-usage-camel",
+   "input": "tokenUsage: 1200; maxTokens: 4096",
+   "mustNotContain": [],
+   "mustContain": [
+    "tokenUsage: 1200",
+    "maxTokens: 4096"
+   ]
+  },
+  {
+   "id": "rw1-keep-uuid-standard",
+   "input": "agent fffada71-8a8c-45fa-8edc-aa0d9ca65be1 closed",
+   "mustNotContain": [],
+   "mustContain": [
+    "fffada71-8a8c-45fa-8edc-aa0d9ca65be1",
+    "closed"
+   ]
+  },
+  {
+   "id": "rw1-keep-uuid-uppercase",
+   "input": "trace FFFADA71-8A8C-45FA-8EDC-AA0D9CA65BE1 done",
+   "mustNotContain": [],
+   "mustContain": [
+    "FFFADA71-8A8C-45FA-8EDC-AA0D9CA65BE1",
+    "done"
+   ]
+  },
+  {
+   "id": "rw1-keep-uuid-word-prefixed",
+   "input": "turn foreground-turn-c16ffb31-2168-44e4-9ab1-dc6893a59e65-22 done",
+   "mustNotContain": [],
+   "mustContain": [
+    "foreground-turn-c16ffb31-2168-44e4-9ab1-dc6893a59e65-22",
+    "done"
+   ]
+  },
+  {
+   "id": "rw1-keep-uuid-word-prefix-suffix",
+   "input": "trace request-c16ffb31-2168-44e4-9ab1-dc6893a59e65-id ok",
+   "mustNotContain": [],
+   "mustContain": [
+    "request-c16ffb31-2168-44e4-9ab1-dc6893a59e65-id",
+    "ok"
+   ]
+  },
+  {
+   "id": "rw1-keep-uuid-underscore-prefix",
+   "input": "trace session_c16ffb31-2168-44e4-9ab1-dc6893a59e65_state ok",
+   "mustNotContain": [],
+   "mustContain": [
+    "session_c16ffb31-2168-44e4-9ab1-dc6893a59e65_state",
+    "ok"
+   ]
+  },
+  {
+   "id": "rw1-keep-error-code-uppercase-underscore",
+   "input": "error ERR_MODULE_NOT_FOUND_IN_PACKAGE_SCOPE",
+   "mustNotContain": [],
+   "mustContain": [
+    "ERR_MODULE_NOT_FOUND_IN_PACKAGE_SCOPE"
+   ]
+  },
+  {
+   "id": "rw1-keep-error-code-with-colon",
+   "input": "ERR_MODULE_NOT_FOUND_IN_PACKAGE_SCOPE: cannot resolve package",
+   "mustNotContain": [],
+   "mustContain": [
+    "ERR_MODULE_NOT_FOUND_IN_PACKAGE_SCOPE",
+    "cannot resolve package"
+   ]
+  },
+  {
+   "id": "rw1-mask-uuid-sensitive-key",
+   "input": "token=fffada71-8a8c-45fa-8edc-aa0d9ca65be1 next",
+   "mustNotContain": [
+    "fffada71-8a8c-45fa-8edc-aa0d9ca65be1",
+    "aa0d9ca65be1"
+   ],
+   "mustContain": [
+    "token=[REDACTED]",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-mask-uuid-prefixed-key-quoted",
+   "input": "OPENAI_API_KEY=\"fffada71-8a8c-45fa-8edc-aa0d9ca65be1\" next",
+   "mustNotContain": [
+    "fffada71-8a8c-45fa-8edc-aa0d9ca65be1",
+    "aa0d9ca65be1"
+   ],
+   "mustContain": [
+    "OPENAI_API_KEY=\"[REDACTED]\"",
+    "next"
+   ]
+  },
+  {
+   "id": "rw1-mask-uuid-json-sensitive-key",
+   "input": "{\"session_token\":\"c16ffb31-2168-44e4-9ab1-dc6893a59e65\",\"ok\":\"kept\"}",
+   "mustNotContain": [
+    "c16ffb31-2168-44e4-9ab1-dc6893a59e65",
+    "dc6893a59e65"
+   ],
+   "mustContain": [
+    "\"session_token\":\"[REDACTED]\"",
+    "\"ok\":\"kept\""
+   ]
+  },
+  {
+   "id": "rw1-mask-uuid-cli-sensitive-flag",
+   "input": "run --token fffada71-8a8c-45fa-8edc-aa0d9ca65be1 --verbose",
+   "mustNotContain": [
+    "fffada71-8a8c-45fa-8edc-aa0d9ca65be1",
+    "aa0d9ca65be1"
+   ],
+   "mustContain": [
+    "--token [REDACTED]",
+    "--verbose"
+   ]
+  },
+  {
+   "id": "rw1-mask-uuid-password-colon",
+   "input": "password: \"c16ffb31-2168-44e4-9ab1-dc6893a59e65\" ok",
+   "mustNotContain": [
+    "c16ffb31-2168-44e4-9ab1-dc6893a59e65"
+   ],
+   "mustContain": [
+    "password: \"[REDACTED]\"",
+    "ok"
+   ]
+  },
+  {
+   "id": "rw1-mask-40-hex",
+   "input": "sha 7390a9206e9c6a7a5c0d9546db75e5dcca4f633c",
+   "mustNotContain": [
+    "7390a9206e9c6a7a5c0d9546db75e5dcca4f633c",
+    "7390a9206e9c"
+   ],
+   "mustContain": [
+    "sha"
+   ]
+  },
+  {
+   "id": "rw1-mask-64-hex",
+   "input": "digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef end",
+   "mustNotContain": [
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "0123456789abcdef"
+   ],
+   "mustContain": [
+    "digest",
+    "end"
+   ]
+  },
+  {
+   "id": "rw1-mask-32-hex-no-hyphen",
+   "input": "id 0123456789abcdef0123456789abcdef end",
+   "mustNotContain": [
+    "0123456789abcdef0123456789abcdef"
+   ],
+   "mustContain": [
+    "id",
+    "end"
+   ]
+  },
+  {
+   "id": "rw1-keep-short-sha-and-words",
+   "input": "commit 73e26dd plugin cross-host-orchestrator session-workbench-requirements workspace wks_46939ce10c7268f3 host srv_nrFyUful_SWy",
+   "mustNotContain": [],
+   "mustContain": [
+    "73e26dd",
+    "cross-host-orchestrator",
+    "session-workbench-requirements",
+    "wks_46939ce10c7268f3",
+    "srv_nrFyUful_SWy"
+   ]
+  },
+  {
+   "id": "d144-leak-export-npm-token",
+   "input": "export NPM_TOKEN=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "export NPM_TOKEN="
+   ]
+  },
+  {
+   "id": "d144-leak-powershell-env-sw-token",
+   "input": "$env:SW_TOKEN = 'zq9-leak-77'",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "$env:SW_TOKEN ="
+   ]
+  },
+  {
+   "id": "d144-leak-cmd-set-db-pwd",
+   "input": "set DB_PWD=zq9-leak-77&& run",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "&& run",
+    "DB_PWD="
+   ]
+  },
+  {
+   "id": "d144-leak-cli-password-eq",
+   "input": "--password=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "--password="
+   ]
+  },
+  {
+   "id": "d144-leak-cli-api-key-quoted",
+   "input": "--api-key \"zq9-leak-77\"",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "--api-key"
+   ]
+  },
+  {
+   "id": "d144-leak-single-quoted-json-refresh-token",
+   "input": "{'refreshToken': 'zq9-leak-77'}",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "'refreshToken':"
+   ]
+  },
+  {
+   "id": "d144-leak-escaped-json-db-password",
+   "input": "{\\\"DB_PASSWORD\\\":\\\"zq9-leak-77\\\"}",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "DB_PASSWORD"
+   ]
+  },
+  {
+   "id": "d144-leak-camel-apikey-colon-comma",
+   "input": "apiKey: zq9-leak-77, retries: 2",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "retries: 2",
+    "apiKey:"
+   ]
+  },
+  {
+   "id": "d144-leak-x-goog-api-key-header",
+   "input": "x-goog-api-key: zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "x-goog-api-key:"
+   ]
+  },
+  {
+   "id": "d144-leak-url-query-access-token",
+   "input": "https://h/p?access_token=zq9-leak-77&x=1",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "https://h/p?"
+   ]
+  },
+  {
+   "id": "d144-leak-ssh-private-key-no-sep-env",
+   "input": "SSH_PRIVATE_KEY=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "SSH_PRIVATE_KEY="
+   ]
+  },
+  {
+   "id": "d144-leak-openai-apikey-collapsed",
+   "input": "OPENAI_APIKEY=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "OPENAI_APIKEY="
+   ]
+  },
+  {
+   "id": "d144-leak-cjk-adjacent-key-fullwidth-colon",
+   "input": "用户token：zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "用户token："
+   ]
+  },
+  {
+   "id": "d144-leak-fullwidth-colon-ascii-key",
+   "input": "token：zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-cjk-adjacent-password-fullwidth-colon",
+   "input": "用户PASSWORD：zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "用户PASSWORD："
+   ]
+  },
+  {
+   "id": "d144-leak-cli-tab-separated-token",
+   "input": "--token\tzq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "--token"
+   ]
+  },
+  {
+   "id": "d144-leak-pgpassword-no-separator",
+   "input": "PGPASSWORD=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "PGPASSWORD=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-mysql-pwd-underscore",
+   "input": "MYSQL_PWD=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "MYSQL_PWD="
+   ]
+  },
+  {
+   "id": "d144-leak-webhook-secret-underscore",
+   "input": "webhook_secret=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "webhook_secret="
+   ]
+  },
+  {
+   "id": "d144-leak-dbpassword-no-separator-single",
+   "input": "DBPASSWORD='zq9-leak-77'",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "DBPASSWORD='[REDACTED]'"
+   ]
+  },
+  {
+   "id": "d144-leak-ghpassword-no-separator-double",
+   "input": "GHPASSWORD=\"zq9-leak-77\"",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "GHPASSWORD=\"[REDACTED]\""
+   ]
+  },
+  {
+   "id": "d144-leak-dbpasswd-no-separator",
+   "input": "DBPASSWD=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "DBPASSWD=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-mypwd-no-separator",
+   "input": "MYPWD=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "MYPWD=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-webhooksecret-no-separator",
+   "input": "WEBHOOKSECRET=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "WEBHOOKSECRET=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-openai-api-key-collapsed-no-separator",
+   "input": "OPENAIAPIKEY=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "OPENAIAPIKEY=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-aws-access-key-collapsed-no-separator",
+   "input": "AWSACCESSKEY=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "AWSACCESSKEY=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-mytoken-no-separator",
+   "input": "MYTOKEN=zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "MYTOKEN=[REDACTED]"
+   ]
+  },
+  {
+   "id": "d144-leak-cli-pgpassword-no-separator-space",
+   "input": "--pgpassword zq9-leak-77 --verbose",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "--verbose"
+   ]
+  },
+  {
+   "id": "d144-leak-cjk-adjacent-uppercase-password-fullwidth-colon",
+   "input": "用户PASSWORD：zq9-leak-77",
+   "mustNotContain": [
+    "zq9",
+    "leak-77"
+   ],
+   "mustContain": [
+    "用户PASSWORD："
+   ]
+  },
+  {
+   "id": "d144-keep-01",
+   "input": "next_token_count: 12",
+   "mustNotContain": [],
+   "mustContain": [
+    "next_token_count: 12"
+   ]
+  },
+  {
+   "id": "d144-keep-02",
+   "input": "tokens=1200",
+   "mustNotContain": [],
+   "mustContain": [
+    "tokens=1200"
+   ]
+  },
+  {
+   "id": "d144-keep-03",
+   "input": "keyboard=us",
+   "mustNotContain": [],
+   "mustContain": [
+    "keyboard=us"
+   ]
+  },
+  {
+   "id": "d144-keep-04",
+   "input": "primary key: id",
+   "mustNotContain": [],
+   "mustContain": [
+    "primary key: id"
+   ]
+  },
+  {
+   "id": "d144-keep-05",
+   "input": "sort_key=name",
+   "mustNotContain": [],
+   "mustContain": [
+    "sort_key=name"
+   ]
+  },
+  {
+   "id": "d144-keep-06",
+   "input": "monkey=1",
+   "mustNotContain": [],
+   "mustContain": [
+    "monkey=1"
+   ]
+  },
+  {
+   "id": "d144-keep-07",
+   "input": "token expired, please login again",
+   "mustNotContain": [],
+   "mustContain": [
+    "token expired, please login again"
+   ]
+  },
+  {
+   "id": "d144-keep-08",
+   "input": "password is required",
+   "mustNotContain": [],
+   "mustContain": [
+    "password is required"
+   ]
+  },
+  {
+   "id": "d144-keep-09",
+   "input": "--token-file requires a value",
+   "mustNotContain": [],
+   "mustContain": [
+    "--token-file requires a value"
+   ]
+  },
+  {
+   "id": "d144-keep-10",
+   "input": "revision 32 of agent a292c72b-f8ee-4c10-9319-5faa577a4e97",
+   "mustNotContain": [],
+   "mustContain": [
+    "revision 32 of agent a292c72b-f8ee-4c10-9319-5faa577a4e97"
+   ]
+  },
+  {
+   "id": "d144-keep-11",
+   "input": "EADDRINUSE 127.0.0.1:6768",
+   "mustNotContain": [],
+   "mustContain": [
+    "EADDRINUSE 127.0.0.1:6768"
+   ]
+  },
+  {
+   "id": "d144-keep-12",
+   "input": "HTTP_STATUS_TOO_MANY_REQUESTS",
+   "mustNotContain": [],
+   "mustContain": [
+    "HTTP_STATUS_TOO_MANY_REQUESTS"
+   ]
+  },
+  {
+   "id": "d144-keep-13",
+   "input": "public_key: abc",
+   "mustNotContain": [],
+   "mustContain": [
+    "public_key: abc"
    ]
   }
  ]

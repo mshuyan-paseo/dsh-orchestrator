@@ -503,7 +503,10 @@ test(
         (e) => e.type === "request.failed" && e.requestId === "open-badcwd",
       )) as Extract<ProviderEvent, { type: "request.failed" }>;
       assert.match(failed.error.message, /cwd does not match/i, "must surface DSH's original cwd-mismatch text");
-      assert.ok(failed.error.message.includes(otherDir), `DSH original text must name the rejected cwd: ${failed.error.message}`);
+      // 派单 144-A DSH01：内层原始 ProviderEvent 离开包装器前必须净化 cwd 绝对路径；保留 DSH 的
+      // cwd-mismatch 原文语义（上方断言），但拒绝目录只以共享占位符呈现，绝不再回显真实目录。
+      assert.ok(!failed.error.message.includes(otherDir), `rejected cwd must be redacted: ${failed.error.message}`);
+      assert.ok(failed.error.message.includes("~") || failed.error.message.includes("[路径已隐藏]"), `rejected cwd keeps shared placeholder: ${failed.error.message}`);
       assert.equal(
         gen2.events.some((e) => e.type === "session.opened" || e.type === "session.ready"),
         false,
