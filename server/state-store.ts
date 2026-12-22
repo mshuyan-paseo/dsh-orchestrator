@@ -177,7 +177,7 @@ export class StateStore {
     } catch (backupError) {
       this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${redactHomePath(describeError(backupError))}`;
     }
-    console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
+    console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
   }
 
   /** Fail-closed load: root corruption is quarantined and blocks writes until an explicit reload. */
@@ -204,7 +204,7 @@ export class StateStore {
         }
         this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${redactHomePath(describeError(error))}`;
         this.#state = emptyState();
-        console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
+        console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
         void this.#cleanupOrphanArtifacts().catch(() => undefined);
         return this.#state;
       }
@@ -276,7 +276,7 @@ export class StateStore {
       // exactly once, so later restarts neither re-warn nor keep re-normalizing the same file.
       if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0) {
         await this.save().catch((saveError) => {
-          console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${redactHomePath(sanitizeLogText(saveError instanceof Error ? saveError.message : String(saveError)))}`);
+          console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${sanitizeLogText(redactHomePath(saveError instanceof Error ? saveError.message : String(saveError)))}`);
         });
       }
     } catch (error) {

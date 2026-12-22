@@ -1346,7 +1346,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               (err) => {
                 const elapsedMs = Date.now() - startedAt;
                 // M1（派单 137-A）：dsh 启动/连接错误可含 home 内 cmd/.dsh 路径，整段归一 ~。
-                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${redactHomePath(sanitizeLogText(errorMessage(err)))}`);
+                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`);
                 if (!closed) {
                   innerPromise = null;
                   attemptStartedAt = Date.now();
@@ -2394,7 +2394,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 return;
               }
             console.warn(
-              `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}: ${redactHomePath(sanitizeLogText(errorMessage(err)))}`,
+              `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`,
             );
             }
           } else if (record.reservedPatchKey !== null) {

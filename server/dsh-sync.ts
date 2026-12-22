@@ -578,10 +578,10 @@ async function rotateExportBackups(backupsDir: string): Promise<void> {
         await rm(join(backupsDir, name), { recursive: true, force: true });
       } catch (err) {
         // M1（派单 137-A）：备份目录位于用户 home 内，rm/readdir 错误文本内完整路径归一 ~。
-        console.warn(`清理陈旧备份目录失败: ${name} ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
+        console.warn(`清理陈旧备份目录失败: ${name} ${sanitizeLogText(redactHomePath(err instanceof Error ? err.message : String(err)))}`);
       }
     }
   } catch (err) {
-    console.warn(`备份清理轮转失败 ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
+    console.warn(`备份清理轮转失败 ${sanitizeLogText(redactHomePath(err instanceof Error ? err.message : String(err)))}`);
   }
 }

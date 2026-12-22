@@ -266,7 +266,7 @@ export async function cleanupEphemeralDshSession(
         if (await removeTreeWithRetry(victim, delays, removeTree)) deleted = true;
       } catch (err) {
         // M1（派单 137-A）：victim 位于用户 home 内，路径与 fs 错误文本整段经 redactHomePath 归一 ~。
-        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${redactHomePath(victim)}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
+        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${redactHomePath(victim)}: ${sanitizeLogText(redactHomePath(err instanceof Error ? err.message : String(err)))}`);
       }
     }
   }
@@ -287,7 +287,7 @@ export async function cleanupEphemeralDshSession(
       try {
         if (await unlinkFileWithRetry(target, delays, unlinkFile)) deleted = true;
       } catch (err) {
-        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${redactHomePath(target)}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
+        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${redactHomePath(target)}: ${sanitizeLogText(redactHomePath(err instanceof Error ? err.message : String(err)))}`);
       }
     }
   }
@@ -350,7 +350,7 @@ export function createEphemeralDshCleaner(options?: EphemeralDshCleanerOptions):
         try {
           return await run(nativeSessionId, scheduleOptions);
         } catch (err) {
-          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
+          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}: ${sanitizeLogText(redactHomePath(err instanceof Error ? err.message : String(err)))}`);
           return { deleted: false };
         }
       });

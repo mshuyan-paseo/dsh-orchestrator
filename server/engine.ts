@@ -410,7 +410,7 @@ export class DshOrchestrator {
       // G2-6 (dispatch 51-B): redacted + capped + throttled instead of a raw error-object dump.
       if (this.#persistLogThrottle.next()) {
         // M1（派单 137-A）：save 失败 fs 错误含 state 文件 home 路径，整段归一 ~。
-        console.error(`[dsh-orchestrator] Failed to persist state (${label}) (x${this.#persistLogThrottle.count()}): ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
+        console.error(`[dsh-orchestrator] Failed to persist state (${label}) (x${this.#persistLogThrottle.count()}): ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
       }
     }
   }

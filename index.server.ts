@@ -239,7 +239,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         if (!disposed && recoveryLogThrottle.next()) {
           // M1（派单 137-A）：恢复/初始化失败可携带 supplierStore.load() 抛出的原始 fs 错误
           // （providers.json/secrets.json 位于 home 内），错误文本整段归一 ~。
-          console.warn(`[dsh-orchestrator] Background recovery pass failed (x${recoveryLogThrottle.count()}): ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
+          console.warn(`[dsh-orchestrator] Background recovery pass failed (x${recoveryLogThrottle.count()}): ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
         }
       } finally {
         recoveryInFlight = false;
@@ -256,7 +256,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       .then(async (results) => {
         for (const result of results) {
           if (result.status === "rejected") {
-            console.error(`[dsh-orchestrator] Initialization error: ${redactHomePath(sanitizeLogText(result.reason instanceof Error ? result.reason.message : String(result.reason)))}`);
+            console.error(`[dsh-orchestrator] Initialization error: ${sanitizeLogText(redactHomePath(result.reason instanceof Error ? result.reason.message : String(result.reason)))}`);
           }
         }
         if (disposed) return;

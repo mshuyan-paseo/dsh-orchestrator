@@ -328,7 +328,7 @@ test("M1-W1 wiring: 全仓同类出口横扫——各路径诊断出口必须经
   assert.ok(!stateStore.includes("quarantined to ${backup}"), "不得残留裸拼 backup");
   assert.ok((stateStore.match(/redactHomePath\(describeError\(/g) ?? []).length >= 2, "读失败/备份失败两处 describeError 必须脱敏");
   // 写降级经 :391 的 message 变量包裹（下方独立断言），三处合计语义全覆盖。
-  assert.ok((stateStore.match(/redactHomePath\(sanitizeLogText\(/g) ?? []).length >= 3, "三处 warn 错误文本必须脱敏");
+  assert.ok((stateStore.match(/sanitizeLogText\(redactHomePath\(/g) ?? []).length >= 3, "三处 warn 错误文本必须先脱敏后截断（M1-U10 顺序契约）");
   assert.ok(stateStore.includes("write failures: ${redactHomePath(message)}"), "写降级错误文本必须脱敏（persistenceError UI 链）");
 
   const sync = readSource("../server/dsh-sync.ts");
@@ -359,4 +359,44 @@ test("M1-W1 wiring: 全仓同类出口横扫——各路径诊断出口必须经
   const models = readSource("../server/models.ts");
   assert.ok(models.includes("redactHomePath(result.error.trim())"), "catalog result.error 必须脱敏（discoveryError UI 链）");
   assert.ok(models.includes("error: redactHomePath(error instanceof Error"), "catalog reject 错误必须脱敏（discoveryError UI 链）");
+});
+
+test("M1-U10: 自定义主目录路径跨 200 字截断边界必须先脱敏后截断，全仓零倒序残留（验收返工）", async () => {
+  const { redactHomePath, sanitizeLogText } = await import("../server/log-sanitize.ts");
+  // 非标准主目录（通用 X:\Users / /home / /Users 规则不覆盖），注入 homeDir 保证跨平台确定性。
+  const customHome = "D:\\MyUser";
+  const tail = `${customHome}\\projects\\state.json`;
+  // 散文式填充：空格打断 ≥32 位长秘密串规则，防止 redactLogSecrets 吞掉填充使边界位移。
+  const words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu ";
+  let padding = "";
+  while (padding.length < 193) padding += words;
+  padding = padding.slice(0, 193);
+  const text = `${padding} ${tail}`; // home 前缀自第 194 字符开始，200 帽恰截在 home 前缀内部（D:\MyU…）
+
+  // 机制实证：倒序（先截断）把 home 前缀截断 → redactHomePath 匹配失败 → 用户名残片漏出。
+  const truncatedFirst = redactHomePath(sanitizeLogText(text), customHome);
+  assert.ok(truncatedFirst.includes("MyU"), "机制：先截断必截断 home 前缀并留下用户名残片（缺陷前提）");
+  assert.ok(!truncatedFirst.includes("~"), "机制：先截断无法归一为 ~");
+  // 契约：先脱敏后截断 → 零用户名残片、~ 记法保留、200 字诊断预算不被 home 前缀浪费。
+  const redactedFirst = sanitizeLogText(redactHomePath(text, customHome));
+  assert.ok(!redactedFirst.includes("MyU"), "先脱敏后截断不得留用户名残片");
+  assert.ok(redactedFirst.includes("~"), "先脱敏后截断保留 ~ 记法");
+
+  // 生产接线：全部 M1 出口必须 sanitizeLogText(redactHomePath(...))（87677ab 16 处倒序 → 红）。
+  const files = [
+    "../server/dsh-ephemeral-cleanup.ts",
+    "../server/dsh-patch.ts",
+    "../server/state-store.ts",
+    "../server/dsh-sync.ts",
+    "../server/engine.ts",
+    "../server/managed-provider.ts",
+    "../index.server.ts",
+  ];
+  let correctOrder = 0;
+  for (const rel of files) {
+    const src = readSource(rel);
+    assert.ok(!src.includes("redactHomePath(sanitizeLogText("), `${rel}: 倒序（先截断后脱敏）残留`);
+    correctOrder += (src.match(/sanitizeLogText\(redactHomePath\(/g) ?? []).length;
+  }
+  assert.ok(correctOrder >= 16, `16 处 M1 出口必须先脱敏后截断，当前 ${correctOrder}`);
 });
