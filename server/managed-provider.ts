@@ -17,7 +17,7 @@ import type {
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
-import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -893,14 +893,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const completeRequest = (requestId: string) => emitToAll({ type: "request.completed", requestId });
       const failRequest = (requestId: string, message: string) =>
         // 140-A（DSH-F2）：宿主 session 错误出口——含绕过 errorMessage 的来源（inner event.error 等）
-        // 统一在此收口；幂等重复脱敏不影响已脱敏文本。
-        emitToAll({ type: "request.failed", requestId, error: { message: redactSessionErrorText(message) } });
+        // 统一在此收口；140-A 补充：交宿主即显示级，全路径遮罩叠加（幂等）。
+        emitToAll({ type: "request.failed", requestId, error: { message: redactAbsolutePaths(redactSessionErrorText(message)) } });
       const failPrompt = (sessionId: string, clientMessageId: string, message: string) =>
         emitToAll({
           type: "session.prompt_result",
           sessionId,
           clientMessageId,
-          result: { type: "failed", error: { message: redactSessionErrorText(message) } },
+          result: { type: "failed", error: { message: redactAbsolutePaths(redactSessionErrorText(message)) } },
         });
 
       // ---- B-DSH-1 (#13453): structured, redacted mid-stream session notices ----

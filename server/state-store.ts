@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
-import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import {
   QUOTA_RESET_POLICY,
   QUOTA_RESET_POLICY_ID,
@@ -173,9 +173,9 @@ export class StateStore {
       }
       // M1（派单 137-A）：#loadBlockedError/#runtimeWriteDegradedError → persistenceError → 设置屏
       // hint 原样渲染（client/settings-screen.tsx），backup/fs 错误内 home 路径必须在源头归一 ~。
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${redactHomePath(backup)}; running in write-protected degraded mode`;
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${redactAbsolutePaths(backup)}; running in write-protected degraded mode`;
     } catch (backupError) {
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${redactHomePath(describeError(backupError))}`;
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${redactAbsolutePaths(describeError(backupError))}`;
     }
     console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
   }
@@ -202,7 +202,7 @@ export class StateStore {
           await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
           continue;
         }
-        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${redactHomePath(describeError(error))}`;
+        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${redactAbsolutePaths(describeError(error))}`;
         this.#state = emptyState();
         console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
         void this.#cleanupOrphanArtifacts().catch(() => undefined);
@@ -394,7 +394,7 @@ export class StateStore {
     if (/write aborted:/.test(message)) return;
     this.#consecutiveWriteFailures += 1;
     if (this.#consecutiveWriteFailures >= 3) {
-      this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${redactHomePath(message)}`;
+    this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${redactAbsolutePaths(message)}`;
     }
   }
 
@@ -697,7 +697,9 @@ export class StateStore {
       statuses.push({
         modelId: candidate.modelId, supplier: candidate.supplier, modelName: candidate.modelName,
         state: this.effectiveState(candidate.modelId, nowMs), tripKind: entry?.state === "open" ? entry.tripKind : null,
-        trippedAt: entry?.trippedAt ?? null, resetAt: entry?.resetAt ?? null, lastError: entry?.lastError ?? null,
+        trippedAt: entry?.trippedAt ?? null, resetAt: entry?.resetAt ?? null,
+        // 140-A 补充：显示级摘要——持久化账本保留非主目录路径供排障，UI 摘要全路径遮罩。
+        lastError: entry?.lastError ? redactAbsolutePaths(entry.lastError) : null,
         tripCount: entry?.tripCount ?? 0, probeInFlightJobId: probeActive ? entry!.probeInFlightJobId : null,
         probeLeaseExpiresAt: probeActive ? entry!.probeLeaseExpiresAt : null, lastSuccessAt: entry?.lastSuccessAt ?? null,
       });
@@ -761,9 +763,10 @@ export class StateStore {
           ...(job.targetModel ? { targetModel: job.targetModel } : {}),
           ...(job.requestedThinkingOptionId ? { requestedThinkingOptionId: job.requestedThinkingOptionId } : {}),
           triedSuppliers: [...job.triedSuppliers],
-          createdAt: job.createdAt, updatedAt: job.updatedAt, lastError: job.lastError,
+          createdAt: job.createdAt, updatedAt: job.updatedAt,
+          lastError: job.lastError ? redactAbsolutePaths(job.lastError) : null,
           ...(phase.kind === "terminal" && phase.notificationFailedAt !== null ? { notificationFailedAt: phase.notificationFailedAt } : {}),
-          ...(phase.kind === "terminal" && phase.notificationError !== null ? { notificationError: phase.notificationError } : {}),
+          ...(phase.kind === "terminal" && phase.notificationError !== null ? { notificationError: redactAbsolutePaths(phase.notificationError) } : {}),
         };
       });
   }

@@ -19,7 +19,7 @@ import {
   type ModelCatalogCache,
 } from "./models.ts";
 import { buildCompletionNotificationBody, sanitizePromptConfigText } from "./prompt.ts";
-import { createFailureThrottle, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { createFailureThrottle, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import {
   ACTIVE_JOB_WATCHDOG_MS,
@@ -1014,7 +1014,7 @@ export class DshOrchestrator {
     // directly so the task result is not silently lost.
     this.#notifyUser({
       title: "DSH 子任务通知投递失败",
-      body: `任务「${sanitizePromptConfigText(job.title)}」的结果通知多次投递失败（死信），父会话未收到回调：${sanitizePromptConfigText(phase.notificationError ?? "")}。请打开会话手动确认任务结果。`,
+      body: `任务「${sanitizePromptConfigText(job.title)}」的结果通知多次投递失败（死信），父会话未收到回调：${sanitizePromptConfigText(redactAbsolutePaths(phase.notificationError ?? ""))}。请打开会话手动确认任务结果。`,
       key: `dsh-orch:dead-letter:${job.jobId}:r${job.followupCount}`,
       agentId: job.parentAgentId,
     });
@@ -1200,7 +1200,7 @@ export class DshOrchestrator {
       const modelName = job.targetModel || parseDshModelEntry({ id: currentModelId(job) }).modelName;
       this.#notifyUser({
         title: "DSH 供应商全源耗尽",
-        body: `任务「${sanitizePromptConfigText(job.title)}」的目标模型 ${sanitizePromptConfigText(modelName)} 全部供应商已熔断，自动切源未能完成。最近报错：${sanitizePromptConfigText(job.lastError ?? "")}。可在插件设置查看熔断状态、手动清除或等待自动恢复。`,
+        body: `任务「${sanitizePromptConfigText(job.title)}」的目标模型 ${sanitizePromptConfigText(modelName)} 全部供应商已熔断，自动切源未能完成。最近报错：${sanitizePromptConfigText(redactAbsolutePaths(job.lastError ?? ""))}。可在插件设置查看熔断状态、手动清除或等待自动恢复。`,
         key: `dsh-orch:all-exhausted:${job.jobId}:r${job.followupCount}`,
         agentId: job.parentAgentId,
       });
@@ -1310,7 +1310,7 @@ export class DshOrchestrator {
       expectedEpoch: epoch,
       notification: {
         sourceAgentId: params.childAgentId,
-        text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${safeSupplier(params.job)}）：\n${params.combinedError}`,
+        text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${safeSupplier(params.job)}）：\n${redactAbsolutePaths(params.combinedError)}`,
       },
       paseo: params.paseo,
     });
@@ -1743,7 +1743,7 @@ export class DshOrchestrator {
       const reason = refreshed.error ? `无法刷新 DSH 模型目录（${refreshed.error}）` : `刷新后未发现可用模型 "${params.targetModel}"`;
       await this.#terminateJob({
         job: params.job, status: "failed", nowMs: this.#now(), lastError: `${reason}：${params.combinedError}`,
-        notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${safeSupplier(params.job)}）。\n最近报错：${params.combinedError}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
+        notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${safeSupplier(params.job)}）。\n最近报错：${redactAbsolutePaths(params.combinedError)}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
         paseo: params.paseo,
         expectedEpoch: epoch,
       });
@@ -1816,7 +1816,7 @@ export class DshOrchestrator {
       if (kind === "none") {
         await this.#terminateJob({
           job: params.job, status: "failed", nowMs: this.#now(), lastError: latestError,
-          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${latestError}\n请改由你（主 Agent）直接处理。` },
+          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${redactAbsolutePaths(latestError)}\n请改由你（主 Agent）直接处理。` },
           paseo: params.paseo,
           expectedEpoch: epoch,
         });

@@ -324,12 +324,12 @@ test("M1-W1 wiring: 全仓同类出口横扫——各路径诊断出口必须经
   assert.ok(!patch.includes("(${patchFilePath})"), "不得残留裸拼 patchFilePath");
 
   const stateStore = readSource("../server/state-store.ts");
-  assert.ok(stateStore.includes("quarantined to ${redactHomePath(backup)}"), "隔离 backup 路径必须脱敏");
+  assert.ok(stateStore.includes("quarantined to ${redactAbsolutePaths(backup)}"), "隔离 backup 路径必须脱敏（140-A 显示级）");
   assert.ok(!stateStore.includes("quarantined to ${backup}"), "不得残留裸拼 backup");
-  assert.ok((stateStore.match(/redactHomePath\(describeError\(/g) ?? []).length >= 2, "读失败/备份失败两处 describeError 必须脱敏");
+  assert.ok((stateStore.match(/redactAbsolutePaths\(describeError\(/g) ?? []).length >= 2, "读失败/备份失败两处 describeError 必须脱敏（140-A 显示级）");
   // 写降级经 :391 的 message 变量包裹（下方独立断言），三处合计语义全覆盖。
   assert.ok((stateStore.match(/sanitizeLogText\(redactHomePath\(/g) ?? []).length >= 3, "三处 warn 错误文本必须先脱敏后截断（M1-U10 顺序契约）");
-  assert.ok(stateStore.includes("write failures: ${redactHomePath(message)}"), "写降级错误文本必须脱敏（persistenceError UI 链）");
+  assert.ok(stateStore.includes("write failures: ${redactAbsolutePaths(message)}"), "写降级错误文本必须脱敏（persistenceError UI 链，140-A 显示级）");
 
   const sync = readSource("../server/dsh-sync.ts");
   for (const marker of ["清理陈旧备份目录失败", "备份清理轮转失败"]) {
@@ -357,8 +357,8 @@ test("M1-W1 wiring: 全仓同类出口横扫——各路径诊断出口必须经
   }
 
   const models = readSource("../server/models.ts");
-  assert.ok(models.includes("redactHomePath(result.error.trim())"), "catalog result.error 必须脱敏（discoveryError UI 链）");
-  assert.ok(models.includes("error: redactHomePath(error instanceof Error"), "catalog reject 错误必须脱敏（discoveryError UI 链）");
+  assert.ok(models.includes("redactAbsolutePaths(result.error.trim())"), "catalog result.error 必须脱敏（discoveryError UI 链，140-A 显示级）");
+  assert.ok(models.includes("error: redactAbsolutePaths(error instanceof Error"), "catalog reject 错误必须脱敏（discoveryError UI 链，140-A 显示级）");
 });
 
 test("M1-U10: 自定义主目录路径跨 200 字截断边界必须先脱敏后截断，全仓零倒序残留（验收返工）", async () => {

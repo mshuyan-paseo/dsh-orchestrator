@@ -601,23 +601,51 @@ function sanitizeLogText(text, cap = 200) {
   return clean.length > cap ? clean.slice(0, cap) + "…" : clean;
 }
 
-// 派单 134-C DSH-02：OS 主目录前缀归一为 ~ 记法（与 server/log-sanitize.ts redactHomePath 同构，
-// 零依赖自包含）。仅作用于 targetCmd/victim/target 等路径诊断拼接段（含 err.message 内的路径），
-// 绝不并入全局 sanitizeLogText——Windows 下 tmpdir 位于 homedir 内部，全局改写会误伤既有
-// 临时目录路径断言。Windows 大小写不敏感、\ 与 / 分隔符互通；其他用户 home 段同样脱敏。
+// 派单 134-C DSH-02 / 140-A 补充：主目录类绝对路径整段归一为 ~（与 server/log-sanitize.ts
+// redactHomePath 同构，零依赖自包含）。引号内整段遮罩；无引号跨空格延伸（后续段含分隔符/
+// 扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）；全角标点硬边界；宁多遮不漏。
+// 仅作用于 targetCmd/victim/target 等路径诊断拼接段（含 err.message 内的路径），绝不并入
+// 全局 sanitizeLogText——Windows 下 tmpdir 位于 homedir 内部，全局改写会误伤既有临时目录断言。
 function redactHomePath(text) {
   const home = homedir().replace(/[\\/]+$/, "");
-  let out = String(text);
-  if (home) {
-    const esc = (s) => s.replace(/[.*+?^\$\{\}()|[\]\\]/g, "\\$&");
-    const pattern = home.split(/[\\/]/).map(esc).join("[\\\\/]");
-    const flags = process.platform === "win32" ? "gi" : "g";
-    out = out.replace(new RegExp(pattern + "(?=[\\\\/]|$)", flags), "~");
+  const start = /file:\/\/[^\s'"<>|，。；：！？、]+|\\\\[^\s'"<>|，。；：！？、]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'"<>|，。；：！？、]*|(?<![\/:\w])\/[A-Za-z0-9._~\-一-鿿]+(?:\/[^\s'"<>|，。；：！？、]*)+/g;
+  const quoted = /(['"])(file:\/\/[^'"]*|\\\\[^'"]*|[A-Za-z]:[\\/][^'"]*|\/[^'"]*)\1/g;
+  const seg = /^[^\s,;:!?()[\]{}"'<>|，。；：！？、（）【】《》]+/;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i;
+  const cont = (s) => !scheme.test(s) && (/[\\/]/.test(s) || /\.[A-Za-z0-9]{1,10}/.test(s) || /[一-鿿]/.test(s));
+  const isHome = (span) => {
+    const h = home.replace(/\//g, "\\");
+    const n = String(span).replace(/\//g, "\\");
+    if (h) {
+      const win = /^[A-Za-z]:\\/.test(h) || process.platform === "win32";
+      const a = win ? n.toLowerCase() : n;
+      const b = win ? h.toLowerCase() : h;
+      if (a === b || a.startsWith(b + "\\")) return true;
+    }
+    return /[\\/]Users[\\/]/i.test(span) || /\/home\//.test(span) || /\/Users\//.test(span);
+  };
+  let out = String(text).replace(quoted, (m, q, content) => (isHome(content) ? q + "~" + q : m));
+  let result = "";
+  let last = 0;
+  let m;
+  while ((m = start.exec(out)) !== null) {
+    const s = m.index;
+    let end = s + m[0].length;
+    for (;;) {
+      const rest = out.slice(end);
+      const sp = /^ +/.exec(rest);
+      if (!sp) break;
+      const sg = seg.exec(rest.slice(sp[0].length));
+      if (!sg || !cont(sg[0])) break;
+      end += sp[0].length + sg[0].length;
+    }
+    const span = out.slice(s, end);
+    if (!isHome(span)) { start.lastIndex = end; continue; }
+    result += out.slice(last, s) + "~";
+    last = end;
+    start.lastIndex = end;
   }
-  return out
-    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, "~")
-    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, "~")
-    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, "~");
+  return result + out.slice(last);
 }
 
 function hasPathSeparator(value) {

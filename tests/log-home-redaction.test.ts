@@ -27,17 +27,18 @@ const waitFor = async (cond: () => boolean, timeoutMs = 4000, stepMs = 10): Prom
 
 test("DSH-02-U1: redactHomePath 将主目录前缀归一为 ~（平台大小写/双分隔符），并脱敏其他用户 home 段；不并入全局脱敏", async () => {
   const { redactHomePath, sanitizeLogText } = await import("../server/log-sanitize.ts");
-  // 注入 homeDir 的确定性向量（跨平台可跑）。
-  assert.equal(redactHomePath("C:\\Users\\Alice\\AppData\\Roaming\\npm\\dsh.CMD", "C:\\Users\\Alice"), "~\\AppData\\Roaming\\npm\\dsh.CMD");
-  assert.equal(redactHomePath("c:\\users\\alice\\x", "C:\\Users\\Alice"), "~\\x", "Windows 前缀大小写不敏感");
-  assert.equal(redactHomePath("C:/Users/Alice/AppData", "C:\\Users\\Alice"), "~/AppData", "兼容 / 分隔符");
+  // 注入 homeDir 的确定性向量（跨平台可跑）。140-A 补充契约升级：主目录类绝对路径整段归一 ~
+  // （统一验收样例要求文件名/尾段不得残留），强于旧前缀替换契约。
+  assert.equal(redactHomePath("C:\\Users\\Alice\\AppData\\Roaming\\npm\\dsh.CMD", "C:\\Users\\Alice"), "~");
+  assert.equal(redactHomePath("c:\\users\\alice\\x", "C:\\Users\\Alice"), "~", "Windows 前缀大小写不敏感");
+  assert.equal(redactHomePath("C:/Users/Alice/AppData", "C:\\Users\\Alice"), "~", "兼容 / 分隔符");
   assert.equal(redactHomePath("C:\\Users\\Alice", "C:\\Users\\Alice"), "~", "恰好等于主目录");
-  assert.equal(redactHomePath("/home/alice/dev", "/home/alice"), "~/dev");
-  assert.equal(redactHomePath("/home/Alice/dev", "/home/alice"), "~/dev", "其他用户 home 段同样脱敏");
+  assert.equal(redactHomePath("/home/alice/dev", "/home/alice"), "~");
+  assert.equal(redactHomePath("/home/Alice/dev", "/home/alice"), "~", "其他用户 home 段同样脱敏");
   // 其他用户 home 段安全脱敏（非当前用户）。
-  assert.equal(redactHomePath("C:\\Users\\Bob\\AppData", "C:\\Users\\Alice"), "~\\AppData");
-  assert.equal(redactHomePath("/home/bob/x", "/home/alice"), "~/x");
-  assert.equal(redactHomePath("/Users/carol/x", "/home/alice"), "~/x");
+  assert.equal(redactHomePath("C:\\Users\\Bob\\AppData", "C:\\Users\\Alice"), "~");
+  assert.equal(redactHomePath("/home/bob/x", "/home/alice"), "~");
+  assert.equal(redactHomePath("/Users/carol/x", "/home/alice"), "~");
   assert.ok(!redactHomePath("C:\\Users\\Alice2\\x", "C:\\Users\\Alice").includes("Alice2"), "相似用户名不误留原文");
   // 非 home 文本零改写。
   assert.equal(redactHomePath("dsh", "C:\\Users\\Alice"), "dsh");
@@ -142,8 +143,8 @@ test("DSH-02-U4: launcher body 内嵌同构 redactHomePath，spawn/清理路径�
   const real = join(homedir(), "AppData", "Roaming", "npm", "dsh.CMD");
   assert.ok(redactHomePath(real).startsWith("~"), "body 版与 TS 版行为同构：真实主目录归一为 ~");
   assert.ok(!redactHomePath(real).includes(homedir()), "body 版不残留原始主目录");
-  assert.equal(redactHomePath("C:\\Users\\Bob\\x"), "~\\x", "其他用户 home 段同样脱敏");
-  assert.equal(redactHomePath("/home/bob/x"), "~/x");
+  assert.equal(redactHomePath("C:\\Users\\Bob\\x"), "~", "其他用户 home 段同样脱敏（140-A 整段契约）");
+  assert.equal(redactHomePath("/home/bob/x"), "~");
   assert.equal(redactHomePath("dsh"), "dsh", "非 home 文本零改写");
   // spawn 失败出口整段（targetCmd + err.message）经 redactHomePath。
   const spawnWrite = body.split("\n").find((l) => l.includes("failed to spawn"));

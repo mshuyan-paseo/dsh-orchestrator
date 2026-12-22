@@ -1,0 +1,202 @@
+{
+ "note": "合成样例，不含真实数据。对每条：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项；重复脱敏一次结果不变；另在每条前补长文本，使路径依次跨越本仓截断边界，仍不得残留。",
+ "vectors": [
+  {
+   "id": "win-quoted",
+   "input": "EACCES: permission denied, open 'E:\\私有目录\\文件.txt'",
+   "mustNotContain": [
+    "私有目录",
+    "文件.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-quoted-space-cjk",
+   "input": "custom failure at 'E:\\私有目录\\文件 甲.txt'",
+   "mustNotContain": [
+    "私有目录",
+    "甲.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-home-quoted-cjk",
+   "input": "custom failure at \"C:\\Users\\王 五\\我的 文档\\报 告.docx\"",
+   "mustNotContain": [
+    "王",
+    "五\\",
+    "文档",
+    "告.docx"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-unquoted-space",
+   "input": "failed reading C:\\Users\\bob smith\\My Docs\\a.txt now",
+   "mustNotContain": [
+    "bob",
+    "smith",
+    "My Docs",
+    "a.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-unquoted-nonhome-space",
+   "input": "failed reading D:\\Secret Area\\Sub Dir\\a b.txt",
+   "mustNotContain": [
+    "Secret",
+    "Area",
+    "Sub Dir",
+    "b.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-forward-slash",
+   "input": "failed reading D:/secretdir/sub/a.txt",
+   "mustNotContain": [
+    "secretdir",
+    "a.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "win-cjk-guidance",
+   "input": "无法读取 E:\\私有目录\\a.txt，请检查权限后重试",
+   "mustNotContain": [
+    "私有目录",
+    "a.txt"
+   ],
+   "mustContain": [
+    "无法读取",
+    "请检查权限后重试"
+   ]
+  },
+  {
+   "id": "win-two-paths",
+   "input": "项目 E:\\secretone\\a 与 E:\\secrettwo\\b 冲突，请重试",
+   "mustNotContain": [
+    "secretone",
+    "secrettwo"
+   ],
+   "mustContain": [
+    "请重试"
+   ]
+  },
+  {
+   "id": "win-extended",
+   "input": "failed \\\\?\\C:\\Users\\bob\\a.txt",
+   "mustNotContain": [
+    "bob",
+    "a.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "unc-unquoted",
+   "input": "failed reading \\\\srv\\share\\bobdir\\x.txt",
+   "mustNotContain": [
+    "srv",
+    "share",
+    "bobdir",
+    "x.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "unc-quoted-space",
+   "input": "failed '\\\\srv\\共享 目录\\bob dir\\x y.txt'",
+   "mustNotContain": [
+    "srv",
+    "共享",
+    "目录",
+    "bob dir",
+    "y.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "file-url",
+   "input": "see file:///C:/Users/bob%20smith/a.txt",
+   "mustNotContain": [
+    "bob",
+    "smith",
+    "a.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "posix-home-space",
+   "input": "bad /home/bob/x y.txt",
+   "mustNotContain": [
+    "bob",
+    "y.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "posix-mac",
+   "input": "files in /Users/bob/Library/LaunchAgents",
+   "mustNotContain": [
+    "bob",
+    "LaunchAgents"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "posix-other",
+   "input": "open /opt/secretdir/x.txt failed",
+   "mustNotContain": [
+    "secretdir",
+    "x.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "posix-quoted-space-cjk",
+   "input": "failed '/srv/私有 目录/文件 甲.txt'",
+   "mustNotContain": [
+    "私有",
+    "目录/",
+    "甲.txt"
+   ],
+   "mustContain": []
+  },
+  {
+   "id": "keep-url",
+   "input": "远端 https://github.com/org/repo.git 拒绝写入",
+   "mustNotContain": [],
+   "mustContain": [
+    "https://github.com/org/repo.git",
+    "拒绝写入"
+   ]
+  },
+  {
+   "id": "keep-mime",
+   "input": "read audio/mpeg and/or n/a",
+   "mustNotContain": [],
+   "mustContain": [
+    "audio/mpeg",
+    "and/or",
+    "n/a"
+   ]
+  },
+  {
+   "id": "keep-command",
+   "input": "运行 agent-evolver project enable <dir>",
+   "mustNotContain": [],
+   "mustContain": [
+    "agent-evolver project enable"
+   ]
+  },
+  {
+   "id": "keep-cjk",
+   "input": "音频 12 MB，超过 10 MB 的上限，请使用其他应用打开。",
+   "mustNotContain": [],
+   "mustContain": [
+    "超过 10 MB 的上限"
+   ]
+  }
+ ]
+}

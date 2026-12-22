@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
 import { DEFAULT_TARGET_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
-import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { redactAbsolutePaths, sanitizeLogText } from "./log-sanitize.ts";
 
 export interface RawProviderModel {
   id: string;
@@ -421,10 +421,10 @@ export class ModelCatalogCache {
               list: Array.isArray(result?.models) ? (result.models as RawProviderModel[]) : [],
               // M1（派单 137-A）：catalog.error → discoveryError → 设置屏 hint 原样渲染，
               // 错误文本内 home 路径必须在源头归一 ~（UI 展示边界）。
-              error: typeof result?.error === "string" && result.error.trim() ? redactHomePath(result.error.trim()) : null,
+              error: typeof result?.error === "string" && result.error.trim() ? redactAbsolutePaths(result.error.trim()) : null,
             };
           } catch (error) {
-            return { list: [], error: redactHomePath(error instanceof Error ? error.message : String(error)) };
+            return { list: [], error: redactAbsolutePaths(error instanceof Error ? error.message : String(error)) };
           }
         };
         let chosen = await query(this.#providerId);

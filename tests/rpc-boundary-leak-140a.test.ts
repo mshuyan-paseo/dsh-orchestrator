@@ -546,11 +546,15 @@ test("DSH-F1 sanitizeRpcError：主目录变体/大小写/混合斜杠/非 home 
     assert.equal((cleaned as NodeJS.ErrnoException).code, "EACCES");
     assert.equal(original.message, originalMessage, "store 内部原始错误不得被改写");
   }
-  // 非主目录的功能路径不得误伤。
-  const functional = new Error("ENOENT: no such file, open 'D:\\data\\workspace\\project\\state.json'");
-  assert.equal(sanitizeRpcError(functional), functional, "无 home/凭据的文本应原样返回（保留错误类身份）");
-  const posixFunctional = new Error("ENOENT: /var/lib/paseo/state.json");
-  assert.equal(sanitizeRpcError(posixFunctional), posixFunctional);
+  // 140-A 补充契约：显示级对非主目录绝对路径同样整段遮罩（界面不得出现任何私有绝对路径）。
+  const nonHome = new Error("ENOENT: no such file, open 'D:\\data\\workspace\\project\\state.json'");
+  const cleanedNonHome = sanitizeRpcError(nonHome) as Error;
+  assert.ok(!cleanedNonHome.message.includes("workspace"), "非主目录绝对路径也须遮罩");
+  assert.match(cleanedNonHome.message, /ENOENT/, "错误码保留");
+  assert.equal(nonHome.message, "ENOENT: no such file, open 'D:\\data\\workspace\\project\\state.json'", "原对象不改写");
+  // 非路径文本（URL/MIME/散文）不误伤，原样返回保留错误类身份。
+  const functional = new Error("fetch https://api.example.test/v1/models failed (audio/mpeg)");
+  assert.equal(sanitizeRpcError(functional), functional, "无路径/凭据的文本应原样返回（保留错误类身份）");
   // 自定义错误类 name 保留。
   class CustomFailure extends Error {
     override name = "CustomFailure";
