@@ -6,7 +6,11 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const script = fileURLToPath(new URL('../scripts/release.mjs', import.meta.url));
+// S6 (dispatch 137-M): release.mjs is CO-LOCATED with this selftest both in the master
+// templates/ directory and in every synced repo scripts/ directory, so the sibling URL
+// resolves correctly from either location (the former '../scripts/release.mjs' resolved
+// to scripts/scripts/release.mjs from the template location and failed all 33 cases).
+const script = fileURLToPath(new URL('./release.mjs', import.meta.url));
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
 
 function fixture(t, options = {}) {
@@ -328,6 +332,33 @@ test('--skip-checks prints a loud warning and records [skip-checks] in the commi
   const tagMsg = git('tag', '-l', '--format=%(contents)', 'v0.2.4');
   assert.match(tagMsg, /Release v0\.2\.4 \[skip-checks\]/);
   assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+});
+
+test('the --skip-checks warning names every bypassed pre-release gate (O3)', (t) => {
+  const { run } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      'build:check': 'node -e "process.exit(1)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch', ['--skip-checks']);
+  assert.equal(result.status, 0, result.stderr);
+  // O3 (dispatch 137-M): the loud warning must enumerate ALL gates runWorkspaceChecks
+  // bypasses, not just typecheck / build:check / test.
+  for (const gate of [
+    'typecheck',
+    'build:check',
+    'check-host-compile.mjs --managed-install',
+    'test',
+    'test:ui-structure',
+    'verify:ui',
+    'check-requirements.mjs',
+    'check-docs.mjs',
+    'check-log-sanitize.mjs',
+  ]) {
+    assert.ok(result.stderr.includes(gate), `the --skip-checks warning must name bypassed gate: ${gate}`);
+  }
 });
 
 test('a normal release carries no [skip-checks] marker and runs the gates', (t) => {

@@ -267,7 +267,11 @@ export function rnStyle(style: any): any {
 }
 function px(value: unknown): any { return typeof value === "number" ? `${value}px` : value; }
 
-const VIEW_BASE: any = { boxSizing: "border-box", display: "flex", flexDirection: "column", alignItems: "stretch", flexShrink: 0, position: "relative" };
+// VIEW_BASE mirrors react-native-web's view$raw stylesheet. minHeight/minWidth:0 are
+// part of the real host contract (verified read-only against the Paseo 0.22.2 web bundle,
+// dispatch 137-A O8): without them flex children cannot shrink below content size and
+// narrow-viewport geometry assertions would report artificial overflow.
+const VIEW_BASE: any = { boxSizing: "border-box", display: "flex", flexDirection: "column", alignItems: "stretch", flexShrink: 0, minHeight: 0, minWidth: 0, position: "relative" };
 
 export const View = forwardRef(function View({ children, style, testID, accessibilityLabel, accessibilityRole, ...rest }: any, ref: any) {
   return <div ref={ref} data-testid={testID} aria-label={accessibilityLabel} role={accessibilityRole} style={{ ...VIEW_BASE, ...rnStyle(style) }}>{children}</div>;

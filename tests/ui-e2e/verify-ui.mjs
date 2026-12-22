@@ -13,11 +13,12 @@
  */
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { launchHeadlessBrowser } from './launch-browser.mjs';
+import { createBoundedTeardown } from './teardown.ts';
 import { SupplierStore } from '../../server/supplier-store.ts';
 import { StateStore, QUOTA_RESET_POLICY, RATE_LIMIT_COOLDOWN_MS } from '../../server/state-store.ts';
 import { inferModelDefaults } from '../../shared/suppliers.ts';
@@ -29,14 +30,15 @@ const BASE_URL = 'https://api.example.com/v1';
 const CROSS_ORIGIN_URL = 'https://other.example.com/v1';
 
 // ---- Node side: REAL SupplierStore + REAL StateStore behind the RPC bridge ----
-const tempDir = await mkdtemp(join(tmpdir(), 'dsh-ui-e2e-'));
-const store = new SupplierStore({
-  providersFilePath: join(tempDir, 'providers.json'),
-  secretsFilePath: join(tempDir, 'secrets.json'),
-});
-await store.load();
-const stateStore = new StateStore(join(tempDir, 'state.json'));
-await stateStore.load();
+// S1 (dispatch 137-A): every handle is created inside the main try below, so a setup
+// failure (e.g. browser launch) still reaches the bounded finally teardown — no leak.
+let tempDir;
+let store;
+let stateStore;
+let server;
+let browser;
+let page;
+let url;
 
 const fixtureModels = [inferModelDefaults('qwen4-max'), inferModelDefaults('deepseek-v4.1-flash-1017')];
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -163,33 +165,7 @@ const bundle = await build({
 });
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font:14px system-ui;background:#f5f5f6;color:#222}</style></head><body><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;
-const server = createServer(async (req, res) => {
-  if (req.method === 'POST' && req.url === '/rpc') {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    try {
-      const { name, input } = JSON.parse(body);
-      const result = await dispatch(name, input);
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ ok: true, result }));
-    } catch (error) {
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
-    }
-    return;
-  }
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.end(html);
-});
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const url = `http://127.0.0.1:${server.address().port}`;
-
-const browser = await launchHeadlessBrowser();
-const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-page.setDefaultTimeout(10000);
 const pageErrors = [];
-page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message));
-page.on('console', (msg) => { if (msg.type() === 'error') pageErrors.push(msg.text()); });
 
 let count = 0;
 async function test(name, fn) {
@@ -226,6 +202,42 @@ const saveEditor = () => page.locator('[data-testid="dsh-editor-save"]').click()
 const quietRpc = () => page.waitForFunction(() => window.fixture.rpcPending === 0);
 
 try {
+  tempDir = await mkdtemp(join(tmpdir(), 'dsh-ui-e2e-'));
+  store = new SupplierStore({
+    providersFilePath: join(tempDir, 'providers.json'),
+    secretsFilePath: join(tempDir, 'secrets.json'),
+  });
+  await store.load();
+  stateStore = new StateStore(join(tempDir, 'state.json'));
+  await stateStore.load();
+
+  server = createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/rpc') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try {
+        const { name, input } = JSON.parse(body);
+        const result = await dispatch(name, input);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: true, result }));
+      } catch (error) {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+      }
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(html);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  url = `http://127.0.0.1:${server.address().port}`;
+
+  browser = await launchHeadlessBrowser();
+  page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(10000);
+  page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message));
+  page.on('console', (msg) => { if (msg.type() === 'error') pageErrors.push(msg.text()); });
+
   await page.goto(url);
   await page.waitForSelector('[data-testid="dsh-supplier-manager-section"]');
   await quietRpc();
@@ -528,6 +540,80 @@ try {
     await page.setViewportSize({ width: 1280, height: 900 });
   });
 
+  await test('390×844 供应商编辑器展开态：真实点击展开模型参数与推理档芯片无裁切无横向溢出', async () => {
+    // O8 (dispatch 137-A): the mobile viewport must also cover the EXPANDED supplier editor
+    // (model config + flexWrap thinking chips), not just the collapsed manager section.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(100);
+    await page.locator('[data-testid="dsh-edit-supplier-tokenplan-alpha"]').click();
+    await page.waitForSelector('[data-testid="dsh-supplier-editor"]');
+    await quietRpc();
+    const editorRect = await rectOf('[data-testid="dsh-supplier-editor"]');
+    assert.ok(editorRect && editorRect.height > 0, `editor pixels: ${JSON.stringify(editorRect)}`);
+    assert.ok(editorRect.left >= -1 && editorRect.left + editorRect.width <= 391, `editor clipped: ${JSON.stringify(editorRect)}`);
+    // Expand the saved model's config through a real click.
+    await page.locator('[data-testid="dsh-model-config-toggle-custom-model-x"]').click();
+    await page.waitForSelector('[data-testid="dsh-model-context-window-custom-model-x"]');
+    for (const id of ['dsh-model-context-window-custom-model-x', 'dsh-model-max-tokens-custom-model-x']) {
+      const r = await rectOf(`[data-testid="${id}"]`);
+      assert.ok(r && r.height > 0 && r.left >= -1 && r.left + r.width <= 391, `numeric input clipped: ${id} ${JSON.stringify(r)}`);
+    }
+    // Every flexWrap thinking chip stays inside the viewport with real pixels.
+    const chips = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid^="dsh-model-thinking-custom-model-x-"], [data-testid="dsh-model-no-thinking-custom-model-x"]')].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { id: el.getAttribute('data-testid'), left: r.left, right: r.right, height: r.height };
+      }));
+    assert.ok(chips.length >= 2, `thinking chips rendered: ${chips.length}`);
+    for (const c of chips) {
+      assert.ok(c.height > 0 && c.left >= -1 && c.right <= 391, `chip clipped/overflow: ${JSON.stringify(c)}`);
+    }
+    // Real click toggles a chip's checked state in the expanded mobile editor. The thinking
+    // chips express checked state via the CheckSquare/Square icon (no accessibilityState),
+    // so assert the icon flip — same mechanism as the desktop chip test above.
+    const chipId = chips[0].id;
+    const iconSel = `[data-testid="${chipId}"] [data-icon]`;
+    const before = await page.locator(iconSel).getAttribute('data-icon');
+    await page.locator(`[data-testid="${chipId}"]`).click();
+    await page.waitForFunction(({ sel, prev }) =>
+      document.querySelector(sel)?.getAttribute('data-icon') !== prev, { sel: iconSel, prev: before });
+    // Zero horizontal overflow with the editor fully expanded.
+    const layout = await page.evaluate(() => {
+      const shell = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+      return {
+        docScrollWidth: document.documentElement.scrollWidth,
+        shellScrollWidth: shell?.scrollWidth ?? 0,
+        shellClientWidth: shell?.clientWidth ?? 0,
+      };
+    });
+    assert.ok(layout.docScrollWidth <= 390, `document overflows horizontally (expanded editor): ${JSON.stringify(layout)}`);
+    assert.ok(layout.shellScrollWidth <= layout.shellClientWidth + 1, `scroll shell overflows (expanded editor): ${JSON.stringify(layout)}`);
+    await page.locator('[data-testid="dsh-editor-cancel"]').click();
+    await page.waitForSelector('[data-testid="dsh-supplier-editor"]', { state: 'detached' });
+    await page.setViewportSize({ width: 1280, height: 900 });
+  });
+
+  await test('真实 StateStore 损坏隔离 → 设置屏写保护降级 hint 主目录脱敏 → 真实点击隔离并重建恢复', async () => {
+    // M1-U9 (dispatch 137-A): the persistenceError UI display boundary — the real server
+    // StateStore quarantines a corrupt file and the settings screen renders the degraded
+    // hint with the backup path normalized to ~ (zero OS username / home prefix leakage).
+    await writeFile(stateStore.filePath, '{ not json', 'utf8');
+    await stateStore.load();
+    assert.ok(stateStore.persistenceError, 'corruption must quarantine into write-protected degradation');
+    await page.locator('[data-testid="dsh-refresh-models"]').click();
+    await page.waitForSelector('[data-testid="dsh-persistence-degraded"]');
+    const rowText = await page.locator('[data-testid="dsh-persistence-degraded"]').textContent();
+    assert.ok(rowText.includes('~'), `backup path must be normalized to ~ in the settings UI: ${rowText}`);
+    assert.ok(!rowText.includes(homedir()), 'settings UI must never leak the OS home prefix (username)');
+    assert.ok(!rowText.includes(tempDir), 'settings UI must never leak the raw fixture path');
+    // Real click through the confirm flow restores a clean state (recovery loop).
+    await page.locator('[data-testid="dsh-reset-state-btn"] button').click();
+    await page.waitForSelector('[data-testid="dsh-reset-state-confirm"]');
+    await page.locator('[data-testid="dsh-reset-state-confirm-yes"]').click();
+    await page.waitForSelector('[data-testid="dsh-persistence-degraded"]', { state: 'detached' });
+    assert.equal(stateStore.persistenceError, null);
+  });
+
   await test('全程零页面错误', async () => {
     assert.deepEqual(pageErrors, []);
   });
@@ -537,10 +623,27 @@ try {
   console.error(`[verify:ui] FAIL after ${count} checks: ${error?.stack ?? error}`);
   process.exitCode = 1;
 } finally {
-  await page.close().catch(() => {});
-  await browser.close().catch(() => {});
-  await new Promise((r) => server.close(r));
-  stateStore.dispose();
-  await store.dispose().catch(() => {});
-  await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  // S1 (dispatch 137-A, SW-01 port): bounded, fault-isolated teardown. A close race never
+  // flips the main exit code and never swallows the main failure (catch above already set it).
+  const teardown = createBoundedTeardown();
+  const killBrowser = () => browser?.process()?.kill('SIGKILL');
+  if (page) await teardown.closeWithTimeout('page.close', () => page.close());
+  if (browser) {
+    await teardown.closeWithTimeout('browser.close', async () => {
+      try {
+        await browser.close();
+      } catch (err) {
+        try { killBrowser(); } catch { /* process may already be gone */ }
+        throw err;
+      }
+    }, { onTimeout: killBrowser });
+  }
+  if (server) {
+    server.closeAllConnections?.();
+    await teardown.closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  }
+  if (stateStore) await teardown.closeWithTimeout('stateStore.dispose', async () => stateStore.dispose());
+  if (store) await teardown.closeWithTimeout('store.dispose', () => store.dispose());
+  if (tempDir) await teardown.closeWithTimeout('rm tempDir', () => rm(tempDir, { recursive: true, force: true }));
+  teardown.report('[verify:ui]');
 }

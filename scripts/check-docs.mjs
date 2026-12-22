@@ -75,22 +75,45 @@ else {
   const notesIdx = text.search(/^#{2,3}\s+(v\d+\.\d+\.\d+|Version notes|版本说明)/m);
   const presentBody = notesIdx >= 0 ? text.slice(0, notesIdx) : text;
   const lines = presentBody.split('\n');
+  // O4 (dispatch 137-M): bind each version literal to the @getpaseo/* mention it actually
+  // belongs to. The former "first version after the FIRST mention" heuristic false-positived
+  // when an unrelated version (zod / react / the Paseo floor) came first, and missed drift
+  // attached to a second SDK mention on the same line. Rules:
+  //  - iterate EVERY package mention (subpath imports like @getpaseo/plugin/client/ui bind nothing);
+  //  - after-side: the first version before the next mention counts only when the gap is pure
+  //    attachment glue (whitespace / quotes / punctuation, a small connector vocabulary, other
+  //    @getpaseo/* package tokens) — prose or foreign package names break the attachment;
+  //  - before-side fallback: a version annotated immediately before the mention, e.g.
+  //    "SDK 0.22.0 (`@getpaseo/plugin`…)", with only whitespace / quotes / opening parens between.
+  const MENTION_RE = /@getpaseo\/(plugin|client|protocol)(?![\w/-])/g;
+  const VERSION_RE = /\b(v?\d+\.\d+\.\d+)\b/g;
+  const AFTER_GLUE = /^(?:[\s`'"“”‘’（）()、，,：:；;。．.·\-–—=→@/\[\]「」【】]|@getpaseo\/[a-z][a-z0-9-]*(?:\/[a-z0-9./-]*)?|\b(?:are|is|was|be|been|pinned|pin|pins|at|to|and|the|dev|runtime|devdep|devdependency|dep|deps|dependency|dependencies|all|both|exact|exactly|v)\b|对齐|同为|均为|均|版本|精确锁定|锁定|升至|升到|升级|升|三包|与|和|及|的)+$/i;
+  const BEFORE_GLUE = /^[\s`'"“”‘’（(]*$/;
   lines.forEach((line, i) => {
     // exclude date-led historical notes (e.g. "2026-12-16（0.5.8）：… SDK 升级 0.21.5")
     if (/^\s*\d{4}-\d{2}-\d{2}/.test(line)) return;
-    const m = /@getpaseo\/(plugin|client|protocol)/.exec(line);
-    if (!m) return;
-    // Only the version IMMEDIATELY attached to the SDK package mention is an SDK pin assertion;
-    // unrelated versions later on the line (zod / react / zod-aot / the Paseo floor) are ignored.
-    const tail = line.slice(m.index);
-    const after = tail.match(/\b(\d+\.\d+\.\d+)\b/);
-    let versions = after ? [after[1]] : [];
-    if (versions.length === 0) {
-      // version may sit just before the package mention, e.g. "SDK 0.22.0 (`@getpaseo/plugin`…)"
-      const head = line.slice(Math.max(0, m.index - 40), m.index);
-      const before = [...head.matchAll(/\b(\d+\.\d+\.\d+)\b/g)].map((x) => x[1]);
-      versions = before.length ? [before[before.length - 1]] : [];
-    }
+    const mentions = [...line.matchAll(MENTION_RE)];
+    if (mentions.length === 0) return;
+    const versions = [];
+    mentions.forEach((m, k) => {
+      const end = m.index + m[0].length;
+      const nextStart = k + 1 < mentions.length ? mentions[k + 1].index : line.length;
+      let bound = null;
+      const afterScope = line.slice(end, nextStart);
+      VERSION_RE.lastIndex = 0;
+      const av = VERSION_RE.exec(afterScope);
+      if (av && AFTER_GLUE.test(afterScope.slice(0, av.index))) bound = av[1].replace(/^v/, '');
+      if (bound === null) {
+        const prevEnd = k > 0 ? mentions[k - 1].index + mentions[k - 1][0].length : 0;
+        const beforeScope = line.slice(prevEnd, m.index);
+        let last = null;
+        VERSION_RE.lastIndex = 0;
+        let bm;
+        while ((bm = VERSION_RE.exec(beforeScope)) !== null) last = bm;
+        if (last && BEFORE_GLUE.test(beforeScope.slice(last.index + last[0].length))) bound = last[1].replace(/^v/, '');
+      }
+      if (bound !== null) versions.push(bound);
+    });
     for (const v of versions) {
       if (pin && v !== pin) errors.push(`OVERVIEW.md:${i + 1} present-tense SDK version ${v} != package.json pin ${pin} :: ${line.trim().slice(0, 120)}`);
     }

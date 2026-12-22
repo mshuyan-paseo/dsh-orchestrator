@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
-import { sanitizeLogText } from "./log-sanitize.ts";
+import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import {
   QUOTA_RESET_POLICY,
   QUOTA_RESET_POLICY_ID,
@@ -171,11 +171,13 @@ export class StateStore {
       if (!this.#writeFileImpl) {
         await chmod(backup, 0o600).catch(() => undefined);
       }
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${backup}; running in write-protected degraded mode`;
+      // M1（派单 137-A）：#loadBlockedError/#runtimeWriteDegradedError → persistenceError → 设置屏
+      // hint 原样渲染（client/settings-screen.tsx），backup/fs 错误内 home 路径必须在源头归一 ~。
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${redactHomePath(backup)}; running in write-protected degraded mode`;
     } catch (backupError) {
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${describeError(backupError)}`;
+      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${redactHomePath(describeError(backupError))}`;
     }
-    console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+    console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
   }
 
   /** Fail-closed load: root corruption is quarantined and blocks writes until an explicit reload. */
@@ -200,9 +202,9 @@ export class StateStore {
           await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
           continue;
         }
-        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${describeError(error)}`;
+        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${redactHomePath(describeError(error))}`;
         this.#state = emptyState();
-        console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+        console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
         void this.#cleanupOrphanArtifacts().catch(() => undefined);
         return this.#state;
       }
@@ -274,7 +276,7 @@ export class StateStore {
       // exactly once, so later restarts neither re-warn nor keep re-normalizing the same file.
       if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0) {
         await this.save().catch((saveError) => {
-          console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${sanitizeLogText(saveError instanceof Error ? saveError.message : String(saveError))}`);
+          console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${redactHomePath(sanitizeLogText(saveError instanceof Error ? saveError.message : String(saveError)))}`);
         });
       }
     } catch (error) {
@@ -392,7 +394,7 @@ export class StateStore {
     if (/write aborted:/.test(message)) return;
     this.#consecutiveWriteFailures += 1;
     if (this.#consecutiveWriteFailures >= 3) {
-      this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${message}`;
+      this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${redactHomePath(message)}`;
     }
   }
 

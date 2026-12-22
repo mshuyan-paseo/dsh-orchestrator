@@ -310,7 +310,9 @@ function release(input, { skipChecks } = {}) {
     const ESC = String.fromCharCode(27);
     const RED_BOLD = ESC + '[31m' + ESC + '[1m';
     const RESET = ESC + '[0m';
-    console.error(RED_BOLD + 'WARNING: --skip-checks BYPASSES THE typecheck / build:check / test RELEASE GATES!' + RESET);
+    // O3 (dispatch 137-M): enumerate EVERY gate runWorkspaceChecks bypasses so the audit
+    // warning cannot understate the bypass (host-compile / UI / requirements / docs / log).
+    console.error(RED_BOLD + 'WARNING: --skip-checks BYPASSES ALL PRE-RELEASE GATES: typecheck / build:check / check-host-compile.mjs --managed-install / test (including test:ui-structure and verify:ui UI checks) / check-requirements.mjs / check-docs.mjs / check-log-sanitize.mjs!' + RESET);
     console.error(RED_BOLD + 'THE AUDIT MARKER [skip-checks] WILL BE RECORDED IN THE RELEASE COMMIT AND ANNOTATED TAG.' + RESET);
   } else {
     runWorkspaceChecks();

@@ -14,7 +14,7 @@ import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
-import { createFailureThrottle, sanitizeLogText } from "./server/log-sanitize.ts";
+import { createFailureThrottle, redactHomePath, sanitizeLogText } from "./server/log-sanitize.ts";
 import { buildDshPoolHealthView, createDshUsageSource } from "./server/usage-source.ts";
 import {
   clearBreaker,
@@ -237,7 +237,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
         // G2-6 (dispatch 51-B): redacted + capped + throttled (1st + every 10th) instead of a raw
         // error-object dump; a successful pass resets the streak.
         if (!disposed && recoveryLogThrottle.next()) {
-          console.warn(`[dsh-orchestrator] Background recovery pass failed (x${recoveryLogThrottle.count()}): ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+          // M1（派单 137-A）：恢复/初始化失败可携带 supplierStore.load() 抛出的原始 fs 错误
+          // （providers.json/secrets.json 位于 home 内），错误文本整段归一 ~。
+          console.warn(`[dsh-orchestrator] Background recovery pass failed (x${recoveryLogThrottle.count()}): ${redactHomePath(sanitizeLogText(error instanceof Error ? error.message : String(error)))}`);
         }
       } finally {
         recoveryInFlight = false;
@@ -254,7 +256,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       .then(async (results) => {
         for (const result of results) {
           if (result.status === "rejected") {
-            console.error(`[dsh-orchestrator] Initialization error: ${sanitizeLogText(result.reason instanceof Error ? result.reason.message : String(result.reason))}`);
+            console.error(`[dsh-orchestrator] Initialization error: ${redactHomePath(sanitizeLogText(result.reason instanceof Error ? result.reason.message : String(result.reason)))}`);
           }
         }
         if (disposed) return;

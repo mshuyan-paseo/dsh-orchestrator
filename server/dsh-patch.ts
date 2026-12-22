@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { sanitizeLogText } from "./log-sanitize.ts";
+import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import type {
   ManagedModelConfig,
   ManagedSupplierConfig,
@@ -86,7 +86,8 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
     if (code === "ENOENT") {
       return { ok: true, entries: [] };
     }
-    console.warn(`[dsh-orchestrator] Failed to read DSH patch file (${filePath}): ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+    // M1（派单 137-A）：patch 文件位于用户 home 内，filePath 与 fs/parse 错误文本整段归一 ~。
+    console.warn(`[dsh-orchestrator] Failed to read DSH patch file (${redactHomePath(filePath)}): ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
     return { ok: false };
   }
   if (!text.trim()) {
@@ -98,12 +99,12 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
       return { ok: true, entries: [] };
     }
     if (!Array.isArray(parsed)) {
-      console.warn(`[dsh-orchestrator] Expected YAML array in DSH patch file: ${filePath}`);
+      console.warn(`[dsh-orchestrator] Expected YAML array in DSH patch file: ${redactHomePath(filePath)}`);
       return { ok: false };
     }
     return { ok: true, entries: parsed };
   } catch (err) {
-    console.warn(`[dsh-orchestrator] Failed to parse DSH patch file (${filePath}): ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+    console.warn(`[dsh-orchestrator] Failed to parse DSH patch file (${redactHomePath(filePath)}): ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
     return { ok: false };
   }
 }
@@ -408,7 +409,7 @@ export async function cleanupPatchFile(patchFilePath: string | null | undefined)
     await unlink(patchFilePath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      console.warn(`[dsh-orchestrator] Failed to remove runtime patch file (${patchFilePath}): ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+      console.warn(`[dsh-orchestrator] Failed to remove runtime patch file (${redactHomePath(patchFilePath)}): ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
     }
   }
 }

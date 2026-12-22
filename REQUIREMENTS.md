@@ -1,7 +1,7 @@
 # DSH 智能调度 — 原始需求档案
 
 - 插件 ID：`dsh-orchestrator`
-- 最后更新：`2026-12-22`（派单 134-C：DSH-01 零空闲子进程取舍文档化、DSH-02 诊断日志主目录路径脱敏、DSH-03 底线内 API 直调精简、OVERVIEW 陈旧 cage 版本修正；前次：派单 131-C / R44）
+- 最后更新：`2026-12-22`（派单 137-A：M1 主目录路径脱敏全仓横扫根治含设置屏 UI 展示边界、S1 verify:ui 有界收尾、O8 手机视口供应商编辑器展开态覆盖、C1 底线抬升 >=0.22.2；前次：派单 134-C）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -65,6 +65,7 @@
   1. public view 与 registry 状态对 secret 头恒为 `[REDACTED]`；同 origin 占位回填、跨 origin 拒绝保存。
   2. providers/secrets 两文件原子写入，失败回滚不丢密钥。
   3. 真实浏览器（真实 react + react-dom + 真实 DOM）在忠实 0.22.2 PageLayout 壳体中渲染设置屏与供应商管理：添加供应商保存后重开编辑器，密钥输入框真实 value 恒空、敏感头恒为 `[REDACTED]`、全页零明文；跨 origin 保存被拒错误文案真实渲染可见（像素高度 > 0）；测试连通性/获取可用模型 loading 与结果态、模型勾选/推理档展开/手动添加/上下移排序均为真实点击；`snapshot`/`clear-breaker` 接入真实 `StateStore`（覆盖 `supplier_unavailable` 短冷却/`quota`/`half-open` + `lastError` + 单源/全部清除），并验证 `390×844` 窄屏无水平溢出（派单 120-C DSH-06）。
+  4. 派单 137-A O8/S1：`390×844` 手机视口额外覆盖供应商编辑器**展开态**——真实点击打开编辑器、展开模型参数（上下文窗口/最大输出输入框）与推理档 flexWrap 芯片，全部元素真实像素无裁切、document/滚动壳体零横向溢出、真实点击芯片图标状态翻转；verify:ui 收尾为 SW-01 有界模式（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，顶层 setup 抛错同样清理 server 句柄，不吞主失败、不翻退出码），负载下浏览器意外退出/keep-alive 连接不再使门禁 worker 永久挂起。DOM 替身 VIEW_BASE 对齐真实宿主 react-native-web `view$raw` 的 `minWidth:0/minHeight:0`（0.22.2 web bundle 只读实证），窄屏几何断言不失真。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/supplier-header-redaction.test.ts` :: `DSH-L1: getPublicView redacts secret-bearing headers to [REDACTED] and keeps non-secret values`
@@ -77,6 +78,12 @@
   - `tests/ui-e2e/verify-ui.mjs` :: `真实点击模型勾选、推理档展开与勾选、手动添加模型 ID`
   - `tests/ui-e2e/verify-ui.mjs` :: `供应商上下移排序`
   - `tests/ui-e2e/verify-ui.mjs` :: `390×844 移动端窄屏渲染无水平溢出`
+  - `tests/ui-e2e/verify-ui.mjs` :: `390×844 供应商编辑器展开态`
+  - `tests/teardown-bounded.test.ts` :: `S1-U1: 永不 settle 的 close 被超时帽有界拒绝并触发 SIGKILL 兜底`
+  - `tests/teardown-bounded.test.ts` :: `S1-U1b: 默认超时帽为 5s`
+  - `tests/teardown-bounded.test.ts` :: `S1-U2: close 抛错故障隔离`
+  - `tests/teardown-bounded.test.ts` :: `S1-U4: 收尾诊断经 home 脱敏`
+  - `tests/teardown-bounded.test.ts` :: `S1-W1 wiring: verify-ui.mjs 收尾必须为 SW-01 有界模式`
 
 ### REQ-05：手动导出/导入 ~/.dsh
 - 状态：`active`
@@ -160,6 +167,7 @@
   2. server/ 与 index.server.ts 全部错误日志出口收敛到 sanitizeLogText（脱敏+限长），不得有原始错误对象直接进日志；静态不变量扫描零命中（派单 65-B / R2-G2-02）。
   3. 派单 100-C DSH-2（新门禁 G1-12 检出的 6 处真实未脱敏出口根治）：生成启动器（dsh-launcher.ts LAUNCHER_BODY）内全部 6 处错误回调 `process.stderr.write`（taskkill 失败/spawn 失败/transcript 清理/projcache 清理/会话清理/总清理）整段诊断经自包含零三方依赖 `sanitizeLogText`——邮箱/Bearer/URL 凭据/密钥键值/≥32 位长秘密串先脱敏再限长 200（含 targetCmd/victim 等拼接段）；固定文案出口保持原样；全文件横扫无遗漏，真实进程级注入（spawn ENOENT 携带敏感文件名）验证 stderr 零明文泄漏。
   4. 派单 134-C DSH-02（诊断日志主目录路径脱敏）：`server/log-sanitize.ts` 新增纯函数 `redactHomePath(text, homeDir?)`——`os.homedir()` 前缀按平台大小写规则归一为 `~`（Windows 大小写不敏感、`\`/`/` 分隔符互通、仅匹配完整前缀不误伤相似用户名），并对其他 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 路径段安全脱敏；`managed-provider.ts` base connect 完成/宽限降级两条 `cmd=` 诊断与 `dsh-launcher.ts` 内嵌同构零依赖 `redactHomePath` 的 spawn 失败/transcript/projcache 路径诊断整段（含 err.message 内路径）经其脱敏，OS 用户名不再进入 daemon 日志。`redactHomePath` 绝不并入全局 `redactLogSecrets`/`sanitizeLogText`（Windows 下 tmpdir 位于 homedir 内部，全局改写误伤既有临时目录断言），既有单测零破坏。
+  5. 派单 137-A M1（主目录路径脱敏全仓横扫根治，audit-136-z1 必修）：134-C 仅点名 5 出口、未按 SPEC 规则 5 全仓横扫的同类漏网一次统一修复——`dsh-ephemeral-cleanup.ts` transcript/projcache/会话清理失败 warn（victim/target 裸拼 + fs 错误文本）、`dsh-patch.ts` 读/parse/非数组/删除失败 warn（filePath/patchFilePath）、`state-store.ts` 隔离 backup 路径与读失败/备份失败/写降级错误（`#loadBlockedError`/`#runtimeWriteDegradedError` → `persistenceError` → `client/settings-screen.tsx` 设置屏 hint 原样渲染的 UI 展示链源头归一 `~`，含 load 后净化持久化失败 warn）、`dsh-sync.ts` 备份轮转 warn、`engine.ts` 持久化失败节流日志、`managed-provider.ts` base connect 失败与 proxy patch overlay 构建失败 warn、`models.ts` catalog 错误两路（`discoveryError` → 设置屏 hint 展示边界）、`index.server.ts` 背景恢复/初始化错误日志（supplierStore.load() 抛出的原始 fs 错误）逐出口包 `redactHomePath`；维持不并入全局漏斗的正确边界。真实浏览器 verify:ui 增补「损坏隔离 → 设置屏写保护降级 hint 零 OS 用户名/主目录泄漏 → 真实点击隔离并重建恢复」UI 展示边界闭环。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/log-sanitize.test.ts` :: `sanitizeLogText redacts BEFORE capping so a secret straddling 200 chars never leaks a partial`
@@ -174,6 +182,19 @@
   - `tests/log-home-redaction.test.ts` :: `DSH-02-U3: 真实 launcher spawn 失败 stderr 的 targetCmd 与错误文本归一为 ~`
   - `tests/log-home-redaction.test.ts` :: `DSH-02-U4: launcher body 内嵌同构 redactHomePath`
   - `tests/log-home-redaction.test.ts` :: `DSH-02-U5 wiring: managed-provider 两条 baseCmd 诊断均经 redactHomePath`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U1: ephemeral transcript 清理失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U2: ephemeral projcache 清理失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U3a: dsh-patch 畸形 YAML parse 失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U3b: dsh-patch 非数组 YAML warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U3c: cleanupPatchFile unlink 失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U4: state-store 根损坏隔离 backup 路径归一为 ~`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U5: state-store 读失败`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U6: state-store 连续写失败降级`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U6b: state-store load 后净化持久化失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U7: managed-provider base connect 失败 warn`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-U8: models catalog 错误`
+  - `tests/log-home-redaction-m1.test.ts` :: `M1-W1 wiring: 全仓同类出口横扫`
+  - `tests/ui-e2e/verify-ui.mjs` :: `写保护降级 hint 主目录脱敏`
 
 ### REQ-12：dist-tags 超时监听移除与 /models 在途取消
 - 状态：`active`
@@ -198,6 +219,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-A，R46 集中根治，audit-136-z1 立项，基线 dev `a843ac95` / v0.9.10，仅推 dev 不发版）：① M1 必修根治——主目录路径脱敏全仓横扫（134-C 点名外的同类漏网一次统一修复）：ephemeral-cleanup/dsh-patch/state-store/dsh-sync/engine/managed-provider/models/index.server 共 8 文件路径诊断出口逐点包 `redactHomePath`，锁死 `#loadBlockedError`/`#runtimeWriteDegradedError` → `persistenceError` → 设置屏 hint 与 `discoveryError` → 设置屏 hint 两条 UI 展示链零 OS 用户名/主目录泄漏；维持不并入全局漏斗边界（Windows tmpdir⊂homedir）。② S1 verify:ui 移植 session-workbench SW-01 有界收尾（5s 超时帽 + SIGKILL 兜底 + closeAllConnections + 故障隔离 + setup 失败同样清理），新增 `tests/ui-e2e/teardown.mjs` 助手与 `tests/teardown-bounded.test.ts` 回归。③ O8 verify:ui 增补 390×844 供应商编辑器展开态真实点击与无裁切/零横向溢出几何断言；过程中发现 DOM 替身 VIEW_BASE 缺真实宿主 react-native-web `view$raw` 的 minWidth:0/minHeight:0（0.22.2 web bundle 只读实证）导致窄屏假溢出，修正替身保真度（生产 UI 无需改动）。④ C1 `requirements.paseo` `>=0.22.0` → `>=0.22.2`（母版 137-M REQUIRED_PASEO 对齐，sync-gates --apply 同步门禁/连接模块），OVERVIEW 现时态底线叙述同步。先红后绿：旧代码 12 红（M1 行为 11 + wiring 1）+ S1 import 红 + 覆盖探针红 + 无界收尾 watchdog 挂起实证，落盘 `artifacts/self-check-133/fix-137a/red-baseline-dsh.log`（不入 Git）；修复后全门禁绿 + verify:ui 14/14。REQ-11 增补验收场景 5 与 13 条绑定、REQ-04 增补验收场景 4 与 6 条绑定。
 - `2026-12-22`（派单 134-C，DSH-01/02/03 + OVERVIEW 修正，audit-133-g1 立项，基线 dev `9cd48654` / v0.9.10，仅推 dev 不发版）：① DSH-01：维持「零空闲子进程」deferred connect 架构（不加后台预热），本档案「非目标与显式取舍」补充显式取舍说明（首开 ~25s 中 base connect 占 78%/19.65s、热开 ~5s）。② DSH-02：`server/log-sanitize.ts` 新增 `redactHomePath`（home 前缀→~ 归一 + 其他用户 home 段脱敏，绝不并入全局脱敏漏斗），`managed-provider.ts` 两条 baseCmd 诊断与 `dsh-launcher.ts` 内嵌同构函数的 spawn/transcript/projcache 路径诊断整段脱敏；REQ-11 增补验收场景 4 与 5 条绑定。③ DSH-03：`index.server.ts` 直调 `server.registerProvider(...)`、`userNotifications: server.notifications`、`server.registerUsageSource(...)`，移除过时旧宿主降级注释；横扫补齐 `view-model-contracts.test.ts` 替身的 registerUsageSource/notifications；REQ-01 增补验收场景 4 与 3 条绑定。④ OVERVIEW.md 修正陈旧「cage runs 0.22.1」事实描述为四机均 0.22.2（`requirements.paseo` 暂维持 `>=0.22.0` 与当前 sync-gates 一致，由后续 134-D 统一抬升）。先红后绿：旧代码 8 红（DSH-02 五条 + DSH-03 三条）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后全门禁绿 + verify:ui 复跑稳定。
 
 - `2026-12-21`（派单 131-C / R44，基线 dev `2682aa5` / v0.9.9，仅推 dev 不发版）：① `shared/suppliers.ts`：`inferOfficialThinkingProfile("qwen4-max")` 的 `supportedLevels` 移除供应商不支持的 `minimal`（实测 HTTP 400：level "minimal" not supported, valid levels: low, medium, high），收敛为 `["off", "low", "medium", "high", "xhigh", "max"]`，`defaultSelectedLevels` 不变，新增 `note`「支持 off / low / medium / high / xhigh / max（不支持 minimal）」；全局 `ALL_THINKING_LEVELS`、`MODEL_THINKING_ORDER`、`THINKING_LEVELS`、`o*` / `gpt-*` 与通用 `^qwen` 的 `minimal` 全部保留。② 显式 `"minimal"` 经 `SupplierStore.resolveThinkingOptionFor` 与 `session.open` / `configure` 安全映射为最高已声明档 `"max"`（复用 R41 未声明档位映射，零新增生产逻辑）。③ `tests/supplier-store.test.ts`、`tests/dynamic-model-lock.test.ts` 断言/夹具同步，`tests/dsh-030-contract.test.ts` 新增 R44 回归，`tests/ui-e2e/verify-ui.mjs` 新增未展开零 minimal 芯片与「显示全部 7 档」开关显式断言（先红后绿日志 `artifacts/self-check-0222/fix-131c-qwen-minimal/red-baseline.log`，不入 Git），`REQ-07` 补验收场景与绑定。

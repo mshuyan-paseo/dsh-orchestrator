@@ -2,7 +2,7 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { sanitizeLogText } from "./log-sanitize.ts";
+import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 
 /**
  * Ephemeral native DSH session self-cleanup (Layer A of the two-layer design).
@@ -265,7 +265,8 @@ export async function cleanupEphemeralDshSession(
       try {
         if (await removeTreeWithRetry(victim, delays, removeTree)) deleted = true;
       } catch (err) {
-        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${victim}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+        // M1（派单 137-A）：victim 位于用户 home 内，路径与 fs 错误文本整段经 redactHomePath 归一 ~。
+        console.warn(`[dsh-orchestrator] Ephemeral transcript cleanup failed for ${redactHomePath(victim)}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
       }
     }
   }
@@ -286,7 +287,7 @@ export async function cleanupEphemeralDshSession(
       try {
         if (await unlinkFileWithRetry(target, delays, unlinkFile)) deleted = true;
       } catch (err) {
-        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${target}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+        console.warn(`[dsh-orchestrator] Ephemeral projcache cleanup failed for ${redactHomePath(target)}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
       }
     }
   }
@@ -349,7 +350,7 @@ export function createEphemeralDshCleaner(options?: EphemeralDshCleanerOptions):
         try {
           return await run(nativeSessionId, scheduleOptions);
         } catch (err) {
-          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}: ${sanitizeLogText(err instanceof Error ? err.message : String(err))}`);
+          console.warn(`[dsh-orchestrator] Ephemeral DSH session cleanup failed for ${nativeSessionId}: ${redactHomePath(sanitizeLogText(err instanceof Error ? err.message : String(err)))}`);
           return { deleted: false };
         }
       });
