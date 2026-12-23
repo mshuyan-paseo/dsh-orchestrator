@@ -11,6 +11,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { buildOrchestratorPrompt } from "../server/prompt.ts";
+import { StateStore } from "../server/state-store.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, getSupplierRegistry, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
 import { compatForPreset, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
@@ -763,7 +764,9 @@ test("Layer 1 supplier RPCs remain active while auto-dispatch is disabled, refre
     assert.ok(enabledOpen);
     const joinedPrompt = (enabledOpen.appendSystemPrompt as string[]).join("\n");
     assert.ok(joinedPrompt.includes(modelC.id));
-    assert.ok(joinedPrompt.includes("推理等级自主决策（调度模型固定为 DeepSeek"));
+    assert.ok(joinedPrompt.includes("推理等级自主决策（仅适用于本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）；调度模型固定为 DeepSeek，只按任务选档位）："));
+    assert.ok(joinedPrompt.includes("仅适用于本机"), "item 7 must carry the host-local scope approved by the controller");
+    assert.ok(joinedPrompt.includes("调度模型固定为 DeepSeek"), "item 7 must keep the fixed DeepSeek model wording");
     assert.ok(joinedPrompt.includes("已采用设置指定的可用 DeepSeek"));
     assert.ok(!joinedPrompt.includes("custom-fast-1"));
     assert.ok(!joinedPrompt.includes("qwen4-max"));
@@ -1382,7 +1385,9 @@ test("getSnapshot in legacy mode prunes stale breakers after a successful catalo
   );
 
   const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const stateStore = new StateStore(join(stateDir, "state.json"));
   const cleanup = createServerContribution({
+    stateStore,
     createDaemonClient: () => daemon as never,
     recoveryDelaysMs: [10_000],
     closeDelayMs: 10,
@@ -1393,17 +1398,182 @@ test("getSnapshot in legacy mode prunes stale breakers after a successful catalo
     const snapshot = (await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api })) as Record<string, unknown>;
     assert.ok((snapshot.availableModels as unknown[]).length > 0, "catalog should contain active model");
 
-    const pruneDeadline = Date.now() + 2_000;
-    for (;;) {
-      const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
-      if (persisted.breakers[activeModelId] && persisted.breakers[staleModelId] === undefined) break;
-      if (Date.now() > pruneDeadline) throw new Error("timed out waiting for stale breaker prune to persist");
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 派单 154-A：等待 StateStore 写队列的明确完成信号，不靠每 10ms 轮询读 state.json。
+    // Windows 上轮询读会与原子替换 rename 冲突（EPERM），测试自身会制造原本要观测的写盘失败。
+    await stateStore.flush();
     const state = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
     assert.ok(state.breakers[activeModelId], "active model breaker should be kept");
     assert.equal(state.breakers[staleModelId], undefined, "stale model breaker should be pruned");
   } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("154-A: catalog-refresh prune waits for a delayed state load and never runs against the unloaded empty store", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-delayed-load-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { paseo, api, fake, stateDir } = createEntryTestDeps(home);
+  const statePath = join(stateDir, "state.json");
+  const activeModelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  const staleModelId = JSON.stringify(["tp1", "gone-model"]);
+  paseo.models = [{ id: activeModelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }] }];
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      quotaResetPolicy: "monthly_day1_00",
+      breakers: {
+        [activeModelId]: makeBreakerEntry(activeModelId, "tp1", DEFAULT_TARGET_MODEL),
+        [staleModelId]: makeBreakerEntry(staleModelId, "tp1", "gone-model"),
+      },
+      jobs: {},
+    }),
+    "utf8",
+  );
+  let releaseLoad!: () => void;
+  const loadGate = new Promise<void>((resolve) => {
+    releaseLoad = resolve;
+  });
+  let loadResolved = false;
+  let pruneWrites = 0;
+  let pruneWriteBeforeLoadResolved = false;
+  const stateStore = new StateStore(statePath, {
+    readFile: async (path, encoding) => {
+      await loadGate;
+      const value = await readFile(path, encoding);
+      loadResolved = true;
+      return value;
+    },
+    writeFile: async (targetPath, data, encoding) => {
+      pruneWrites += 1;
+      if (!loadResolved) pruneWriteBeforeLoadResolved = true;
+      return writeFile(targetPath, data, encoding);
+    },
+  });
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    stateStore,
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  try {
+    const pending = fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api }) as Promise<Record<string, unknown>>;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(loadResolved, false, "state load is still deliberately held by the test gate");
+    assert.equal(pruneWrites, 0, "no prune persistence may start while state load is pending");
+    releaseLoad();
+    const snapshot = await pending;
+    await stateStore.flush();
+    assert.ok((snapshot.availableModels as unknown[]).length > 0, "catalog should contain active model");
+    assert.equal(loadResolved, true, "state load must have completed before getSnapshot resolved");
+    assert.equal(pruneWriteBeforeLoadResolved, false, "prune must never write against the pre-load empty state");
+    assert.equal(pruneWrites, 1, "catalog-refresh prune should persist exactly once after the delayed load");
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    assert.ok(persisted.breakers[activeModelId], "active model breaker should be kept");
+    assert.equal(persisted.breakers[staleModelId], undefined, "stale model breaker should be pruned after delayed load");
+  } finally {
+    await cleanup();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("154-A: transient prune persist failure logs a throttled sanitized warning, keeps durable state, and the next refresh retries and resets the streak", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dsh-entry-prune-write-fail-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const { paseo, api, fake, stateDir } = createEntryTestDeps(home);
+  const statePath = join(stateDir, "state.json");
+  const activeModelId = JSON.stringify(["tp1", DEFAULT_TARGET_MODEL]);
+  const staleModelId = JSON.stringify(["tp1", "gone-model"]);
+  paseo.models = [{ id: activeModelId, label: DEFAULT_TARGET_MODEL, metadata: { group: "tp1" }, thinkingOptions: [{ id: "off" }] }];
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      quotaResetPolicy: "monthly_day1_00",
+      breakers: {
+        [activeModelId]: makeBreakerEntry(activeModelId, "tp1", DEFAULT_TARGET_MODEL),
+        [staleModelId]: makeBreakerEntry(staleModelId, "tp1", "gone-model"),
+      },
+      jobs: {},
+    }),
+    "utf8",
+  );
+  let failWritesRemaining = 0;
+  let writeAttempts = 0;
+  const stateStore = new StateStore(statePath, {
+    retryDelaysMs: [0, 0, 0],
+    writeFile: async (targetPath, data, encoding) => {
+      writeAttempts += 1;
+      if (failWritesRemaining > 0) {
+        failWritesRemaining -= 1;
+        throw Object.assign(new Error("EPERM: injected transient rename lock at C:\\Users\\synthetic-154a\\AppData\\Local\\Temp\\state.tmp"), { code: "EPERM" });
+      }
+      return writeFile(targetPath, data, encoding);
+    },
+  });
+  const daemon = { switchAgentModelInPlace: async () => {}, withPaseoApi: async () => {}, dispose: async () => {} };
+  const cleanup = createServerContribution({
+    stateStore,
+    createDaemonClient: () => daemon as never,
+    recoveryDelaysMs: [10_000],
+    closeDelayMs: 10,
+    createAclCleanupScheduler: noopAclCleanupScheduler,
+  })(fake.server);
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((value) => (typeof value === "string" ? value : String(value))).join(" "));
+  };
+  const pruneWarnings = () => warnings.filter((line) => line.includes("Stale breaker prune persist failed"));
+  const refresh = async (): Promise<void> => {
+    await fake.rpcs.get(getSnapshot.name)!({ refreshModels: true }, { paseo: api });
+    await stateStore.flush();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  try {
+    failWritesRemaining = 4; // 1 initial write + 3 bounded retries, all hit the injected transient lock.
+    await refresh();
+    assert.equal(writeAttempts, 4, "one prune persist should consume the initial attempt plus three retries");
+    const failedState = JSON.parse(await readFile(statePath, "utf8"));
+    assert.ok(failedState.breakers[activeModelId], "active model breaker must survive a failed prune");
+    assert.ok(failedState.breakers[staleModelId], "failed prune must leave durable state untouched");
+    assert.equal(Object.hasOwn(stateStore.current.breakers, staleModelId), true, "failed prune must leave in-memory state untouched");
+    assert.equal(stateStore.isDegraded, false, "one transient failure must not trip runtime degradation");
+    assert.equal(pruneWarnings().length, 1, "first prune persist failure must be logged once, not swallowed");
+    assert.ok(pruneWarnings()[0]!.includes("[dsh-orchestrator] Stale breaker prune persist failed (x1):"), "warning carries module prefix and failure count");
+    assert.ok(pruneWarnings()[0]!.includes("EPERM"), "warning keeps the transient failure reason");
+    assert.ok(!pruneWarnings()[0]!.includes("synthetic-154a"), "warning must sanitize private paths");
+    assert.ok(pruneWarnings()[0]!.length <= 320, "warning must be length-capped");
+
+    failWritesRemaining = 0;
+    await refresh();
+    const retriedState = JSON.parse(await readFile(statePath, "utf8"));
+    assert.ok(retriedState.breakers[activeModelId], "active model breaker should be kept after retry");
+    assert.equal(retriedState.breakers[staleModelId], undefined, "next catalog refresh must retry and persist the prune");
+    assert.equal(pruneWarnings().length, 1, "successful retry must not emit another failure warning");
+    assert.equal(stateStore.isDegraded, false, "successful retry keeps store healthy");
+
+    // 成功清理后旧 stale key 已不存在；经公开写入口重新放入一个 stale breaker，才能再次触发 prune 写盘失败以验证成功已重置连续失败计数。
+    await stateStore.saveBreakerMutation((draft) => {
+      draft[staleModelId] = makeBreakerEntry(staleModelId, "tp1", "gone-model") as never;
+    });
+    failWritesRemaining = 4;
+    await refresh();
+    assert.equal(pruneWarnings().length, 2, "a failure after a success is logged again as a new streak");
+    assert.ok(pruneWarnings()[1]!.includes("(x1)"), "successful retry resets the throttled failure streak to x1");
+  } finally {
+    console.warn = originalWarn;
     await cleanup();
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;

@@ -61,6 +61,22 @@ export function createServerContribution(options?: ServerContributionOptions) {
     const store = options?.stateStore ?? new StateStore();
     const supplierStore = options?.supplierStore ?? new SupplierStore();
     let disposed = false;
+    // 派单 154-A 根因修复：catalog 刷新回调触发的 stale breaker 清理是 fire-and-forget 写盘。Windows 上目标文件
+    // 被并发读取时 rename 可耗尽 StateStore 的有界重试并 reject；旧实现 .catch(() => undefined) 把它静默吞掉。
+    // 按连续失败节流记录脱敏日志（首条 + 每第 10 条，成功重置）；下一次目录刷新仍调用同一清理入口，因此会自动重试。
+    const pruneLogThrottle = createFailureThrottle();
+    const pruneStaleBreakersBestEffort = async (validModelIds: ReadonlySet<string>): Promise<void> => {
+      try {
+        await store.pruneStaleBreakers(validModelIds);
+        pruneLogThrottle.reset();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (disposed || /write aborted:/.test(message)) return;
+        if (pruneLogThrottle.next()) {
+          console.warn(`[dsh-orchestrator] Stale breaker prune persist failed (x${pruneLogThrottle.count()}): ${sanitizeLogText(redactHomePath(message))}`);
+        }
+      }
+    };
     const catalog = new ModelCatalogCache(30_000, {
       localCatalogProvider: () => {
         if (!supplierStore.hasActiveManagedSuppliers()) return null;
@@ -73,7 +89,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         if (disposed || supplierStore.hasActiveManagedSuppliers() || models.length === 0) return;
         const activeIds = new Set(models.map((m) => m.id.trim()).filter(Boolean));
         if (activeIds.size === 0) return;
-        void store.pruneStaleBreakers(activeIds).catch(() => undefined);
+        void pruneStaleBreakersBestEffort(activeIds);
       },
     });
     const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
@@ -268,7 +284,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         if (disposed) return;
         initialized = true;
         if (supplierStore.hasActiveManagedSuppliers()) {
-          await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+          await pruneStaleBreakersBestEffort(supplierStore.activeModelIds());
         }
         syncRecovery({ enableStartupFull: true, resetAttempts: true });
       });
@@ -284,7 +300,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
     const syncAfterSupplierMutation = async (paseo: PaseoApi): Promise<{ catalogRefreshed: boolean; warning: string | null }> => {
       catalog.invalidate();
       if (supplierStore.hasActiveManagedSuppliers()) {
-        await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+        await pruneStaleBreakersBestEffort(supplierStore.activeModelIds());
       }
       let catalogRefreshed = false;
       let warning: string | null = null;
@@ -314,7 +330,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
       } else {
         catalog.invalidate();
         if (supplierStore.hasActiveManagedSuppliers()) {
-          await store.pruneStaleBreakers(supplierStore.activeModelIds()).catch(() => undefined);
+          await pruneStaleBreakersBestEffort(supplierStore.activeModelIds());
         }
         notifySubscribers();
         syncRecovery();
