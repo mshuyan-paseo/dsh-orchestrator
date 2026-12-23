@@ -515,6 +515,9 @@ const CREDENTIAL_PLACEHOLDER = DEFAULT_CREDENTIAL_PLACEHOLDER;
  */
 const SENSITIVE_SINGLE_WORDS = new Set([
   "token", "secret", "password", "passwd", "pwd", "passphrase", "authorization", "cookie",
+  // Dispatch 146: keep the existing collector contract that treats credential/credentials
+  // assignments as secrets (the root CLI no longer keeps a private vocabulary of its own).
+  "credential", "credentials",
   // collapsed lowercase legacy spellings that cannot be split by camel-case rules
   "apikey", "accesskey", "privatekey", "secretkey", "sessionkey", "encryptionkey", "signingkey", "authkey", "masterkey",
 ]);
@@ -559,7 +562,7 @@ function splitKeyWords(raw: string): string[] {
   return words;
 }
 
-function isSensitiveKeyName(raw: string): boolean {
+export function isSensitiveKeyName(raw: string): boolean {
   const words = splitKeyWords(raw).map((word) => word.toLowerCase());
   if (words.length === 0) return false;
   const last = words[words.length - 1];
@@ -705,6 +708,69 @@ function redactKeyValuePairs(text: string, credentialPlaceholder: string): strin
   return last === 0 ? text : out + text.slice(last);
 }
 
+const CHINESE_CREDENTIAL_LABEL_RE = /密码|口令|密钥|令牌/g;
+
+/**
+ * Dispatch 146: Chinese credential labels 密码 / 口令 / 密钥 / 令牌 followed by a fullwidth or
+ * ASCII separator (`：`, `:`, `=`, `＝`) and a value. The value must begin with at least four
+ * consecutive printable ASCII non-whitespace characters (so prose like `密码：未修改` and
+ * `密钥：见文档` is untouched). Quotes are preserved; idempotent around the placeholder.
+ */
+function redactChineseLabelPairs(text: string, credentialPlaceholder: string): string {
+  const n = text.length;
+  let out = "";
+  let last = 0;
+  CHINESE_CREDENTIAL_LABEL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CHINESE_CREDENTIAL_LABEL_RE.exec(text)) !== null) {
+    const labelStart = m.index;
+    if (labelStart < last) continue;
+    const label = m[0];
+    let p = labelStart + label.length;
+    let ws1 = "";
+    while (p < n && (text[p] === " " || text[p] === "\t")) {
+      ws1 += text[p];
+      p += 1;
+    }
+    if (text[p] !== "：" && text[p] !== ":" && text[p] !== "=" && text[p] !== "＝") continue;
+    const sep = text[p]!;
+    p += 1;
+    let ws2 = "";
+    while (p < n && (text[p] === " " || text[p] === "\t")) {
+      ws2 += text[p];
+      p += 1;
+    }
+    if (p >= n || text[p] === "\n" || text[p] === "\r") continue;
+    const quote = text[p];
+    if (quote === "'" || quote === '"') {
+      const value = parseCredentialValue(text, p);
+      if (value === null || value.prefix !== quote || value.suffix !== quote) continue;
+      const inner = text.slice(p + 1, value.end - 1);
+      if (!/[\x21-\x7E]{4,}/.test(inner)) continue;
+      if (credentialPlaceholder.startsWith(inner) || inner.startsWith(credentialPlaceholder)) continue;
+      out += text.slice(last, labelStart) + label + ws1 + sep + ws2 + value.prefix + credentialPlaceholder + value.suffix;
+      last = value.end;
+      CHINESE_CREDENTIAL_LABEL_RE.lastIndex = value.end;
+      continue;
+    }
+    // Bare value: only a leading run of printable ASCII non-whitespace characters qualifies.
+    let end = p;
+    while (end < n) {
+      const code = text.charCodeAt(end);
+      if (code < 0x21 || code > 0x7E) break;
+      if (isValueStop(text[end])) break;
+      end += 1;
+    }
+    if (end - p < 4) continue;
+    const rawValue = text.slice(p, end);
+    if (credentialPlaceholder.startsWith(rawValue) || rawValue.startsWith(credentialPlaceholder)) continue;
+    out += text.slice(last, labelStart) + label + ws1 + sep + ws2 + credentialPlaceholder;
+    last = end;
+    CHINESE_CREDENTIAL_LABEL_RE.lastIndex = end;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
 const TOKEN_PREFIX_RE = /\b(?:github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[a-z]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|sk-(?:proj-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|npm_[A-Za-z0-9]{8,}|pypi-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|shpat_[a-f0-9]{8,}|sq0atp-[A-Za-z0-9_-]{8,}|(?:rk|pk)_live_[A-Za-z0-9]{8,}|(?:AKIA|ASIA)[A-Z0-9]{8,})/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const LONG_SECRET_RUN_RE = /[A-Za-z0-9+/_=-]{32,}/g;
@@ -769,6 +835,8 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
   out = out.replace(JWT_RE, () => credentialPlaceholder);
   // 5. Key/value assignments (quoted keys/values, JSON, escaped quotes).
   out = redactKeyValuePairs(out, credentialPlaceholder);
+  // 5b. Chinese credential labels (dispatch 146).
+  out = redactChineseLabelPairs(out, credentialPlaceholder);
   // 6. Long secret-like runs (hex/base64 tokens, hashes), preserving ordinary UUID identifiers
   //    and uppercase+underscore error codes. Sensitive-key UUID values were already redacted in
   //    step 5, so they never reach this preservation rule.
