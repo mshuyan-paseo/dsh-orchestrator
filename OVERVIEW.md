@@ -452,7 +452,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
-### Unreleased
+### v0.9.12（2026-12-23）
 
 - 派单 166 / R65（默认 DeepSeek 与程序核验的难题升级链，v0.9.12）：默认调度仍锁定最新 DeepSeek 且 `dsh_followup` 只调推理档；`dsh_dispatch` 新增可选 `escalateFromJobId` + `escalationReason`（传前者必填 1～500 字），程序逐条核验 a 同父会话原任务存在、b 已终结不在运行、c 原目标 DeepSeek、d 在该模型实时声明最高档正常结束至少两轮、e 未曾升级（含并发互斥）后才新建会话升级到实时目录最新 `qwen<版本>-max`；任一缺失返回 `escalation_rejected` 并列出缺项，目录无千问 max 返回 `escalation_unavailable` 交回主会话，均不建任务、不回落 DeepSeek。升级任务持久记录 `escalation:{fromJobId,fromModel,reason脱敏≤500,at}` 与逐轮 `rounds:{round,thinkingOptionId,outcome}`；返工与切源钉定同一千问型号，旧的无标记 qwen/glm 任务仍迁移最新 DeepSeek，钉定千问下架时返工/切源明确失败不回落；全部供应商耗尽或返工两轮仍不达标交回主会话（带跨主机规则时提示按规则转标准 Gemini Neon），不再换第三个 DSH 模型，GLM 不进升级链。`dsh_pool_status`/`recentJobs` 可见来源、原因与结局；工具说明、系统提示、设置页说明同步且不新增设置项；共用 `SCHEDULING_THINKING_TIERS` 原文与 SHA-256 未变。**发版前补丁**：新增持久交付证据 `firstPromptDelivered`，区分“不确定传输错误→对账取消但从未绑定/从未运行”的审计记录与真正运行过的千问任务，前者不永久占用升级名额（可重试且只建一个，对账期间仍拒并发），千问完成/失败/取消均仍算已升级，重启后结论一致；`#terminateJob` 对从未运行任务的合成 `canceled/null` rounds 保留作审计、不作运行依据。详见上文 dispatch 166 / R65 节与 REQUIREMENTS.md REQ-14。
 
