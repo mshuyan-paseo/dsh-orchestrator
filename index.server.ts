@@ -413,6 +413,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
           // 派单 141：调度模型由服务端 resolveSchedulingModel 锁定为 DeepSeek，工具不再暴露 model。
           // 旧调用仍可能夹带 model：zod object 默认剥离未知键，引擎亦显式忽略，不报错且不改变模型。
           thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），由你按任务复杂度自主决定（只决定推理等级，不选择模型）：" + SCHEDULING_THINKING_TIERS + SCHEDULING_DISPATCH_DEFAULT_SEMANTICS + "传 auto 等同省略，同样默认 high；模型明确不支持推理时如实返回 thinkingOptionId:null 与 thinkingEnabled:false"),
+          // 派单 166（R65）：不增加 model 参数；升级只能请求，由程序核验 a～e 后才放行。
+          escalateFromJobId: z.string().trim().min(1).optional().describe("可选：仅难题升级时传原 DeepSeek 任务的 jobId。程序核验该任务属于当前会话、已结束、目标为 DeepSeek、在实时目录该模型实际声明的最高档上正常结束至少两轮且从未升级过；不满足返回 escalation_rejected 并写明缺项。目录无千问 max 返回 escalation_unavailable，均不创建任务、不回落 DeepSeek"),
+          escalationReason: z.string().trim().min(1).max(500).optional().describe("换模型原因（1～500 字）；传 escalateFromJobId 时必填，写入升级任务的 escalation.reason 并脱敏截断，供以后评估默认模型"),
+        }).superRefine((value, ctx) => {
+          // 派单 166（R65）：工具入参层也强制“传前者时后者必填”；引擎仍对直接调用做同一校验。
+          if (value.escalateFromJobId !== undefined && value.escalationReason === undefined) {
+            ctx.addIssue({ code: "custom", path: ["escalationReason"], message: "传 escalateFromJobId 时 escalationReason 必填（1～500 字，写明换模型原因）" });
+          }
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });
@@ -426,7 +434,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
           jobId: z.string().trim().min(1).describe("原 DSH 任务的 jobId（见完成回调正文）"),
           prompt: z.string().trim().min(1).max(100_000).describe("具体的验收反馈、偏差说明或需要补充验证的要求"),
           // 同上：返工也固定 DeepSeek，不暴露 model；历史调用传入的 model 会被忽略且不报错。
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选调整推理等级（只提高档位，不更换模型）：按任务复杂度选 low/high/max 等实际声明档，省略则沿用原任务等级（旧任务缺失或 auto 时默认 high）；模型明确不支持推理时如实返回 thinkingOptionId:null 与 thinkingEnabled:false"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选调整推理等级（只提高档位，不更换模型；已升级的千问 max 任务钉定同一千问型号）：按任务复杂度选 low/high/max 等实际声明档，省略则沿用原任务等级（旧任务缺失或 auto 时默认 high）；模型明确不支持推理时如实返回 thinkingOptionId:null 与 thinkingEnabled:false"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.followupJob(input, context, latest)),
       });
@@ -438,7 +446,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         description:
           "查看当前 DeepSeek 调度模型的权威实时可用性（canDispatch / availabilityReason / availableCount / availableSuppliers）" +
           "以及各供应商健康/熔断状态、下次重置时间与近期调度记录；同时返回默认生效推理等级 effectiveThinkingOptionId（推理模型为映射档位如 high；明确不支持推理的模型为 null 并带 thinkingEnabled=false）与目录 availableModels（仅供查看供应商/档位元数据，不是选型清单）。" +
-          "调度模型固定为 DeepSeek：设置指定可用 DeepSeek 时优先，否则自动取最新版本；你只需按任务选择推理等级，不选择模型。" +
+          "调度模型默认固定为 DeepSeek：设置指定可用 DeepSeek 时优先，否则自动取最新版本；通常只需按任务选择推理等级，不选择模型。唯一程序化例外是经程序核验的难题升级：原 DeepSeek 任务在最高档正常结束至少两轮仍未完成主体时可升级到实时目录最新千问 max（qwen<版本>-max），升级任务钉定同一千问型号，全部供应商耗尽由主会话接手，不再换第三个 DSH 模型；近期记录 recentJobs 的 escalation / rounds / status 显示升级来源、原因、结局与逐轮等级/结局。" +
           "默认强制刷新模型目录以感知供应商增删改，传 refreshModels: false 可复用缓存。" +
           "可传 model 仅用于查询某个模型的熔断/可用状态，省略则查询 DeepSeek 调度模型；该查询参数不参与派发选型。",
         input: z.object({

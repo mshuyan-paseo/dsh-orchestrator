@@ -43,6 +43,23 @@ export const JobStatusSchema = z.enum([
 ]);
 export type JobStatus = z.infer<typeof JobStatusSchema>;
 
+/** 派单 166（R65）：升级任务来源记录；原因已脱敏且不超过 500 字。 */
+export const JobEscalationSchema = z.object({
+  fromJobId: z.string(),
+  fromModel: z.string(),
+  reason: z.string(),
+  at: z.number(),
+});
+export type JobEscalationSummary = z.infer<typeof JobEscalationSchema>;
+
+export const JobRoundOutcomeSchema = z.enum(["completed", "failed", "all_exhausted", "canceled"]);
+export const JobRoundRecordSchema = z.object({
+  round: z.number().int().positive(),
+  thinkingOptionId: z.string().nullable(),
+  outcome: JobRoundOutcomeSchema,
+});
+export type JobRoundRecordSummary = z.infer<typeof JobRoundRecordSchema>;
+
 export const JobSummarySchema = z.object({
   jobId: z.string(),
   title: z.string(),
@@ -57,6 +74,10 @@ export const JobSummarySchema = z.object({
   // without these fields keep validating; consumers fall back to the plugin settings default.
   targetModel: z.string().optional(),
   requestedThinkingOptionId: z.enum(THINKING_LEVELS).optional(),
+  /** 派单 166（R65）：升级任务的来源、换模型原因；结局见 status / followupCount / rounds。 */
+  escalation: JobEscalationSchema.optional(),
+  /** 派单 166（R65）：逐轮实际推理等级与结局；旧记录无此字段。 */
+  rounds: z.array(JobRoundRecordSchema).optional(),
   triedSuppliers: z.array(z.string()),
   createdAt: z.number(),
   updatedAt: z.number(),

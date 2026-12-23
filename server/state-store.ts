@@ -221,6 +221,11 @@ export class StateStore {
       if (!breakerRaw || !jobsRaw) throw new Error("State file breakers/jobs must be JSON objects");
 
       const next = emptyState();
+      // 派单 166（R65）：未知/未来版本的顶层字段原样保留，加载→保存不得丢失。
+      for (const [key, value] of Object.entries(record)) {
+        if (key === "version" || key === "quotaResetPolicy" || key === "breakers" || key === "jobs") continue;
+        next[key] = structuredClone(value);
+      }
       // A structurally valid root with a few bad entries is recoverable: drop only the bad entries
       // and keep the rest instead of quarantining the whole file into write-protected degradation.
       const droppedBreakers: string[] = [];
@@ -451,7 +456,7 @@ export class StateStore {
         const original = structuredClone(this.#state);
         const draft = structuredClone(original.breakers);
         mutator(draft);
-        await this.#writeSnapshot({ version: 1, quotaResetPolicy: QUOTA_RESET_POLICY.id, breakers: draft, jobs: original.jobs }, generation, opts?.allowRuntimeDegradedRetry);
+        await this.#writeSnapshot({ ...original, version: 1, quotaResetPolicy: QUOTA_RESET_POLICY.id, breakers: draft, jobs: original.jobs }, generation, opts?.allowRuntimeDegradedRetry);
         for (const key of new Set([...Object.keys(original.breakers), ...Object.keys(draft)])) {
           if (!sameEntry(this.#state.breakers[key], original.breakers[key])) continue;
           if (draft[key]) this.#state.breakers[key] = draft[key]!;
@@ -761,6 +766,16 @@ export class StateStore {
           status: phase.kind === "terminal" ? phase.status : "running", attempts: job.attempts,
           ...(job.followupCount > 0 ? { followupCount: job.followupCount } : {}),
           ...(job.targetModel ? { targetModel: job.targetModel } : {}),
+          ...(job.escalation ? {
+            escalation: {
+              fromJobId: job.escalation.fromJobId,
+              fromModel: job.escalation.fromModel,
+              // 原因文本走现有显示级脱敏与 500 字上限（创建时已做一次，展示出口再做一次幂等防线）。
+              reason: redactAbsolutePaths(job.escalation.reason).slice(0, 500),
+              at: job.escalation.at,
+            },
+          } : {}),
+          ...(job.rounds ? { rounds: job.rounds.map((round) => ({ round: round.round, thinkingOptionId: round.thinkingOptionId, outcome: round.outcome })) } : {}),
           ...(job.requestedThinkingOptionId ? { requestedThinkingOptionId: job.requestedThinkingOptionId } : {}),
           triedSuppliers: [...job.triedSuppliers],
           createdAt: job.createdAt, updatedAt: job.updatedAt,

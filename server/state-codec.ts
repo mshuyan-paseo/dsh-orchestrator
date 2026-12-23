@@ -42,6 +42,27 @@ export interface FollowupEntry {
   createdAt: number;
 }
 
+/** 派单 166（R65）：一次升级任务的来源记录；持久化在升级任务（新会话）上，供评估默认模型。 */
+export interface JobEscalation {
+  fromJobId: string;
+  fromModel: string;
+  reason: string;
+  at: number;
+}
+
+export type JobRoundOutcome = "completed" | "failed" | "all_exhausted" | "canceled";
+
+/**
+ * 派单 166（R65）：逐轮推理等级与结局。round 从 1 起按该任务被结算的轮次递增；thinkingOptionId
+ * 是运行时实际应用/映射后的档位（明确不支持推理的模型为 null），outcome 是该轮终态。
+ * 旧状态文件没有此字段时保持缺失——升级核验按“无法证明”处理，绝不猜测。
+ */
+export interface JobRoundRecord {
+  round: number;
+  thinkingOptionId: string | null;
+  outcome: JobRoundOutcome;
+}
+
 export interface PendingNotification {
   parentAgentId: string;
   sourceAgentId: string;
@@ -100,6 +121,10 @@ export interface ManagedJob {
    * follow-up/failover without interrupting a healthy running turn. Settings no longer carry a targetModel.
    */
   targetModel?: string;
+  /** 派单 166（R65）：难题升级后的钉定型号与来源记录；旧的无此标记 qwen/glm 任务仍迁移 DeepSeek。 */
+  escalation?: JobEscalation;
+  /** 派单 166（R65）：逐轮实际推理等级与结局；旧记录缺字段表示无法证明，不伪造。 */
+  rounds?: JobRoundRecord[];
   /**
    * Reasoning level requested for this job. Optional for backward compatibility: when omitted the
    * engine falls back to `DEFAULT_THINKING_OPTION` = `"high"` (shared/settings.ts) and maps it to
@@ -138,6 +163,8 @@ export interface PersistedState {
   quotaResetPolicy?: QuotaResetPolicyId;
   breakers: Record<string, BreakerEntry>;
   jobs: Record<string, ManagedJob>;
+  /** 未知/未来版本的顶层字段原样保留（派单 166 状态编解码前向兼容）。 */
+  [key: string]: unknown;
 }
 
 export function emptyState(): PersistedState {
@@ -157,6 +184,57 @@ const asNumber = (value: unknown, fallback = 0): number => (typeof value === "nu
 const asOptionalNumber = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const asStringArray = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+
+function unknownFields(raw: RawRecord, known: ReadonlySet<string>): RawRecord {
+  const extras: RawRecord = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!known.has(key)) extras[key] = structuredClone(value);
+  }
+  return extras;
+}
+
+const ESCALATION_KEYS = new Set(["fromJobId", "fromModel", "reason", "at"]);
+const ROUND_KEYS = new Set(["round", "thinkingOptionId", "outcome"]);
+
+function asEscalation(raw: unknown): JobEscalation | null {
+  const record = asRecord(raw);
+  if (!record) return null;
+  const fromJobId = asOptionalString(record.fromJobId);
+  const fromModel = asOptionalString(record.fromModel);
+  const at = asOptionalNumber(record.at);
+  if (!fromJobId || !fromModel || typeof record.reason !== "string" || at === null) return null;
+  return { ...unknownFields(record, ESCALATION_KEYS), fromJobId, fromModel, reason: record.reason, at } as JobEscalation;
+}
+
+function asRounds(raw: unknown): JobRoundRecord[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const rounds: JobRoundRecord[] = [];
+  for (const [index, item] of raw.entries()) {
+    const record = asRecord(item);
+    if (!record) continue;
+    const outcome = record.outcome;
+    if (outcome !== "completed" && outcome !== "failed" && outcome !== "all_exhausted" && outcome !== "canceled") continue;
+    const rawThinking = record.thinkingOptionId;
+    if (rawThinking !== null && rawThinking !== undefined && typeof rawThinking !== "string") continue;
+    const thinkingOptionId = typeof rawThinking === "string" && rawThinking.trim() ? rawThinking.trim() : null;
+    const round = Math.max(1, Math.floor(asNumber(record.round, index + 1)));
+    rounds.push({ ...unknownFields(record, ROUND_KEYS), round, thinkingOptionId, outcome } as JobRoundRecord);
+  }
+  return rounds;
+}
+
+// Every persisted job key the codec knows (current + legacy flat shape). Unknown keys are preserved.
+const KNOWN_JOB_KEYS = new Set([
+  "jobId", "title", "prompt", "originalPrompt", "initialPrompt", "followupHistory", "followupCount",
+  "parentAgentId", "workspaceId", "cwd", "targetModel", "requestedThinkingOptionId", "attempts",
+  "triedModelIds", "triedSuppliers", "lastError", "createdAt", "updatedAt", "phase", "rounds", "escalation",
+  // Legacy flat fields consumed/migrated by legacyPhase/sanitizeJob.
+  "currentModelId", "currentSupplier", "providerId", "currentAttemptBreakerTripCount", "currentAttemptIsProbe",
+  "childAgentId", "runtimeModelId", "runtimeSupplier", "status", "pendingCancelArchive", "pendingArchiveChildIds",
+  "recheckAt", "pendingParentNotification", "notificationFailedAt", "notificationError", "pendingReplacementIntent",
+  "pendingResumeIntent", "promptMessageId", "resumeMessageId", "resumeAfterSeq", "resumeFailedTurnIds",
+  "pendingTimelineCheck",
+]);
 
 function asAttempt(raw: unknown): AttemptSpec | null {
   const record = asRecord(raw);
@@ -372,7 +450,11 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
     requestedThinkingRaw && (THINKING_LEVELS as readonly string[]).includes(requestedThinkingRaw)
       ? (requestedThinkingRaw as ThinkingLevel)
       : undefined;
+  const escalation = asEscalation(record.escalation);
+  const rounds = asRounds(record.rounds);
+  const extras = unknownFields(record, KNOWN_JOB_KEYS);
   return {
+    ...extras,
     jobId, title: asString(record.title, jobId), prompt,
     originalPrompt: asString(record.originalPrompt) || asString(record.initialPrompt) || prompt,
     followupHistory,
@@ -380,12 +462,19 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
     parentAgentId, workspaceId: asOptionalString(record.workspaceId), cwd: asString(record.cwd),
     targetModel,
     ...(requestedThinkingOptionId ? { requestedThinkingOptionId } : {}),
+    ...(escalation ? { escalation } : {}),
+    ...(rounds !== undefined ? { rounds } : {}),
     attempts: Math.max(1, Math.floor(asNumber(record.attempts, 1))),
     triedModelIds, triedSuppliers: asStringArray(record.triedSuppliers),
     lastError: typeof record.lastError === "string" ? record.lastError : null,
     createdAt: asNumber(record.createdAt, updatedAt), updatedAt, phase,
-  };
+  } as ManagedJob;
 }
+
+const BREAKER_KEYS = new Set([
+  "modelId", "supplier", "modelName", "state", "tripKind", "trippedAt", "resetAt", "lastError",
+  "tripCount", "consecutiveBurstTrips", "probeInFlightJobId", "probeLeaseExpiresAt", "lastSuccessAt",
+]);
 
 export function sanitizeBreakerEntry(raw: unknown): BreakerEntry | null {
   const record = asRecord(raw);
@@ -393,6 +482,7 @@ export function sanitizeBreakerEntry(raw: unknown): BreakerEntry | null {
   if (!record || !modelId) return null;
   const state = record.state === "open" ? "open" : "closed";
   return {
+    ...unknownFields(record, BREAKER_KEYS),
     modelId, supplier: asString(record.supplier, "default"), modelName: asString(record.modelName, modelId), state,
     tripKind: state === "open" ? (record.tripKind === "rate_limit" || record.tripKind === "supplier_unavailable" ? record.tripKind : "quota") : null,
     trippedAt: asOptionalNumber(record.trippedAt), resetAt: asOptionalNumber(record.resetAt),
@@ -402,5 +492,5 @@ export function sanitizeBreakerEntry(raw: unknown): BreakerEntry | null {
     probeInFlightJobId: asOptionalString(record.probeInFlightJobId),
     probeLeaseExpiresAt: asOptionalNumber(record.probeLeaseExpiresAt),
     lastSuccessAt: asOptionalNumber(record.lastSuccessAt),
-  };
+  } as BreakerEntry;
 }

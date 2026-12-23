@@ -12,6 +12,18 @@ export function isDeepSeekModelName(modelName: string): boolean {
   return typeof modelName === "string" && /(?:^|[-_./:\s])deepseek(?:$|[-_./:\s\d])/i.test(modelName.trim());
 }
 
+/**
+ * 千问 max 系列判定（派单 166 / R65）：按独立片段识别 `qwen<版本>-max`，大小写不敏感。
+ * 允许供应商/路径前缀（前缀与 qwen 之间需有分隔符）和日期后缀（-20260101 / -2026-01-01 /
+ * -2026-01 / -2026，或下划线/点分隔）；版本号是数字段（可带点分版本，如 qwen3.5-max）。
+ * 不误认 qwen-plus、没有版本号的 qwen-max、notqwen4-max、qwen4-maxi，也不接受 preview/pro 等
+ * 非日期后缀——升级链只认真正的千问 max 型号，绝不写死带日期的模型名。
+ */
+export function isQwenMaxModelName(modelName: unknown): boolean {
+  if (typeof modelName !== "string") return false;
+  return /^(?:.*[-_./:\s])?qwen\d+(?:\.\d+)*-max(?:[-_.]\d{4}(?:[-_.]\d{1,2}){0,2}|[-_.]?\d{8})?$/i.test(modelName.trim());
+}
+
 function tokenizeNaturalName(value: string): string[] {
   return value.toLowerCase().match(/\d+|\D+/g) ?? [];
 }

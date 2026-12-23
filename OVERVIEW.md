@@ -206,6 +206,46 @@ push.
   implementation; real-browser `verify:ui` passes 18/18 including three new desktop/mobile cases;
   logs and the dispatch report are under `artifacts/r51-dsh-deepseek/` (not committed).
 
+## Default DeepSeek with program-verified model escalation (dispatch 166 / R65)
+
+- **Default unchanged, exception is program-gated**: routine `dsh_dispatch` / `dsh_followup` work
+  still resolves only the live catalog's newest (or preferred available) DeepSeek and the caller
+  only chooses `thinkingOptionId`; `model` is still not exposed and legacy `model` input is ignored.
+  The single new model-change path is an opt-in escalation request on `dsh_dispatch`:
+  `escalateFromJobId` plus `escalationReason` (required together, 1–500 characters). The engine
+  verifies all of: a. the source job exists and belongs to the same parent session; b. it is in a
+  terminal phase (finished, not running/canceling); c. its target model is DeepSeek; d. it has at
+  least two rounds that normally ended (`completed`) at the model's actually declared highest
+  reasoning level in the live catalog (initial or rework rounds both count; rate-limited,
+  network-failed, canceled, errored, lower-tier and non-reasoning rounds do not); e. it has never
+  been escalated before, including under concurrent requests. Any missing condition returns
+  `status: "escalation_rejected"` with the missing codes/details, creates nothing and never falls
+  back to DeepSeek. A catalog without a qwen max model returns `status: "escalation_unavailable"`
+  and hands off to the main session.
+- **Qwen max target and pinned follow-up**: `shared/suppliers.ts` adds `isQwenMaxModelName`
+  (token-boundary `qwen<version>-max`, case-insensitive, optional supplier/path prefix and date
+  suffix; rejects `qwen-plus`, `notqwen4-max`, `qwen4-maxi`, `qwen4-max-preview` and other
+  non-date suffixes). `resolveEscalationModel` in `server/models.ts` reuses the exact same natural
+  version comparator as DeepSeek and never hardcodes a dated model name. Escalation jobs record
+  `escalation: { fromJobId, fromModel, reason, at }`; `reason` passes through display-level
+  redaction before the 500-char cap. Follow-up and supplier failover of an escalation job pin the
+  same qwen max model and switch only among its suppliers; if that pinned model leaves the live
+  catalog, rework returns `pinned_model_unavailable` and failover settles `failed`, never silently
+  moving to another qwen version or DeepSeek. Legacy qwen/glm jobs without the `escalation` marker
+  keep the old migration-to-DeepSeek rules. The escalation chain never contains GLM and never
+  escalates a qwen job to a third DSH model: exhaustion or two unsuccessful qwen rework rounds
+  hand back to the main session (or the cross-host rule's standard `antigravity/gemini-4-neon`).
+- **Durable per-round evidence and forward-compatible codec**: each terminal settlement appends
+  `rounds: [{ round, thinkingOptionId, outcome }]` using the actually applied runtime level, so
+  the escalation gate counts only provable completed rounds at the declared highest tier. Old job
+  records without `rounds` stay field-less and fail condition d as “cannot prove” rather than
+  guessing. `server/state-codec.ts` / `state-store.ts` keep unknown top-level, job-level, breaker
+  and nested escalation/round fields across load/save. `snapshot.recentJobs` exposes optional
+  `escalation`, `rounds`, existing `status` and `followupCount` so `dsh_pool_status` shows the
+  escalation source, reason and outcome; the prompt/tool descriptions and the settings-page hint
+  were updated together (still no new setting). `SCHEDULING_THINKING_TIERS` and its fixed
+  SHA-256 are unchanged.
+
 ## Ephemeral probe and session self-cleanup
 
 DSH leaves a header-only transcript shell (`sessions/<project-slug>/<sessionId>/session.v4.jsonl.zstd`)
@@ -304,7 +344,8 @@ itself requires Node.js `^24.22.3 || >=26.13.1`) and composes every managed sess
   undeclared-level rule, and the settings UI renders no minimal chip until "显示全部 7 档" is
   clicked. The global level lists and the generic `^qwen` / `o*` / `gpt-*` profiles keep `minimal`.
   This highest-default rule applies to manual/new managed sessions only; dispatched DSH
-  subagents follow the fixed-DeepSeek scheduling policy in the dispatch 141 section above.
+  subagents follow the fixed-DeepSeek scheduling policy in the dispatch 141 section above, plus
+  the program-verified qwen max escalation exception of dispatch 166 / R65.
 - Version gate: `status()` parses `dsh --version` and reports a CLI older than `0.3.0-rc.2` as
   unavailable with the upgrade command; an open that still reaches an old CLI (`no adapter
   registered for provider`) gets the same hint appended. 0.3.0-rc.4 is a drop-in (package-level
@@ -398,6 +439,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ### v0.9.11（2026-12-23）
 
+- 派单 166 / R65（仅功能分支 `feat/model-escalation`，不合 dev、不发版）：默认仍锁定最新 DeepSeek，新增 `dsh_dispatch` 可选 `escalateFromJobId` + `escalationReason`（1～500 字）程序核验 a～e 全部满足后新建会话升级实时目录最新千问 max；`rounds` 逐轮实际等级/结局、`escalation` 来源原因、未知字段保留、升级任务钉定千问、旧 qwen/glm 迁移规则不变、工具说明/系统提示/设置页说明同步、共用分级文字 SHA-256 不变。详见上文 dispatch 166 / R65 节与 REQUIREMENTS.md REQ-14。
 - 派单 154-A 门禁失败续修（旧断言同步 + legacy prune 根因修复，仅推 dev 后重走正式门禁）：① `tests/server-entry.test.ts:766` 同步主控批准的完整本机作用域标题，同时断言「仅适用于本机」与「调度模型固定为 DeepSeek」；复核 `git grep -- tests` 确认无其他旧正向文案（旧「省略时默认 high」仅余负向禁止断言）。② legacy prune 偶发超时：假设（a）加载前清理未复现——注入 500ms 读取延迟后 `getSnapshot` 仍等 `readyPromise`，prune 写盘在加载完成后才开始，stale 正常移除；假设（b）证实并暴露产品缺口——自控压测每 10ms `readFile(state.json)` 与真实 StateStore 原子替换并发，100 次写盘 8 次 `EPERM rename` 耗尽重试（约 353–397ms），无轮询纯写 5 次仅 6–23ms 全成功；向真实入口注入一次瞬态写盘失败，旧代码 `.catch(() => undefined)` 静默吞掉（warnings=[]），内存/磁盘 stale 保留，恢复后下一次目录刷新可重试。纯负载（c）非根因。③ 产品修复 `index.server.ts`：四处 best-effort prune 统一经 `pruneStaleBreakersBestEffort`；`createFailureThrottle` 首条+每第 10 条 `console.warn`（xN、`sanitizeLogText(redactHomePath(message))`、总长≤320），成功重置；`StateStore` 未改，既有有界瞬态重试与连续 3 次降级保持不变，下一次目录刷新再次 prune 即自动重试。④ 测试：`getSnapshot in legacy mode prunes stale breakers after a successful catalog refresh` 改为显式注入 StateStore 并 `await stateStore.flush()` 等写队列明确完成，不再每 10ms 轮询读文件，原断言保持；新增延迟加载不变量与注入瞬态写盘失败（节流脱敏日志/状态不丢/次轮重试/成功重置）回归，先红 1 失败后绿。定向 140/140 通过；4 CPU+2 I/O 自控负载下完整 `tests/server-entry.test.ts` 串行重复 10 次均 28/28 通过、0 告警。
 - 派单 154-A 发版前提（依赖对齐单独提交）：本机开发/发版宿主已是 Paseo 0.22.3，`check-host-compile` 要求依赖与宿主一致；`package.json` 已有的 `@getpaseo/plugin`（dev）与 `@getpaseo/client`（runtime）精确由 `0.22.2` 升至 `0.22.3`，`npm install --no-audit --no-fund` 更新 `package-lock.json`（仅 `@getpaseo/{client,protocol,relay,plugin}` 四包版本/解析地址/完整性变化）。两版接口逐字节相同；`requirements.paseo` 保持 `>=0.22.2`；不改 `scripts/` 母版、不改版本号、不在此提交发版。同步本文件当前 SDK 版本说明（历史实测/发布记录中的 0.22.2 保留）与 `REQUIREMENTS.md` 记录。
 - 派单 154-A（F-154A-01/F-154A-02：拆分两仓唯一共用分级文字与入口专属语义，仅推 dev 不发版）：`shared/settings.ts` 拆为共用 `SCHEDULING_THINKING_TIERS` 与仅派发入口使用的 `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS`；`server/prompt.ts` 仅 `dsh_dispatch` 提示/工具描述带「通过 dsh_dispatch 派发时省略则默认 high。」，`dsh_followup` 只拼分级文字并保留「省略则沿用原任务等级」，不再出现「省略时默认 high」；`index.server.ts` 的 `dsh_dispatch` 入参 describe 改用实际常量。提示词第 6、7 条与 `dsh_dispatch` 描述把本机约束限定为经 `dsh_dispatch` 派发的本机任务，同机带跨主机主控规则时 `create_agent` 跨主机派单及全部耗尽后的降级按跨主机主控规则执行。两仓测试均对实际导出/实际渲染出的分级文字计算固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e` 并比对；只改提示词、常量、注释、文档与测试，未改运行时。

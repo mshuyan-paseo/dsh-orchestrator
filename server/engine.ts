@@ -19,6 +19,8 @@ import {
   filterMatchingCandidates,
   parseDshModelEntry,
   resolveManualDefaultModel,
+  resolveEscalationModel,
+  resolveHighestThinkingOption,
   resolveSchedulingModel,
   resolveSchedulingThinkingOption,
   resolveThinkingOptionForCandidate,
@@ -30,6 +32,7 @@ import {
 } from "./models.ts";
 import { buildCompletionNotificationBody, sanitizePromptConfigText } from "./prompt.ts";
 import { createFailureThrottle, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import type { SupplierStore } from "./supplier-store.ts";
 import {
   ACTIVE_JOB_WATCHDOG_MS,
@@ -39,7 +42,9 @@ import {
   type AttemptSpec,
   type BreakerEntry,
   type FollowupEntry,
+  type JobEscalation,
   type JobPhase,
+  type JobRoundRecord,
   type ManagedJob,
   type RuntimeBinding,
   type StateStore,
@@ -58,6 +63,14 @@ export interface DispatchInput {
   model?: string;
   /** Optional reasoning level; omitted/auto defaults to high (nearest declared level when unsupported). */
   thinkingOptionId?: ThinkingLevel;
+  /**
+   * 派单 166（R65）：唯一程序化换模型通道——传入原 DeepSeek 任务 jobId 请求难题升级。
+   * 由程序核验 a～e 全部条件后新建会话到实时目录最新千问 max；任一条件不满足返回
+   * escalation_rejected，不创建任务、不回落 DeepSeek。不提供 model 选择。
+   */
+  escalateFromJobId?: string;
+  /** 派单 166（R65）：换模型原因；传入 escalateFromJobId 时必填，1～500 字。 */
+  escalationReason?: string;
 }
 export interface FollowupInput {
   jobId: string;
@@ -86,6 +99,8 @@ export type DispatchResult =
       thinkingEnabled: boolean;
       autoAccept: boolean;
       isProbe: boolean;
+      /** 派单 166（R65）：本次确为难题升级时附带记录的来源与原因。 */
+      escalation?: JobEscalation;
     }
   | { status: "all_exhausted"; targetModel: string; exhaustedSuppliers: string[]; nextResetAt: number; message: string }
   | { status: "probe_in_flight"; targetModel: string; probingSuppliers: string[]; message: string }
@@ -93,6 +108,19 @@ export type DispatchResult =
   | { status: "no_models"; targetModel: string; discoveryError: string | null; message: string }
   | { status: "persistence_degraded"; error: string; message: string }
   | { status: "rate_limited"; limit: number; message: string }
+  | {
+      /** 派单 166（R65）：程序核验未通过（缺项见 missingConditions：a/b/c/d/e/reason）。 */
+      status: "escalation_rejected";
+      fromJobId: string;
+      missingConditions: string[];
+      message: string;
+    }
+  | {
+      /** 派单 166（R65）：实时目录没有任何千问 max 型号，无法升级，请主会话接手。 */
+      status: "escalation_unavailable";
+      fromJobId: string;
+      message: string;
+    }
   | { status: "rejected"; message: string };
 
 export type FollowupResult =
@@ -130,6 +158,8 @@ export type FollowupResult =
       jobId: string;
       targetModel: string;
       availableDeepSeekModels: string[];
+      /** 派单 166：升级任务钉定的千问 max 型号下架时，列出目录中其他千问 max 供诊断（仍不会自动切换）。 */
+      availableQwenMaxModels?: string[];
       message: string;
     }
   | { status: "rate_limited"; limit: number; message: string };
@@ -181,6 +211,35 @@ const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
 const MAX_NOTIFY_ATTEMPTS = 20;
 const MAX_FOLLOWUPS = 3;
+/** 派单 166（R65）：升到千问 max 前，原 DeepSeek 任务须在最高档正常结束的最少轮数。 */
+const ESCALATION_REQUIRED_COMPLETED_ROUNDS = 2;
+const ESCALATION_REASON_MAX_LENGTH = 500;
+
+interface EscalationRequestInfo {
+  fromJobId: string;
+  fromModel: string;
+  reason: string;
+}
+
+interface EscalationMissingCondition {
+  code: "a" | "b" | "c" | "d" | "e" | "reason";
+  detail: string;
+}
+
+/** 准入临界区内发现并发/竞态升级时抛出，由 dispatchJob 统一转成 escalation_rejected。 */
+class EscalationConflictError extends Error {
+  readonly condition: EscalationMissingCondition;
+  constructor(condition: EscalationMissingCondition) {
+    super(condition.detail);
+    this.name = "EscalationConflictError";
+    this.condition = condition;
+  }
+}
+
+/** 换模型原因走现有显示级脱敏（路径/凭据/邮箱）后截到 500 字；验证长度用原始 trimmed 文本。 */
+function sanitizeEscalationReason(reason: string): string {
+  return sanitizeDisplayText(reason).slice(0, ESCALATION_REASON_MAX_LENGTH);
+}
 
 /**
  * 派单 143-A DSH06：运行时/落盘记录的真实推理状态。明确不支持推理（resolve 返回 null）时
@@ -644,6 +703,7 @@ export class DshOrchestrator {
     tried: ReadonlySet<string>,
     targetModel: string,
     followup: boolean,
+    escalation = false,
   ): Extract<DispatchResult, { status: "probe_in_flight" | "all_exhausted" }> {
     const now = this.#now();
     const safeTargetModel = sanitizePromptConfigText(targetModel);
@@ -675,12 +735,15 @@ export class DshOrchestrator {
     const reasonLine = allUnavailable
       ? `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均因上游网络/网关不可达处于短冷却中。`
       : `所有匹配模型 ${safeTargetModel} 的 DSH 供应商（${safeExhaustedSuppliers.join("、")}）目前均已熔断或限流冷却中。`;
+    const handoffLine = escalation
+      ? "【重要指令】本次升级任务钉定的千问 max 模型全部供应商已耗尽/不可用：不再升级第三个 DSH 模型。请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch / dsh_followup 或手动创建 dsh 会话；若当前会话同时带有跨主机主控规则，按跨主机主控规则转标准 Gemini Neon（antigravity/gemini-4-neon）。用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。"
+      : "【重要指令】本任务请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch 或手动创建 dsh 会话；用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。";
     return {
       status: "all_exhausted", targetModel, exhaustedSuppliers, nextResetAt,
       message: [
         reasonLine,
         `最早将在 ${new Date(nextResetAt).toLocaleString("zh-CN", { hour12: false })} 自动进入试探恢复（也可在设置中手动清除熔断）。`,
-        "【重要指令】本任务请立即由你（主 Agent）直接接手完成，禁止对本任务重复调用 dsh_dispatch 或手动创建 dsh 会话；用户可能随时增删改供应商或手动清熔断，后续新任务需委托前请先调用 dsh_pool_status 检查 canDispatch 再决定是否恢复使用 DSH。",
+        handoffLine,
       ].join("\n"),
     };
   }
@@ -832,10 +895,24 @@ export class DshOrchestrator {
    */
   #resolveSchedulingTarget(
     models: readonly CatalogFetchResult["models"][number][],
-    options?: { pinModel?: string | null },
+    options?: { pinModel?: string | null; family?: "deepseek" | "qwen-max" },
   ): SchedulingModelResolution {
-    const resolution = resolveSchedulingModel(models, { preferred: this.#schedulingPreference() });
     const current = options?.pinModel?.trim() ?? "";
+    if (options?.family === "qwen-max") {
+      // 派单 166（R65）：升级链只走实时目录中的千问 max，复用与 DeepSeek 相同的自然版本比较器。
+      // 有 pinModel（升级任务的返工/切源）时只认该钉定型号；下架即 pinnedUnavailable，绝不换型号。
+      const escalation = resolveEscalationModel(models);
+      const names = escalation.availableQwenMaxModels;
+      if (current) {
+        const pinned = names.find((name) => name === current) ?? names.find((name) => name.toLowerCase() === current.toLowerCase());
+        if (pinned) {
+          return { modelName: pinned, requested: current, availableDeepSeekModels: [], availableQwenMaxModels: names, pinnedModel: pinned, pinnedUnavailable: false };
+        }
+        return { modelName: null, requested: current, availableDeepSeekModels: [], availableQwenMaxModels: names, pinnedModel: current, pinnedUnavailable: true };
+      }
+      return { modelName: escalation.modelName, requested: "", availableDeepSeekModels: [], availableQwenMaxModels: names, pinnedModel: null, pinnedUnavailable: false };
+    }
+    const resolution = resolveSchedulingModel(models, { preferred: this.#schedulingPreference() });
     if (!current || !isDeepSeekModelName(current)) return resolution;
     const exact = resolution.availableDeepSeekModels.find((name) => name === current);
     const pinned = exact ?? resolution.availableDeepSeekModels.find((name) => name.toLowerCase() === current.toLowerCase());
@@ -850,7 +927,25 @@ export class DshOrchestrator {
       ?? (isDeepSeekModelName(resolution.requested) ? resolution.requested : DEFAULT_TARGET_MODEL);
   }
 
-  #schedulingNoModelsMessage(resolution: SchedulingModelResolution, discoveryError: string | null, afterRefresh: boolean): string {
+  #schedulingNoModelsMessage(
+    resolution: SchedulingModelResolution,
+    discoveryError: string | null,
+    afterRefresh: boolean,
+    family: "deepseek" | "qwen-max" = "deepseek",
+  ): string {
+    if (family === "qwen-max") {
+      if (resolution.pinnedUnavailable) {
+        const pinned = sanitizePromptConfigText(resolution.pinnedModel ?? "qwen-max");
+        const others = (resolution.availableQwenMaxModels ?? []).length > 0
+          ? `；实时目录中现有其他千问 max 模型（${resolution.availableQwenMaxModels!.map((name) => sanitizePromptConfigText(name)).join("、")}）`
+          : "";
+        const discovery = discoveryError ? `（模型目录刷新报错：${discoveryError}）` : "";
+        return `原任务钉定的千问 max 模型 ${pinned} ${afterRefresh ? "刷新后仍" : ""}不可用：已不在 DSH 实时模型目录中${discovery}${others}。已升级任务只会在该钉定型号的供应商间切源，不会静默更换为其他千问型号，也不会回落 DeepSeek 或其他厂商；本次未继续执行，请恢复该型号或由主会话直接接手（若带有跨主机主控规则，按规则转标准 Gemini Neon）。`;
+      }
+      const prefix = afterRefresh ? "刷新后仍然" : "";
+      const discovery = discoveryError ? `（模型目录读取报错：${discoveryError}）` : "";
+      return `${prefix}实时模型目录中没有找到可用的千问 max 型号（qwen<版本>-max）${discovery}；无法升级，本次未创建任务，也不会回落 DeepSeek。请由主会话直接接手（若当前会话同时带有跨主机主控规则，按跨主机主控规则转标准 Gemini Neon）。`;
+    }
     if (resolution.pinnedUnavailable) {
       const pinned = sanitizePromptConfigText(resolution.pinnedModel ?? this.#schedulingErrorTarget(resolution));
       const others = resolution.availableDeepSeekModels.length > 0
@@ -890,6 +985,122 @@ export class DshOrchestrator {
     }
   }
 
+  #hasEscalationFrom(sourceJobId: string): boolean {
+    return this.#store.listJobs().some((job) => job.escalation?.fromJobId === sourceJobId);
+  }
+
+  #escalationRejected(fromJobId: string, missing: readonly EscalationMissingCondition[]): Extract<DispatchResult, { status: "escalation_rejected" }> {
+    const safeId = sanitizePromptConfigText(fromJobId) || "（未提供）";
+    return {
+      status: "escalation_rejected",
+      fromJobId,
+      missingConditions: missing.map((item) => item.code),
+      message: [
+        `无法升级到千问 max：程序核验未通过（原任务 ${safeId}），未创建任何任务，也不会回落 DeepSeek。缺失项：`,
+        ...missing.map((item) => `- ${item.detail}`),
+      ].join("\n"),
+    };
+  }
+
+  #escalationUnavailable(fromJobId: string, discoveryError: string | null): Extract<DispatchResult, { status: "escalation_unavailable" }> {
+    const discovery = discoveryError ? `（模型目录读取报错：${sanitizeDisplayText(discoveryError)}）` : "";
+    return {
+      status: "escalation_unavailable",
+      fromJobId,
+      message: `实时模型目录中没有找到可用的千问 max 型号（qwen<版本>-max）${discovery}；无法升级，本次未创建任务，也不会回落 DeepSeek。请由主会话直接接手（若当前会话同时带有跨主机主控规则，按跨主机主控规则转标准 Gemini Neon）。`,
+    };
+  }
+
+  /**
+   * 派单 166（R65）：升级条件唯一核验入口。逐条检查 a～e 与原因，任何缺失都写入返回值；
+   * 这里只做只读核验，不创建任务、不改写任何状态。并发互斥在 #admit 临界区内二次确认。
+   */
+  #validateEscalationRequest(
+    input: DispatchInput,
+    context: AgentToolContext,
+    catalog: CatalogFetchResult,
+  ): { ok: true; info: EscalationRequestInfo } | { ok: false; result: Extract<DispatchResult, { status: "escalation_rejected" }> } {
+    const missing: EscalationMissingCondition[] = [];
+    const rawFrom = typeof input.escalateFromJobId === "string" ? input.escalateFromJobId.trim() : "";
+    const rawReason = typeof input.escalationReason === "string" ? input.escalationReason.trim() : "";
+    if (!rawReason || rawReason.length > ESCALATION_REASON_MAX_LENGTH) {
+      missing.push({
+        code: "reason",
+        detail: `reason. escalationReason 必填且为 1～500 字（换模型原因，当前${rawReason ? ` ${rawReason.length} 字` : "缺失"}）。`,
+      });
+    }
+    const source = rawFrom ? this.#store.getJob(rawFrom) : undefined;
+    if (!source || source.parentAgentId !== context.agent.id) {
+      missing.push({ code: "a", detail: "a. 原任务不存在或不属于当前父会话。" });
+    } else {
+      // b. 已结束且不在运行：只接受终态；spawning/running/canceling 都还没有结束。
+      if (source.phase.kind !== "terminal") {
+        missing.push({ code: "b", detail: `b. 原任务尚未结束（当前阶段：${source.phase.kind}），仍在运行或取消归档中，须等待其结束后再申请升级。` });
+      }
+      const fromModel = typeof source.targetModel === "string" ? source.targetModel.trim() : "";
+      // c. 原任务目标必须是 DeepSeek；升级后的千问任务、旧 glm 等一律不得再升级出第三个模型。
+      if (!fromModel || !isDeepSeekModelName(fromModel)) {
+        missing.push({
+          code: "c",
+          detail: `c. 原任务目标模型 ${fromModel ? sanitizePromptConfigText(fromModel) : "（缺失）"} 不是 DeepSeek；只有 DeepSeek 任务才能升级到千问 max，GLM 等其他模型不进入升级链。`,
+        });
+      } else {
+        const safeFrom = sanitizePromptConfigText(fromModel);
+        const candidates = filterMatchingCandidates(catalog.models, fromModel);
+        const declared = new Set<string>();
+        for (const candidate of candidates) {
+          for (const level of candidate.thinkingOptionIds) {
+            const clean = typeof level === "string" ? level.trim() : "";
+            if (clean) declared.add(clean);
+          }
+        }
+        // d. 实际声明的最高档 + 正常结束至少两轮；旧记录缺字段/目录无法证明都不猜测。
+        if (candidates.length === 0) {
+          missing.push({
+            code: "d",
+            detail: `d. 实时模型目录中未找到原任务目标 DeepSeek 模型 ${safeFrom}，无法核实其实际声明的最高档，按无法证明处理。`,
+          });
+        } else if (declared.size === 0) {
+          missing.push({
+            code: "d",
+            detail: `d. 实时模型目录中 DeepSeek 模型 ${safeFrom} 未声明任何可用的推理档位，无法证明曾在实际声明的最高档上正常结束至少两轮。`,
+          });
+        } else {
+          const highest = resolveHighestThinkingOption({ thinkingOptionIds: [...declared] });
+          if (!Array.isArray(source.rounds)) {
+            missing.push({
+              code: "d",
+              detail: `d. 原任务记录缺少逐轮推理等级与结局（旧记录无法证明曾在 ${safeFrom} 实际声明的最高档 ${sanitizePromptConfigText(highest)} 上正常结束至少两轮；不猜测旧轮次）。`,
+            });
+          } else {
+            const completedAtHighest = source.rounds.filter(
+              (round) => round && round.outcome === "completed" && typeof round.thinkingOptionId === "string" && round.thinkingOptionId === highest,
+            ).length;
+            if (completedAtHighest < ESCALATION_REQUIRED_COMPLETED_ROUNDS) {
+              missing.push({
+                code: "d",
+                detail: `d. 原任务在模型 ${safeFrom} 实际声明的最高档 ${sanitizePromptConfigText(highest)} 上正常结束 ${completedAtHighest} 轮，未达到至少 2 轮（须在该最高档上正常结束至少两轮；非最高档轮次不计；限流、断网、取消、报错轮次不计）。`,
+              });
+            }
+          }
+        }
+      }
+      // e. 未曾升级过；并发同时到达的第二个请求会在 #admit 临界区再次命中同一判断。
+      if (this.#hasEscalationFrom(source.jobId)) {
+        missing.push({ code: "e", detail: "e. 原任务已经升级过，不能重复创建升级任务（并发请求同样只允许一个升级任务）。" });
+      }
+    }
+    if (missing.length > 0) return { ok: false, result: this.#escalationRejected(rawFrom, missing) };
+    return {
+      ok: true,
+      info: {
+        fromJobId: source!.jobId,
+        fromModel: String(source!.targetModel).trim(),
+        reason: sanitizeEscalationReason(rawReason),
+      },
+    };
+  }
+
   async dispatchJob(input: DispatchInput, context: AgentToolContext, settings: OrchestratorSettingsValues): Promise<DispatchResult> {
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
     if (context.signal?.aborted) return { status: "canceled", message: "任务在开始调度前已被取消。" };
@@ -912,28 +1123,55 @@ export class DshOrchestrator {
 
     // 派单 141：input.model 是已废弃的兼容入参，故意不读取——旧调用传 qwen/glm 也不改变实际模型。
     // 程序从实时目录锁定 DeepSeek（设置指定可用 DeepSeek 优先，否则取最新），只让调用方决定思考档位。
+    // 派单 166（R65）：唯一例外是显式传入 escalateFromJobId 的难题升级——先过程序核验，再解析实时
+    // 目录最新千问 max；核验失败绝不回落 DeepSeek，也不接受调用方自选模型。
     const priorityCsv = this.#effectiveSupplierPriority(settings);
-    let scheduling = this.#resolveSchedulingTarget(catalog.models);
-    let effectiveTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
+    const escalationRequested = input.escalateFromJobId !== undefined && input.escalateFromJobId !== null;
+    let escalation: EscalationRequestInfo | null = null;
+    if (escalationRequested) {
+      const validation = this.#validateEscalationRequest(input, context, catalog);
+      if (!validation.ok) return validation.result;
+      escalation = validation.info;
+    }
     const effectiveRequestedThinking: ThinkingLevel = normalizeSchedulingRequestedThinking(input.thinkingOptionId);
-
-    let candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
+    let scheduling: SchedulingModelResolution;
+    let effectiveTargetModel: string;
+    let candidates: DshModelCandidate[];
     let catalogRefreshed = false;
-    if (!candidates.length) {
-      catalogRefreshed = true;
-      catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, forceRefresh: true, signal: context.signal });
-      if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
-      if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
-      if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+    if (escalation) {
+      scheduling = this.#resolveSchedulingTarget(catalog.models, { family: "qwen-max" });
+      if (!scheduling.modelName) {
+        catalogRefreshed = true;
+        catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, forceRefresh: true, signal: context.signal });
+        if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+        if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
+        if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+        scheduling = this.#resolveSchedulingTarget(catalog.models, { family: "qwen-max" });
+      }
+      if (!scheduling.modelName) return this.#escalationUnavailable(escalation.fromJobId, catalog.error);
+      effectiveTargetModel = scheduling.modelName;
+      candidates = filterMatchingCandidates(catalog.models, effectiveTargetModel, priorityCsv);
+      if (!candidates.length) return this.#escalationUnavailable(escalation.fromJobId, catalog.error);
+    } else {
       scheduling = this.#resolveSchedulingTarget(catalog.models);
       effectiveTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
       candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
-    }
-    if (!candidates.length) {
-      return {
-        status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
-        message: this.#schedulingNoModelsMessage(scheduling, catalog.error, false),
-      };
+      if (!candidates.length) {
+        catalogRefreshed = true;
+        catalog = await this.#fetchCatalog(context.paseo, { cwd: target.cwd, forceRefresh: true, signal: context.signal });
+        if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+        if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
+        if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
+        scheduling = this.#resolveSchedulingTarget(catalog.models);
+        effectiveTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
+        candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
+      }
+      if (!candidates.length) {
+        return {
+          status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
+          message: this.#schedulingNoModelsMessage(scheduling, catalog.error, false),
+        };
+      }
     }
 
     const triedModelIds: string[] = [];
@@ -948,11 +1186,30 @@ export class DshOrchestrator {
         candidates,
         excluded: new Set(triedModelIds),
         onAdmitted: (picked) => {
+          if (escalation) {
+            // 并发互斥：同一原任务的升级任务只允许存在一个。此判断与 #store.upsertJob 同在
+            // #withSelectionLock 临界区内，后到的并发请求必定看到先到者已写入内存的升级任务。
+            if (this.#hasEscalationFrom(escalation.fromJobId)) {
+              throw new EscalationConflictError({ code: "e", detail: "e. 原任务已经升级过，不能重复创建升级任务（并发请求同样只允许一个升级任务）。" });
+            }
+            const latestSource = this.#store.getJob(escalation.fromJobId);
+            if (!latestSource || latestSource.parentAgentId !== context.agent.id) {
+              throw new EscalationConflictError({ code: "a", detail: "a. 原任务不存在或不属于当前父会话。" });
+            }
+            if (latestSource.phase.kind !== "terminal") {
+              throw new EscalationConflictError({ code: "b", detail: `b. 原任务尚未结束（当前阶段：${latestSource.phase.kind}），仍在运行或取消归档中，须等待其结束后再申请升级。` });
+            }
+            if (!latestSource.targetModel || !isDeepSeekModelName(latestSource.targetModel)) {
+              throw new EscalationConflictError({ code: "c", detail: "c. 原任务目标模型已不是 DeepSeek，只有 DeepSeek 任务才能升级到千问 max。" });
+            }
+          }
           const attempt = this.#makeAttempt(picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now);
           const created: ManagedJob = {
             jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
             followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
             targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
+            rounds: [],
+            ...(escalation ? { escalation: { fromJobId: escalation.fromJobId, fromModel: escalation.fromModel, reason: escalation.reason, at: picked.now } } : {}),
             attempts: 1, triedModelIds: [picked.candidate.modelId],
             triedSuppliers: [picked.candidate.supplier], lastError: null, createdAt: picked.now, updatedAt: picked.now,
             phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
@@ -961,10 +1218,16 @@ export class DshOrchestrator {
           this.#spawning.add(created.jobId);
           return created;
         },
+      }).catch((error: unknown) => {
+        if (error instanceof EscalationConflictError) return { kind: "escalation_conflict" as const, condition: error.condition };
+        throw error;
       });
 
       if (begun.kind === "stale") {
         throw new Error("dsh-orchestrator has been disposed.");
+      }
+      if (begun.kind === "escalation_conflict") {
+        return this.#escalationRejected(escalation?.fromJobId ?? "", [begun.condition]);
       }
       if (begun.kind === "rate_limited") {
         return { status: "rate_limited", limit: MAX_INFLIGHT, message: `当前主会话已有 ${MAX_INFLIGHT} 个在途 DSH 任务，已达并发上限。请等待完成回调后再派发，或由你直接处理。` };
@@ -981,10 +1244,12 @@ export class DshOrchestrator {
           if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
           if (context.signal?.aborted) return { status: "canceled", message: "任务在强制刷新 DSH 模型目录时已被取消。" };
           if (this.#store.isDegraded) return this.#degraded("dispatch") as DispatchResult;
-          scheduling = this.#resolveSchedulingTarget(catalog.models);
+          scheduling = this.#resolveSchedulingTarget(catalog.models, escalation ? { family: "qwen-max" } : undefined);
           effectiveTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
           candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
-          if (!candidates.length) {
+          if (escalation) {
+            if (!scheduling.modelName || !candidates.length) return this.#escalationUnavailable(escalation.fromJobId, catalog.error);
+          } else if (!candidates.length) {
             return {
               status: "no_models", targetModel: effectiveTargetModel, discoveryError: catalog.error,
               message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true),
@@ -992,7 +1257,7 @@ export class DshOrchestrator {
           }
           continue;
         }
-        return this.#noCandidate(candidates, new Set(triedModelIds), effectiveTargetModel, false);
+        return this.#noCandidate(candidates, new Set(triedModelIds), effectiveTargetModel, false, Boolean(escalation));
       }
 
       const { extra: job, picked, epoch } = begun;
@@ -1054,6 +1319,7 @@ export class DshOrchestrator {
           status: "dispatched", jobId: job.jobId, agentId: handle.id, supplier: picked.candidate.supplier,
           modelId: picked.candidate.modelId, model: picked.candidate.modelName, modelName: picked.candidate.modelName,
           targetModel: picked.candidate.modelName, thinkingOptionId, thinkingEnabled: thinkingOptionId !== null, autoAccept: settings.autoAccept, isProbe: picked.isProbe,
+          ...(job.escalation ? { escalation: { ...job.escalation } } : {}),
         };
       } catch (error) {
         if (epochStale()) {
@@ -1250,6 +1516,7 @@ export class DshOrchestrator {
     const previousRuntime = runtimeOf(job);
     const previousError = job.lastError;
     const previousUpdatedAt = job.updatedAt;
+    const previousRounds = job.rounds ? job.rounds.map((round) => ({ ...round })) : undefined;
     const { ids, snapshot: beforeSnapshot } = this.#breakerSnapshot(job);
     this.#clearCloseTimer(job.jobId);
     this.#clearNotifyTimer(job.jobId);
@@ -1273,6 +1540,18 @@ export class DshOrchestrator {
       : null;
     job.phase = { kind: "terminal", status: params.status, runtime: previousRuntime, finishedAt: nowMs, notification, notificationFailedAt: null, notificationError: null };
     if (params.lastError !== undefined) job.lastError = params.lastError === null ? null : params.lastError.slice(0, 500);
+    // 派单 166（R65）：每次终态结算记录这一轮实际应用的推理档位与结局；旧任务若原本没有
+    // rounds 字段，也从本轮开始如实累计新观察到的轮次，不追溯猜测旧轮次。
+    job.rounds = [
+      ...(previousRounds ?? []),
+      {
+        round: (previousRounds?.length ?? 0) + 1,
+        thinkingOptionId: typeof previousRuntime?.thinkingOptionId === "string" && previousRuntime.thinkingOptionId.trim()
+          ? previousRuntime.thinkingOptionId.trim()
+          : null,
+        outcome: params.status,
+      },
+    ];
     job.updatedAt = nowMs;
     this.#store.upsertJob(job);
 
@@ -1288,6 +1567,8 @@ export class DshOrchestrator {
       job.phase = previousPhase;
       job.lastError = previousError;
       job.updatedAt = previousUpdatedAt;
+      if (previousRounds === undefined) delete job.rounds;
+      else job.rounds = previousRounds;
       for (const modelId of ids) {
         this.#store.restoreBreakersCas(modelId, afterSnapshot[modelId], beforeSnapshot[modelId] ?? null);
       }
@@ -1854,7 +2135,13 @@ export class DshOrchestrator {
     // 派单 141 + 143-A DSH02：切源也走唯一调度解析。旧 qwen/glm 目标不是 DeepSeek，会被解析成
     // DeepSeek（迁移规则保持）；既有 DeepSeek 目标以 pinModel 钉定，只在它的多个供应商间按
     // 优先级/熔断切源；原型号已不在实时目录时 pinnedUnavailable，明确失败而不换到其他型号。
-    const scheduling = this.#resolveSchedulingTarget(refreshed.models, { pinModel: params.targetModel });
+    // 派单 166（R65）：带 escalation 标记的升级任务切源也钉定同一千问 max 型号；旧的、无标记的
+    // qwen/glm 任务仍按 DeepSeek 迁移规则解析，升级任务的钉定型号下架则明确失败不回落。
+    const escalationJob = Boolean(params.job.escalation);
+    const scheduling = this.#resolveSchedulingTarget(
+      refreshed.models,
+      escalationJob ? { pinModel: params.targetModel, family: "qwen-max" } : { pinModel: params.targetModel },
+    );
     const resolvedTargetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
     if (scheduling.modelName && params.job.targetModel !== scheduling.modelName) {
       // 把迁移后的实际调度模型写回任务；后续对账/返工/摘要不再宣称旧的 qwen/glm 目标。
@@ -1866,7 +2153,7 @@ export class DshOrchestrator {
       : [];
     if (!candidates.length) {
       const reason = scheduling.pinnedUnavailable
-        ? this.#schedulingNoModelsMessage(scheduling, refreshed.error, true)
+        ? this.#schedulingNoModelsMessage(scheduling, refreshed.error, true, escalationJob ? "qwen-max" : "deepseek")
         : !scheduling.modelName
         ? `${refreshed.error ? `无法刷新 DSH 实时模型目录（${refreshed.error}）` : "刷新后 DSH 实时模型目录中没有可用的 DeepSeek 模型"}；DSH 调度固定只使用 DeepSeek，不会改用其他模型`
         : refreshed.error
@@ -1893,7 +2180,7 @@ export class DshOrchestrator {
         return;
       }
       if (!picked) {
-        const exhausted = this.#noCandidate(candidates, excluded, resolvedTargetModel, false);
+        const exhausted = this.#noCandidate(candidates, excluded, resolvedTargetModel, false, escalationJob);
         await this.#terminateJob({
           job: params.job, status: exhausted.status === "all_exhausted" ? "all_exhausted" : "failed", nowMs: this.#now(), lastError: latestError,
           notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] ${exhausted.message}\n任务：${params.job.title}\n最近报错：${latestError}` },
@@ -2000,8 +2287,16 @@ export class DshOrchestrator {
       // 仍按旧迁移规则解析为当前应使用的 DeepSeek，随后经 followupUpdate 与原地切换改写为新模型；
       // 运行中的回合在此函数更早处已被拒绝阻断。推理等级省略时沿用原任务等级（缺失/auto 归一为
       // 默认 high），显式入参可提高等级。
-      const pinnedModel = job.targetModel && isDeepSeekModelName(job.targetModel) ? job.targetModel : null;
-      let scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
+      // 派单 166（R65）：带 escalation 标记的升级任务钉定同一千问 max 型号（返工与切源都不漂移、
+      // 下架明确失败）；旧的无标记 qwen/glm 任务仍不传 pinModel，按旧迁移规则切到 DeepSeek。
+      const escalationJob = Boolean(job.escalation);
+      const pinnedModel = escalationJob
+        ? job.targetModel?.trim() || null
+        : job.targetModel && isDeepSeekModelName(job.targetModel) ? job.targetModel : null;
+      const schedulingOptions = escalationJob
+        ? { pinModel: pinnedModel, family: "qwen-max" as const }
+        : { pinModel: pinnedModel };
+      let scheduling = this.#resolveSchedulingTarget(catalog.models, schedulingOptions);
       let targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
       const requestedThinking: ThinkingLevel = normalizeSchedulingRequestedThinking(input.thinkingOptionId ?? job.requestedThinkingOptionId);
       const explicitConfig = Boolean(input.thinkingOptionId) || job.targetModel !== targetModel;
@@ -2015,7 +2310,7 @@ export class DshOrchestrator {
         if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
         if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
         if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-        scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
+        scheduling = this.#resolveSchedulingTarget(catalog.models, schedulingOptions);
         targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
         candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
       }
@@ -2026,12 +2321,13 @@ export class DshOrchestrator {
             jobId,
             targetModel: scheduling.pinnedModel ?? pinnedModel ?? targetModel,
             availableDeepSeekModels: [...scheduling.availableDeepSeekModels],
-            message: this.#schedulingNoModelsMessage(scheduling, catalog.error, catalogRefreshed),
+            ...(escalationJob ? { availableQwenMaxModels: [...(scheduling.availableQwenMaxModels ?? [])] } : {}),
+            message: this.#schedulingNoModelsMessage(scheduling, catalog.error, catalogRefreshed, escalationJob ? "qwen-max" : "deepseek"),
           };
         }
         return {
           status: "no_models", targetModel, discoveryError: catalog.error,
-          message: this.#schedulingNoModelsMessage(scheduling, catalog.error, false),
+          message: this.#schedulingNoModelsMessage(scheduling, catalog.error, false, escalationJob ? "qwen-max" : "deepseek"),
         };
       }
 
@@ -2107,7 +2403,7 @@ export class DshOrchestrator {
               if (epoch !== this.#resetEpoch) return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
               if (context.signal?.aborted) return { status: "canceled", message: "返工任务在强制刷新 DSH 模型目录时已被取消。" };
               if (this.#store.isDegraded) return this.#degraded("followup") as FollowupResult;
-              scheduling = this.#resolveSchedulingTarget(catalog.models, { pinModel: pinnedModel });
+              scheduling = this.#resolveSchedulingTarget(catalog.models, schedulingOptions);
               targetModel = scheduling.modelName ?? this.#schedulingErrorTarget(scheduling);
               followupUpdate.targetModel = targetModel;
               candidates = scheduling.modelName ? filterMatchingCandidates(catalog.models, scheduling.modelName, priorityCsv) : [];
@@ -2118,17 +2414,18 @@ export class DshOrchestrator {
                     jobId,
                     targetModel: scheduling.pinnedModel ?? pinnedModel ?? targetModel,
                     availableDeepSeekModels: [...scheduling.availableDeepSeekModels],
-                    message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true),
+                    ...(escalationJob ? { availableQwenMaxModels: [...(scheduling.availableQwenMaxModels ?? [])] } : {}),
+                    message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true, escalationJob ? "qwen-max" : "deepseek"),
                   };
                 }
                 return {
                   status: "no_models", targetModel, discoveryError: catalog.error,
-                  message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true),
+                  message: this.#schedulingNoModelsMessage(scheduling, catalog.error, true, escalationJob ? "qwen-max" : "deepseek"),
                 };
               }
               continue;
             }
-            return this.#noCandidate(candidates, excluded, targetModel, true);
+            return this.#noCandidate(candidates, excluded, targetModel, true, escalationJob);
           }
           const { picked } = admitted;
           excluded.add(picked.candidate.modelId);

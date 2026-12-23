@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
 import { DEFAULT_TARGET_MODEL, LEGACY_MANUAL_DEFAULT_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
-import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
+import { compareDeepSeekModelNames, isDeepSeekModelName, isQwenMaxModelName } from "../shared/suppliers.ts";
 import { redactAbsolutePaths, sanitizeLogText } from "./log-sanitize.ts";
 
 export interface RawProviderModel {
@@ -86,6 +86,8 @@ export interface SchedulingModelResolution {
   requested: string;
   /** All DeepSeek model names present in the live catalog, newest first (diagnostics / UI). */
   availableDeepSeekModels: string[];
+  /** 派单 166（R65）：family=qwen-max 时实时目录中的千问 max 型号，按同一比较器最新在前。 */
+  availableQwenMaxModels?: string[];
   /**
    * 派单 143-A DSH02：当调用方为既有 DeepSeek 任务钉定 currentModel 且该型号在实时目录中
    * 精确/大小写不敏感命中时，记录规范化后的钉定名；命中失败时 modelName 为 null 且
@@ -127,6 +129,32 @@ export function resolveSchedulingModel(
     if (folded) return { modelName: folded, requested, availableDeepSeekModels: names };
   }
   return { modelName: names[0]!, requested, availableDeepSeekModels: names };
+}
+
+export interface EscalationModelResolution {
+  /** 实时目录中最新的 qwen<版本>-max 型号；目录没有任何千问 max 时为 null。 */
+  modelName: string | null;
+  /** 目录中全部千问 max 型号，按与 DeepSeek 相同的自然版本比较器降序（更新者优先）。 */
+  availableQwenMaxModels: string[];
+}
+
+/**
+ * 派单 166（R65）难题升级目标解析：只从实时目录识别千问 max（`isQwenMaxModelName`），
+ * 多个版本复用与 DeepSeek 完全相同的 `compareDeepSeekModelNames` 自然版本比较器取最新，
+ * 结果确定且与目录顺序无关，不写死带日期的版本名，也绝不把 qwen-plus / glm / DeepSeek 当作升级目标。
+ */
+export function resolveEscalationModel(rawModels: readonly RawProviderModel[]): EscalationModelResolution {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawModels ?? []) {
+    if (!raw || typeof raw.id !== "string") continue;
+    const { modelName } = parseDshModelEntry(raw);
+    if (!modelName || seen.has(modelName) || !isQwenMaxModelName(modelName)) continue;
+    seen.add(modelName);
+    names.push(modelName);
+  }
+  names.sort(compareDeepSeekModelNames);
+  return { modelName: names[0] ?? null, availableQwenMaxModels: names };
 }
 
 /**

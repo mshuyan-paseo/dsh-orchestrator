@@ -520,8 +520,8 @@ export function SupplierManagerSection({
     : "";
   const hasAvailableDeepSeekModel = deepSeekModelOptions.length > 1;
   const schedulingModelHint = hasAvailableDeepSeekModel
-    ? "调度固定使用 DeepSeek（dsh_dispatch / dsh_followup 不再接受模型选择）；自动 = 设置指定可用 DeepSeek 时优先，否则取实时目录最新版本"
-    : "未发现可用的 DeepSeek 模型：DSH 调度固定只使用 DeepSeek，不会改用其他模型；请在下方供应商中添加并启用 DeepSeek 模型";
+    ? "调度默认固定使用 DeepSeek（dsh_dispatch / dsh_followup 仍不提供模型自选）；自动 = 设置指定可用 DeepSeek 时优先，否则取实时目录最新版本。高难度任务在最高档连续两轮未完成主体时，可经程序核验升级到实时目录最新的千问 max（不含 GLM），之后仍不行由主会话接手或按跨主机规则转 Gemini Neon"
+    : "未发现可用的 DeepSeek 模型：DSH 调度默认固定只使用 DeepSeek，不会改用其他模型（程序核验的难题升级除外）；请在下方供应商中添加并启用 DeepSeek 模型";
 
   const openAddDraft = () => {
     draftSessionRef.current += 1;

@@ -522,7 +522,10 @@ try {
     let view = await readSelect();
     assert.deepEqual(view.options, expectedOptions, '只列 DeepSeek（含自动），qwen/custom 不得出现');
     assert.ok(!view.options.some((o) => o.value.includes('qwen') || o.value.includes('custom') || o.value.includes('beta')));
-    assert.ok(view.rowText.includes('调度固定使用 DeepSeek'));
+    assert.ok(view.rowText.includes('调度默认固定使用 DeepSeek'), '派单 166：默认仍固定 DeepSeek');
+    assert.ok(view.rowText.includes('最高档连续两轮未完成主体'), '派单 166：设置说明同步最高档连续两轮条件');
+    assert.ok(view.rowText.includes('程序核验') && view.rowText.includes('千问 max'), '派单 166：设置说明同步程序核验后升级千问 max');
+    assert.ok(!view.rowText.includes('调度固定使用 DeepSeek'), '派单 166：不得残留旧的“固定使用”绝对措辞');
     assert.ok(!view.rowText.includes('未发现可用的 DeepSeek 模型'));
     assert.equal(view.value, '', '未选择时显示自动');
 

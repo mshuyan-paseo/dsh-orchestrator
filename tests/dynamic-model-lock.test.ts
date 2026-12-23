@@ -391,7 +391,9 @@ test("tool descriptions and orchestrator prompt expose DeepSeek lock and thinkin
 
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude");
   assert.ok(prompt.includes("推理等级自主决策（仅适用于本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）"));
-  assert.ok(prompt.includes("调度模型固定为 DeepSeek，只按任务选档位）："));
+  assert.ok(prompt.includes("调度模型默认固定为 DeepSeek，只按任务选档位；唯一换模型例外是程序核验的难题升级）："), "item 7 title keeps default DeepSeek while naming the program-verified escalation exception");
+  assert.ok(prompt.includes("调度模型固定为 DeepSeek（默认"));
+  assert.ok(prompt.includes("escalateFromJobId") && prompt.includes("escalationReason"));
   assert.ok(prompt.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
   assert.ok(prompt.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
   assert.ok(!prompt.includes("省略时默认 high"));

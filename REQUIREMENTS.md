@@ -243,6 +243,7 @@
   - `tests/fix65b-c3.test.ts` :: `R2-G2-01 fetchUpstreamModels abort cancels in-flight RETRY request promptly`
 
 ### REQ-13：调度固定 DeepSeek，只按任务选择推理等级（派单 141 / R51）
+> **2026-12-23 派单 166（R65）**：默认仍固定 DeepSeek 且 `dsh_followup` 仍只调整推理等级；唯一新增的程序化换模型通道为 REQ-14 的难题升级（`dsh_dispatch` 传 `escalateFromJobId` + `escalationReason`，程序核验后新建会话改用实时目录最新千问 max）。两者冲突处以 REQ-14 为准，旧任务迁移、忽略 `model` 入参等 REQ-13 规则保持不变。
 > **2026-12-23 派单 154-A（F-154A-01/F-154A-02）**：`shared/settings.ts` 拆为两仓唯一共用分级文字 `SCHEDULING_THINKING_TIERS`（只含任务复杂度→档位以及「模型未声明想要的档位时取最接近的已声明档。」；不声明任何入口的省略/auto 默认）与派发入口专属 `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS = "通过 dsh_dispatch 派发时省略则默认 high。"`。仅 `dsh_dispatch` 的提示词与工具描述携带派发省略默认；`dsh_followup` 只拼共用分级文字并保留「省略则沿用原任务等级」，不得出现「省略时默认 high」。两仓测试对实际导出常量/实际渲染文字计算同一固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e` 并比对。提示词第 6、7 条及 `dsh_dispatch` 描述限定其约束只针对本机经 `dsh_dispatch` 派发的任务；同一会话同时带有跨主机主控规则时，用 `create_agent` 派往其他主机的 `dsh-managed` 会话及其推理等级、全部耗尽后的降级按跨主机主控规则执行。只动提示词、常量、注释、文档与测试。
 - 状态：`active`
 - 来源：用户原始要求（派单 141，R51，2026-12-22）：跨主机协同插件（CHO）与 DSH 智能调度插件（dsh）调度 DSH 时统一使用 DeepSeek；推理等级由 AI 根据任务自行决定；AI 不再自行选择模型。
@@ -294,6 +295,41 @@
   - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：真实浏览器桌面选择调度模型→保存→重开保留，只列 DeepSeek 与自动`
   - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：390×844 窄屏真实选择另一个 DeepSeek→保存→重开保留，无裁切无横向溢出`
 
+### REQ-14：默认 DeepSeek、最高档连续两轮未完成后的程序核验升级链（派单 166 / R65）
+- 状态：`active`
+- 来源：用户原始需求（派单 166，R65，2026-12-23）：默认 DeepSeek；高难度任务在最高档连续两轮没有完成主体时换新会话、细化派单，可升级到实时目录最新 qwen max；返工两轮仍不达标或不可用再转 Gemini Neon；每次换模型记录原因和结果；用户当次指定模型仍最优先，GLM 不进入升级链。DeepSeek 因供应商耗尽/403/熔断不可用不是升级理由，仍按现有换供应商/降级/主会话接手规则。
+- 原始需求：`dsh-orchestrator` 必须由程序（不是仅提示词）核验升级条件，不恢复 AI 自由选模型。`dsh_dispatch` 新增可选 `escalateFromJobId`、`escalationReason`（传前者时后者必填 1～500 字），不新增 `model` 参数；旧调用夹带 `model` 仍被忽略。全部条件满足才创建升级任务，否则返回 `status:"escalation_rejected"` 并写明缺失条目，不建任务、不回落 DeepSeek；目录没有千问 max 返回 `status:"escalation_unavailable"` 并提示主会话接手。
+- 验收场景与真实宿主契约：
+  1. 程序核验 a～e 全部满足才放行，任一缺失单独拒绝：a. 原任务存在且属于同一父会话；b. 原任务已结束不在运行；c. 原任务目标是 DeepSeek；d. 原任务在该模型实时声明的最高档上已正常结束至少两轮（首轮或返工都算；限流、断网、取消、报错轮次不算；非最高档轮次不算）；e. 原任务没有升级过，重复请求及并发请求都不得建出第二个升级任务。拒绝结果列出缺失项，不创建任务、不回落 DeepSeek。
+  2. 任务记录持久化逐轮推理等级与结局（`rounds`），旧记录缺字段时按“无法证明”拒绝并说明，不猜测；状态编解码兼容旧文件，旧文件缺新字段可加载，未知字段在加载/保存后不丢失。
+  3. 目标模型从实时目录解析最新千问 max：按独立片段识别 `qwen<版本>-max`（大小写不敏感，允许供应商/路径前缀与日期后缀，不误认 `qwen-plus`、`notqwen4-max`、`qwen4-maxi` 或非日期后缀），多版本复用与 DeepSeek 相同的自然版本比较器取最新，不写死带日期型号。推理等级沿用现有映射，省略默认 high。
+  4. 升级任务持久记录 `escalation: {fromJobId, fromModel, reason, at}`，原因经现有显示级脱敏与 500 字上限。升级任务的返工与供应商故障切源钉定同一千问型号，只在同型号供应商间切换；旧的没有 `escalation` 标记的 qwen/glm 任务仍按既有规则迁移到 DeepSeek；钉定千问型号下架时返工与切源均明确失败，不静默换型号或回落 DeepSeek。升级任务全部供应商耗尽或返工两轮后仍不达标由主会话接手（同机带跨主机规则时按跨主机规则转标准 `antigravity/gemini-4-neon`），不再换第三个 DSH 模型。
+  5. `dsh_pool_status` / `snapshot.recentJobs` 可看到升级来源（fromJobId/fromModel）、原因与结局（任务 status、返工轮数与逐轮记录）；工具说明、系统提示、设置页说明同步“默认固定 DeepSeek + 程序核验的难题升级例外”，文字简短，不新增设置项。两仓共用 `SCHEDULING_THINKING_TIERS` 原文与固定 SHA-256 保持不变。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/model-escalation.test.ts` :: `R65: 默认调度仍锁定最新 DeepSeek，旧 model 入参继续忽略`
+  - `tests/model-escalation.test.ts` :: `R65: 最高档正常结束两轮后程序核验放行，新建会话升级到实时目录最新千问 max 并记录来源原因`
+  - `tests/model-escalation.test.ts` :: `R65-a: 原任务不存在或不属于当前父会话时拒绝且不创建任务不回落`
+  - `tests/model-escalation.test.ts` :: `R65-b: 原任务仍在运行或未结束时拒绝升级`
+  - `tests/model-escalation.test.ts` :: `R65-c: 原任务目标不是 DeepSeek 时拒绝升级`
+  - `tests/model-escalation.test.ts` :: `R65-d: 非最高档轮次不计，最高档正常结束不足两轮时拒绝`
+  - `tests/model-escalation.test.ts` :: `R65-d: 限流、断网、取消、报错轮次不计入最高档正常结束`
+  - `tests/model-escalation.test.ts` :: `R65-d: 旧记录缺少逐轮等级与结局时按无法证明拒绝，不猜测`
+  - `tests/model-escalation.test.ts` :: `R65-e: 原任务已升级过时拒绝重复请求`
+  - `tests/model-escalation.test.ts` :: `R65-e: 并发两次升级只创建一个升级任务`
+  - `tests/model-escalation.test.ts` :: `R65: 原因必填且 1～500 字，落盘与近期记录走脱敏与长度限制`
+  - `tests/model-escalation.test.ts` :: `R65: 目录没有千问 max 返回 escalation_unavailable 并提示主会话接手，不回落 DeepSeek`
+  - `tests/model-escalation.test.ts` :: `R65: 升级任务钉定同一千问型号，返工只调档位不漂移，旧 qwen 任务仍迁移 DeepSeek`
+  - `tests/model-escalation.test.ts` :: `R65: 升级任务遇供应商故障先换同一千问型号的其他供应商，全部耗尽交回主会话且不换第三个模型`
+  - `tests/model-escalation.test.ts` :: `R65: 钉定的千问型号下架时返工明确失败，切源终态失败不回落 DeepSeek`
+  - `tests/model-escalation.test.ts` :: `R65: 重启后仍可升级并钉定千问，旧状态文件兼容且未知字段不丢`
+  - `tests/model-escalation.test.ts` :: `R65: dsh_pool_status 近期记录显示升级来源、原因与结局`
+  - `tests/model-escalation.test.ts` :: `R65: 工具说明、系统提示与设置说明同步默认 DeepSeek 与程序化升级例外`
+  - `tests/qwen-max-model-name.test.ts` :: `R65: qwen<版本>-max 型号识别正例（大小写、供应商路径前缀、日期后缀）`
+  - `tests/qwen-max-model-name.test.ts` :: `R65: qwen<版本>-max 型号识别反例（qwen-plus、notqwen4-max、qwen4-maxi、非日期后缀）`
+  - `tests/qwen-max-model-name.test.ts` :: `R65: 千问 max 多版本复用 DeepSeek 比较器取最新且与目录顺序无关`
+  - `tests/ui-e2e/verify-ui.mjs` :: `派单 141：真实浏览器桌面选择调度模型→保存→重开保留，只列 DeepSeek 与自动`
+
 ## 非目标与显式取舍
 
 - **DSH-01 显式架构取舍（派单 134-C 文档化，维持现设计）**：托管模式坚持「零空闲子进程」deferred connect——connect() 不预热 base，闭源 `dsh` 子进程仅在首次 session.open 时按需启动。实测重载后首开 ~25s 中 base connect 占 78%（19.65s，外部 dsh CLI 进程启动主导，插件侧串行开销仅 ~0.5s），热开 ~5s。可经 connect 后背景预热 ensureInner 把首开降至 ~5s，但代价是每次重载即使不开会话也常驻一个 dsh 连接进程——与零空闲子进程设计冲突，用户取舍为**有意保留按需启动，不加后台预热**（audit-133-g1 DSH-01 可选优化结论）。
@@ -304,6 +340,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 166 / R65，基线 dev `b605563` / v0.9.11，仅推功能分支不发版）：新增 REQ-14 默认 DeepSeek 与程序核验升级链。① `dsh_dispatch` 新增可选 `escalateFromJobId` / `escalationReason`（传前者时后者必填 1～500 字），仍不暴露 `model`；程序逐条核验 a 原任务存在且同父会话、b 已结束不在运行、c 原目标 DeepSeek、d 在该模型实时声明最高档正常结束至少两轮、e 未曾升级（含并发互斥），任一缺失返回 `escalation_rejected` 并列出缺项，不建任务不回落 DeepSeek；目录无千问 max 返回 `escalation_unavailable` 并提示主会话接手。② 任务记录新增最小持久字段 `rounds`（逐轮实际推理等级与结局）与 `escalation: {fromJobId, fromModel, reason, at}`；旧记录缺 `rounds` 按“无法证明”拒绝不猜测；状态编解码兼容旧文件并保留未知字段。③ `shared/suppliers.ts` 新增 `isQwenMaxModelName`（独立片段 `qwen<版本>-max`，允许供应商/路径前缀与日期后缀，排除 qwen-plus/notqwen4-max/qwen4-maxi/非日期后缀），`server/models.ts` 复用 `compareDeepSeekModelNames` 解析实时目录最新千问 max；不写死日期型号。④ 升级任务返工与切源钉定同一千问型号、仅在同型号供应商间切换；旧的无 escalation 标记 qwen/glm 任务仍迁移 DeepSeek；钉定千问下架明确失败。升级任务全部供应商耗尽交回主会话（同机跨主机规则按规则转 Gemini Neon），不能再升级第三个 DSH 模型。⑤ `dsh_pool_status` / `recentJobs` 暴露升级来源、脱敏限长原因、结局状态/返工轮数与逐轮记录；工具说明、系统提示、设置页说明同步，共用分级文字及固定 SHA-256 不变。先红后绿证据与报告见 `artifacts/self-check-133/fix-166/`、`fix-151/report-166.md`（均不入 Git）。
 - `2026-12-23`（派单 154-A 门禁失败续修，基线 dev `d645612` / v0.9.10，先推 dev 再重新走正式发版）：① `tests/server-entry.test.ts:766` 旧标题断言同步为主控批准的本机作用域完整标题，同时断言「仅适用于本机」与「调度模型固定为 DeepSeek」；复核 `git grep -- tests`：无其他旧正向标题或旧常量引用，旧「省略时默认 high」仅为各测试的负向禁止断言。② prune 超时根因实验（证据 `fix-154/evidence-a/rootcause-*.log|json`）：（a）未复现/不成立——给真实入口的 StateStore 加载注入 500ms 延迟，`getSnapshot` 等 `readyPromise`，prune-temp-write 在 read-resolved 后 6–10ms 才开始，stale 正常移除；（b）证实且影响产品——同一 `StateStore.saveBreakerMutation` 真实默认写盘与每 10ms `readFile(state.json)` 轮询并发，100 次写盘 8 次 `EPERM rename` 耗尽有界重试（失败耗时约 353–397ms，无轮询纯写 5 次仅 6–23ms 且全成功）；真实入口注入一次瞬态 EPERM（初始+3 重试共 4 次写尝试）时旧代码 warnings=[]、内存与磁盘 stale 均保留、未降级，恢复写盘后第二次目录刷新自动重试成功；（c）纯负载无轮询/无注入时全部成功，隔离原用例绿，负载可放大延迟/碰撞概率但不是被吞掉的根因。③ 产品修复 `index.server.ts`：新增 `pruneStaleBreakersBestEffort` 统一四处 best-effort prune（catalog onCatalogRefreshed、启动就绪后、供应商变更同步、懒加载刷新），`pruneLogThrottle = createFailureThrottle()`，首条+每第 10 条 `console.warn`（含 xN、`sanitizeLogText(redactHomePath(message))`、≤320），成功 `reset()`，disposed/`write aborted` 忽略；不改 `StateStore` 与 `server/models.ts`。修复后同一注入实验首轮输出 `Stale breaker prune persist failed (x1): EPERM: injected transient write lock`，次轮落盘成功且不重复告警。④ 测试：既有 legacy prune 用例显式注入 StateStore 并在 `getSnapshot` 后 `await stateStore.flush()` 等写队列明确完成信号，删除每 10ms 轮询与自设 2s 截止，活跃保留/stale 移除断言不变；新增延迟加载门控不变量（旧代码即绿）与注入瞬态写盘失败回归（旧代码红：首失败日志 actual=0 expected=1；修复后绿，同时验状态不丢、次轮重试成功、成功重置 x1）。定向 140/140 绿（含完整 `server-entry` 28/28、`state-store`、`model-catalog-callback`、`log-sanitize`、`log-home-redaction-m1`、`deepseek-only`、`errors-and-models`、`dynamic-model-lock`、`audit-143a`、`usage-source`、`prompt-boundary`），typecheck exit0；4 个同步哈希 CPU 子进程 + 2 个 64KiB fsync/rename/读回 I/O 子进程负载下完整 `tests/server-entry.test.ts` 串行重复 10 次全部 28/28 pass、0 次 prune 失败告警，单次墙钟 4.1–9.7s，负载子进程全部自行终止。
 - `2026-12-23`（派单 154-A 发版前提·依赖对齐单独提交）：本机开发/发版宿主已是 Paseo `0.22.3`，`check-host-compile` 要求插件依赖与宿主一致，原精确钉 `0.22.2` 过不了 `release.mjs`。`package.json` 已有的 `@getpaseo/plugin`（dev）与 `@getpaseo/client`（runtime）精确升到 `0.22.3`，`npm install --no-audit --no-fund`（changed 4 packages）更新 `package-lock.json`：仅 `@getpaseo/{client,protocol,relay,plugin}` 四个包的版本/解析地址/完整性变化。两版接口逐字节相同；`paseo-plugin.json.requirements.paseo` 保持 `>=0.22.2`；不改 `scripts/` 母版、不改版本号、不在此提交发版。同步 `OVERVIEW.md` 当前 SDK 版本说明与本档案现时态记录；历史记录及实测证据中的 `0.22.2` 保留。
 - `2026-12-23`（派单 154-A / F-154A-01+F-154A-02，基线 dev `4c9b0a0` / v0.9.10，仅推 dev 不发版）：① F-154A-01——`shared/settings.ts` 把原 `SCHEDULING_THINKING_POLICY` 拆为唯一共用分级文字 `SCHEDULING_THINKING_TIERS`（固定 SHA-256 `ee9d89c6…34c88d8e`）与派发入口专属 `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS`（「通过 dsh_dispatch 派发时省略则默认 high。」）。已核实 `resolveSchedulingThinkingOption` 对已声明档位取最近、等距取更高，明确不支持推理返回 null，共用分级文字按代码实际行为表述。`server/prompt.ts` 的 `buildSchedulingGuidance` 增加仅派发入口使用的 `dispatchEntry` 标记：`dsh_dispatch` 工具描述与系统提示第 7 条携带派发默认；`dsh_followup` 描述只拼 `SCHEDULING_THINKING_TIERS` 并保留「省略则沿用原任务等级」，不再出现旧「省略时默认 high」。`index.server.ts` 的 `dsh_dispatch` 入参 describe 改用两个实际常量。② F-154A-02——系统提示第 6、7 条与 `dsh_dispatch` 描述把本机约束（禁用本机手动 `create_agent`、耗尽交回主会话等）限定为经 `dsh_dispatch` 派发的本机任务（含返工），并写明同机带跨主机主控规则时 `create_agent` 跨主机派单及其推理等级、全部耗尽后的降级按跨主机主控规则执行；作用域文案不写死 `dsh_followup`，保留禁用该工具时提示词不点名它的既有契约。③ 防漂移测试：`deepseek-only`/`errors-and-models`/`dynamic-model-lock`/`server-entry` 改为读取实际导出常量并从实际渲染/工具描述断言；新增固定哈希、派发/返工分流、CHO 渲染无旧措辞与跨主机作用域回归。先红：旧实现上三个单测文件 50 项 6 红、`server-entry` 目标用例 1 红；修复后定向 67/67 与 `server-entry` 目标用例绿。④ 仅改提示词、常量、注释、REQUIREMENTS/OVERVIEW 与测试，未改运行时行为；证据 `artifacts/self-check-133/fix-154/evidence-a/`（不入 Git）。
