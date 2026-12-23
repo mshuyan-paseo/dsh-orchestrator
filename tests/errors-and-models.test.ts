@@ -37,9 +37,9 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_TARGET_MODEL,
   DEFAULT_THINKING_OPTION,
-  SCHEDULING_THINKING_POLICY,
   type OrchestratorSettingsValues,
 } from "../shared/settings.ts";
+import * as schedulingSettings from "../shared/settings.ts";
 import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
 
 test("structured failure classification covers auth, 5xx, ambiguous and hard quota", () => {
@@ -332,12 +332,13 @@ test("orchestrator prompt carries DeepSeek lock, reset anchor and pool status gu
   assert.doesNotMatch(prompt, /之前禁止重试/);
   const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
   assert.match(dispatch, /固定为 DeepSeek/);
-  assert.match(dispatch, /省略时默认 high/);
+  assert.ok(dispatch.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!dispatch.includes("省略时默认 high"));
   assert.match(dispatch, /effectiveThinkingOptionId/);
   assert.match(dispatch, /canDispatch/);
   assert.match(dispatch, /availableSuppliers/);
   assert.doesNotMatch(dispatch, /thinkingOptionId=auto/);
-  assert.match(prompt, /推理等级自主决策（调度模型固定为 DeepSeek/);
+  assert.ok(prompt.includes("7. 推理等级自主决策（仅适用于本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）"));
   assert.match(prompt, /只决定 `thinkingOptionId`/);
   assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
   assert.match(buildFollowupToolDescription(DEFAULT_SETTINGS), /jobId/);
@@ -346,9 +347,10 @@ test("orchestrator prompt carries DeepSeek lock, reset anchor and pool status gu
 test("prompt and tool descriptions guide thinking-level-only selection under the fixed DeepSeek model", () => {
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS);
   assert.match(prompt, /无需顾虑调用费用/);
-  assert.ok(prompt.includes(SCHEDULING_THINKING_POLICY), "协作规范必须逐字携带与 CHO 一致的推理等级口径");
+  assert.ok(prompt.includes(schedulingSettings.SCHEDULING_THINKING_TIERS), "协作规范必须逐字携带两仓共用分级文字");
   assert.match(prompt, /只决定 `thinkingOptionId`/);
-  assert.match(prompt, /省略时默认 high/);
+  assert.ok(prompt.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!prompt.includes("省略时默认 high"));
   assert.match(prompt, /绝不改选其他模型/);
   assert.match(prompt, /all_exhausted/);
   assert.doesNotMatch(prompt, /thinkingOptionId=auto/);
@@ -362,8 +364,9 @@ test("prompt and tool descriptions guide thinking-level-only selection under the
   assert.match(dispatch, /无需顾虑调用费用/);
   assert.match(dispatch, /调度模型固定为 DeepSeek/);
   assert.match(dispatch, /thinkingOptionId/);
-  assert.ok(dispatch.includes(SCHEDULING_THINKING_POLICY));
-  assert.match(dispatch, /省略时默认 high/);
+  assert.ok(dispatch.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(dispatch.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!dispatch.includes("省略时默认 high"));
   assert.match(dispatch, /旧调用若传入 model 会被忽略且不会报错/);
   assert.doesNotMatch(dispatch, /1017|1214|qwen4-max|glm-5/);
   assert.doesNotMatch(dispatch, /可选 model|可选目标模型|自主选择模型/);
@@ -371,7 +374,9 @@ test("prompt and tool descriptions guide thinking-level-only selection under the
   assert.doesNotMatch(dispatch, /默认模型及该模型最高推理档/);
 
   const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
-  assert.ok(followup.includes(SCHEDULING_THINKING_POLICY));
+  assert.ok(followup.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(!followup.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!followup.includes("省略时默认 high"));
   assert.match(followup, /调度模型同样固定为 DeepSeek/);
   assert.match(followup, /thinkingOptionId/);
   assert.match(followup, /省略则沿用原任务等级/);
@@ -671,7 +676,8 @@ test("scheduling prompt ignores non-DeepSeek catalogs and never recommends other
   assert.ok(onlyQwen.includes("不会改用其他模型"));
   assert.ok(!onlyQwen.includes("qwen3-coder-plus"));
   assert.ok(!onlyQwen.includes("gemini-2.5-pro"));
-  assert.ok(onlyQwen.includes(SCHEDULING_THINKING_POLICY));
+  assert.ok(onlyQwen.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(onlyQwen.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
 });
 
 /** Minimal timeline harness for attempt-inspection judgment tests. */

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DispatchInput } from "../server/engine.ts";
 import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrchestratorPrompt } from "../server/prompt.ts";
-import { DEFAULT_SETTINGS, orchestratorSettingsSchema, SCHEDULING_THINKING_POLICY } from "../shared/settings.ts";
+import { DEFAULT_SETTINGS, orchestratorSettingsSchema } from "../shared/settings.ts";
+import * as schedulingSettings from "../shared/settings.ts";
 import { assistantTimeline, createEngineHarness, toolContext, type EngineHarness } from "./helpers.ts";
 
 // 派单 141：调度固定 DeepSeek，只按任务选推理等级。旧 dynamic-model-lock 中“AI 自选模型/
@@ -370,8 +371,9 @@ test("createGuardEnabled=false skips the manual-session guard but keeps managed-
 test("tool descriptions and orchestrator prompt expose DeepSeek lock and thinking-only decisions", () => {
   const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
   assert.ok(dispatch.includes("调度模型固定为 DeepSeek"));
-  assert.ok(dispatch.includes(SCHEDULING_THINKING_POLICY));
-  assert.ok(dispatch.includes("省略时默认 high"));
+  assert.ok(dispatch.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(dispatch.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!dispatch.includes("省略时默认 high"));
   assert.ok(!dispatch.includes("可选 model"));
   assert.ok(!dispatch.includes("自选"));
   assert.ok(!dispatch.includes("deepseek-v4.1-flash-1017"));
@@ -381,12 +383,18 @@ test("tool descriptions and orchestrator prompt expose DeepSeek lock and thinkin
   assert.ok(followup.includes("调度模型同样固定为 DeepSeek"));
   assert.ok(followup.includes("只提高推理等级"));
   assert.ok(followup.includes("忽略且不会报错"));
-  assert.ok(followup.includes(SCHEDULING_THINKING_POLICY));
+  assert.ok(followup.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(!followup.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!followup.includes("省略时默认 high"));
+  assert.ok(followup.includes("省略则沿用原任务等级"));
   assert.ok(!followup.includes("更擅长该任务的模型"));
 
   const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude");
-  assert.ok(prompt.includes("推理等级自主决策（调度模型固定为 DeepSeek，只按任务选档位）"));
-  assert.ok(prompt.includes(SCHEDULING_THINKING_POLICY));
+  assert.ok(prompt.includes("推理等级自主决策（仅适用于本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）"));
+  assert.ok(prompt.includes("调度模型固定为 DeepSeek，只按任务选档位）："));
+  assert.ok(prompt.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+  assert.ok(prompt.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+  assert.ok(!prompt.includes("省略时默认 high"));
   assert.ok(!prompt.includes("自主决策 `model`"));
   assert.ok(!prompt.includes("其他已启用的编程/通用模型可作备选"));
   assert.ok(!prompt.includes("deepseek-v4.1-flash-1017"));

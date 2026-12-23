@@ -35,7 +35,7 @@ import {
   updateRoutingRoles,
   upsertSupplier,
 } from "./shared/contracts.ts";
-import { orchestratorSettings, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
+import { orchestratorSettings, SCHEDULING_DISPATCH_DEFAULT_SEMANTICS, SCHEDULING_THINKING_TIERS, THINKING_LEVELS, type OrchestratorSettingsValues } from "./shared/settings.ts";
 import { resolveRedactedHeaders, sameUrlOrigin } from "./shared/suppliers.ts";
 
 export interface ServerContributionOptions {
@@ -396,7 +396,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
           workspaceId: z.string().trim().min(1).optional().describe("可选工作区 ID，省略则继承当前工作区"),
           // 派单 141：调度模型由服务端 resolveSchedulingModel 锁定为 DeepSeek，工具不再暴露 model。
           // 旧调用仍可能夹带 model：zod object 默认剥离未知键，引擎亦显式忽略，不报错且不改变模型。
-          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），由你按任务复杂度自主决定：只读检索/机械修改 low 或 high，方案已定的实现/写测/常规排障 high，根因不明的疑难/并发与状态机/架构决策/高风险评审 max，拿不准用 high；省略或 auto 默认 high，模型未声明该档时安全映射到最接近的已声明档；模型明确不支持推理时如实返回 thinkingOptionId:null 与 thinkingEnabled:false"),
+          thinkingOptionId: z.enum(THINKING_LEVELS).optional().describe("可选推理等级（auto/off/minimal/low/medium/high/xhigh/max），由你按任务复杂度自主决定（只决定推理等级，不选择模型）：" + SCHEDULING_THINKING_TIERS + SCHEDULING_DISPATCH_DEFAULT_SEMANTICS + "传 auto 等同省略，同样默认 high；模型明确不支持推理时如实返回 thinkingOptionId:null 与 thinkingEnabled:false"),
         }),
         execute: (input, context) => runGatedTool((latest) => engine.dispatchJob(input, context, latest)),
       });

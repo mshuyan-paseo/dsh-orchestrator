@@ -30,11 +30,21 @@ export const DEFAULT_THINKING_OPTION: ThinkingLevel = "high";
 export const DEFAULT_MANUAL_THINKING_OPTION: ThinkingLevel = "auto";
 
 /**
- * 调度推理等级的唯一口径文本（派单 141 §3.1.6 / §3.2.1）。DSH 提示词与工具描述直接使用；
- * cross-host-orchestrator 的提示词逐字保留同一段，两仓测试各有一条断言防止口径漂移。
+ * 两仓唯一共用的推理分级文字（派单 154-A / F-154A-01）：只描述任务复杂度→档位，以及声明了推理档位的
+ * 模型未声明目标档位时的映射（对应 resolveSchedulingThinkingOption：在已声明且属于官方顺序的档位中取
+ * 距离最近者，等距取更高档；明确不支持推理的模型返回 null、不启用推理，不在此映射范围）。本段不含任何
+ * 入口的省略/auto 默认语义。dsh-orchestrator 的提示词/工具描述与 cross-host-orchestrator 的渲染文字
+ * 逐字使用本段；两仓测试对实际导出/实际渲染出的本段文字计算同一个固定 SHA-256（ee9d89c6…34c88d8e）并比对。
  */
-export const SCHEDULING_THINKING_POLICY =
-  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。";
+export const SCHEDULING_THINKING_TIERS =
+  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；模型未声明想要的档位时取最接近的已声明档。";
+
+/**
+ * 派发入口专属默认语义（派单 154-A / F-154A-01）：仅通过 dsh_dispatch 派发、经本机插件调度的任务省略
+ * thinkingOptionId 时默认 high。只允许拼入 dsh_dispatch 的提示词与工具描述；不得进入 dsh_followup（省略
+ * 沿用原任务等级）或 cross-host-orchestrator（手动 create_agent 省略/auto 会落到模型最高档而非 high）。
+ */
+export const SCHEDULING_DISPATCH_DEFAULT_SEMANTICS = "通过 dsh_dispatch 派发时省略则默认 high。";
 export const DEFAULT_DELEGATION_MODE: DelegationMode = "cost_first";
 
 /**

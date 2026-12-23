@@ -165,15 +165,28 @@ push.
   only the concrete delivery/child config uses the mapped declared level). A model explicitly
   marked as non-reasoning by the store returns `null` instead of any nominal level (dispatch
   143-A DSH06), while unknown candidates without declared levels keep the pass-through behavior.
-  The canonical guidance
-  shared verbatim with cross-host-orchestrator is `SCHEDULING_THINKING_POLICY`: bounded read-only
-  search / mechanical edits use low or high; implementation with an agreed plan, writing tests and
-  routine troubleshooting use high; unclear root causes, concurrency/state machines, architecture
-  decisions and high-risk reviews use max; when unsure use high. Prompt, dispatch/follow-up tool
-  descriptions and pool-status description only carry this DeepSeek + reasoning-level guidance;
-  they no longer list other models' specialties, never suggest switching to other models and never
-  hardcode a dated model name. Dynamic prompt context shows only the resolved DeepSeek model and
-  its declared levels. Manual DSH sessions keep their existing behavior: free model choice,
+  The canonical reasoning-tier wording shared verbatim with cross-host-orchestrator is
+  `SCHEDULING_THINKING_TIERS`: bounded read-only search / mechanical edits use low or high;
+  implementation with an agreed plan, writing tests and routine troubleshooting use high;
+  unclear root causes, concurrency/state machines, architecture decisions and high-risk reviews
+  use max; when unsure use high; when the model does not declare the desired level, use the
+  nearest declared level (ties toward the higher level); a model explicitly marked as
+  non-reasoning returns null instead of any nominal level. Both repos' tests hash the actual
+  exported/rendered text and compare it with the same fixed SHA-256
+  (`ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e`). The dispatch-entry
+  omission default is the separate `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS` (omitting
+  `thinkingOptionId` on a `dsh_dispatch` call defaults to `high`); it appears only in the
+  dispatch prompt and dispatch tool description. Follow-up tool descriptions carry only the
+  shared tiers plus “omitted keeps the original task's level” and never the dispatch-only
+  default. Cross-host `create_agent` calls are manual sessions and must pass `thinkingOptionId`
+  explicitly (omission selects the highest level). Items 6 and 7 scope these local-only
+  constraints to tasks dispatched on this host through `dsh_dispatch`; when cross-host controller
+  rules are also present, `create_agent` dispatches to other hosts and post-exhaustion fallback
+  follow those cross-host rules.
+  Prompt, dispatch/follow-up tool descriptions and pool-status description only carry this
+  DeepSeek + reasoning-level guidance; they no longer list other models' specialties, never
+  suggest switching to other models and never hardcode a dated model name. Dynamic prompt
+  context shows only the resolved DeepSeek model and its declared levels. Manual DSH sessions keep their existing behavior: free model choice,
   omitted/`auto` → model's highest level, explicit level validation, and the old managed default
   resolution (`resolveManualDefaultModel`: legacy `defaultModel` → `qwen4-max` → `isDefault` →
   first enabled model).
@@ -382,6 +395,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ### Unreleased
 
+- 派单 154-A（F-154A-01/F-154A-02：拆分两仓唯一共用分级文字与入口专属语义，仅推 dev 不发版）：`shared/settings.ts` 拆为共用 `SCHEDULING_THINKING_TIERS` 与仅派发入口使用的 `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS`；`server/prompt.ts` 仅 `dsh_dispatch` 提示/工具描述带「通过 dsh_dispatch 派发时省略则默认 high。」，`dsh_followup` 只拼分级文字并保留「省略则沿用原任务等级」，不再出现「省略时默认 high」；`index.server.ts` 的 `dsh_dispatch` 入参 describe 改用实际常量。提示词第 6、7 条与 `dsh_dispatch` 描述把本机约束限定为经 `dsh_dispatch` 派发的本机任务，同机带跨主机主控规则时 `create_agent` 跨主机派单及全部耗尽后的降级按跨主机主控规则执行。两仓测试均对实际导出/实际渲染出的分级文字计算固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e` 并比对；只改提示词、常量、注释、文档与测试，未改运行时。
 - 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）：经 `sync-gates --apply --repos dsh-orchestrator` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 DSH `server/log-sanitize.ts`/`redactSecretFromError`/`managed-provider` 等出口继续委托该模块；全量门禁通过（typecheck/build:check/npm test 并行+真实 dsh 串行+UI/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
 - 派单 143-A（audit-142-z1 §3.3 DSH02/03/06/07/08，基线 dev `bdba71d`，仅推 dev 不发版）：① DSH02 既有 DeepSeek 任务钉定——`#resolveSchedulingTarget(models,{pinModel})` 在返工与切源都钉定 `job.targetModel`；目录出现更新 DeepSeek 版本时返工仍只改推理等级；原型号下架时返工返回 `pinned_model_unavailable` 并说明（不改任务/不写返工历史/不换型号），额度失败切源终态 `failed` 并说明且保留原型号运行时；旧 qwen/glm 迁移与新任务规则不变。② DSH03 用量面板——`SupplierStore.resolveSchedulingModelName()` 复用唯一 `resolveSchedulingModel`+`routingRoles.schedulingModel`，`index.server.ts` 用量源 `readPool` 弃用旧手动默认 `resolveEffectiveDefaultModelName()`，“当前活跃路由”报告实际调度 DeepSeek；有启用供应商但无 DeepSeek 时如实显示“无可用 DeepSeek 调度模型”。③ DSH06 非推理模型——真实 SupplierStore `reasoningEfforts:false` 经 `thinkingSupported:false` 显式能力声明传到调度解析，结果 `thinkingOptionId:null`/`thinkingEnabled:false`，任务记录清除名义 high 且运行时只落 `thinkingEnabled:false`（落盘/重载保持），子代理 config 与原地切换不发送 thinkingOption；快照 `effectiveThinkingOptionId` 可空并带 `thinkingEnabled`；推理模型与能力未知的外部目录保持旧语义。④ DSH07 `tests/path-redaction-vectors.test.ts` 显式把 cap 传给 `sanitizeLogText(redactHomePath(...),cap)`，200/500 字截断用例真实触达边界并断言长度 cap+1、省略号、幂等与无残片；旧实现本身正确，此组 60/60 绿。⑤ DSH08 REQ-01 active 验收底线同步 `>=0.22.2`。证据 `artifacts/self-check-133/fix-143a/`（不入 Git）。
 - 派单 140-A 补充（139 只读横扫出口并入 DSH-F1 + 统一验收样例，仅推 dev 不发版）：路径脱敏升级双层——`server/log-sanitize.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫同语义）：引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths`（显示级）全部绝对路径遮罩（主目录类 `~`、其余 `[路径已隐藏]`）。显示级接线：RPC 边界/工具返回、discoveryError 两路、state-store 展示摘要（persistenceError/buildSupplierStatuses/listRecentJobs）、settings-gate、failRequest/failPrompt、engine 用户通知正文；持久化账本与直接 fs 错误日志保持日志级。launcher 内嵌 redactHomePath 同构升级。功能数据显式保留：exportToLocalDsh.backupDir（用户导出目标）、导出 bundle/baseURL/sourceProfile、正常 URL/MIME/命令/纯中文。统一验收：`tests/fixtures/path-redaction-vectors.json` 20 条合成样例仓内副本 + `tests/path-redaction-vectors.test.ts` 逐条 mustNotContain/mustContain/幂等 + 长前缀跨 200/500 截断边界（显示级全样例、日志级主目录类）。先红后绿证据 `artifacts/self-check-133/fix-140a/red-vectors-dsh.log`（38/60 红）→ 60/60 绿（不入 Git）。

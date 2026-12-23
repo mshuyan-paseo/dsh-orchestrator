@@ -15,6 +15,7 @@ import { SupplierStore } from "../server/supplier-store.ts";
 import { exportSuppliersJson, exportToLocalDsh, fetchSupplierModels, getSnapshot, getSupplierRegistry, importSuppliersJson, testSupplierConnection, updateRoutingRoles, upsertSupplier } from "../shared/contracts.ts";
 import { compatForPreset, inferModelDefaults, type ManagedSupplierConfig } from "../shared/suppliers.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import * as schedulingSettings from "../shared/settings.ts";
 import { FakePaseo, waitFor } from "./helpers.ts";
 
 // Keep entry tests hermetic: never scan/probe the real system temp dir.
@@ -2017,12 +2018,17 @@ test("dsh_dispatch/followup schemas drop model and descriptions carry only fixed
       const description = dispatch.description ?? "";
       const followupDescription = followup.description ?? "";
       assert.ok(description.includes("调度模型固定为 DeepSeek"));
-      assert.ok(description.includes("省略时默认 high"));
+      assert.ok(description.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+      assert.ok(description.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+      assert.ok(!description.includes("省略时默认 high"));
       assert.ok(description.includes("旧调用若传入 model 会被忽略且不会报错"));
       assert.ok(!/1017|1214|kimi-k2\.7-code|glm-5\.4|qwen4-max/.test(description), "no hardcoded/stale model names");
       assert.ok(!description.includes("可选 model") && !description.includes("自主选择"));
       assert.ok(followupDescription.includes("调度模型同样固定为 DeepSeek"));
       assert.ok(followupDescription.includes("只提高推理等级、不更换模型"));
+      assert.ok(followupDescription.includes(schedulingSettings.SCHEDULING_THINKING_TIERS));
+      assert.ok(!followupDescription.includes(schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS));
+      assert.ok(!followupDescription.includes("省略时默认 high"));
       assert.ok(!followupDescription.includes("可选 model") && !followupDescription.includes("更擅长"));
       if (disabled.includes("dsh_pool_status")) {
         assert.ok(!description.includes("dsh_pool_status"), "no pointer to a tool the session cannot call");

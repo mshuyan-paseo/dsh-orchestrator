@@ -2,7 +2,7 @@ import type { PluginSessionOpenCapabilities } from "@getpaseo/plugin/server";
 import type { AvailableModel } from "../shared/contracts.ts";
 import type { RoutingRoles } from "../shared/suppliers.ts";
 import { compareDeepSeekModelNames, isDeepSeekModelName } from "../shared/suppliers.ts";
-import { SCHEDULING_THINKING_POLICY, type OrchestratorSettingsValues } from "../shared/settings.ts";
+import { SCHEDULING_DISPATCH_DEFAULT_SEMANTICS, SCHEDULING_THINKING_TIERS, type OrchestratorSettingsValues } from "../shared/settings.ts";
 import { isDshProvider } from "./models.ts";
 
 /** Orchestrator tools the plugin can attach to a session, in injection order. */
@@ -78,12 +78,15 @@ export function quotePromptJsonLiteral(value: string): string {
 }
 
 /**
- * 派单 141：调度模型由程序固定为 DeepSeek，提示词只提供“当前实时解析到哪个 DeepSeek 模型、
- * 它实际声明了哪些推理档位”以及统一的等级决策口径。绝不列其他模型的擅长项，也不引导 AI
+ * 派单 141 / 154-A：调度模型由程序固定为 DeepSeek，提示词只提供“当前实时解析到哪个 DeepSeek 模型、
+ * 它实际声明了哪些推理档位”以及两仓共用的分级文字。绝不列其他模型的擅长项，也不引导 AI
  * 自选/改选模型；模型名来自实时目录并做单行清洗，不含写死的日期后缀。
+ * `dispatchEntry` 仅在 dsh_dispatch 派发的提示词/工具描述上传 true，用来追加派发入口专属的
+ * 省略默认 high 语义；dsh_followup 与跨主机主控（手动 create_agent）不经过该默认语义。
  */
-function buildSchedulingGuidance(context?: DynamicPromptContext): string {
-  const decisionPolicy = `推理等级由你根据任务复杂度自主决定（只决定 \`thinkingOptionId\`，不选择模型）：${SCHEDULING_THINKING_POLICY}`;
+function buildSchedulingGuidance(context?: DynamicPromptContext, options: { dispatchEntry?: boolean } = {}): string {
+  const dispatchDefault = options.dispatchEntry ? SCHEDULING_DISPATCH_DEFAULT_SEMANTICS : "";
+  const decisionPolicy = `推理等级由你根据任务复杂度自主决定（只决定 \`thinkingOptionId\`，不选择模型）：${SCHEDULING_THINKING_TIERS}${dispatchDefault}`;
   const models = context?.availableModels;
   const deepSeekModels = (models ?? [])
     .filter((model) => isDeepSeekModelName(model.modelName))
@@ -126,11 +129,11 @@ export function buildDispatchToolDescription(
     : "派发结果会写明实际使用的 DeepSeek 模型、生效推理等级与可用性；";
   return (
     "将常规检索、编码实现、重构、排障或测试验证委托给 DSH 子代理以节省主会话额度。" +
-    `${buildSchedulingGuidance(catalogContext)}` +
+    `${buildSchedulingGuidance(catalogContext, { dispatchEntry: true })}` +
     `插件会按供应商健康度与优先级为同一 DeepSeek 模型选源（${permission}），在 429 限流或配额耗尽时只在该 DeepSeek 模型的其他可用供应商间自动切源。` +
-    "DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用，你只需根据任务复杂度选择 thinkingOptionId：宁可一次给足推理深度避免降档返工，但不要一律拉满；省略时默认 high。" +
+    "DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用，你只需根据任务复杂度选择 thinkingOptionId：宁可一次给足推理深度避免降档返工，但不要一律拉满。" +
     availability +
-    "若该 DeepSeek 模型的全部供应商耗尽会返回 all_exhausted 并附 <nextResetAt> 作为预计自动恢复参考；此时必须由主会话直接接手，绝不改选其他模型。" +
+    "若该 DeepSeek 模型的全部供应商耗尽会返回 all_exhausted 并附 <nextResetAt> 作为预计自动恢复参考；在本机经 dsh_dispatch 派发的任务中此时必须由主会话直接接手，绝不改选其他模型（若当前会话同时带有跨主机主控规则，跨主机主控用 create_agent 派往其他主机的会话及全部耗尽后的降级按跨主机主控规则执行）。" +
     "请在 prompt 中写明清晰范围、约束、验收命令，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。"
   );
 }
@@ -140,7 +143,7 @@ export function buildFollowupToolDescription(_settings: OrchestratorSettingsValu
     "对已结束的 DSH 任务（传入 jobId）发起验收返工或微调，优先复用原子代理上下文继续执行，" +
     "同时保留插件的自动切源、熔断保护与完成回调。" +
     "调度模型同样固定为 DeepSeek（实时目录解析，设置指定可用 DeepSeek 时优先，否则取最新版本）；旧调用传入的 model 会被忽略且不会报错，返回值写明实际使用的模型。" +
-    `返工只能调整推理等级：可按需传入 \`thinkingOptionId\` 提高该任务的等级，省略则沿用原任务等级（旧任务缺失/auto 时默认 high）。${SCHEDULING_THINKING_POLICY}` +
+    `返工只能调整推理等级：可按需传入 \`thinkingOptionId\` 提高该任务的等级，省略则沿用原任务等级（旧任务缺失/auto 时默认 high）。${SCHEDULING_THINKING_TIERS}` +
     "返工升级只提高推理等级、不更换模型；已是该模型最高档仍不达标时，由主会话重审方案或直接接手，不要反复同配硬磨。" +
     "建议同一任务最多返工 1~2 轮。"
   );
@@ -285,7 +288,7 @@ export function buildOrchestratorPrompt(
     `3. 工具选择：常规代码检索、源码摸底、独立实现与测试验证优先用 \`dsh_dispatch\`，不要优先使用${describeBuiltinSubagentTools(provider)}；后者只留给生图或确实需要主会话强推理/原生专用能力的子任务。`,
     `4. 规划/执行双阶段：\n   - 规划阶段（只读取证）：需要大范围阅读源码或日志（${tier.readThreshold}）时，直接调用 \`dsh_dispatch\` 派发只读摸底（明确严禁改文件，要求按“文件路径 + 行号 + 结论”精简回报），保护规划上下文。\n   - 执行阶段：${tier.smallEdit}由原生执行阶段直接改；中等及以上修改/新建功能/跑测试，必须在执行计划中写清“调用 \`dsh_dispatch\` 委派实施 + 完成后检查 diff 与测试验收”，禁止跳过委派自己逐个编辑。`,
     `5. 交接单与验收闭环（主会话对最终结果负责）：\n   - 派发 brief 写明：任务目标、目标文件/范围、约束边界、验收命令、“遇到歧义或阻塞立刻停手汇报不要瞎猜”，以及要求汇报“修改了哪些文件 + 实际运行了什么验证命令与结果”。\n   - 子代理回报后，主会话必须核查真实文件改动（如 \`git diff\`）或测试证据，不可轻信口头摘要。只有 1~5 行明显笔误可直接顺手修完；${rework}`,
-    `6. 池状态与可用性检查：\n   - ${poolCheck}\n   - 严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问 DSH 子代理——必须通过 ${channel}，由插件自动锁定 DeepSeek 调度模型、按任务选择推理等级、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 一旦派发返回 \`status: "all_exhausted"\` 或 \`status: "no_models"\`（没有可用 DeepSeek，或其全部供应商耗尽）或收到全耗尽通知，**当前任务**立即交回主会话直接完成，不要死循环重试，也绝不改用其他模型；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。${recheck}`,
-    `7. 推理等级自主决策（调度模型固定为 DeepSeek，只按任务选档位）：${buildSchedulingGuidance(catalogContext)} DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用；宁可一次给足推理档位避免返工，但不要一律拉满，拿不准用 high。若派发或返工返回 \`all_exhausted\`（该 DeepSeek 模型的全部供应商均已熔断或耗尽）或 \`no_models\`（实时目录没有可用 DeepSeek），立即由主会话直接接手，绝不改选其他模型，也不要死循环重试。`,
+    `6. 池状态与可用性检查（以下第 6、7 条约束只针对本机、经本插件 \`dsh_dispatch\` 派发的本机任务（含其返工）；若会话同时带有跨主机主控规则，用 \`create_agent\` 派往其他主机的会话及全部耗尽后的降级按跨主机主控规则执行）：\n   - ${poolCheck}\n   - 在本机经本插件调度 DSH 的任务中，严禁对 \`dsh\` / \`dsh-managed\` 手动调用 \`create_agent\`，也严禁直接用 \`send_agent_prompt\` 追问由本插件派出的 DSH 子代理——本机调度必须通过 ${channel}，由插件自动锁定 DeepSeek 调度模型、按任务选择推理等级、${permission}与自动切源。\n   - 成功派发后立即结束本轮等待自动唤醒，不要轮询；互不修改同一文件的并行任务可在同一轮连续派发后一起等回调。\n   - 本机 ${channel} 一旦返回 \`status: "all_exhausted"\` 或 \`status: "no_models"\`（本机目录没有可用 DeepSeek，或其全部供应商耗尽）或收到全耗尽通知，**当前本机任务**立即交回主会话直接完成，不要死循环重试，也绝不改用其他模型；由于用户随时可能增删改供应商或手动清熔断，**不要据此永久放弃 DSH**（\`<nextResetAt>\` 仅作为当前已熔断源的预计自动恢复参考）。若当前会话同时带有跨主机主控规则，本插件的本机约束不覆盖跨主机主控：主控用 \`create_agent\` 派往其他主机的 \`dsh-managed\` 执行会话，以及本机 DSH 不可用/无可用 DeepSeek/全部供应商耗尽后的降级，均按跨主机主控规则执行（包括按跨主机主控规则降级到其指定的备选执行器）。${recheck}`,
+    `7. 推理等级自主决策（仅适用于本机、经本插件 \`dsh_dispatch\` 派发的本机任务（含其返工）；调度模型固定为 DeepSeek，只按任务选档位）：${buildSchedulingGuidance(catalogContext, { dispatchEntry: true })} DSH 的 DeepSeek 供应商额度充裕、无需顾虑调用费用；宁可一次给足推理档位避免返工，但不要一律拉满，拿不准用 high。若本机经 ${channel} 派发或返工返回 \`all_exhausted\`（该 DeepSeek 模型的全部供应商均已熔断或耗尽）或 \`no_models\`（实时目录没有可用 DeepSeek），该本机任务立即由主会话直接接手，绝不改选其他模型，也不要死循环重试；若当前会话同时带有跨主机主控规则，本插件的约束不覆盖跨主机主控：用 \`create_agent\` 派往其他主机的 \`dsh-managed\` 执行会话及其推理等级按跨主机主控规则执行，本机 DSH 不可用/该 DeepSeek 全部供应商耗尽后的降级也按跨主机主控规则执行（包括按跨主机主控规则降级到其指定的备选执行器）。`,
   ].join("\n");
 }

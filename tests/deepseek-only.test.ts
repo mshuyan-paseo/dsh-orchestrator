@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrches
 import { StateStore, type ManagedJob } from "../server/state-store.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION } from "../shared/settings.ts";
+import * as schedulingSettings from "../shared/settings.ts";
 import { inferModelDefaults } from "../shared/suppliers.ts";
 import { createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
 
@@ -22,9 +24,8 @@ interface RolesView {
   schedulingModel?: string;
 }
 
-/** 与两仓提示词共同约束一致的推理等级口径（派单 141 第 3.1.6 / 3.2.1 条）。 */
-const THINKING_POLICY_CLAUSE =
-  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。";
+/** 两仓唯一共用分级文字的固定 SHA-256（派单 154-A）；不在测试里抄写文案。 */
+const DSH_THINKING_TIERS_SHA256 = "ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e";
 
 function entry(supplier: string, modelName: string, levels: readonly string[] = DS_DECLARED) {
   return {
@@ -561,7 +562,7 @@ test("提示词、工具描述与状态说明只保留 DeepSeek 推理等级决�
   const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS, ctx);
   const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
   for (const [label, text] of [["prompt", prompt], ["dispatch", dispatch], ["followup", followup]] as const) {
-    assert.ok(text.includes(THINKING_POLICY_CLAUSE), `${label} 必须携带统一推理等级口径`);
+    assert.ok(text.includes(schedulingSettings.SCHEDULING_THINKING_TIERS), `${label} 必须渲染实际导出的共用分级文字`);
     assert.ok(text.includes("DeepSeek"), `${label} 必须说明固定 DeepSeek`);
     assert.ok(!text.includes("1017"), `${label} 不得写死带日期的模型名`);
     for (const old of [
@@ -584,6 +585,47 @@ test("提示词、工具描述与状态说明只保留 DeepSeek 推理等级决�
   assert.ok(!dispatch.includes("qwen4-max"));
   assert.ok(!dispatch.includes("glm-5.4"));
   assert.ok(prompt.includes("旧调用") || prompt.includes("忽略"), "应说明旧 model 参数被忽略且不报错");
+});
+
+test("R51-drift: actual exported tier wording matches the fixed cross-repo SHA-256 and dispatch-only default stays out of followup", () => {
+  const tiers = schedulingSettings.SCHEDULING_THINKING_TIERS;
+  const dispatchDefault = schedulingSettings.SCHEDULING_DISPATCH_DEFAULT_SEMANTICS;
+  assert.equal(typeof tiers, "string");
+  assert.equal(createHash("sha256").update(tiers, "utf8").digest("hex"), DSH_THINKING_TIERS_SHA256, "actual exported tier wording must match the shared cross-repo hash");
+  assert.equal(dispatchDefault, "通过 dsh_dispatch 派发时省略则默认 high。", "dispatch-only omission semantics must be its own constant");
+  const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude");
+  const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
+  const followup = buildFollowupToolDescription(DEFAULT_SETTINGS);
+  for (const [label, text] of [["prompt", prompt], ["dispatch", dispatch], ["followup", followup]] as const) {
+    assert.ok(text.includes(tiers), `${label} 必须原样包含实际导出的共用分级文字`);
+    assert.ok(!text.includes("省略时默认 high"), `${label} 不得再出现旧的省略时默认 high 措辞`);
+  }
+  for (const [label, text] of [["prompt", prompt], ["dispatch", dispatch]] as const) {
+    assert.ok(text.includes(dispatchDefault), `${label} 属于派发入口，必须写明 dsh_dispatch 省略默认 high`);
+  }
+  assert.ok(!followup.includes(dispatchDefault), "返工入口不得携带仅属于 dsh_dispatch 的省略默认语义");
+  assert.ok(followup.includes("省略则沿用原任务等级"), "返工必须保留省略沿用原任务等级");
+  assert.ok(followup.includes("（旧任务缺失/auto 时默认 high）"), "返工旧任务缺失/auto 的默认仍如实说明");
+});
+
+test("F-154A-02: DSH prompt scopes local-only constraints to this host's dsh_dispatch tasks and defers cross-host create_agent/fallback to cross-host controller rules", () => {
+  const prompt = buildOrchestratorPrompt(DEFAULT_SETTINGS, "claude");
+  const start6 = prompt.indexOf("6. 池状态与可用性检查");
+  const start7 = prompt.indexOf("7. 推理等级自主决策");
+  assert.ok(start6 >= 0 && start7 > start6, "items 6 and 7 must both be rendered in order");
+  const item6 = prompt.slice(start6, start7);
+  const item7 = prompt.slice(start7);
+  assert.ok(item6.includes("只针对本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）"));
+  assert.ok(item6.includes("在本机经本插件调度 DSH 的任务中，严禁对 `dsh` / `dsh-managed` 手动调用 `create_agent`"));
+  assert.ok(item6.includes("若当前会话同时带有跨主机主控规则，本插件的本机约束不覆盖跨主机主控"));
+  assert.ok(item6.includes("主控用 `create_agent` 派往其他主机的 `dsh-managed` 执行会话，以及本机 DSH 不可用/无可用 DeepSeek/全部供应商耗尽后的降级，均按跨主机主控规则执行"));
+  assert.ok(item6.includes("降级到其指定的备选执行器"));
+  assert.ok(item7.includes("推理等级自主决策（仅适用于本机、经本插件 `dsh_dispatch` 派发的本机任务（含其返工）"));
+  assert.ok(item7.includes("若当前会话同时带有跨主机主控规则，本插件的约束不覆盖跨主机主控"));
+  assert.ok(item7.includes("用 `create_agent` 派往其他主机的 `dsh-managed` 执行会话及其推理等级按跨主机主控规则执行"));
+  assert.ok(item7.includes("本机 DSH 不可用/该 DeepSeek 全部供应商耗尽后的降级也按跨主机主控规则执行"));
+  const dispatch = buildDispatchToolDescription(DEFAULT_SETTINGS);
+  assert.ok(dispatch.includes("若当前会话同时带有跨主机主控规则，跨主机主控用 create_agent 派往其他主机的会话及全部耗尽后的降级按跨主机主控规则执行"));
 });
 
 test("旧设置文档与导出包兼容：旧三字段与自定义数据不丢，缺失新字段时读取/合并导入均安全", async () => {
