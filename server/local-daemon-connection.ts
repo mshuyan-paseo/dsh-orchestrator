@@ -21,7 +21,8 @@
  * → 127.0.0.1:6767. Owner IPC prefers paseo.pid `ownerEndpoint` (published by
  * 0.22.0+ supervisors); when absent, the supervised worker's private
  * `worker-owner-endpoint.json` compat record (`COMPAT(legacySupervisorOwnerEndpoint)`,
- * retained in Paseo 0.22.2 until 2027-06-15) is adopted fail-closed (supervisorPid +
+ * retained through Paseo 0.22.3 — first observed in 0.22.2 — until 2027-06-15) is adopted
+ * fail-closed (supervisorPid +
  * serverId must match paseo.pid, the publishing worker must be alive, and the
  * endpoint passes the same local-IPC validation). Every listen value is
  * comma-split (Paseo multi-listen, e.g.
@@ -374,7 +375,7 @@ const defaultProcessAliveProbe: ProcessAliveProbe = (pid) => {
 /**
  * Fail-safe read of `<home>/worker-owner-endpoint.json`, the private record a
  * supervised worker publishes under `COMPAT(legacySupervisorOwnerEndpoint)`
- * (still retained by Paseo 0.22.2 until 2027-06-15) when a supervisor omits
+ * (retained in Paseo 0.22.2 and still present in 0.22.3 until 2027-06-15) when a supervisor omits
  * `ownerEndpoint` from paseo.pid and records only the TCP listener.
  *
  * Mirrors the host's `withWorkerOwnerEndpoint` adoption rules: ONLY when

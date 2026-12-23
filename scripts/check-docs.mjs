@@ -70,8 +70,9 @@ if (!existsSync(overviewPath)) errors.push(`OVERVIEW.md missing: ${overviewPath}
 else {
   const text = readFileSync(overviewPath, 'utf8');
   // Dispatch 143-M M05: exclude only REAL historical sections, not "everything after the first
-  // version-looking heading". dsh-orchestrator keeps a stray `## v0.7.5 — …` historical note in
-  // the middle of OVERVIEW.md followed by a present-tense `## SDK 0.22.2 pin` section; the old
+  // version-looking heading". dsh-orchestrator kept a stray `## v0.7.5 — …` historical note in
+  // the middle of OVERVIEW.md followed by a present-tense `## SDK 0.22.3 pin` section (dispatch-time
+  // observation was 0.22.2; the heading tracks package.json's pin); the old
   // slice-at-first-version-heading rule skipped that present-tense section entirely. Rules:
   //  - `## Version notes` / `## 版本说明` / trailing `## Unreleased` start trailing history
   //    (excluded to EOF);

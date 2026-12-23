@@ -35,17 +35,27 @@
  * error text passed through verbatim).
  * Usage: node scripts/check-host-compile.mjs [pluginDir] [--managed-install]
  *
- * --managed-install (dispatch 34-S5 addendum): simulates the MANAGED install
- * shape before compiling — the plugin dir is copied to a temp dir (node_modules
- * and .git excluded), `npm ci --omit=dev` (the manifest build command) runs
- * there, and the REAL host compiler compiles THAT tree. This catches dev-only
- * type dependencies that the dev tree hides but a managed install omits
- * (e.g. @getpaseo/protocol 0.22.0's ws-outbound.aot.d.ts importing "zod-aot").
- * In this mode the installed-@getpaseo/plugin equality precheck is skipped:
- * managed installs intentionally omit the host-externalized SDK devDep, and
- * the daemon load path performs no such check either. Runtime-declared
- * @getpaseo/* dependencies are still verified at their declared versions.
- * The temp tree is removed on exit (every exit path).
+ * Manifest build contract (154-B / v0.3.1, verified against Paseo 0.22.3):
+ *   The real host reads paseo-plugin.json `build` as argv arrays
+ *   (`utils/spawn.js` -> `preparation-build.js runPluginBuild`), runs each in order
+ *   with cwd = the freshly installed plugin directory and the daemon environment,
+ *   and only then compiles/loads it. When `build` is absent the host installs
+ *   NOTHING. Static rules fail both normal and managed runs before compilation:
+ *     - runtime package.json `dependencies` non-empty but no manifest install
+ *       command (npm ci/install/i) => FAIL;
+ *     - a build command runs a repository-local script (node/python/... file,
+ *       package-manager script runner, or repo-local executable/path) => FAIL.
+ *
+ * --managed-install (dispatch 34-S5 addendum, host-faithful since 154-B/v0.3.1):
+ *   simulates the MANAGED install before compiling — copies the plugin to a temp
+ *   dir OUTSIDE the repo (any node_modules and .git segment excluded), asserts
+ *   the clean copy has no node_modules and cannot resolve through the original
+ *   repo's node_modules, executes the manifest `build` argv arrays literally and
+ *   sequentially in that copy (no hardcoded npm flags; no build => zero installs),
+ *   and compiles THAT tree with the REAL host compiler. Catches both dev-only
+ *   type deps hidden by the dev tree and undeclared runtime deps the host never
+ *   installed. In this mode installed-@getpaseo/plugin equality is skipped
+ *   (runtime deps are verified instead); the temp tree is removed on exit.
  *
  * Known tradeoff (GATE-REDESIGN §1): dist/server/server/plugins/compiler-build.js is
  * an internal host path, not public API. A host upgrade that moves it fails LOUDLY
@@ -60,6 +70,8 @@ import { pathToFileURL } from 'node:url';
 const ARGS = process.argv.slice(2);
 const MANAGED_FLAG = '--managed-install';
 const MANAGED_MARK = 'PASEO_HOST_COMPILE_MANAGED';
+const MANAGED_LABEL = 'PASEO_HOST_COMPILE_MANAGED_LABEL';
+const MANIFEST_FILE = 'paseo-plugin.json';
 let PLUGIN_DIR = path.resolve(ARGS.find((arg) => !arg.startsWith('--')) ?? process.cwd());
 const COMPILER_REL = path.join('dist', 'server', 'server', 'plugins', 'compiler-build.js');
 const INNER_MARK = 'PASEO_HOST_COMPILE_INNER';
@@ -71,6 +83,101 @@ function fail(msg) {
 
 function readJson(p) {
   return JSON.parse(readFileSync(p, 'utf8'));
+}
+
+function pathWithin(root, candidate) {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function isNpmInstallCommand(command) {
+  const exe = path.basename(command[0]).toLowerCase();
+  if (!['npm', 'npm.cmd', 'npm.exe'].includes(exe)) return false;
+  if (!['ci', 'install', 'i'].includes(String(command[1] ?? '').toLowerCase())) return false;
+  const noInstall = new Set(['--dry-run', '--package-lock-only', '--lockfile-only', '--help', '-h', '--version', '-v']);
+  return !command.slice(2).some((arg) => {
+    const flag = String(arg).toLowerCase();
+    return noInstall.has(flag) || flag.startsWith('--dry-run=');
+  });
+}
+
+const SCRIPT_EXT_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts|py|rb|pl|php|sh|bash|zsh|ps1|bat|cmd)$/i;
+const SCRIPT_INTERPRETERS = new Set(['node', 'nodejs', 'tsx', 'ts-node', 'bun', 'deno', 'python', 'python3', 'py', 'ruby', 'perl', 'php', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd']);
+const PACKAGE_RUNNERS = new Set(['npm', 'npx', 'pnpm', 'pnpm.cmd', 'yarn', 'yarn.cmd', 'yarnpkg', 'bun', 'bun.exe']);
+
+/**
+ * Returns a quoted offending script/runner description when a manifest build command would execute
+ * repository-local code, otherwise null. Dependency installation itself stays allowed.
+ */
+function repositoryLocalScript(command, pluginDir) {
+  const rawExe = command[0];
+  const lowerExe = path.basename(rawExe).toLowerCase();
+  const base = lowerExe.replace(/\.(?:exe|cmd|bat)$/i, '');
+  if (PACKAGE_RUNNERS.has(lowerExe)) {
+    const sub = String(command[1] ?? '').toLowerCase();
+    if (base === 'npm' && ['ci', 'install', 'i'].includes(sub)) return null;
+    if (base === 'pnpm' && ['install', 'i'].includes(sub)) return null;
+    if (base === 'yarn' && ['install'].includes(sub)) return null;
+    return `via package script runner ${JSON.stringify([rawExe, command[1] ?? ''].filter(Boolean).join(' '))}`;
+  }
+  if (SCRIPT_INTERPRETERS.has(base)) {
+    for (const arg of command.slice(1)) {
+      if (typeof arg !== 'string' || arg.length === 0 || arg.startsWith('-')) continue;
+      if (process.platform === 'win32' && /^\/[a-z?]/i.test(arg)) continue; // cmd.exe switches such as /c
+      const candidate = path.resolve(pluginDir, arg);
+      if (pathWithin(pluginDir, candidate) && (existsSync(candidate) || SCRIPT_EXT_RE.test(arg))) return JSON.stringify(arg);
+    }
+    return null;
+  }
+  if (path.isAbsolute(rawExe) || rawExe.includes('/') || rawExe.includes('\\')) {
+    const candidate = path.resolve(pluginDir, rawExe);
+    if (pathWithin(pluginDir, candidate) && (existsSync(candidate) || SCRIPT_EXT_RE.test(rawExe))) return JSON.stringify(rawExe);
+  }
+  for (const arg of command.slice(1)) {
+    if (typeof arg !== 'string' || arg.startsWith('-')) continue;
+    if ((arg.includes('/') || arg.includes('\\') || SCRIPT_EXT_RE.test(arg)) && SCRIPT_EXT_RE.test(arg)) {
+      const candidate = path.resolve(pluginDir, arg);
+      if (pathWithin(pluginDir, candidate)) return JSON.stringify(arg);
+    }
+  }
+  return null;
+}
+
+/** Mirrors host readPluginManifest build shape + enforces the pre-install static safety contract. */
+function readManifestBuildPlan(pluginDir) {
+  let manifest;
+  try {
+    manifest = readJson(path.join(pluginDir, MANIFEST_FILE));
+  } catch (e) {
+    fail(`manifest: cannot read ${MANIFEST_FILE} in ${pluginDir}: ${e.message}`);
+  }
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) fail('manifest: paseo-plugin.json must be a JSON object');
+  let build = [];
+  if (Object.prototype.hasOwnProperty.call(manifest, 'build')) {
+    if (!Array.isArray(manifest.build) || manifest.build.length === 0) fail('manifest: build must be a non-empty array of argv arrays when present');
+    build = manifest.build.map((command, index) => {
+      if (!Array.isArray(command) || command.length === 0 || command.some((arg) => typeof arg !== 'string' || arg.trim().length === 0)) {
+        fail(`manifest: build[${index}] must be a non-empty argv array of non-blank strings`);
+      }
+      return command;
+    });
+  }
+  for (const command of build) {
+    const reason = repositoryLocalScript(command, pluginDir);
+    if (reason) fail(`manifest: build command ${JSON.stringify(command)} executes repository-local script ${reason}; managed builds may not run repository scripts`);
+  }
+  let pkg;
+  try {
+    pkg = readJson(path.join(pluginDir, 'package.json'));
+  } catch (e) {
+    fail(`cannot read package.json in ${pluginDir}: ${e.message}`);
+  }
+  const runtimeDeps = pkg.dependencies && typeof pkg.dependencies === 'object' && !Array.isArray(pkg.dependencies) ? Object.keys(pkg.dependencies) : [];
+  const installCommands = build.filter(isNpmInstallCommand);
+  if (runtimeDeps.length > 0 && installCommands.length === 0) {
+    fail(`manifest: runtime dependencies [${runtimeDeps.join(', ')}] are declared but ${MANIFEST_FILE} build has no dependency installation command (host would install nothing)`);
+  }
+  return { build, runtimeDeps, installCount: installCommands.length };
 }
 
 function isServerDir(dir) {
@@ -255,6 +362,55 @@ function locateHost(declared) {
   fail(`no host @getpaseo/server matches declared @getpaseo/plugin=${declared}; candidates:\n  ${found.map((c) => `${c.dir} -> ${c.version}`).join('\n  ')}\nset PASEO_SERVER_DIR`);
 }
 
+function quoteCmdToken(token) {
+  const text = String(token);
+  if (text.length === 0) return '""';
+  if (/^[A-Za-z0-9_./:=+@-]+$/.test(text)) return text;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function runManifestCommand(command, cwd, env) {
+  const options = { cwd, env, encoding: 'utf8', windowsHide: true, timeout: 600000, maxBuffer: 64 * 1024 * 1024 };
+  const lower = path.basename(command[0]).toLowerCase();
+  if (process.platform === 'win32' && (lower === 'npm' || lower === 'npm.cmd' || lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
+    const executable = lower === 'npm' ? 'npm.cmd' : command[0];
+    const line = [executable, ...command.slice(1)].map(quoteCmdToken).join(' ');
+    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', line], options);
+  }
+  return spawnSync(command[0], command.slice(1), { ...options, shell: false });
+}
+
+function tailText(value, maxChars = 8000) {
+  const text = String(value ?? '').trimEnd();
+  return text.length > maxChars ? `…${text.slice(-maxChars)}` : text;
+}
+
+/**
+ * Host-faithful build: execute manifest argv arrays literally, in order, cwd=clean temp copy.
+ * No implicit install and no extra npm flags. Returns the label used in the PASS line.
+ */
+function executeManifestBuild(plan, cwd) {
+  const env = { ...process.env };
+  delete env.NODE_PATH; // never let an ambient module path mask a missing dependency
+  console.log(`[check-host-compile] managed-install: build runtime node ${process.version}; manifest commands=${plan.build.length}`);
+  if (plan.build.length === 0) {
+    console.log('[check-host-compile] managed-install: manifest build not declared; no dependency install executed');
+    return 'no-build';
+  }
+  for (const command of plan.build) {
+    const printable = JSON.stringify(command);
+    console.log(`[check-host-compile] managed-install: run ${printable}`);
+    const result = runManifestCommand(command, cwd, env);
+    const out = [result.stdout, result.stderr].map((v) => String(v ?? '').trim()).filter(Boolean).join('\n');
+    if (out) console.log(`[check-host-compile] managed-install: output of ${printable}\n${tailText(out)}`);
+    if (result.error || result.status !== 0) {
+      fail(`managed-install: manifest build command ${printable} failed (${result.error ? `failed to start: ${result.error.message}` : `exit ${result.status}`}):\n${tailText(out)}`);
+    }
+    console.log(`[check-host-compile] managed-install: OK ${printable}`);
+  }
+  return 'manifest-build';
+}
+
 async function inner(compilerPath, serverDir, declared) {
   let hostVersion;
   try {
@@ -266,8 +422,8 @@ async function inner(compilerPath, serverDir, declared) {
     fail(`version mismatch: host @getpaseo/server=${hostVersion} but repo declares @getpaseo/plugin=${JSON.stringify(declared)} (must be exactly equal; range declarations are not accepted — they release in sync)`);
   }
   // v3-r3 S1: installed SDK must equal host too (stale node_modules cannot ride on a
-  // matching declaration). Managed-install mode skips this precheck: npm ci --omit=dev
-  // intentionally omits the host-externalized @getpaseo/plugin devDep, and the daemon
+  // matching declaration). Managed-install mode skips this precheck: the manifest build
+  // intentionally installs only runtime dependencies (the host externalizes @getpaseo/plugin), and the daemon
   // load path performs no such check. Runtime-declared @getpaseo/* deps are verified instead.
   let installedLabel;
   if (process.env[MANAGED_MARK]) {
@@ -277,14 +433,14 @@ async function inner(compilerPath, serverDir, declared) {
       if (!declaredRuntime) continue;
       const manifest = path.join(PLUGIN_DIR, 'node_modules', name, 'package.json');
       if (!existsSync(manifest)) {
-        fail(`managed-install: runtime dependency ${name}=${declaredRuntime} is missing after npm ci --omit=dev`);
+        fail(`managed-install: runtime dependency ${name}=${declaredRuntime} is missing after manifest build`);
       }
       const runtimeVersion = readJson(manifest).version;
       if (runtimeVersion !== declaredRuntime) {
         fail(`managed-install: runtime dependency ${name} installed ${runtimeVersion} != declared ${declaredRuntime}`);
       }
     }
-    installedLabel = 'omit-dev';
+    installedLabel = process.env[MANAGED_LABEL] || 'manifest-build';
   } else {
     const installed = installedSdkVersion();
     if (installed.version !== hostVersion) {
@@ -304,7 +460,7 @@ async function inner(compilerPath, serverDir, declared) {
   }
   try {
     const result = await mod.compileDirectoryPlugin(PLUGIN_DIR, hostVersion);
-    const managedTag = process.env[MANAGED_MARK] ? ' managed-install=ci-omit-dev' : '';
+    const managedTag = process.env[MANAGED_MARK] ? ` managed-install=${process.env[MANAGED_LABEL] || 'manifest-build'}` : '';
     console.log(`[check-host-compile] PASS host=${hostVersion} installedSdk=${installedLabel}${managedTag} id=${result.manifest.id} clientBytes=${result.clientBundle?.length ?? 0} serverBytes=${result.serverBundle?.length ?? 0} compileMs=${Date.now() - t0}`);
     process.exit(0);
   } catch (error) {
@@ -313,11 +469,18 @@ async function inner(compilerPath, serverDir, declared) {
   }
 }
 
-// --managed-install: copy the plugin dir to a temp tree, run npm ci --omit=dev
-// there, then run the normal locate/compile flow against THAT tree. The outer
+// Static manifest safety: applies to normal dev-tree checks too, before any compile.
+const manifestPlan = readManifestBuildPlan(PLUGIN_DIR);
+
+// --managed-install: copy the plugin dir to a temp tree OUTSIDE the repo, verify
+// it starts with zero node_modules and cannot resolve through the original repo's
+// node_modules, execute the manifest `build` argv arrays literally (no build =>
+// install nothing), then run the normal locate/compile flow against THAT tree. The outer
 // process owns the temp tree; the Electron-as-node inner child inherits the
 // MANAGED_MARK env and never re-creates or removes it.
 if (ARGS.includes(MANAGED_FLAG) && !process.env[INNER_MARK]) {
+  const originalReal = realpathSync(PLUGIN_DIR);
+  const originalModules = path.join(originalReal, 'node_modules');
   const tempRoot = mkdtempSync(path.join(tmpdir(), 'paseo-managed-'));
   process.on('exit', () => {
     try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -332,18 +495,15 @@ if (ARGS.includes(MANAGED_FLAG) && !process.env[INNER_MARK]) {
     },
   });
   console.log(`[check-host-compile] managed-install: copied plugin tree -> ${copyDir} (node_modules/.git excluded)`);
-  const ciArgs = ['ci', '--omit=dev', '--no-audit', '--no-fund'];
-  const ciOptions = { cwd: copyDir, encoding: 'utf8', windowsHide: true, timeout: 600000, maxBuffer: 64 * 1024 * 1024 };
-  const ci = process.platform === 'win32'
-    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...ciArgs], ciOptions)
-    : spawnSync('npm', ciArgs, ciOptions);
-  if (ci.status !== 0) {
-    const tail = ((ci.stderr || '') + '\n' + (ci.stdout || '')).trim().split('\n').slice(-30).join('\n');
-    fail(`managed-install: npm ci --omit=dev failed (exit ${ci.status}):\n${tail}`);
+  const copyReal = realpathSync(copyDir);
+  if (pathWithin(originalReal, copyReal) || pathWithin(originalModules, copyReal)) {
+    fail(`managed-install: clean copy ${copyReal} is inside the original repository ${originalReal}; module resolution could escape to repo node_modules`);
   }
-  console.log('[check-host-compile] managed-install: npm ci --omit=dev OK');
+  if (existsSync(path.join(copyReal, 'node_modules'))) fail(`managed-install: clean copy ${copyReal} unexpectedly contains node_modules before manifest build`);
+  const managedLabel = executeManifestBuild(manifestPlan, copyReal);
   PLUGIN_DIR = copyDir;
   process.env[MANAGED_MARK] = '1';
+  process.env[MANAGED_LABEL] = managedLabel;
 }
 
 const declared = declaredSdkVersion();
