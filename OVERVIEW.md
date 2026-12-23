@@ -245,6 +245,21 @@ push.
   escalation source, reason and outcome; the prompt/tool descriptions and the settings-page hint
   were updated together (still no new setting). `SCHEDULING_THINKING_TIERS` and its fixed
   SHA-256 are unchanged.
+- **Escalation-attempt occupancy evidence (v0.9.12 pre-release patch)**: an uncertain transport
+  error while creating the qwen child keeps a `canceling` job with its `escalation` marker and is
+  later reconciled to `terminal/canceled`. The terminator still writes an audit round
+  `{ round: 1, thinkingOptionId: null, outcome: "canceled" }` for such a never-run job, so
+  `rounds.length` is never used as proof of execution. A new optional durable
+  `firstPromptDelivered: true` is set only when the create handle was actually returned, when
+  `#applyRunning` binds a real child, or when reconciliation binds/finds the child of a
+  spawning/canceling job. `#hasEscalationFrom` now counts an escalation attempt as occupying the
+  slot when it is non-terminal (`spawning`/`running`/`canceling`, which keeps concurrent creation
+  single), or when its terminal record has `firstPromptDelivered === true`, a non-null terminal
+  `runtime`, or (for old records without the flag) a real `completed`/`all_exhausted` or
+  non-null-tier round. A terminal attempt that never bound a child, has no runtime, no delivery
+  evidence and only the synthetic audit round does not occupy the slot, so the original task can
+  be escalated again and only one live qwen task is created. Once qwen really ran, completion,
+  failure or cancellation all keep the slot occupied, before and after restart.
 
 ## Ephemeral probe and session self-cleanup
 
@@ -437,9 +452,12 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
+### Unreleased
+
+- 派单 166 / R65（默认 DeepSeek 与程序核验的难题升级链，v0.9.12）：默认调度仍锁定最新 DeepSeek 且 `dsh_followup` 只调推理档；`dsh_dispatch` 新增可选 `escalateFromJobId` + `escalationReason`（传前者必填 1～500 字），程序逐条核验 a 同父会话原任务存在、b 已终结不在运行、c 原目标 DeepSeek、d 在该模型实时声明最高档正常结束至少两轮、e 未曾升级（含并发互斥）后才新建会话升级到实时目录最新 `qwen<版本>-max`；任一缺失返回 `escalation_rejected` 并列出缺项，目录无千问 max 返回 `escalation_unavailable` 交回主会话，均不建任务、不回落 DeepSeek。升级任务持久记录 `escalation:{fromJobId,fromModel,reason脱敏≤500,at}` 与逐轮 `rounds:{round,thinkingOptionId,outcome}`；返工与切源钉定同一千问型号，旧的无标记 qwen/glm 任务仍迁移最新 DeepSeek，钉定千问下架时返工/切源明确失败不回落；全部供应商耗尽或返工两轮仍不达标交回主会话（带跨主机规则时提示按规则转标准 Gemini Neon），不再换第三个 DSH 模型，GLM 不进升级链。`dsh_pool_status`/`recentJobs` 可见来源、原因与结局；工具说明、系统提示、设置页说明同步且不新增设置项；共用 `SCHEDULING_THINKING_TIERS` 原文与 SHA-256 未变。**发版前补丁**：新增持久交付证据 `firstPromptDelivered`，区分“不确定传输错误→对账取消但从未绑定/从未运行”的审计记录与真正运行过的千问任务，前者不永久占用升级名额（可重试且只建一个，对账期间仍拒并发），千问完成/失败/取消均仍算已升级，重启后结论一致；`#terminateJob` 对从未运行任务的合成 `canceled/null` rounds 保留作审计、不作运行依据。详见上文 dispatch 166 / R65 节与 REQUIREMENTS.md REQ-14。
+
 ### v0.9.11（2026-12-23）
 
-- 派单 166 / R65（仅功能分支 `feat/model-escalation`，不合 dev、不发版）：默认仍锁定最新 DeepSeek，新增 `dsh_dispatch` 可选 `escalateFromJobId` + `escalationReason`（1～500 字）程序核验 a～e 全部满足后新建会话升级实时目录最新千问 max；`rounds` 逐轮实际等级/结局、`escalation` 来源原因、未知字段保留、升级任务钉定千问、旧 qwen/glm 迁移规则不变、工具说明/系统提示/设置页说明同步、共用分级文字 SHA-256 不变。详见上文 dispatch 166 / R65 节与 REQUIREMENTS.md REQ-14。
 - 派单 154-A 门禁失败续修（旧断言同步 + legacy prune 根因修复，仅推 dev 后重走正式门禁）：① `tests/server-entry.test.ts:766` 同步主控批准的完整本机作用域标题，同时断言「仅适用于本机」与「调度模型固定为 DeepSeek」；复核 `git grep -- tests` 确认无其他旧正向文案（旧「省略时默认 high」仅余负向禁止断言）。② legacy prune 偶发超时：假设（a）加载前清理未复现——注入 500ms 读取延迟后 `getSnapshot` 仍等 `readyPromise`，prune 写盘在加载完成后才开始，stale 正常移除；假设（b）证实并暴露产品缺口——自控压测每 10ms `readFile(state.json)` 与真实 StateStore 原子替换并发，100 次写盘 8 次 `EPERM rename` 耗尽重试（约 353–397ms），无轮询纯写 5 次仅 6–23ms 全成功；向真实入口注入一次瞬态写盘失败，旧代码 `.catch(() => undefined)` 静默吞掉（warnings=[]），内存/磁盘 stale 保留，恢复后下一次目录刷新可重试。纯负载（c）非根因。③ 产品修复 `index.server.ts`：四处 best-effort prune 统一经 `pruneStaleBreakersBestEffort`；`createFailureThrottle` 首条+每第 10 条 `console.warn`（xN、`sanitizeLogText(redactHomePath(message))`、总长≤320），成功重置；`StateStore` 未改，既有有界瞬态重试与连续 3 次降级保持不变，下一次目录刷新再次 prune 即自动重试。④ 测试：`getSnapshot in legacy mode prunes stale breakers after a successful catalog refresh` 改为显式注入 StateStore 并 `await stateStore.flush()` 等写队列明确完成，不再每 10ms 轮询读文件，原断言保持；新增延迟加载不变量与注入瞬态写盘失败（节流脱敏日志/状态不丢/次轮重试/成功重置）回归，先红 1 失败后绿。定向 140/140 通过；4 CPU+2 I/O 自控负载下完整 `tests/server-entry.test.ts` 串行重复 10 次均 28/28 通过、0 告警。
 - 派单 154-A 发版前提（依赖对齐单独提交）：本机开发/发版宿主已是 Paseo 0.22.3，`check-host-compile` 要求依赖与宿主一致；`package.json` 已有的 `@getpaseo/plugin`（dev）与 `@getpaseo/client`（runtime）精确由 `0.22.2` 升至 `0.22.3`，`npm install --no-audit --no-fund` 更新 `package-lock.json`（仅 `@getpaseo/{client,protocol,relay,plugin}` 四包版本/解析地址/完整性变化）。两版接口逐字节相同；`requirements.paseo` 保持 `>=0.22.2`；不改 `scripts/` 母版、不改版本号、不在此提交发版。同步本文件当前 SDK 版本说明（历史实测/发布记录中的 0.22.2 保留）与 `REQUIREMENTS.md` 记录。
 - 派单 154-A（F-154A-01/F-154A-02：拆分两仓唯一共用分级文字与入口专属语义，仅推 dev 不发版）：`shared/settings.ts` 拆为共用 `SCHEDULING_THINKING_TIERS` 与仅派发入口使用的 `SCHEDULING_DISPATCH_DEFAULT_SEMANTICS`；`server/prompt.ts` 仅 `dsh_dispatch` 提示/工具描述带「通过 dsh_dispatch 派发时省略则默认 high。」，`dsh_followup` 只拼分级文字并保留「省略则沿用原任务等级」，不再出现「省略时默认 high」；`index.server.ts` 的 `dsh_dispatch` 入参 describe 改用实际常量。提示词第 6、7 条与 `dsh_dispatch` 描述把本机约束限定为经 `dsh_dispatch` 派发的本机任务，同机带跨主机主控规则时 `create_agent` 跨主机派单及全部耗尽后的降级按跨主机主控规则执行。两仓测试均对实际导出/实际渲染出的分级文字计算固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e` 并比对；只改提示词、常量、注释、文档与测试，未改运行时。

@@ -994,3 +994,235 @@ test("R65: 工具说明、系统提示与设置说明同步默认 DeepSeek 与�
   assert.ok(managerSource.includes("最高档连续两轮") || managerSource.includes("最高档连续两轮未完成主体"));
   assert.ok(managerSource.includes("不会改用其他模型（程序核验的难题升级除外）") || managerSource.includes("程序核验的难题升级除外"));
 });
+
+// ---------------------------------------------------------------------------
+// 派单 166 发版前补丁：创建阶段不确定传输错误 → 对账取消且从未绑定的升级尝试不能永久占用名额。
+// 先红后绿：这些用例先在 2877dbe 上跑出红基线，再实现可靠字段与占用判定。
+// ---------------------------------------------------------------------------
+
+test("R65补丁: 不确定传输错误后对账取消且从未运行的升级尝试不占用名额，可再次升级且只建一个", async () => {
+  const harness = await createEngineHarness({ models: baseModels() });
+  try {
+    const sourceJobId = await prepareEscalationSource(harness);
+    assert.equal(harness.paseo.created.length, 1);
+    harness.paseo.spawnError = Object.assign(new Error("socket hang up: transport connection reset"), { code: "ECONNRESET" });
+    await assert.rejects(
+      () => requestEscalation(harness, sourceJobId, "首次升级遇不确定传输错误，子会话可能未创建"),
+      /socket hang up|transport|connection reset/i,
+    );
+    harness.paseo.spawnError = null;
+    const failedAttempt = harness.store.listJobs().find((job) => job.jobId !== sourceJobId && job.escalation?.fromJobId === sourceJobId);
+    assert.ok(failedAttempt, "不确定错误必须保留带 escalation 标记的 canceling 记录交给对账");
+    assert.equal(failedAttempt.phase.kind, "canceling");
+    assert.equal(failedAttempt.targetModel, QWEN_NEW);
+    assert.equal(harness.paseo.created.length, 2, "FakePaseo 记录到一次失败的建会话调用，但没有生成子代理");
+    assert.equal(harness.paseo.agents.size, 2, "只有父会话与已结束的原 DeepSeek 任务子会话；失败的升级调用从未绑定千问子会话");
+
+    // canceling（对账尚未终结）期间仍视为占用：再次请求被拒且不发起新的建会话。
+    const duringReconcile = await requestEscalation(harness, sourceJobId, "对账期间再次请求升级");
+    assert.equal(duringReconcile.status, "escalation_rejected");
+    if (duringReconcile.status === "escalation_rejected") {
+      assert.deepEqual(duringReconcile.missingConditions, ["e"]);
+      assert.match(duringReconcile.message, /已经升级过|已升级过|只允许一个/);
+    }
+    assert.equal(harness.paseo.created.length, 2, "canceling 期间被拒不得再建会话");
+    assert.equal(harness.store.listJobs().length, 2);
+
+    // 对账确认守护进程里没有对应子会话：终结为 terminal/canceled。
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: failedAttempt.jobId });
+    const settled = harness.store.getJob(failedAttempt.jobId)!;
+    assert.equal(terminalStatus(settled), "canceled");
+    assert.equal(settled.phase.kind === "terminal" ? settled.phase.runtime : "not-terminal", null, "终态没有 runtime");
+    // 核对 #terminateJob（终结器）实际写入的 rounds：即使从未运行，也会写一条 canceled/null 的结算记录。
+    // 因此绝不能把 rounds.length > 0 当作“千问运行过”的依据。
+    assert.deepEqual(settled.rounds, [{ round: 1, thinkingOptionId: null, outcome: "canceled" }]);
+    assert.equal(settled.escalation?.fromJobId, sourceJobId, "审计记录与 escalation 标记原样保留");
+
+    // 从未绑定且从未运行的终态取消尝试不算已升级过：重试必须放行，并真的新建唯一一个千问任务。
+    const retry = await requestEscalation(harness, sourceJobId, "确认千问从未运行，重新升级");
+    assert.equal(retry.status, "dispatched", `从未运行的取消尝试不得永久占用名额：${JSON.stringify(retry)}`);
+    if (retry.status !== "dispatched") return;
+    assert.notEqual(retry.jobId, failedAttempt.jobId, "重试应创建新任务；旧取消记录只保留作审计");
+    assert.equal(retry.model, QWEN_NEW);
+    assert.equal(retry.thinkingOptionId, "high");
+    const retryJob = harness.store.getJob(retry.jobId)!;
+    assert.equal(retryJob.escalation?.fromJobId, sourceJobId);
+    assert.equal(retryJob.phase.kind, "running");
+    assert.equal(harness.paseo.created.length, 3, "只新增一次建会话调用");
+    assert.equal(harness.paseo.agents.size, 3, "只有父会话、原 DeepSeek 子会话与唯一新千问子会话");
+    // 审计记录仍在，但占用中的升级任务只有新创建的一个。
+    const allAttempts = harness.store.listJobs().filter((job) => job.escalation?.fromJobId === sourceJobId);
+    assert.equal(allAttempts.length, 2);
+    assert.equal(allAttempts.filter((job) => job.phase.kind !== "terminal").length, 1);
+    // 新任务正在运行后，再次请求必须被拒，证明重试也只建出一个可用升级任务。
+    const again = await requestEscalation(harness, sourceJobId, "再次请求不得建第二个升级任务");
+    assert.equal(again.status, "escalation_rejected");
+    if (again.status === "escalation_rejected") assert.deepEqual(again.missingConditions, ["e"]);
+    assert.equal(harness.store.listJobs().length, 3);
+    assert.equal(harness.paseo.created.length, 3);
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("R65补丁: 不确定错误后对账找回已绑定子会话并归档取消的千问任务仍算已运行过", async () => {
+  const harness = await createEngineHarness({ models: baseModels() });
+  try {
+    const sourceJobId = await prepareEscalationSource(harness);
+    harness.paseo.spawnError = new Error("socket hang up: transport connection reset");
+    await assert.rejects(() => requestEscalation(harness, sourceJobId, "不确定错误，但守护进程实际已创建子会话"), /socket hang up|transport/i);
+    harness.paseo.spawnError = null;
+    const attempt = harness.store.listJobs().find((job) => job.jobId !== sourceJobId && job.escalation?.fromJobId === sourceJobId)!;
+    assert.equal(attempt.phase.kind, "canceling");
+    // 模拟宿主其实已创建子会话、只是创建响应丢失：对账会按 jobId 找回并归档。
+    harness.paseo.addAgent({
+      id: "late-qwen-child",
+      status: "running",
+      labels: { "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": attempt.jobId, "dsh-orchestrator.attempt": "1" },
+      metadata: {
+        "dsh-orchestrator.managed": true,
+        "dsh-orchestrator.jobId": attempt.jobId,
+        "dsh-orchestrator.attempt": "1",
+        "dsh-orchestrator.supplier": "qw-new",
+      },
+    });
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: attempt.jobId });
+    const settled = harness.store.getJob(attempt.jobId)!;
+    assert.equal(terminalStatus(settled), "canceled");
+    assert.ok(harness.paseo.archives.includes("late-qwen-child"), "找回的子会话应被归档");
+    assert.equal(settled.phase.kind === "terminal" ? settled.phase.runtime : "not-terminal", null);
+    assert.equal((settled as unknown as { firstPromptDelivered?: boolean }).firstPromptDelivered, true, "首个提示已随已绑定子会话送达的可靠证据必须持久化");
+    assert.deepEqual(settled.rounds, [{ round: 1, thinkingOptionId: null, outcome: "canceled" }], "终态 rounds 仍是取消结算，不靠它猜测是否运行");
+    const retry = await requestEscalation(harness, sourceJobId, "已绑定过子会话不得再次升级");
+    assert.equal(retry.status, "escalation_rejected", "已绑定子会话并归档取消的千问任务仍占用升级名额");
+    if (retry.status === "escalation_rejected") assert.deepEqual(retry.missingConditions, ["e"]);
+    assert.equal(harness.store.listJobs().length, 2);
+    assert.equal(harness.paseo.created.length, 2);
+  } finally {
+    harness.paseo.spawnError = null;
+    await harness.cleanup();
+  }
+});
+
+test("R65补丁: 千问真正运行过（完成、失败或取消）后仍算已升级，不得再次升级", async () => {
+  const variants: Array<{ name: string; outcome: TurnOutcomeInput }> = [
+    { name: "完成", outcome: { kind: "completed" } },
+    { name: "失败", outcome: { kind: "failed", error: { message: "子代理回合报错：工具参数解析失败，无法继续" } } },
+    { name: "取消", outcome: { kind: "canceled" } },
+  ];
+  for (const variant of variants) {
+    const harness = await createEngineHarness({ models: baseModels() });
+    try {
+      const { sourceJobId, escJobId } = await prepareEscalatedJob(harness);
+      const ended = await triggerTurn(harness, escJobId, variant.outcome);
+      assert.equal(ended.phase.kind, "terminal", variant.name);
+      const status = terminalStatus(ended);
+      if (variant.name === "完成") assert.equal(status, "completed");
+      if (variant.name === "取消") assert.equal(status, "canceled");
+      if (variant.name === "失败") assert.notEqual(status, "completed");
+      assert.equal(ended.phase.kind === "terminal" ? ended.phase.runtime?.modelId : "", modelId("qw-new", QWEN_NEW), `${variant.name}: 千问真实运行过，runtime 有绑定证据`);
+      assert.deepEqual(ended.rounds?.map((round) => [round.thinkingOptionId, round.outcome]), [["high", status]], `${variant.name}: 千问实际跑过一轮`);
+      const retry = await requestEscalation(harness, sourceJobId, `千问已运行并${variant.name}，不得重新升级`);
+      assert.equal(retry.status, "escalation_rejected", variant.name);
+      if (retry.status === "escalation_rejected") {
+        assert.deepEqual(retry.missingConditions, ["e"], variant.name);
+        assert.match(retry.message, /已经升级过/);
+      }
+      assert.equal(harness.store.listJobs().length, 2, `${variant.name}: 不得建第二个升级任务`);
+      assert.equal(harness.paseo.created.length, 2, `${variant.name}: 不得再建千问子会话`);
+    } finally {
+      await harness.cleanup();
+    }
+  }
+});
+
+test("R65补丁: 重启后从未运行的取消尝试仍可升级，千问已运行后取消仍被拒的结论不变", async () => {
+  const harness = await createEngineHarness({ models: baseModels() });
+  let store2: StateStore | undefined;
+  let engine2: DshOrchestrator | undefined;
+  let store3: StateStore | undefined;
+  let engine3: DshOrchestrator | undefined;
+  try {
+    const sourceJobId = await prepareEscalationSource(harness);
+    harness.paseo.spawnError = new Error("socket hang up: transport connection reset");
+    await assert.rejects(() => requestEscalation(harness, sourceJobId, "重启前的不确定错误"), /socket hang up|transport/i);
+    harness.paseo.spawnError = null;
+    const failedAttempt = harness.store.listJobs().find((job) => job.jobId !== sourceJobId && job.escalation?.fromJobId === sourceJobId)!;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId: failedAttempt.jobId });
+    assert.equal(terminalStatus(harness.store.getJob(failedAttempt.jobId)!), "canceled");
+    await harness.store.flush();
+    const rawPath = harness.store.filePath;
+    const makeEngine = (store: StateStore): DshOrchestrator =>
+      new DshOrchestrator({
+        store,
+        catalog: new ModelCatalogCache(0),
+        daemon: harness.daemon as never,
+        now: () => Date.now(),
+        rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+      });
+
+    // 第一次重启：读取持久化状态后，从未运行的取消尝试仍应被识别为不占用名额。
+    store2 = new StateStore(rawPath);
+    await store2.load();
+    const restoredNeverRan = store2.getJob(failedAttempt.jobId)!;
+    assert.equal(terminalStatus(restoredNeverRan), "canceled");
+    assert.deepEqual(restoredNeverRan.rounds, [{ round: 1, thinkingOptionId: null, outcome: "canceled" }]);
+    assert.notEqual((restoredNeverRan as unknown as { firstPromptDelivered?: boolean }).firstPromptDelivered, true);
+    engine2 = makeEngine(store2);
+    const retry = await engine2.dispatchJob(
+      escalationInput({ escalateFromJobId: sourceJobId, escalationReason: "重启后确认千问从未运行，重试升级" }),
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(retry.status, "dispatched", `重启后从未运行的取消尝试仍可升级：${JSON.stringify(retry)}`);
+    if (retry.status !== "dispatched") return;
+    assert.notEqual(retry.jobId, failedAttempt.jobId);
+    assert.equal(retry.model, QWEN_NEW);
+    // 让重试出来的千问真正跑起来，然后在运行中被取消。
+    const canceled = await triggerTurn(harness, retry.jobId, { kind: "canceled" }, engine2);
+    assert.equal(terminalStatus(canceled), "canceled");
+    assert.equal((canceled as unknown as { firstPromptDelivered?: boolean }).firstPromptDelivered, true);
+    assert.deepEqual(canceled.rounds?.map((round) => [round.thinkingOptionId, round.outcome]), [["high", "canceled"]]);
+    const deniedBeforeRestart = await engine2.dispatchJob(
+      escalationInput({ escalateFromJobId: sourceJobId, escalationReason: "千问已运行并取消，不得再次升级" }),
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(deniedBeforeRestart.status, "escalation_rejected");
+    if (deniedBeforeRestart.status === "escalation_rejected") assert.deepEqual(deniedBeforeRestart.missingConditions, ["e"]);
+    await store2.flush();
+    await engine2.dispose();
+    engine2 = undefined;
+    store2.dispose();
+    store2 = undefined;
+
+    // 第二次重启：两类取消记录的持久化证据都能还原，结论与重启前一致。
+    store3 = new StateStore(rawPath);
+    await store3.load();
+    engine3 = makeEngine(store3);
+    const oldNeverRan = store3.getJob(failedAttempt.jobId)!;
+    const ranThenCanceled = store3.getJob(retry.jobId)!;
+    assert.equal(terminalStatus(oldNeverRan), "canceled");
+    assert.equal(terminalStatus(ranThenCanceled), "canceled");
+    assert.equal((ranThenCanceled as unknown as { firstPromptDelivered?: boolean }).firstPromptDelivered, true, "运行过的可靠证据必须跨重启保留");
+    assert.ok(ranThenCanceled.phase.kind === "terminal" && ranThenCanceled.phase.runtime !== null, "运行过的取消任务保留 runtime");
+    assert.deepEqual(ranThenCanceled.rounds?.map((round) => [round.thinkingOptionId, round.outcome]), [["high", "canceled"]]);
+    const deniedAfterRestart = await engine3.dispatchJob(
+      escalationInput({ escalateFromJobId: sourceJobId, escalationReason: "重启后千问已运行取消仍不得再次升级" }),
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(deniedAfterRestart.status, "escalation_rejected", "千问真正运行过并取消，重启后仍算已升级");
+    if (deniedAfterRestart.status === "escalation_rejected") assert.deepEqual(deniedAfterRestart.missingConditions, ["e"]);
+    assert.equal(store3.listJobs().length, 3, "审计记录：原任务 + 从未运行的取消尝试 + 运行后取消的千问任务");
+    assert.equal(harness.paseo.created.length, 3, "没有建出额外升级任务");
+  } finally {
+    harness.paseo.spawnError = null;
+    if (engine3) await engine3.dispose();
+    store3?.dispose();
+    if (engine2) await engine2.dispose();
+    store2?.dispose();
+    await harness.cleanup();
+  }
+});

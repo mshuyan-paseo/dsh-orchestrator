@@ -202,7 +202,7 @@ interface FollowupUpdate {
 type JobRollback = Pick<
   ManagedJob,
   | "phase" | "attempts" | "triedModelIds" | "triedSuppliers" | "followupCount" | "followupHistory" | "prompt"
-  | "targetModel" | "requestedThinkingOptionId" | "updatedAt" | "lastError"
+  | "targetModel" | "requestedThinkingOptionId" | "updatedAt" | "lastError" | "firstPromptDelivered"
 >;
 
 const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeline: 10_000, probe: 3_000 };
@@ -345,6 +345,7 @@ function snapshotJob(job: ManagedJob): JobRollback {
     requestedThinkingOptionId: job.requestedThinkingOptionId,
     updatedAt: job.updatedAt,
     lastError: job.lastError,
+    firstPromptDelivered: job.firstPromptDelivered,
   };
 }
 
@@ -360,6 +361,8 @@ function restoreJob(job: ManagedJob, snapshot: JobRollback): void {
   job.requestedThinkingOptionId = snapshot.requestedThinkingOptionId;
   job.updatedAt = snapshot.updatedAt;
   job.lastError = snapshot.lastError;
+  if (snapshot.firstPromptDelivered === true) job.firstPromptDelivered = true;
+  else delete job.firstPromptDelivered;
 }
 
 function applyFollowupUpdate(job: ManagedJob, update?: FollowupUpdate): void {
@@ -985,8 +988,26 @@ export class DshOrchestrator {
     }
   }
 
+  /**
+   * 派单 166 发版前补丁：一条升级尝试是否仍占用“原任务已升级过”的名额。
+   * - spawning/running/canceling 一律占用（并发时防止建出第二个升级任务）。
+   * - 终结后只要千问真正运行过（完成、失败、取消均算）就永久占用：可靠依据是持久化的
+   *   firstPromptDelivered===true（已绑定子会话且首个提示已交付）或终态 runtime 非空。
+   * - 从未绑定子会话、也没有任何真实运行轮次的终态记录（终态 runtime===null 且无交付证据）
+   *   不算已升级过；旧文件缺 firstPromptDelivered 时，仅把 completed/all_exhausted 或带实际
+   *   声明档位（thinkingOptionId 非空）的轮次当作真实运行证据，不靠文字猜测。
+   * - #terminateJob 对从未运行的取消/创建失败也会写一条 {thinkingOptionId:null,outcome:"canceled"|"failed"}
+   *   结算记录供审计，因此不能把 rounds.length>0 当成运行过的依据。
+   */
+  #escalationAttemptOccupies(job: ManagedJob): boolean {
+    if (job.phase.kind !== "terminal") return true;
+    if (job.firstPromptDelivered === true) return true;
+    if (job.phase.runtime !== null) return true;
+    return Boolean(job.rounds?.some((round) => round.outcome === "completed" || round.outcome === "all_exhausted" || round.thinkingOptionId !== null));
+  }
+
   #hasEscalationFrom(sourceJobId: string): boolean {
-    return this.#store.listJobs().some((job) => job.escalation?.fromJobId === sourceJobId);
+    return this.#store.listJobs().some((job) => job.escalation?.fromJobId === sourceJobId && this.#escalationAttemptOccupies(job));
   }
 
   #escalationRejected(fromJobId: string, missing: readonly EscalationMissingCondition[]): Extract<DispatchResult, { status: "escalation_rejected" }> {
@@ -1308,6 +1329,8 @@ export class DshOrchestrator {
           activeAttempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
           resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
         };
+        // 派单 166 发版前补丁：create 已返回 handle，子会话真实绑定且首个提示已交付（可靠持久证据）。
+        job.firstPromptDelivered = true;
         job.updatedAt = this.#now();
         await this.#commitJob(job, "dispatched job", true, epoch);
         if (epochStale()) {
@@ -1542,6 +1565,9 @@ export class DshOrchestrator {
     if (params.lastError !== undefined) job.lastError = params.lastError === null ? null : params.lastError.slice(0, 500);
     // 派单 166（R65）：每次终态结算记录这一轮实际应用的推理档位与结局；旧任务若原本没有
     // rounds 字段，也从本轮开始如实累计新观察到的轮次，不追溯猜测旧轮次。
+    // 发版前补丁：从未绑定子会话的创建失败/取消也会在此写一条 {thinkingOptionId:null,
+    // outcome:"canceled"|"failed"} 的结算记录供审计；升级占用判断见 #escalationAttemptOccupies，
+    // 绝不拿 rounds.length 或文本猜测“千问是否真正运行过”。
     job.rounds = [
       ...(previousRounds ?? []),
       {
@@ -1721,6 +1747,8 @@ export class DshOrchestrator {
     resetTriedModelIds?: boolean;
   }): void {
     const { job, attempt, runtime, nowMs } = params;
+    // 进入 running 即已绑定真实子会话并交付首个提示；与 runtime 同一次落盘。
+    job.firstPromptDelivered = true;
     job.phase = {
       kind: "running",
       runtime,
@@ -3173,12 +3201,15 @@ ${reason}
 
       if (phase.kind === "canceling") {
         let childId = phase.childAgentId;
+        // 已持久化 childAgentId 说明此前对账已找回真实子会话；回收旧记录时同样按已交付占用名额。
+        if (childId) job.firstPromptDelivered = true;
         if (!childId) {
           const found = await this.#findChildAgentByJobId(paseo, jobId);
           if (epochStale() || signal?.aborted) return false;
           if (found.foundId) {
             childId = found.foundId;
             phase.childAgentId = childId;
+            job.firstPromptDelivered = true;
             job.updatedAt = this.#now();
             await this.#commitJob(job, "reconcile rebound canceling child", false, epoch);
             changed = true;

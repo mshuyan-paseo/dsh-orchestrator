@@ -126,6 +126,12 @@ export interface ManagedJob {
   /** 派单 166（R65）：逐轮实际推理等级与结局；旧记录缺字段表示无法证明，不伪造。 */
   rounds?: JobRoundRecord[];
   /**
+   * 派单 166 发版前补丁：可靠交付证据——子会话已真实绑定且首个提示已交给宿主。
+   * 仅在实际拿到 create handle、由对账/早到回合确认绑定子会话或进入 running 时置 true；
+   * 从未送达的失败/取消记录保持缺失。旧文件缺此字段时结合 phase.runtime / 真实档位记录保守判断。
+   */
+  firstPromptDelivered?: boolean;
+  /**
    * Reasoning level requested for this job. Optional for backward compatibility: when omitted the
    * engine falls back to `DEFAULT_THINKING_OPTION` = `"high"` (shared/settings.ts) and maps it to
    * the selected model's nearest declared level via `resolveSchedulingThinkingOption` (ties toward
@@ -227,7 +233,7 @@ function asRounds(raw: unknown): JobRoundRecord[] | undefined {
 const KNOWN_JOB_KEYS = new Set([
   "jobId", "title", "prompt", "originalPrompt", "initialPrompt", "followupHistory", "followupCount",
   "parentAgentId", "workspaceId", "cwd", "targetModel", "requestedThinkingOptionId", "attempts",
-  "triedModelIds", "triedSuppliers", "lastError", "createdAt", "updatedAt", "phase", "rounds", "escalation",
+  "triedModelIds", "triedSuppliers", "lastError", "createdAt", "updatedAt", "phase", "rounds", "escalation", "firstPromptDelivered",
   // Legacy flat fields consumed/migrated by legacyPhase/sanitizeJob.
   "currentModelId", "currentSupplier", "providerId", "currentAttemptBreakerTripCount", "currentAttemptIsProbe",
   "childAgentId", "runtimeModelId", "runtimeSupplier", "status", "pendingCancelArchive", "pendingArchiveChildIds",
@@ -464,6 +470,7 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
     ...(requestedThinkingOptionId ? { requestedThinkingOptionId } : {}),
     ...(escalation ? { escalation } : {}),
     ...(rounds !== undefined ? { rounds } : {}),
+    ...(record.firstPromptDelivered === true ? { firstPromptDelivered: true } : {}),
     attempts: Math.max(1, Math.floor(asNumber(record.attempts, 1))),
     triedModelIds, triedSuppliers: asStringArray(record.triedSuppliers),
     lastError: typeof record.lastError === "string" ? record.lastError : null,
