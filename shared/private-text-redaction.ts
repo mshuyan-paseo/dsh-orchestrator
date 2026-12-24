@@ -10,8 +10,8 @@
  * Public API
  *   redactPaths(text, options)            path spans only
  *   redactCredentialText(text)            credentials only (Bearer/Basic, URL userinfo+query,
- *                                         well-known token prefixes, key/value assignments,
- *                                         long secret-like runs)
+ *                                         well-known token prefixes, whole PEM private-key blocks,
+ *                                         key/value assignments, long secret-like runs)
  *   redactPrivateText(text, options)      paths -> structural credentials -> optional emails ->
  *                                         long-secret heuristic -> cap
  *                                         (paths are removed before the credential long-secret /
@@ -841,6 +841,223 @@ function shouldMaskLongSecretRun(run: string): boolean {
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/?#@]+@/gi;
 const URL_QUERY_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/[^\s?]+)\?[^\s#]*/gi;
 
+/* ------------------------------------------------------------------ */
+/* PEM private-key blocks (dispatch 228-M, AE-R1)                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Whole-block PEM private-key redaction. The previous code only masked >=32-char base64 runs line
+ * by line (LONG_SECRET_RUN_RE), so the BEGIN/END armour and a short final base64 line leaked.
+ *
+ * Recognised header (exact standard spelling, case/space sensitive):
+ *   -----BEGIN <TYPE> PRIVATE KEY-----      and     -----BEGIN PGP PRIVATE KEY BLOCK-----
+ * where <TYPE> is zero or more single-space-separated uppercase ASCII words (`PRIVATE KEY`,
+ * `RSA PRIVATE KEY`, `EC PRIVATE KEY`, `DSA PRIVATE KEY`, `OPENSSH PRIVATE KEY`,
+ * `ENCRYPTED PRIVATE KEY`, `PGP PRIVATE KEY BLOCK`, …). `CERTIFICATE`, `PUBLIC KEY`,
+ * `RSA PUBLIC KEY`, `EC PARAMETERS`, `PGP PUBLIC KEY BLOCK` and lowercase/doubled-space
+ * misspellings are never headers of this rule. The label is bounded to 64 chars, so every marker
+ * probe is O(1).
+ *
+ * Closed block: the matching footer is exactly `-----END <same label>-----`. All footer positions
+ * are indexed in one forward pass with indexOf (no regex, no backtracking), then each header
+ * consumes the first footer at/after its end via binary search. The entire span from the opening
+ * dashes through the closing dashes — header, armour headers, every body line (including a final
+ * line shorter than 32 chars) and footer — becomes ONE credentialPlaceholder. Surrounding text,
+ * including the newline after the footer, is preserved. Scanning continues after the footer, so
+ * multiple and directly adjacent blocks are all replaced. A mismatched END label never closes a
+ * block.
+ *
+ * Unclosed / truncated block (no matching footer anywhere after the header): fail-closed. The
+ * opening header line is masked, then following physical lines are consumed while they are blank,
+ * armour-header shaped (`Name: value`, e.g. Proc-Type / DEK-Info / Version / Comment), or
+ * base64/PGP-checksum shaped (only ASCII letters, digits, `+`, `/`, `=`, spaces or tabs — this
+ * deliberately also catches a words-only diagnostic line that is indistinguishable from a short
+ * final base64 line). Masking stops at the first line containing any other character. When the
+ * header shares its physical line with the payload (newlines already folded to spaces by a log
+ * handler), the obvious payload continuation is the rest of that line; text on a later
+ * non-payload line still survives. The result can therefore never contain the private-key body or
+ * its short final line. Masked output contains no header, so the rule is idempotent.
+ *
+ * Every character is visited O(1) times overall (indexOf forward jumps + one bounded line scan per
+ * unclosed header); 100 KB floods of headers or one huge block stay linear.
+ */
+const PEM_BEGIN_MARKER = "-----BEGIN ";
+const PEM_END_MARKER = "-----END ";
+const PEM_DASHES = "-----";
+const PEM_MAX_LABEL_LENGTH = 64;
+const PEM_PRIVATE_KEY_LABEL_RE = /^(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?$/;
+
+interface PemPrivateKeyHeader {
+  label: string;
+  /** Index directly after the header's closing five dashes. */
+  end: number;
+}
+
+function isPemPrivateKeyLabel(label: string): boolean {
+  return label.length > 0 && label.length <= PEM_MAX_LABEL_LENGTH && PEM_PRIVATE_KEY_LABEL_RE.test(label);
+}
+
+/** Parse `-----BEGIN <private label>-----` at `index`; bounded label window keeps this O(1). */
+function parsePemPrivateKeyHeader(text: string, index: number): PemPrivateKeyHeader | null {
+  if (!text.startsWith(PEM_BEGIN_MARKER, index)) return null;
+  const labelStart = index + PEM_BEGIN_MARKER.length;
+  const window = text.slice(labelStart, labelStart + PEM_MAX_LABEL_LENGTH + PEM_DASHES.length);
+  const closeOffset = window.indexOf(PEM_DASHES);
+  if (closeOffset <= 0) return null;
+  const label = window.slice(0, closeOffset);
+  if (!isPemPrivateKeyLabel(label)) return null;
+  return { label, end: labelStart + closeOffset + PEM_DASHES.length };
+}
+
+/**
+ * Index every `-----END <private label>-----` position by label in one linear forward pass.
+ * Labels are bounded (64 chars), so malformed markers cost O(1) each.
+ */
+function indexPemPrivateKeyFooters(text: string): Map<string, number[]> {
+  const positions = new Map<string, number[]>();
+  const n = text.length;
+  let pos = 0;
+  while (pos < n) {
+    const at = text.indexOf(PEM_END_MARKER, pos);
+    if (at < 0) break;
+    const labelStart = at + PEM_END_MARKER.length;
+    const window = text.slice(labelStart, labelStart + PEM_MAX_LABEL_LENGTH + PEM_DASHES.length);
+    const closeOffset = window.indexOf(PEM_DASHES);
+    if (closeOffset > 0) {
+      const label = window.slice(0, closeOffset);
+      if (isPemPrivateKeyLabel(label)) {
+        const list = positions.get(label);
+        if (list) list.push(at);
+        else positions.set(label, [at]);
+      }
+      pos = labelStart + closeOffset + PEM_DASHES.length;
+    } else {
+      pos = labelStart; // always > at: guarantees forward progress
+    }
+  }
+  return positions;
+}
+
+/** First footer position >= `minimum` (binary search over ascending positions), or -1. */
+function firstPemFooterAtOrAfter(positions: readonly number[] | undefined, minimum: number): number {
+  if (!positions || positions.length === 0) return -1;
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = positions[mid];
+    if (candidate === undefined || candidate < minimum) lo = mid + 1;
+    else hi = mid;
+  }
+  const found = positions[lo];
+  return found === undefined ? -1 : found;
+}
+
+/** ASCII `Name: value` armour header (e.g. Proc-Type, DEK-Info, Version, Comment). Linear. */
+function isPemArmorHeaderLine(line: string): boolean {
+  const first = line.charCodeAt(0);
+  if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122))) return false;
+  for (let i = 1; i < line.length; i += 1) {
+    const code = line.charCodeAt(i);
+    if (code === 58) {
+      // ':' — the remainder must be printable ASCII or tab (no control characters / non-ASCII).
+      for (let j = i + 1; j < line.length; j += 1) {
+        const tail = line.charCodeAt(j);
+        if (tail !== 9 && (tail < 0x20 || tail > 0x7e)) return false;
+      }
+      return true;
+    }
+    const nameChar =
+      (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 45;
+    if (!nameChar) return false;
+  }
+  return false;
+}
+
+/**
+ * Base64 / PGP checksum shaped line: after trimming, every non-whitespace character is ASCII
+ * letter/digit or `+`, `/`, `=`; inner spaces/tabs are tolerated for non-standard wrapped bodies.
+ */
+function isPemPayloadLikeLine(line: string): boolean {
+  let sawPayloadChar = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const code = line.charCodeAt(i);
+    if (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 43 || // +
+      code === 47 || // /
+      code === 61 // =
+    ) {
+      sawPayloadChar = true;
+      continue;
+    }
+    if (code === 32 || code === 9) continue;
+    return false;
+  }
+  return sawPayloadChar;
+}
+
+/**
+ * End index (exclusive) of an unclosed private-key block starting at `afterHeader`: the header
+ * line plus every following blank / armour-header / base64-shaped line. Stops before the newline
+ * of the last consumed line, so a surviving diagnostic keeps its line break.
+ */
+function scanUnclosedPemPrivateKeyEnd(text: string, afterHeader: number): number {
+  const n = text.length;
+  let pos = afterHeader;
+  let lineEnd = text.indexOf("\n", pos);
+  if (lineEnd < 0) lineEnd = n;
+  // The header line is always consumed (CR / trailing spaces / same-line folded payload included).
+  let maskEnd = lineEnd;
+  pos = lineEnd < n ? lineEnd + 1 : n;
+  while (pos < n) {
+    let end = text.indexOf("\n", pos);
+    if (end < 0) end = n;
+    let line = text.slice(pos, end);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    const trimmed = line.trim();
+    if (trimmed.length > 0 && !isPemArmorHeaderLine(trimmed) && !isPemPayloadLikeLine(trimmed)) break;
+    // Blank lines are skipped without moving maskEnd: only real payload/armour lines extend the mask.
+    if (trimmed.length > 0) maskEnd = end;
+    pos = end < n ? end + 1 : n;
+  }
+  return maskEnd;
+}
+
+/** Replace every PEM private-key block with one placeholder. Pure, idempotent, linear. */
+function redactPemPrivateKeyBlocks(text: string, credentialPlaceholder: string): string {
+  if (text.indexOf(PEM_BEGIN_MARKER) < 0) return text;
+  let footers: Map<string, number[]> | null = null;
+  let out = "";
+  let last = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    const headerStart = text.indexOf(PEM_BEGIN_MARKER, pos);
+    if (headerStart < 0) break;
+    const header = parsePemPrivateKeyHeader(text, headerStart);
+    if (header === null) {
+      pos = headerStart + PEM_BEGIN_MARKER.length;
+      continue;
+    }
+    if (footers === null) footers = indexPemPrivateKeyFooters(text);
+    const footerStart = firstPemFooterAtOrAfter(footers.get(header.label), header.end);
+    if (footerStart >= 0) {
+      const footerEnd = footerStart + PEM_END_MARKER.length + header.label.length + PEM_DASHES.length;
+      out += text.slice(last, headerStart) + credentialPlaceholder;
+      last = footerEnd;
+      pos = footerEnd;
+      continue;
+    }
+    const maskEnd = scanUnclosedPemPrivateKeyEnd(text, header.end);
+    out += text.slice(last, headerStart) + credentialPlaceholder;
+    last = maskEnd;
+    pos = maskEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
 /**
  * Structural credential rules (steps 1-5b): URL userinfo/query, Authorization schemes, well-known
  * token prefixes/JWT, key/value assignments and Chinese credential labels. Split from the broad
@@ -855,7 +1072,10 @@ function redactStructuredCredentialText(text: string, credentialPlaceholder: str
   out = out.replace(URL_QUERY_RE, (_match, base: string) => `${base}?${credentialPlaceholder}`);
   // 3. Authorization schemes: Bearer / Basic tokens.
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, (_match, scheme: string) => `${scheme} ${credentialPlaceholder}`);
-  // 4. Well-known token prefixes and JWTs.
+  // 4. Whole PEM private-key blocks first: header + armour + every body line (incl. <32-char
+  // final line) + footer become one placeholder before token/JWT/key-value rules look inside.
+  out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
+  // 4b. Well-known token prefixes and JWTs.
   out = out.replace(TOKEN_PREFIX_RE, () => credentialPlaceholder);
   out = out.replace(JWT_RE, () => credentialPlaceholder);
   // 5. Key/value assignments (quoted keys/values, JSON, escaped quotes).

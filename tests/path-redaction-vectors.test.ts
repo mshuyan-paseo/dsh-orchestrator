@@ -55,7 +55,14 @@ for (const v of vectors) {
   test(`140-A 样例 ${v.id}：日志级主目录类达标 + mustContain + 幂等`, () => {
     const out = log(v.input);
     if (isHomeVector(v)) assertNoForbidden(out, v, "log(home-class)");
-    assertRequired(out, v, "log");
+    // 派单 228-M：新增 PEM 公钥保留对照长 390 字，超过日志出口默认 cap=200；合法截断会去掉尾部
+    // mustContain。先以足够大的 cap 核验完整脱敏日志保留全部原文，再锁定默认输出严格等于其
+    // 200 字截断视图（短向量两者相同，旧断言强度不变）。
+    const fullOut = log(v.input, v.input.length + 1024);
+    assertRequired(fullOut, v, "log(full)");
+    if (out !== fullOut) {
+      assert.equal(out, `${fullOut.slice(0, 200)}…`, `log ${v.id}: default cap=200 is the truncated view of the full sanitized log`);
+    }
     assert.equal(log(out), out, `log ${v.id}: 重复脱敏结果不变`);
   });
 

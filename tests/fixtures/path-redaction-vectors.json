@@ -1,5 +1,5 @@
 {
- "note": "合成样例，不含真实数据。母版由 scripts/templates/private-text-redaction.ts 提供；每条对原文、跨截断边界与重复执行验证：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项。前 20 条为派单 139 统一样例原文（返工 1 校验其内容散列不变）；其后为派单 142 Z1/Z2 报告中的漏项、凭据/邮箱样例与保留样例。可选 options 透传 redactPrivateText。 派单 224-M（默认遮蔽 + 三类整域名例外）在末尾追加 d224-* 向量：混写变音符 IDN、版本前缀真实域名、com1 类数字尾标签与整域名版本/回滚正对照。",
+ "note": "合成样例，不含真实数据。母版由 scripts/templates/private-text-redaction.ts 提供；每条对原文、跨截断边界与重复执行验证：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项。前 20 条为派单 139 统一样例原文（返工 1 校验其内容散列不变）；其后为派单 142 Z1/Z2 报告中的漏项、凭据/邮箱样例与保留样例。可选 options 透传 redactPrivateText。 派单 224-M（默认遮蔽 + 三类整域名例外）在末尾追加 d224-* 向量：混写变音符 IDN、版本前缀真实域名、com1 类数字尾标签与整域名版本/回滚正对照。 派单 228-M 在末尾追加 d228m-* 向量：PEM 私钥整块（多行、不足 32 字末行、CRLF、JSON 转义换行、未闭合截断）脱敏为单个占位符，以及证书/公钥不误伤对照。",
  "vectors": [
   {
    "id": "win-quoted",
@@ -6325,6 +6325,197 @@
    "options": {
     "redactEmails": true
    }
+  },
+  {
+   "id": "d228m-pem-private-key-multiline-short-last-line",
+   "input": "fatal: key dump follows\n-----BEGIN PRIVATE KEY-----\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nLU07IE5PVCA=\n-----END PRIVATE KEY-----\nafter diagnostic kept",
+   "mustNotContain": [
+    "-----BEGIN PRIVATE KEY-----",
+    "-----END PRIVATE KEY-----",
+    "PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "fatal: key dump follows",
+    "[REDACTED]",
+    "after diagnostic kept"
+   ]
+  },
+  {
+   "id": "d228m-pem-rsa-private-key-crlf",
+   "input": "win log line\r\n-----BEGIN RSA PRIVATE KEY-----\r\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\r\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\r\nLU07IE5PVCA=\r\n-----END RSA PRIVATE KEY-----\r\nnext kept",
+   "mustNotContain": [
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----END RSA PRIVATE KEY-----",
+    "RSA PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "win log line",
+    "\r\n[REDACTED]\r\nnext kept"
+   ]
+  },
+  {
+   "id": "d228m-pem-ec-private-key",
+   "input": "ecdsa failure: -----BEGIN EC PRIVATE KEY-----\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\nLU07IE5PVCA=\n-----END EC PRIVATE KEY----- (end)",
+   "mustNotContain": [
+    "BEGIN EC PRIVATE KEY",
+    "END EC PRIVATE KEY",
+    "EC PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "ecdsa failure: [REDACTED] (end)"
+   ]
+  },
+  {
+   "id": "d228m-pem-dsa-private-key",
+   "input": "dsa: -----BEGIN DSA PRIVATE KEY-----\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nLU07IE5PVCA=\n-----END DSA PRIVATE KEY----- tail",
+   "mustNotContain": [
+    "BEGIN DSA PRIVATE KEY",
+    "END DSA PRIVATE KEY",
+    "DSA PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "dsa: [REDACTED] tail"
+   ]
+  },
+  {
+   "id": "d228m-pem-openssh-private-key",
+   "input": "ssh error key:\n-----BEGIN OPENSSH PRIVATE KEY-----\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\nLU07IE5PVCA=\n-----END OPENSSH PRIVATE KEY-----\nssh done",
+   "mustNotContain": [
+    "BEGIN OPENSSH PRIVATE KEY",
+    "END OPENSSH PRIVATE KEY",
+    "OPENSSH PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "ssh error key:",
+    "[REDACTED]",
+    "ssh done"
+   ]
+  },
+  {
+   "id": "d228m-pem-encrypted-private-key-armor",
+   "input": "pem: -----BEGIN ENCRYPTED PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nLU07IE5PVCA=\n-----END ENCRYPTED PRIVATE KEY----- tail",
+   "mustNotContain": [
+    "BEGIN ENCRYPTED PRIVATE KEY",
+    "END ENCRYPTED PRIVATE KEY",
+    "ENCRYPTED PRIVATE KEY",
+    "Proc-Type",
+    "DEK-Info",
+    "AES-128-CBC",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "pem: [REDACTED] tail"
+   ]
+  },
+  {
+   "id": "d228m-pem-pgp-private-key-block",
+   "input": "gpg key export:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: SyntheticFixture\nComment: not a real key\n\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nLU07IE5PVCA=\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\nexport complete",
+   "mustNotContain": [
+    "BEGIN PGP PRIVATE KEY BLOCK",
+    "END PGP PRIVATE KEY BLOCK",
+    "PGP PRIVATE KEY BLOCK",
+    "Version: SyntheticFixture",
+    "Comment: not a real key",
+    "=abcd",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "gpg key export:",
+    "[REDACTED]",
+    "export complete"
+   ]
+  },
+  {
+   "id": "d228m-pem-json-escaped-newlines",
+   "input": "{\"pem\":\"-----BEGIN PRIVATE KEY-----\\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\\nLU07IE5PVCA=\\n-----END PRIVATE KEY-----\\n\",\"status\":\"ok\"}",
+   "mustNotContain": [
+    "BEGIN PRIVATE KEY",
+    "END PRIVATE KEY",
+    "PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "{\"pem\":\"[REDACTED]\\n\",\"status\":\"ok\"}"
+   ]
+  },
+  {
+   "id": "d228m-pem-unclosed-truncated-rsa-key",
+   "input": "upload interrupted: -----BEGIN RSA PRIVATE KEY-----\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\ncmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4\nLU07IE5PVCA=",
+   "mustNotContain": [
+    "BEGIN RSA PRIVATE KEY",
+    "END RSA PRIVATE KEY",
+    "RSA PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "cmVhbCBrZXkuIFN5bnRoZXRpYyBQRU0gZml4dHVyZSBmb3IgZGlzcGF0Y2ggMjI4",
+    "LU07IE5PVCA="
+   ],
+   "mustContain": [
+    "upload interrupted: [REDACTED]"
+   ]
+  },
+  {
+   "id": "d228m-pem-unclosed-truncated-openssh-payload-tail-fail-closed",
+   "input": "error: -----BEGIN OPENSSH PRIVATE KEY-----\nU3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg\nLU07IE5PVCA=\ntrailing diagnostic after truncated key",
+   "mustNotContain": [
+    "BEGIN OPENSSH PRIVATE KEY",
+    "OPENSSH PRIVATE KEY",
+    "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+    "LU07IE5PVCA=",
+    "trailing diagnostic",
+    "after truncated key"
+   ],
+   "mustContain": [
+    "error: [REDACTED]"
+   ]
+  },
+  {
+   "id": "d228m-pem-certificate-preserved",
+   "input": "tls chain:\n-----BEGIN CERTIFICATE-----\nU3ludGhldGljQ2VydExpbmU\nRml4dHVyZU9ubHlOb3RSZWFs\n-----END CERTIFICATE-----\ncert end",
+   "mustNotContain": [
+    "[REDACTED]",
+    "[路径已隐藏]",
+    "[邮箱已隐藏]"
+   ],
+   "mustContain": [
+    "-----BEGIN CERTIFICATE-----\nU3ludGhldGljQ2VydExpbmU\nRml4dHVyZU9ubHlOb3RSZWFs\n-----END CERTIFICATE-----",
+    "tls chain:",
+    "cert end"
+   ]
+  },
+  {
+   "id": "d228m-pem-public-keys-preserved",
+   "input": "public material:\n-----BEGIN PUBLIC KEY-----\nU3ludGhldGljUHVibGljS2V5TGluZQ\nRml4dHVyZU9ubHlQdWJrZXk\n-----END PUBLIC KEY-----\n-----BEGIN RSA PUBLIC KEY-----\nU3ludGhldGljUnNhUHVibGljS2V5\nRml4dHVyZU9ubHlSU0E\n-----END RSA PUBLIC KEY-----\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: SyntheticFixture\nU3ludGhldGljUEdQUHVibGlj\nRml4dHVyZU9ubHlQZ3BQdWI\n-----END PGP PUBLIC KEY BLOCK-----\nall public",
+   "mustNotContain": [
+    "[REDACTED]",
+    "[路径已隐藏]",
+    "[邮箱已隐藏]"
+   ],
+   "mustContain": [
+    "-----BEGIN PUBLIC KEY-----\nU3ludGhldGljUHVibGljS2V5TGluZQ\nRml4dHVyZU9ubHlQdWJrZXk\n-----END PUBLIC KEY-----",
+    "-----BEGIN RSA PUBLIC KEY-----\nU3ludGhldGljUnNhUHVibGljS2V5\nRml4dHVyZU9ubHlSU0E\n-----END RSA PUBLIC KEY-----",
+    "-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: SyntheticFixture\nU3ludGhldGljUEdQUHVibGlj\nRml4dHVyZU9ubHlQZ3BQdWI\n-----END PGP PUBLIC KEY BLOCK-----",
+    "all public"
+   ]
   }
  ]
 }

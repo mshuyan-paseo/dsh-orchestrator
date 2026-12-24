@@ -316,3 +316,85 @@ test("224-M DSH: asset extensions, numeric-density resources, complete versions 
     assert.equal(sanitizeLogText(input), input, `224-M sanitizeLogText idempotent on ${input}`);
   }
 });
+
+// 派单 228-M（PEM 私钥整块脱敏）：合成假 PEM（非真实密钥），末行 LU07IE5PVCA= 不足 32 字；
+// 闭合块整体替换为单个占位符（log-sanitize [REDACTED]、连接漏斗/SDK logger <REDACTED>），
+// 未闭合截断态 fail-closed；DSH 日志漏斗与真实默认共享 SDK logger 精确断言并幂等。
+const HOME_228M = "C:/Users/synthetic-228m-home";
+const PEM_CLOSED_228M = [
+  "key dump follows:",
+  "-----BEGIN PRIVATE KEY-----",
+  "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+  "LU07IE5PVCA=",
+  "-----END PRIVATE KEY-----",
+  "after kept",
+].join("\n");
+const PEM_UNCLOSED_228M = [
+  "upload interrupted: -----BEGIN RSA PRIVATE KEY-----",
+  "U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg",
+  "LU07IE5PVCA=",
+].join("\n");
+const PEM_LEAK_TOKENS_228M = ["-----BEGIN", "-----END", "PRIVATE KEY", "U3ludGhldGlj", "LU07IE5PVCA="];
+const defaultSdkLine228M = (expected: string): string =>
+  `[sdk:error] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
+
+test("228-M DSH: log-sanitize funnels and default shared SDK logger mask whole PEM private-key blocks including short final lines and truncated tails", () => {
+  const closedStructured = "key dump follows:\n[REDACTED]\nafter kept";
+  const closedCap = "key dump follows: <REDACTED> after kept";
+  const unclosedStructured = "upload interrupted: [REDACTED]";
+  const unclosedCap = "upload interrupted: <REDACTED>";
+  for (const [label, input, structured, capText] of [
+    ["closed", PEM_CLOSED_228M, closedStructured, closedCap],
+    ["unclosed", PEM_UNCLOSED_228M, unclosedStructured, unclosedCap],
+  ] as Array<[string, string, string, string]>) {
+    assert.equal(redactLogSecrets(input), structured, `228-M ${label}: redactLogSecrets exact output`);
+    assert.equal(sanitizeLogText(input), structured, `228-M ${label}: sanitizeLogText default exact output`);
+    assert.equal(sanitizeLogText(input, 2000), structured, `228-M ${label}: sanitizeLogText large cap exact output`);
+    assert.equal(redactAndCapLog(input, 800, HOME_228M), capText, `228-M ${label}: redactAndCapLog folds lines and masks the whole block`);
+    const lines = captureDefaultSdkError(new Error(input), "notify");
+    assert.deepEqual(lines, [defaultSdkLine228M(capText)], `228-M ${label}: default shared SDK logger exact single line`);
+    for (const [lane, out] of [
+      ["redactLogSecrets", structured],
+      ["sanitizeLogText", structured],
+      ["redactAndCapLog", capText],
+      ["default shared SDK logger", lines[0]!],
+    ] as Array<[string, string]>) {
+      for (const token of PEM_LEAK_TOKENS_228M) {
+        assert.ok(!out.includes(token), `228-M ${label}: ${lane} must not leak ${token}: ${out}`);
+      }
+    }
+    assert.equal(redactLogSecrets(structured), structured, `228-M ${label}: redactLogSecrets idempotent`);
+    assert.equal(sanitizeLogText(structured), structured, `228-M ${label}: sanitizeLogText idempotent`);
+    assert.equal(redactAndCapLog(capText, 800, HOME_228M), capText, `228-M ${label}: redactAndCapLog idempotent`);
+  }
+});
+
+// 派单 228-M（SDK 诊断日志默认 pathMode "all"）：对象值预脱敏与 msg 整行终脱敏均隐藏非主目录
+// 绝对路径（POSIX /etc /opt /var、C:\ProgramData、自定义盘符 D:\、UNC）；主目录归一 `~`，普通诊断文本保留。
+const SDK_HOME_228M = "C:\\Users\\synthetic-228m-home";
+const SDK_PATH_CASES_228M: Array<[string, string, string, string[]]> = [
+  ["home", "C:\\Users\\synthetic-228m-home\\cache\\state.json", "~", ["synthetic-228m-home", "cache", "state.json"]],
+  ["posix-etc", "/etc/synthetic-service.conf", "[路径已隐藏]", ["/etc/", "synthetic-service.conf"]],
+  ["posix-opt", "/opt/synthetic-agent/config.yml", "[路径已隐藏]", ["/opt/", "synthetic-agent", "config.yml"]],
+  ["posix-var", "/var/lib/synthetic-cache/index.db", "[路径已隐藏]", ["/var/", "synthetic-cache", "index.db"]],
+  ["windows-program-data", "C:\\ProgramData\\SyntheticVendor\\agent.cfg", "[路径已隐藏]", ["ProgramData", "SyntheticVendor", "agent.cfg"]],
+  ["custom-drive", "D:\\CorpSecrets\\synthetic-deploy.txt", "[路径已隐藏]", ["CorpSecrets", "synthetic-deploy.txt"]],
+  ["unc", "\\\\fileserver\\synthetic-share\\notes.txt", "[路径已隐藏]", ["fileserver", "synthetic-share", "notes.txt"]],
+];
+
+test("228-M DSH: default shared SDK logger hides non-home absolute paths while keeping home as ~ and plain prose", () => {
+  for (const [label, rawPath, expected, forbidden] of SDK_PATH_CASES_228M) {
+    const options = { homeDir: SDK_HOME_228M, now: () => 1_000_000, heartbeatMs: 0 };
+    const objectLines: string[] = [];
+    createSanitizedSdkLogger({ ...options, sink: (line: string) => objectLines.push(line) }).error({ probe: rawPath }, "diagnostic probe");
+    assert.deepEqual(objectLines, [`[sdk:error] diagnostic probe {"probe":${JSON.stringify(expected)}}`], `228-M ${label}: object value path hidden by default`);
+    const messageLines: string[] = [];
+    createSanitizedSdkLogger({ ...options, sink: (line: string) => messageLines.push(line) }).error({}, `diagnostic probe ${rawPath} tail-marker`);
+    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected} {}`], `228-M ${label}: message raw path hidden by default`);
+    for (const line of [...objectLines, ...messageLines]) {
+      for (const marker of forbidden) {
+        assert.ok(!line.toLowerCase().includes(marker.toLowerCase()), `228-M ${label}: must not leak ${marker}: ${line}`);
+      }
+    }
+  }
+});
