@@ -244,7 +244,7 @@ const promptInput: ProviderInput = {
   },
 };
 
-/** Bounded rm retry for Windows transient locks during temp-dir teardown. */
+/** Bounded rm retry for Windows transient locks; exhausted or non-retryable failures must fail the test. */
 async function rmWithRetry(target: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -256,7 +256,8 @@ async function rmWithRetry(target: string): Promise<void> {
         await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
         continue;
       }
-      return; // best-effort teardown; never fail a test on cleanup
+      // 220-B (219-Z1-03 sweep): never swallow cleanup failures — a leftover fixture must turn the test red.
+      throw err;
     }
   }
 }

@@ -1581,7 +1581,8 @@ async function runScenario(seed: number, useProbes: boolean): Promise<ScenarioRe
     clock.uninstall();
     if (conn && !connClosed) await conn.close().catch(() => undefined);
     await proxy.close().catch(() => undefined);
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    // 220-B (219-Z1-03 sweep): bounded retry absorbs transient Windows locks; exhausted retries still fail the test.
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
   // 去重同 seed 同标签同明细违规

@@ -867,6 +867,174 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
 /* emails                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * ═════════════════════════════════════════════════════════════════════
+ * 邮箱脱敏唯一契约（派单 220-M 契约化重设计；后续复审直接引用本块）
+ * ═════════════════════════════════════════════════════════════════════
+ * 入口与顺序
+ *   - 仅 redactPrivateText(text,{redactEmails:true}) 启用；redactCredentialText 不做邮箱。
+ *   - 管道：路径 -> 结构化凭据（URL userinfo/query 必须先赢）-> 邮箱（本段）-> 长密钥启发式
+ *     -> 可选 maxLength 截断。截断永远在脱敏之后；默认占位符 [邮箱已隐藏]，可由
+ *     emailPlaceholder 覆盖。本契约处理纯文本中的 addr-spec 形态，不解析 MIME/HTML。
+ *
+ * E1 总原则：隐私优先
+ *   - 契约内的地址在首次调用即整封替换为一个占位符：本地部（含 quoted-string 的引号与转义
+ *     内容）和域名/域字面量整体消失，不残留本地部、域名标签、TLD 或域字面量片段。
+ *   - 幂等：对输出再次调用 redactPrivateText(out, 同一 opts) 必须不变。占位符不含 @，再次
+ *     扫描不得改写；带外层无效文本的 fallback 输出、保留的非邮箱文本与 cap 截断输出同样幂等。
+ *   - 边界无法判定时，宁可多遮相邻正文，不可漏掉地址（E4 表外 Han 回退）。精度例外仅限本契约
+ *     明确列出的外部包裹标点、句末标点、版本号/资源密度后缀与 EAI 正文边界。
+ *
+ * E2 本地部（@ 左侧）
+ *   a) 普通 dot-atom / EAI 连续段：ASCII 字母数字、._%+-、Latin 字母；RFC 5322 atext 标点
+ *      ! # $ & ' * / = ? ^ _ ` { | } ~ 可出现在内部（含连续出现）。纯前导的 atext 标点视为
+ *      外部包裹并留在占位符外（**alice@…、`alice@…、'alice@… 等不吞包裹符）。非 ASCII 的
+ *      Unicode 字母/组合符属 EAI；Latin-1/Extended 与 ASCII 同属 Latin。EAI 正文边界：
+ *      紧贴 ASCII 本地部的非 Latin 文字（中文正文）不属于本地部；Unicode 直接邻接 @、或以
+ *      ./+/数字连接、或本地部与相邻非 Latin 文字连成同一 run 时按 EAI 本地部整体遮蔽。
+ *      空格不是本地部字符：alice @example.com、alice@ example.com 不构成邮箱。
+ *   b) quoted-string：未转义开口双引号 + 内容 + 未转义闭合双引号，且闭合引号后紧邻 @。
+ *      内容长度 1..MAX_QUOTED_LOCAL_LENGTH（128 UTF-16 code units），至少一个非空白字符，
+ *      不得含 C0 控制符 U+0000..U+001F 或 DEL U+007F；其余可打印字符（含空格、@、Unicode、
+ *      转义引号/反斜杠）均可。转义规则：字符前连续反斜杠为奇数则该字符被转义；闭合引号本身
+ *      必须未转义（其前反斜杠为偶数），内部被转义的 " 不结束 quoted-string。
+ *   c) 引号区间优先（Z2-217M-01）：扫描 @ 前，先对每个“未转义双引号后紧邻 @”的闭合引号用
+ *      与 b) 相同的回看规则（上限 128、反斜杠奇偶）识别成对 quoted-string 区间 [open, close]。
+ *      区间内部的 @（含多个 @、转义引号后的 @）先登记为内部 @，不得先被当成独立邮箱。处理
+ *      内部 @ 时先验证外层 @（close+1）后的域名（普通域名或域字面量，按 E3/E4）：
+ *        - 外层域名有效：把整个 quoted-string 及外层 @域名作为一封地址一次性整封遮蔽，输出
+ *          单一占位符；本地部引号、内部 @、外层域名均不保留。例：
+ *          "alice@example.com"@example.org 首次调用即 -> [邮箱已隐藏]。
+ *          "a@b@alice@example.com"@example.org、含转义引号者同样整封一次遮蔽。
+ *        - 外层域名无效（缺失、非 TLD、非邮箱资源后缀如 2x.mov、非法域字面量等）：回退按
+ *          普通规则处理区间内部地址；内部合法地址各自整封遮蔽，外层引号与无效外层域名文本
+ *          保留。例："alice@example.com"@invalid -> "[邮箱已隐藏]"@invalid；
+ *          "alice@example.com"@2x.mov -> "[邮箱已隐藏]"@2x.mov；
+ *          "alice@example.com bob@example.org"@invalid -> "[邮箱已隐藏] [邮箱已隐藏]"@invalid。
+ *      无外层 @ 的普通包裹引号（如 "alice@example.com"）不构成该区间，内部地址正常遮蔽，
+ *      包裹引号保留。病态重叠区间（同一 @ 同时落入多个候选）取 open 最小者，再取 close 最小
+ *      者；正常语法不产生重叠。预识别与回看均为每候选有界 128 的线性扫描。
+ *
+ * E3 域名（@ 右侧）
+ *   a) 普通域名：最大原始 run 由 ASCII 字母数字、点、连字符及 Unicode 字母/组合符组成；尾部
+ *      ASCII . 与 - 先剥离并留在正文。至少两个非空点分标签；末标签按文字系统切分：ASCII/
+ *      Latin 标签遇非 Latin 字符即止（例子.com了解详情 -> 遮 例子.com，保留 了解详情），
+ *      非 Latin 标签遇 Latin 字符即止（example.рфtest -> 遮 example.рф，保留 test）。
+ *      ASCII TLD 为 2+ ASCII 字母（大小写不敏感）；不要求它在 IANA 根区已委派（隐私优先，
+ *      example.invalid 也遮），下列非邮箱结构例外原样保留：
+ *        - SemVer/包版本：域名或尾段形如 v?数字(.数字){2,}(-预发布)?，如 1.3.0-rc、v2.0.0-rc；
+ *        - NON_EMAIL_ASSET_TLDS：仅收固定 IANA 快照中未委派的常见资源扩展名（E5）；
+ *        - 数字密度结构规则（E5）。
+ *      TLD 候选含 ASCII - 且非 xn-- 时，回滚到该标签第一个 - 之前再验证：因此
+ *      alice@example.com-please -> [邮箱已隐藏]-please，而 my-domain.com、sub-1.my-host.co.uk、
+ *      xn--bcher-kva.example 保持整封遮蔽。xn--… TLD 在语法上直接接受（不逐个查根区）。
+ *   b) 域字面量（219-Z1-02）：@ 后紧邻 [ 时只按 RFC 域字面量语法校验，合法则含 [ ] 整体属于
+ *      地址并整封遮蔽；不做普通域名回退。合法形式仅：
+ *        IPv4：[d.d.d.d]，恰 4 段 ASCII 十进制数字，每段 1..3 位且数值 0..255。为隐私优先
+ *              允许前导零（192.168.001.001 仍视为 IPv4）；全角数字、正负号、空格、端口、
+ *              少段/多段/非数字均非法。
+ *        IPv6：[IPv6:addr]，标签 ASCII 大小写不敏感；addr 为 RFC 4291 IPv6 文本：
+ *              十六进制组 1..8 个、每组 1..4 位 hex（大小写不敏感）；至多一个 :: 压缩一个
+ *              或多个零组：有 :: 时左右显式组总数须 <=7（至少压缩一组），无 :: 时须恰 8 组；
+ *              支持末 32 位内嵌 IPv4 点分写法（占末尾两组，如 ::ffff:192.0.2.128）；
+ *              允许 ::、::1、fe80:: 等；拒绝多个 ::、空地址、恰好 8 组又带 ::、纯 IPv4 冒充
+ *              IPv6、未带 IPv6: 标签的 [2001:db8::1]、IPv4: 等其他标签、区域 ID %eth0、
+ *              空格/控制符/非 ASCII/嵌套 [。
+ *        内容长度上界 50（"IPv6:" 5 + IPv6 最长 45）；关闭 ] 的查找只看 [ 后固定大小窗口，
+ *        未闭合、超长、非法字符立即判非域字面量，线性有界，绝不从每个 @ 扫到文本末尾。
+ *        例：user@[192.168.1.1]、"alice smith"@[127.0.0.1]、user@[IPv6:2001:db8::1]、
+ *        "alice@example.com"@[127.0.0.1] 均整封遮蔽；user@[任意文字]、user@[not-an-ip]、
+ *        user@[999.1.1.1]、user@[1.2.3]、user@[IPv6:not-ip] 等一概不遮。
+ *
+ * E4 TLD 与 Han 文种
+ *   - ASCII TLD：见 E3a。真实委派 TLD .mov/.map 绝不放入 NON_EMAIL_ASSET_TLDS；
+ *     alice@example.mov、alice@example.MOV、alice@sub.example.mov、alice@example.map 必须
+ *     继续整封遮蔽。真实 ccTLD/gTLD（.ai、.zip、.md、.py、…）同样保持邮箱语义。
+ *   - punycode：xn--[a-z0-9-]{2,} 语法接受。
+ *   - 纯 Unicode 非 Han 标签（рф、भारत、ストア 等）：整标签接受到文字边界；当前 IANA 快照的
+ *     假名 TLD 均为纯假名，不含 Han，走此通用分支，不需要也不应写入 KNOWN_CJK_TLDS。
+ *   - Han TLD：KNOWN_CJK_TLDS 固定为 IANA 根区清单
+ *       https://data.iana.org/TLD/tlds-alpha-by-domain.txt
+ *       Version 2026122400, Last Updated Thu Dec 24 07:07:01 2026 UTC
+ *     的 151 个 XN-- 条目经 IDNA 解码后，取其中 59 个含 Script=Han 字符的已委派标签；另保留
+ *     旧契约的 "测试" 作为仅测试用的非委派条目（不在 IANA 清单中，不声称已委派）。
+ *     匹配按长度降序的最长前缀 label.startsWith(tld)：alice@例子.公司失败 -> [邮箱已隐藏]失败；
+ *     alice@example.网站优化 -> [邮箱已隐藏]优化；嘉里大酒店（5 字）优先于 嘉里（2 字）；
+ *     组织机构、電訊盈科、香格里拉、家電、書籍、中國、台灣、澳門 等繁体/长标签均按原码点。
+ *     假名与汉字混合：当前快照 59 个 Han 条目全为 Han（混假名 0 个），9 个假名条目全是纯假名
+ *     （无 Han，混合 0 个，151 个解码条目混合总数 0）。现有切分把假名与汉字都归入非 Latin
+ *     同一类而不切断，isPureUnicodeIdnLabel 也接受二者；若未来快照出现此类条目并整体进入
+ *     本表，同一 startsWith 最长前缀逻辑可直接命中。未入表的混合标签按下方未知 Han 回退。
+ *   - 表外（未知）Han 标签回退，有意取舍：末标签为纯 Unicode 且含 Han 但无表内前缀时，先
+ *     记住整体；若末标签前有点，尝试去掉该末标签后的较短域名。较短域名有效时只遮该较短地址
+ *     并保留点及未知 Han 尾（alice@example.com.谢谢 -> [邮箱已隐藏].谢谢）；较短域名无效或
+ *     不存在时回退为整段遮蔽原始候选，把未知 Han 尾一并吞掉（alice@example.未知汉 ->
+ *     [邮箱已隐藏]；alice@例子.未知汉后续 -> [邮箱已隐藏]）。这是隐私优先的有意取舍：无法
+ *     判定 Han 尾是 TLD、品牌名还是紧贴正文时，宁可多遮正文也不漏可能的地址。更新到新清单
+ *     才委派的 Han TLD 在表更新前按此保守回退；维护时整体替换表与测试常量，不逐例补丁。
+ *
+ * E5 资源扩展名与数字密度结构规则（219-Z1-04 修正）
+ *   - 事实校正：.mov 是 IANA 已委派真实 TLD（Version 2026122400），不是可整体排除的资源
+ *     后缀；.map 同为已委派真实 TLD。二者不进 NON_EMAIL_ASSET_TLDS。
+ *   - NON_EMAIL_ASSET_TLDS 仅收 IANA 快照确认未委派的常见资源扩展名。本版在原有集合上加入
+ *     经快照核对为非 TLD 的 avi、mkv、svgz、psd、aiff、opus、docx、tar；并将 map 移出——
+ *     它是旧集合中唯一实际已委派的真实 TLD。旧集合其余扩展名在快照中均仍未委派，保留其既有
+ *     行为不变。故 clip@example.svgz、report@example.docx 等保留不遮。
+ *   - 数字密度结构规则：域名整体恰为“数字倍率 x.资源扩展名”时视为图片/密度资源后缀，不当
+ *     邮箱并原样保留。形式化：
+ *        domain 匹配 ^\d+(?:\.\d+)?x\.([A-Za-z][A-Za-z0-9]*)$（x 与扩展名 ASCII 大小写不敏感）
+ *        且扩展名小写 ∈ DENSITY_RESOURCE_EXTENSIONS = NON_EMAIL_ASSET_TLDS ∪ {mov, map}。
+ *      倍率为一个或多个 ASCII 数字，可选 . 后跟一个或多个数字（2x、3x、1x、2.5x、1.5x）；
+ *      整个域名只有这两个标签，前标签必须以数字倍率 x 结尾，后标签必须是已确认资源扩展名。
+ *      保留例：clip@2x.mov、design@3x.psd、photo@1.5x.png、data@2x.map、CLIP@2X.MOV。
+ *      规则只看域名结构、与本地部无关（icon@2x.mov 或 alice@2x.mov 同为非邮箱形态）；这是
+ *      为了不把真实 TLD .mov/.map 整体加入白名单而牺牲真实邮箱，只让渡数字密度这一结构。
+ *      其他形态仍严格遮蔽：alice@example.mov、alice@example.MOV、alice@sub.example.mov、
+ *      alice@example.map 遮蔽；alice@2x.company、alice@2x.com、alice@2x.ai、alice@2x.zip 因
+ *      扩展名不属资源集合而遮蔽；icon@x.mov（无数字倍率）、alice@2x.mov.example（非整体
+ *      两标签）同样遮蔽。真实 TLD 白名单外的语义永不因资源名放宽。
+ *   - SemVer/版本号规则与既有资源白名单保持不变，先于 ASCII TLD 接受判定。
+ *
+ * E6 边界与管道不变量
+ *   - 句末 ASCII . / -、省略点、破折号、全角标点、空白、括号/尖括号/Markdown/反引号/引号
+ *     包裹符不进入地址；有效 TLD 后的 -word 后缀经回滚留在占位符外。以非地址字符分隔的多封
+ *     地址各自遮蔽。
+ *   - 本地部/域名超长不截半：邮箱规则先于长密钥 >=32 字符启发式与 maxLength 截断；跨 cap
+ *     边界不得残留任何本地部/域名/字面量片段。redactEmails=false 时不走本段（既有语义）。
+ *
+ * E7 明确不支持项（复审直接引用；不在本契约保证内，不按个例扩展）
+ *   1) 纯标点本地部（!@example.com、...@example.com、+@example.com 等）：RFC 5322 atext 形式
+ *      上允许，但与正文/代码的运算符、包裹标点、省略号无法可靠区分；本契约要求本地部在前导
+ *      包裹修剪后仍有字母数字或 EAI 字符核心，否则不视为地址。宁可漏这种不可实践形态，也不
+ *      把普通正文运算/标记误遮。
+ *   2) 裸 emoji/符号本地部（😀@example.com、♞@example.com 等）：Unicode 符号/象形不属于
+ *      Unicode 字母 L、组合符 M 或 atext 语法，且与正文 emoji 边界不可判，不支持。写在
+ *      quoted-string 内的 emoji 只是可打印内容，按 E2b 引号规则整体处理，不属此排除项。
+ *   3) 无分隔的多地址拼接（alice@example.comBob@example.org、
+ *      alice@example.com.bob@example.org、a@b@c@example.com 等裸串）：RFC 地址语法不包含
+ *      相邻地址分隔符；扫描时前一地址的本地部/域名字符会与后一地址连成单一 run，无法唯一
+ *      确定切分点，不承诺逐个拆分。以空白、逗号、分号、括号、尖括号、引号或全角标点分隔的
+ *      多地址完全支持；quoted-string 外层 + 内部地址是 E2c 明确支持的例外。
+ *   4) 带空白/注释的 addr-spec（alice @example.com、alice@ example.com、(comment)alice@…）：
+ *      纯文本中空白是词边界，注释/折叠空白属 MIME 传输层；不跨空白或注释拼成一封地址，以免
+ *      吞并普通正文。角括号显示名 <alice@example.com> 支持：遮内部地址并保留 < >。
+ *   5) 原始/非标准域字面量：不带方括号的 user@2001:db8::1、无 IPv6: 标签的 [2001:db8::1]、
+ *      IPv4:…、IPvFuture、其他通用地址标签、区域 ID %eth0、畸形/未闭合 [、超过 E3b 长度
+ *      上界的字面量：不是本契约内合法域字面量，不遮（同时防止 @[任意文字] 误遮）。
+ *   6) 非点分/单标签域名（user@localhost、user@intranet）、含下划线或非法标点的域名、以
+ *      连字符开头/结尾的 TLD 候选：不当作可投递互联网邮箱。ASCII 语法 TLD 不逐一核对 IANA
+ *      委派，未委派纯字母后缀（example.invalid）照样按隐私优先遮蔽；仅 NON_EMAIL 快照资源
+ *      扩展名与 E5 密度结构例外。
+ *   7) 非 Han 的未知 Unicode TLD 不做已知表/长前缀语义切分：整标签接受到文字边界（可能吞并
+ *      紧随的同文字正文）；需要中文式“TLD 后接正文”切分的仅 Han 表及上述规则覆盖的形态。
+ *   8) 超过 MAX_QUOTED_LOCAL_LENGTH（128）或含控制符的 quoted-string、转义破坏致闭合引号被
+ *      转义的病态引号串：不按 quoted local 识别；内部若出现独立合法地址仍按普通规则处理，
+ *      但不保证把整段当一封地址。上限用于有界线性扫描与防滥用。
+ *   9) 晚于 Version 2026122400 才委派的 Han TLD，以及对域名做 IDNA 归一化/等价映射（全半角、
+ *      大小写折叠、NFC/NFD 归一）：不做在线查询或隐式归一；按表与原始码点匹配，未知 Han 尾
+ *      走 E4 保守回退。维护时整体更新表与测试常量，不逐例加分支。
+ */
+
 /** Latin-1 Supplement / Latin Extended-A+B / Latin Extended Additional letters (excluding × ÷). */
 function isLatinLetterCode(code: number): boolean {
   return (
@@ -878,20 +1046,42 @@ function isLatinLetterCode(code: number): boolean {
 }
 
 /**
- * File/asset extensions that look like an alphabetic TLD but are never an email TLD in practice.
- * Keeps ordinary filenames such as `icon@2x.webp`, `banner@3x.png` or `app@2x.js` readable without
- * rejecting real numeric-label domains (`user@163.com`, `user@360.cn`, `user@139.com`, …).
- * Deliberately excludes ccTLDs that double as source/data extensions (`.md`, `.py`, `.pl`, `.rs`,
- * `.sh`, `.so`, `.zip`, `.mov`, `.ai`, `.ps`, …): those remain valid email TLDs.
+ * File/asset extensions that look like an alphabetic TLD but are NOT delegated in the pinned IANA
+ * root zone snapshot (Version 2026122400, Last Updated Thu Dec 24 07:07:01 2026 UTC).
+ * Keeps ordinary filenames such as `icon@2x.webp`, `banner@3x.png`, `app@2x.js`,
+ * `icon@2x.svgz`, `design@3x.psd` or `report@example.docx` readable without rejecting real
+ * numeric-label domains (`user@163.com`, `user@360.cn`, `user@139.com`, …).
+ * ONLY extensions absent from that IANA snapshot belong here. Real delegated TLDs that double as
+ * resource extensions (`.mov`, `.map`, `.zip`, `.ai`, `.md`, `.py`, `.pl`, `.rs`, `.sh`, `.so`,
+ * `.ps`, …) must NOT be listed: they remain valid email TLDs. Numeric density names such as
+ * `icon@2x.mov` or `data@2x.map` are kept by the structural rule below instead of by a TLD
+ * whitelist, so `alice@example.mov` / `alice@example.map` stay whole-address masked.
+ * 220-M additions verified against the snapshot: avi, mkv, svgz, psd, aiff, opus, docx, tar;
+ * `map` was the only existing entry that the snapshot showed to be a real delegated TLD and was
+ * moved out (its density forms are preserved structurally).
  */
 const NON_EMAIL_ASSET_TLDS = new Set([
   "webp", "png", "jpg", "jpeg", "jpe", "jfif", "gif", "svg", "avif", "ico", "bmp", "tif", "tiff",
-  "heic", "heif", "apng", "css", "js", "mjs", "cjs", "jsx", "tsx", "ts", "mts", "cts", "map",
+  "heic", "heif", "apng", "css", "js", "mjs", "cjs", "jsx", "tsx", "ts", "mts", "cts",
   "json", "jsonc", "json5", "html", "htm", "xhtml", "xml", "xsl", "xslt", "wasm", "woff", "woff2",
   "ttf", "otf", "eot", "scss", "sass", "less", "styl", "webm", "mp4", "mp3", "wav", "ogg", "flac",
   "aac", "m4a", "pdf", "csv", "txt", "log", "yml", "yaml", "toml", "ini", "bak", "tmp", "lock",
   "vue", "svelte", "pcss", "postcss", "webmanifest", "jsonl", "ndjson", "avifs", "jxl",
+  "avi", "mkv", "svgz", "psd", "aiff", "opus", "docx", "tar",
 ]);
+
+/**
+ * 数字密度结构规则（契约 E5）：域名整体为“数字倍率x.资源扩展名”时是图片/资源密度后缀，不是
+ * 邮箱。资源扩展名集合 = IANA 未委派资源集合 + 两个真实 TLD 资源扩展名 mov/map；不对任意 TLD
+ * 生效（alice@2x.company、alice@2x.com、alice@2x.ai、alice@2x.zip 仍按邮箱遮蔽）。
+ */
+const DENSITY_RESOURCE_EXTENSIONS = new Set<string>([...NON_EMAIL_ASSET_TLDS, "mov", "map"]);
+const EMAIL_DENSITY_SUFFIX_DOMAIN_RE = /^\d+(?:\.\d+)?x\.([a-z][a-z0-9]*)$/i;
+
+function isEmailDensitySuffixDomain(domain: string): boolean {
+  const matched = EMAIL_DENSITY_SUFFIX_DOMAIN_RE.exec(domain);
+  return matched !== null && DENSITY_RESOURCE_EXTENSIONS.has(matched[1].toLowerCase());
+}
 
 /**
  * SemVer / package-version shaped domains: `1.3.0-rc`, `2.0.0-beta.1`, `v2.0.0-rc`,
@@ -909,18 +1099,38 @@ const IDN_PUNYCODE_TLD_RE = /^xn--[a-z0-9-]{2,}$/i;
 const ASCII_TLD_RE = /^[a-z]{2,}$/i;
 
 /**
- * Common delegated Chinese/Han IDN TLDs (dispatch 217-M). Han prose has no word delimiters, so a
- * Han TLD label is resolved by LONGEST known prefix: `例子.公司失败` masks `alice@例子.公司` and
- * leaves the diagnostic word `失败` outside the placeholder. Non-Han pure-Unicode TLDs (рф, भारत,
- * …) do not use this table; they run to the normal non-letter boundary of their label.
+ * IANA-delegated Han TLDs — FULL root-zone snapshot, pinned (dispatch 220-M, contract E4).
+ *
+ * Source : https://data.iana.org/TLD/tlds-alpha-by-domain.txt
+ * Version: 2026122400, Last Updated Thu Dec 24 07:07:01 2026 UTC
+ * Method : decoded every XN-- entry to Unicode (IDNA/UTS#46 via WHATWG domainToUnicode) and kept
+ *          the 59 labels containing at least one Script=Han character. The snapshot has 151
+ *          XN-- entries in total: 59 Han, 9 pure-kana (no Han; they run through the generic
+ *          non-Han pure-Unicode branch) and 0 entries mixing kana with Han.
+ * Legacy : "测试" is NOT an IANA-delegated TLD (absent from the snapshot). It is kept only
+ *          because the 217-M contract/tests already promised this test-only entry; it is not a
+ *          claim that the TLD exists. Do not add other test-only or guessed Han labels.
+ *
+ * Han prose has no word delimiters, so a Han TLD label is resolved by LONGEST known prefix:
+ * `例子.公司失败` masks `alice@例子.公司` and leaves `失败` outside; `例子.网站优化` masks
+ * `alice@example.网站` and leaves `优化`; 嘉里大酒店 (5 chars) wins over 嘉里 (2 chars).
+ * Table-external Han labels keep the deliberate privacy-first fallback documented in E4: prefer a
+ * shorter valid domain before the separating dot, otherwise over-mask the undecidable Han tail.
+ * To refresh, replace the 59 delegated entries wholesale from the new IANA snapshot (and update
+ * the selftest expectation constant); never patch individual audit samples into this table.
  */
 const KNOWN_CJK_TLDS: readonly string[] = [
-  "中国", "公司", "网络", "集团", "商城", "政务", "公益", "网址", "机构", "信息", "在线", "中文网",
-  "移动", "娱乐", "游戏", "商店", "购物", "商标", "我爱你", "手机", "世界", "餐厅", "招聘", "香港",
-  "台湾", "台灣", "澳門", "新加坡", "佛山", "广东", "慈善", "八卦", "新闻", "微博", "时尚", "健康", "测试",
+  "佛山", "慈善", "集团", "在线", "点看", "八卦", "公益", "公司", "香格里拉", "网站",
+  "移动", "我爱你", "联通", "时尚", "微博", "淡马锡", "商标", "商店", "商城", "新闻",
+  "家電", "中文网", "中信", "中国", "中國", "娱乐", "谷歌", "電訊盈科", "购物", "通販",
+  "网店", "餐厅", "网络", "香港", "亚马逊", "食品", "飞利浦", "台湾", "台灣", "手机",
+  "澳門", "政府", "机构", "组织机构", "健康", "招聘", "大拿", "世界", "書籍", "网址",
+  "天主教", "游戏", "企业", "信息", "嘉里大酒店", "嘉里", "广东", "新加坡", "政务",
+  "测试", // legacy test-only entry: NOT delegated in IANA Version 2026122400
 ];
 const KNOWN_CJK_TLDS_BY_LENGTH = KNOWN_CJK_TLDS.slice().sort((a, b) => b.length - a.length);
 const MAX_QUOTED_LOCAL_LENGTH = 128;
+const MAX_DOMAIN_LITERAL_CONTENT_LENGTH = 50; // "IPv6:" (5) + longest RFC 4291 IPv6 text (45)
 
 interface EmailCodePointInfo {
   cp: number;
@@ -1024,11 +1234,28 @@ function isOrdinaryEmailLocalCodePoint(info: EmailCodePointInfo): boolean {
 }
 
 /**
+ * A double quote is a real delimiter only when it is not escaped by an immediately preceding odd
+ * backslash run (contract E2b). Counting stops at the first non-backslash, so over the whole text
+ * every backslash is visited at most once per quote boundary: linear.
+ */
+function isUnescapedDoubleQuote(text: string, quoteIndex: number): boolean {
+  let backslashes = 0;
+  let j = quoteIndex - 1;
+  while (j >= 0 && text.charCodeAt(j) === 92) {
+    backslashes += 1;
+    j -= 1;
+  }
+  return backslashes % 2 === 0;
+}
+
+/**
  * Find the opening quote of an RFC 5322 quoted-string local part whose closing quote is directly
  * before `@`. Only paired, non-empty, printable content up to a reasonable bound qualifies;
- * backslash-escaped quotes inside the content are skipped.
+ * backslash-escaped quotes inside the content are skipped and the closing quote itself must be
+ * unescaped. Every invocation inspects at most MAX_QUOTED_LOCAL_LENGTH + 2 code units.
  */
 function findQuotedEmailLocalStart(text: string, closingQuoteIndex: number, floor: number): number {
+  if (!isUnescapedDoubleQuote(text, closingQuoteIndex)) return -1;
   const lowerBound = Math.max(floor, closingQuoteIndex - MAX_QUOTED_LOCAL_LENGTH - 2);
   let i = closingQuoteIndex - 1;
   while (i >= lowerBound) {
@@ -1173,6 +1400,115 @@ function matchKnownCjkTldPrefix(label: string): number {
   return 0;
 }
 
+/* ---- RFC domain literals: [IPv4] and [IPv6:...] (dispatch 220-M, contract E3b) ---- */
+
+/**
+ * Dotted-decimal IPv4 literal inside `[...]`: exactly four ASCII-decimal octets, one to three
+ * digits each, value 0..255. Leading zeros are accepted on purpose (privacy-first: an IP-like
+ * literal must not leak just because a log zero-padded an octet); signs, spaces, ports, full-width
+ * digits and non-ASCII characters are rejected. Linear in the (already bounded) content length.
+ */
+function isValidEmailIpv4Literal(content: string): boolean {
+  const parts = content.split(".");
+  if (parts.length !== 4) return false;
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p];
+    if (part.length < 1 || part.length > 3) return false;
+    let value = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const c = part.charCodeAt(i);
+      if (c < 48 || c > 57) return false;
+      value = value * 10 + (c - 48);
+    }
+    if (value > 255) return false;
+  }
+  return true;
+}
+
+/**
+ * RFC 4291 IPv6 text form (without the enclosing brackets or `IPv6:` tag):
+ *   - hex groups of 1..4 ASCII hex digits separated by `:`;
+ *   - either exactly 8 groups, or at most one `::` compressing one or more zero groups so the
+ *     explicit left + right groups total at most 7 (`::`, `::1`, `fe80::`, `2001:db8::1`);
+ *   - optional embedded IPv4 dotted-decimal tail occupying the final 32 bits (two groups), e.g.
+ *     `::ffff:192.0.2.128`.
+ * Rejects multiple `::`, empty groups other than the single compression, too few/too many
+ * groups, zone IDs (`%eth0`), whitespace and non-hex characters. Linear in the bounded content.
+ */
+function isValidEmailIpv6Address(address: string): boolean {
+  if (address.length < 2 || address.length > 45) return false;
+  let working = address;
+  if (working.indexOf(".") >= 0) {
+    const lastColon = working.lastIndexOf(":");
+    if (lastColon < 0) return false;
+    const ipv4Tail = working.slice(lastColon + 1);
+    if (!isValidEmailIpv4Literal(ipv4Tail)) return false;
+    // The dotted tail is the last 32 bits == two 16-bit groups.
+    working = working.slice(0, lastColon + 1) + "0:0";
+  }
+  for (let i = 0; i < working.length; i += 1) {
+    const c = working.charCodeAt(i);
+    const isHex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+    if (!isHex && c !== 58) return false;
+  }
+  const isValidGroup = (group: string): boolean => /^[0-9A-Fa-f]{1,4}$/.test(group);
+  const firstDoubleColon = working.indexOf("::");
+  if (firstDoubleColon >= 0) {
+    // A second `::` (including `:::`) is never valid.
+    if (working.indexOf("::", firstDoubleColon + 1) >= 0) return false;
+    const left = working.slice(0, firstDoubleColon);
+    const right = working.slice(firstDoubleColon + 2);
+    const leftGroups = left.length === 0 ? [] : left.split(":");
+    const rightGroups = right.length === 0 ? [] : right.split(":");
+    // `::` must stand for at least one zero group.
+    if (leftGroups.length + rightGroups.length > 7) return false;
+    for (let i = 0; i < leftGroups.length; i += 1) {
+      if (!isValidGroup(leftGroups[i])) return false;
+    }
+    for (let i = 0; i < rightGroups.length; i += 1) {
+      if (!isValidGroup(rightGroups[i])) return false;
+    }
+    return true;
+  }
+  const groups = working.split(":");
+  if (groups.length !== 8) return false;
+  for (let i = 0; i < groups.length; i += 1) {
+    if (!isValidGroup(groups[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Validate a domain literal starting at `bracketIndex` (`text[bracketIndex] === "["`). Returns the
+ * index just after the closing `]`, or -1 when the construct is not a valid `[IPv4]` /
+ * `[IPv6:...]` literal. The close-bracket search only inspects a fixed-size window
+ * (MAX_DOMAIN_LITERAL_CONTENT_LENGTH + one closing bracket), so a flood of unclosed brackets,
+ * `@[` pairs or arbitrarily long invalid content is linear and can never scan to end-of-text per
+ * `@` (contract E3b).
+ */
+function resolveEmailDomainLiteralEnd(text: string, bracketIndex: number): number {
+  const contentStart = bracketIndex + 1;
+  const maxClose = contentStart + MAX_DOMAIN_LITERAL_CONTENT_LENGTH;
+  const limit = Math.min(text.length - 1, maxClose);
+  let close = -1;
+  for (let i = contentStart; i <= limit; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 93) {
+      close = i;
+      break;
+    }
+    // Whitespace, C0 controls, DEL and a nested `[` can never belong to either literal form.
+    if (c <= 0x20 || c === 0x7f || c === 91) return -1;
+  }
+  if (close < 0) return -1;
+  const content = text.slice(contentStart, close);
+  if (content.length === 0 || content.length > MAX_DOMAIN_LITERAL_CONTENT_LENGTH) return -1;
+  if (content.length >= 5 && content.slice(0, 5).toLowerCase() === "ipv6:") {
+    return isValidEmailIpv6Address(content.slice(5)) ? close + 1 : -1;
+  }
+  return isValidEmailIpv4Literal(content) ? close + 1 : -1;
+}
+
 /**
  * Validate a semantic domain candidate ending at `startEnd` and return the final consumed end
  * (which may be shorter than the candidate):
@@ -1205,6 +1541,10 @@ function validateEmailDomainEnd(text: string, domainStart: number, startEnd: num
     const tld = labels[labels.length - 1];
     const tldStart = end - tld.length;
     if (ASCII_TLD_RE.test(tld)) {
+      // Numeric-density resource domains are structural image/assets suffixes, not mailboxes
+      // (contract E5). The rule is checked on the whole candidate domain before the TLD
+      // whitelist so real delegated TLDs (.mov, .map) never need to be excluded from email.
+      if (isEmailDensitySuffixDomain(domain)) break;
       if (NON_EMAIL_ASSET_TLDS.has(tld.toLowerCase())) break;
       if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) break;
       return end;
@@ -1293,33 +1633,102 @@ function resolveEmailDomainEnd(text: string, domainStart: number, rawEnd: number
   return validateEmailDomainEnd(text, domainStart, semanticEnd);
 }
 
+/** Resolve the domain right of `at`: RFC domain literal or ordinary semantic domain, else -1. */
+function resolveEmailDomainAfterAt(text: string, at: number): number {
+  if (at + 1 >= text.length) return -1;
+  if (text.charCodeAt(at + 1) === 91) {
+    // `[` after @ selects the domain-literal grammar only; arbitrary bracket text is not email.
+    return resolveEmailDomainLiteralEnd(text, at + 1);
+  }
+  const rawEnd = scanEmailDomainRawEnd(text, at + 1);
+  if (rawEnd <= at + 1) return -1;
+  return resolveEmailDomainEnd(text, at + 1, rawEnd);
+}
+
+interface QuotedEmailLocalRange {
+  open: number;
+  close: number;
+  outerAt: number;
+}
+
 /**
- * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Every `@` is a
- * candidate; the local part is scanned left with the full RFC 5322 atext / quoted-string / EAI
- * rules and the domain right with the unified label/script scanner above. Only the semantic
- * address span is replaced: trailing sentence punctuation, `-word` suffixes after a valid TLD,
- * CJK prose after the TLD/script boundary, external wrappers and non-email asset/SemVer tokens
- * all stay outside the placeholder. Linear on adversarial input.
+ * Contract E2c: before any inner `@` can be treated as an independent address, pair every
+ * unescaped closing `"` that is directly followed by `@` with its opening quote using the same
+ * bounded backward rule / backslash escaping / 128-code-unit limit as scanEmailLocalStart.
+ * Returns a map from each internal `@` position to the paired range that owns it. A malformed
+ * overlap is resolved deterministically in favour of the earliest opening quote (and then the
+ * earliest closing quote). Each range spans at most 129 code units, so both pairing and filling
+ * the map are bounded linear work over the whole input. The map is only consulted for `@`
+ * positions; whether the outer domain is valid is decided lazily at that moment, which is what
+ * enables the "outer invalid -> fall back to internal addresses" rule without a second pass.
+ */
+function collectQuotedEmailInternalAts(text: string): Map<number, QuotedEmailLocalRange> {
+  const internalAtRanges = new Map<number, QuotedEmailLocalRange>();
+  let closing = text.indexOf('"');
+  while (closing >= 0) {
+    if (text.charCodeAt(closing + 1) === 64) {
+      const open = findQuotedEmailLocalStart(text, closing, 0);
+      if (open >= 0) {
+        const range: QuotedEmailLocalRange = { open, close: closing, outerAt: closing + 1 };
+        for (let p = open + 1; p < closing; p += 1) {
+          if (text.charCodeAt(p) !== 64) continue;
+          const existing = internalAtRanges.get(p);
+          if (existing === undefined || open < existing.open || (open === existing.open && closing < existing.close)) {
+            internalAtRanges.set(p, range);
+          }
+        }
+      }
+    }
+    closing = text.indexOf('"', closing + 1);
+  }
+  return internalAtRanges;
+}
+
+/**
+ * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Implements the
+ * sole contract in the email-section header comment (dispatch 220-M):
+ *   1. pre-pair quoted-string ranges whose closing quote is directly followed by `@`; an `@`
+ *      inside such a range first checks the outer address as one whole email and only falls
+ *      back to ordinary inner-address scanning when the outer domain is invalid;
+ *   2. every other `@` is a candidate whose local part is scanned left with the RFC 5322
+ *      atext / quoted-string / EAI rules and whose domain right is an RFC domain literal
+ *      `[IPv4]` / `[IPv6:...]` or the unified label/script domain scanner above.
+ * Only the semantic address span is replaced: trailing sentence punctuation, `-word` suffixes
+ * after a valid TLD, CJK prose after the TLD/script boundary, external wrappers and non-email
+ * asset/SemVer/numeric-density tokens all stay outside the placeholder. Linear on adversarial
+ * input: quoted look-back is bounded by MAX_QUOTED_LOCAL_LENGTH, domain-literal look-ahead by
+ * MAX_DOMAIN_LITERAL_CONTENT_LENGTH, and every `@`/quote position is visited O(1) times.
  */
 function redactEmailsLinear(text: string, replacement: string): string {
   if (text.indexOf("@") < 0) return text;
+  const quotedInternalAts = collectQuotedEmailInternalAts(text);
   let out = "";
   let last = 0;
   let at = text.indexOf("@");
   while (at >= 0) {
+    // E2c: `at` is inside a paired quoted-string whose closing quote is directly followed by the
+    // outer `@`. If the outer domain is valid, the whole quoted local + outer domain is one
+    // address and is masked on the first call; otherwise fall through to ordinary inner rules.
+    const quotedRange = quotedInternalAts.get(at);
+    if (quotedRange !== undefined && quotedRange.open >= last && quotedRange.outerAt > at) {
+      const outerEnd = resolveEmailDomainAfterAt(text, quotedRange.outerAt);
+      if (outerEnd > quotedRange.outerAt + 1) {
+        out += text.slice(last, quotedRange.open) + replacement;
+        last = outerEnd;
+        at = text.indexOf("@", outerEnd);
+        continue;
+      }
+    }
     const start = scanEmailLocalStart(text, at, last);
     if (start < at) {
-      const rawEnd = scanEmailDomainRawEnd(text, at + 1);
-      if (rawEnd > at + 1) {
-        const semanticEnd = resolveEmailDomainEnd(text, at + 1, rawEnd);
-        if (semanticEnd > at + 1) {
-          out += text.slice(last, start) + replacement;
-          // Consume only through the semantic end; punctuation, `-word` suffixes, prose and any
-          // following `@…` remain available to the output and to the next iteration.
-          last = semanticEnd;
-          at = text.indexOf("@", semanticEnd);
-          continue;
-        }
+      const semanticEnd = resolveEmailDomainAfterAt(text, at);
+      if (semanticEnd > at + 1) {
+        out += text.slice(last, start) + replacement;
+        // Consume only through the semantic end; punctuation, `-word` suffixes, prose and any
+        // following `@…` remain available to the output and to the next iteration.
+        last = semanticEnd;
+        at = text.indexOf("@", semanticEnd);
+        continue;
       }
     }
     at = text.indexOf("@", at + 1);

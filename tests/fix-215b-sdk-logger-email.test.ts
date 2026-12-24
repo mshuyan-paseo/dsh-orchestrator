@@ -127,7 +127,8 @@ test("218-B DSH: default shared SDK logger and log-sanitize funnels mask hyphen-
     assert.equal(lines.length, 1, `default SDK logger emits exactly one line for ${input}`);
     const line = lines[0]!;
     assert.match(line, /^\[sdk:error\] notify /, `default SDK logger keeps prefix/format for ${input}: ${line}`);
-    assert.ok(line.length <= 200, `default SDK logger stays within the 200-char cap: ${line.length}`);
+    // 派单 220-B（219-Z1-06）：默认构造的真实行上限是 800 字（200 是 reporter 等显式注入的配置，不是默认值）。
+    assert.ok(line.length <= 800, `default SDK logger stays within the real default 800-char cap: ${line.length}`);
     assert.ok(line.includes(expected), `default SDK logger carries the exact redacted text for ${input}: ${line}`);
     for (const token of forbidden) {
       assert.ok(!line.toLowerCase().includes(token.toLowerCase()), `default SDK logger does not leak ${token} for ${input}: ${line}`);
@@ -158,4 +159,91 @@ test("218-B DSH: log-sanitize funnels and default SDK logger keep icon@2x.webp a
       assert.ok(!lines[0]!.includes(mask), `default SDK logger does not emit ${mask} for ${input}: ${lines[0]}`);
     }
   }
+});
+
+// 派单 220-B（219-Z1-06）：旧断言只对 5 个短输入检查 <= 200，从未接近默认上限，因此从未真正验证截断。
+// 本条用远超 800 字的输入直接走到真实默认上限：整行恰为 800 字并以截断标记收尾。
+// 派单 220-B 补充：把邮箱横跨 800 字截断边界扫描前缀长度，真正验证“先脱敏后截断”。
+test("220-B DSH: default shared SDK logger enforces the real default 800-char cap on overlong input with redaction before truncation", () => {
+  const lines = captureDefaultSdkError(new Error("boom"), "notify " + "word ".repeat(400));
+  assert.equal(lines.length, 1, "default SDK logger emits exactly one line for overlong input");
+  const line = lines[0]!;
+  assert.match(line, /^\[sdk:error\] notify /, `default SDK logger keeps prefix/format for overlong input: ${line.slice(0, 40)}`);
+  assert.ok(line.length > 200, `overlong input must actually exceed the old nominal 200-char assertion: ${line.length}`);
+  assert.equal(line.length, 800, `default SDK logger caps overlong input at the real default 800 chars: ${line.length}`);
+  assert.ok(line.endsWith("…[truncated]"), `default SDK logger marks the truncated tail: ${line.slice(-24)}`);
+
+  // 默认事件行 = "[sdk:error] " + 正文（首条无节流后缀）；正文预算 788，先红敏再限长且截断标记 …[truncated]（12 字）计入预算，
+  // 因此红敏后的正文最多保留前 776 字。若错误地先截断后脱敏，原始正文同样会先保留前 776 字。
+  // 令原始邮箱 alice@example.com 的起始位置满足：776 - 邮箱起点 = keep，则原始邮箱前 keep 个字被保留、后面被截掉。
+  // keep=2..5：截断点落在本地部（"al" → "alice"，keep=5 整个本地部保留、@ 是下一个被截掉的字符）；
+  // keep=6：保留到 "alice@"，截断点跨过 @ 进入域名起点；keep=7..15：截断点依次落在域名标签、点与 TLD 首字母之间。
+  // 不取 keep=16：截断后 "alice@example.co" 已是语法完整、以真实 .co 结尾的邮箱，先截断后脱敏也会把它整封遮掉，无法判别顺序。
+  const TRUNCATION_MARKER = "…[truncated]";
+  const RAW_BODY_KEPT = 800 - "[sdk:error] ".length - TRUNCATION_MARKER.length; // 776
+  const BOUNDARY_EMAIL = "alice@example.com";
+  // 普通可读填充（不是 ≥32 字连续秘密串、不含邮箱/路径字符），按需精确截到指定长度。
+  const filler = (length: number): string => "xy ".repeat(Math.ceil(length / 3)).slice(0, length);
+  for (let keep = 2; keep <= 15; keep += 1) {
+    const zone = keep <= 5 ? "local part" : keep === 6 ? "@ / domain start" : "domain interior";
+    const beforeEmail = "notify " + filler(RAW_BODY_KEPT - "notify ".length - keep);
+    assert.equal(beforeEmail.length + keep, RAW_BODY_KEPT, `boundary prefix length sanity for keep=${keep}`);
+    const boundaryLines = captureDefaultSdkError(new Error("boom"), beforeEmail + BOUNDARY_EMAIL + " " + filler(120));
+    assert.equal(boundaryLines.length, 1, `keep=${keep}: default SDK logger emits exactly one line for boundary-straddling email`);
+    const boundaryLine = boundaryLines[0]!;
+    assert.match(boundaryLine, /^\[sdk:error\] notify /, `keep=${keep}: prefix/format kept for boundary-straddling email`);
+    assert.equal(boundaryLine.length, 800, `keep=${keep}: boundary-straddling email stays at the real default 800-char cap: ${boundaryLine.length}`);
+    assert.ok(boundaryLine.endsWith(TRUNCATION_MARKER), `keep=${keep}: truncated tail marker present`);
+    // 先截断后脱敏会在这里留下原始邮箱的前 keep 个字符；先脱敏后截断则整封邮箱已被替换为占位符，绝不出现该原始片段。
+    const rawFragmentWouldSurvive = BOUNDARY_EMAIL.slice(0, keep);
+    assert.equal(rawFragmentWouldSurvive.length, keep);
+    assert.ok(!boundaryLine.includes(rawFragmentWouldSurvive), `keep=${keep} (${zone}): raw email fragment "${rawFragmentWouldSurvive}" must not survive truncation; got: ${boundaryLine}`);
+    if (keep >= 6) assert.ok(!boundaryLine.includes("@"), `keep=${keep} (${zone}): no raw @ may survive the boundary`);
+    if (keep >= 7) assert.ok(boundaryLine.includes("[邮箱已隐藏]"), `keep=${keep} (${zone}): the complete redaction placeholder precedes the boundary`);
+  }
+});
+
+// 派单 220-B 阶段二（220-M 定稿母版）：引号内含 @ 本地部、RFC 域字面量、新增已委派中文 TLD 尾词保留、
+// 真实 .mov TLD 与 @2x 资源乘数区分；DSH 本地日志漏斗与真实默认共享 SDK logger 精确输出并幂等。
+const HOME_220M = "C:/Users/synthetic-220m-home";
+const EMAIL_CASES_220M: Array<[string, string]> = [
+  ['"alice@example.com"@example.org', "[邮箱已隐藏]"],
+  ["user@[192.168.1.1]", "[邮箱已隐藏]"],
+  ["alice@example.网站优化", "[邮箱已隐藏]优化"],
+  ["alice@example.mov", "[邮箱已隐藏]"],
+];
+const defaultSdkLine220M = (expected: string): string =>
+  `[sdk:error] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
+
+test("220-M DSH: default shared SDK logger and log-sanitize funnels mask quoted-at, domain-literal, new CJK TLD suffix and real .mov TLD exactly and idempotently", () => {
+  for (const [input, expected] of EMAIL_CASES_220M) {
+    assert.equal(redactLogSecrets(input), expected, `220-M redactLogSecrets exact output for ${input}`);
+    assert.equal(sanitizeLogText(input), expected, `220-M sanitizeLogText(default) exact output for ${input}`);
+    assert.equal(sanitizeLogText(input, 200), expected, `220-M sanitizeLogText(cap=200) exact output for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_220M), expected, `220-M redactAndCapLog exact output for ${input}`);
+    const lines = captureDefaultSdkError(new Error(input), "notify");
+    assert.deepEqual(lines, [defaultSdkLine220M(expected)], `220-M default shared SDK logger exact single line for ${input}`);
+    assert.equal(redactLogSecrets(expected), expected, `220-M redactLogSecrets idempotent for ${input}`);
+    assert.equal(sanitizeLogText(expected), expected, `220-M sanitizeLogText idempotent for ${input}`);
+    assert.equal(sanitizeLogText(expected, 200), expected, `220-M sanitizeLogText(cap=200) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(expected, 800, HOME_220M), expected, `220-M redactAndCapLog idempotent for ${input}`);
+    assert.deepEqual(captureDefaultSdkError(new Error(expected), "notify"), lines, `220-M default shared SDK logger idempotent for ${input}`);
+  }
+  assert.equal(sanitizeLogText("alice@example.网站优化"), "[邮箱已隐藏]优化", "220-M new delegated CJK TLD .网站 keeps trailing prose word 优化");
+  assert.ok(sanitizeLogText("alice@example.网站优化").endsWith("优化"), "220-M reason word after .网站 is never swallowed");
+});
+
+test("220-M DSH: clip@2x.mov resource name stays verbatim and idempotent through log-sanitize funnels and default shared SDK logger", () => {
+  const asset = "clip@2x.mov";
+  assert.equal(redactLogSecrets(asset), asset, "220-M redactLogSecrets keeps clip@2x.mov verbatim");
+  assert.equal(sanitizeLogText(asset), asset, "220-M sanitizeLogText keeps clip@2x.mov verbatim");
+  assert.equal(sanitizeLogText(asset, 200), asset, "220-M sanitizeLogText(cap=200) keeps clip@2x.mov verbatim");
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, "220-M redactAndCapLog keeps clip@2x.mov verbatim");
+  const lines = captureDefaultSdkError(new Error(asset), "notify");
+  assert.deepEqual(lines, [defaultSdkLine220M(asset)], "220-M default shared SDK logger keeps clip@2x.mov exactly");
+  assert.equal(redactLogSecrets(asset), asset, "220-M redactLogSecrets idempotent on clip@2x.mov");
+  assert.equal(sanitizeLogText(asset), asset, "220-M sanitizeLogText idempotent on clip@2x.mov");
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, "220-M redactAndCapLog idempotent on clip@2x.mov");
+  assert.deepEqual(captureDefaultSdkError(new Error(asset), "notify"), lines, "220-M default shared SDK logger idempotent on clip@2x.mov");
+  assert.ok(!lines[0]!.includes("[邮箱已隐藏]"), "220-M default shared SDK logger does not mis-mask clip@2x.mov");
 });

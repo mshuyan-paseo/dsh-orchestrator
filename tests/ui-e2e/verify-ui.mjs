@@ -921,6 +921,15 @@ try {
     if (stateStore) await teardown.closeWithTimeout('stateStore.dispose', async () => stateStore.dispose());
     if (store) await teardown.closeWithTimeout('store.dispose', () => store.dispose());
   }
-  if (tempDir) await teardown.closeWithTimeout('rm tempDir', () => rm(tempDir, { recursive: true, force: true }));
+  if (tempDir) {
+    // 220-B supplement: same bounded Windows retry as other fixtures; teardown only resolves after retries are exhausted.
+    await teardown.closeWithTimeout('rm tempDir', () => rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+    // 220-B (219-Z1-03 sweep): the temp fixture root is mandatory cleanup; its failure must fail the run
+    // (other bounded close diagnostics stay non-fatal so a primary failure is never masked).
+    if (teardown.notes.some((note) => note.startsWith('rm tempDir:'))) {
+      console.error('[verify:ui] temp fixture cleanup failed; marking the run as failed');
+      process.exitCode = 1;
+    }
+  }
   teardown.report('[verify:ui]');
 }

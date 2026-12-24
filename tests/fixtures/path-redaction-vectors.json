@@ -4471,6 +4471,1373 @@
    "options": {
     "redactEmails": true
    }
+  },
+  {
+   "id": "d220m-quoted-internal-at-whole-first-call",
+   "input": "\"alice@example.com\"@example.org",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-sentence-context",
+   "input": "SMTP rejected \"alice@example.com\"@example.org, retry later",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏], retry later"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-period-context",
+   "input": "contact \"alice.ops+tag@sub.example.com\"@example.org.",
+   "mustNotContain": [
+    "alice",
+    "ops",
+    "tag",
+    "sub.example.com",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-parentheses",
+   "input": "(\"alice@example.com\"@example.org)",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "([邮箱已隐藏])"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-cjk-domain-context",
+   "input": "请联系 \"alice@example.com\"@例子.公司 失败",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example",
+    "例子",
+    "公司"
+   ],
+   "mustContain": [
+    "请联系 [邮箱已隐藏] 失败"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-multiple-internal-at",
+   "input": "\"a@b@alice@example.com\"@example.org",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example.org",
+    "example",
+    "b@"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-escaped-quote",
+   "input": "\"alice\\\"quote@example.com\"@example.org",
+   "mustNotContain": [
+    "alice",
+    "quote",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-escaped-quote-then-at",
+   "input": "\"alice\\\"@example.org\"@outer.com",
+   "mustNotContain": [
+    "alice",
+    "example.org",
+    "outer.com",
+    "outer",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-escaped-backslash",
+   "input": "\"alice\\\\ops@example.com\"@example.org",
+   "mustNotContain": [
+    "alice",
+    "ops",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-eai",
+   "input": "\"用户@例子.公司\"@example.org",
+   "mustNotContain": [
+    "用户",
+    "例子",
+    "公司",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-outer-invalid-fallback",
+   "input": "\"alice@example.com\"@invalid",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "\"[邮箱已隐藏]\"@invalid"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-internal-at-outer-density-fallback",
+   "input": "\"alice@example.com\"@2x.mov",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "\"[邮箱已隐藏]\"@2x.mov"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-multi-internal-at-outer-invalid-fallback",
+   "input": "\"alice@example.com bob@example.org\"@invalid",
+   "mustNotContain": [
+    "alice",
+    "bob",
+    "example.com",
+    "example.org",
+    "example"
+   ],
+   "mustContain": [
+    "\"[邮箱已隐藏] [邮箱已隐藏]\"@invalid"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-quoted-inner-literal-outer-invalid-fallback",
+   "input": "\"alice@[127.0.0.1]\"@invalid",
+   "mustNotContain": [
+    "alice",
+    "127.0.0.1",
+    "127.0"
+   ],
+   "mustContain": [
+    "\"[邮箱已隐藏]\"@invalid"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4",
+   "input": "user@[192.168.1.1]",
+   "mustNotContain": [
+    "user",
+    "192.168.1.1",
+    "192.168",
+    "168.1.1"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-sentence-period",
+   "input": "SMTP rejected user@[192.168.1.1].",
+   "mustNotContain": [
+    "user",
+    "192.168.1.1",
+    "192.168"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-quoted-local",
+   "input": "\"alice smith\"@[127.0.0.1]",
+   "mustNotContain": [
+    "alice",
+    "smith",
+    "127.0.0.1",
+    "127.0"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6",
+   "input": "user@[IPv6:2001:db8::1]",
+   "mustNotContain": [
+    "user",
+    "2001:db8::1",
+    "2001:db8",
+    "db8"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-tag-lowercase",
+   "input": "mail user@[ipv6:2001:db8::1] now",
+   "mustNotContain": [
+    "user",
+    "2001:db8::1",
+    "2001:db8",
+    "db8"
+   ],
+   "mustContain": [
+    "mail [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-full-eight-groups",
+   "input": "user@[IPv6:2001:0DB8:0000:0000:0000:0000:1428:57AB]",
+   "mustNotContain": [
+    "user",
+    "2001:0DB8",
+    "0DB8",
+    "1428:57AB"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-loopback",
+   "input": "user@[IPv6:::1]",
+   "mustNotContain": [
+    "user",
+    ":::1",
+    "::1"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-link-local-trailing-compression",
+   "input": "user@[IPv6:fe80::]",
+   "mustNotContain": [
+    "user",
+    "fe80::"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-embedded-ipv4",
+   "input": "user@[IPv6:::ffff:192.0.2.128]",
+   "mustNotContain": [
+    "user",
+    "192.0.2.128",
+    "192.0.2",
+    "::ffff"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-eai-local",
+   "input": "用户@[192.168.1.1]",
+   "mustNotContain": [
+    "用户",
+    "192.168.1.1",
+    "192.168"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-zero",
+   "input": "user@[0.0.0.0]",
+   "mustNotContain": [
+    "user",
+    "0.0.0.0"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-max",
+   "input": "user@[255.255.255.255]",
+   "mustNotContain": [
+    "user",
+    "255.255.255.255",
+    "255.255"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-leading-zeros",
+   "input": "user@[192.168.001.001]",
+   "mustNotContain": [
+    "user",
+    "192.168.001.001",
+    "001.001"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-quoted-internal-at-outer",
+   "input": "\"alice@example.com\"@[127.0.0.1]",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "127.0.0.1",
+    "127.0"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-trailing-text",
+   "input": "user@[192.168.1.1]extra",
+   "mustNotContain": [
+    "user",
+    "192.168.1.1",
+    "192.168"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]extra"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-arbitrary-text",
+   "input": "user@[not-an-ip]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[not-an-ip]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-arbitrary-cjk",
+   "input": "contact user@[任意文字] now",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact user@[任意文字] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-octet-overflow",
+   "input": "user@[999.1.1.1]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[999.1.1.1]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-octet-256",
+   "input": "user@[256.0.0.1]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[256.0.0.1]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-three-octets",
+   "input": "user@[1.2.3]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[1.2.3]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-five-octets",
+   "input": "user@[1.2.3.4.5]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[1.2.3.4.5]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-alpha-octet",
+   "input": "user@[1.2.3.a]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[1.2.3.a]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-port",
+   "input": "user@[1.2.3.4:80]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[1.2.3.4:80]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-bad-hex",
+   "input": "user@[IPv6:not-ip]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:not-ip]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-double-compression",
+   "input": "user@[IPv6:2001:db8::1::2]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:2001:db8::1::2]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-nine-groups",
+   "input": "user@[IPv6:2001:db8:0:0:0:0:0:0:1]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:2001:db8:0:0:0:0:0:0:1]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-seven-groups-no-compression",
+   "input": "user@[IPv6:2001:db8:0:0:0:0:0]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:2001:db8:0:0:0:0:0]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-empty",
+   "input": "user@[IPv6:]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-missing-tag",
+   "input": "user@[2001:db8::1]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[2001:db8::1]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-tag-unsupported",
+   "input": "user@[IPv4:192.168.1.1]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv4:192.168.1.1]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv6-zone-id-unsupported",
+   "input": "user@[IPv6:2001:db8::1%eth0]",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[IPv6:2001:db8::1%eth0]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-domain-literal-ipv4-unclosed",
+   "input": "user@[192.168.1.1",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "user@[192.168.1.1"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-diangkan",
+   "input": "alice@例子.点看后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "点看"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-xianggelila",
+   "input": "alice@例子.香格里拉后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "香格里拉"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-wangzhan",
+   "input": "alice@例子.网站后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "网站"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-liantong",
+   "input": "alice@例子.联通后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "联通"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-demaixi",
+   "input": "alice@例子.淡马锡后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "淡马锡"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-jiadian",
+   "input": "alice@例子.家電后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "家電"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-zhongxin",
+   "input": "alice@例子.中信后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "中信"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-zhongguo-trad",
+   "input": "alice@例子.中國后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "中國"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-guge",
+   "input": "alice@例子.谷歌后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "谷歌"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-dianxunyingke",
+   "input": "alice@例子.電訊盈科后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "電訊盈科"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-tongfan",
+   "input": "alice@例子.通販后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "通販"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-wangdian",
+   "input": "alice@例子.网店后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "网店"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-yamaxun",
+   "input": "alice@例子.亚马逊后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "亚马逊"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-shipin",
+   "input": "alice@例子.食品后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "食品"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-feilipu",
+   "input": "alice@例子.飞利浦后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "飞利浦"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-zhengfu",
+   "input": "alice@例子.政府后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "政府"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-zuzhijigou",
+   "input": "alice@例子.组织机构后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "组织机构"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-dana",
+   "input": "alice@例子.大拿后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "大拿"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-shuji",
+   "input": "alice@例子.書籍后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "書籍"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-tianzhujiao",
+   "input": "alice@例子.天主教后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "天主教"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-qiye",
+   "input": "alice@例子.企业后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "企业"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-jialidajiudian",
+   "input": "alice@例子.嘉里大酒店后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "嘉里大酒店"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-jiali",
+   "input": "alice@例子.嘉里后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "嘉里"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-legacy-test-not-delegated",
+   "input": "alice@例子.测试后续说明",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "测试"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]后续说明"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-zhangzhan-prose",
+   "input": "联系 alice@example.网站优化",
+   "mustNotContain": [
+    "alice",
+    "example.网站",
+    "example",
+    "网站"
+   ],
+   "mustContain": [
+    "联系 [邮箱已隐藏]优化"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-tld-subdomain-organization",
+   "input": "contact alice@sub.example.组织机构后续说明 now",
+   "mustNotContain": [
+    "alice",
+    "sub.example",
+    "example",
+    "组织机构"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]后续说明 now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-unknown-tail-overmask",
+   "input": "alice@example.未知汉",
+   "mustNotContain": [
+    "alice",
+    "example",
+    "未知汉"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-unknown-tail-after-known-label-overmask",
+   "input": "alice@例子.未知汉后续",
+   "mustNotContain": [
+    "alice",
+    "例子",
+    "未知汉"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-han-unknown-tail-after-valid-shorter-domain",
+   "input": "alice@example.com.谢谢",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏].谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-mixed-formats",
+   "input": "Cannot decode clip@2x.mov, icon@2x.svgz, design@3x.psd, photo@1.5x.png, data@2x.map",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode clip@2x.mov, icon@2x.svgz, design@3x.psd, photo@1.5x.png, data@2x.map"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-uppercase",
+   "input": "Cannot decode CLIP@2X.MOV",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode CLIP@2X.MOV"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-integer-and-decimal-multipliers",
+   "input": "sprite@1x.mov and icon@2.5x.mov",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "sprite@1x.mov and icon@2.5x.mov"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-extensions-newly-non-tld",
+   "input": "clip@2x.avi icon@2x.mkv vec@2x.svgz art@2x.psd snd@2x.aiff voice@2x.opus doc@2x.docx archive@2x.tar",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "clip@2x.avi icon@2x.mkv vec@2x.svgz art@2x.psd snd@2x.aiff voice@2x.opus doc@2x.docx archive@2x.tar"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-non-tld-direct-domain-kept",
+   "input": "clip@example.svgz icon@example.psd note@example.docx",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "clip@example.svgz icon@example.psd note@example.docx"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-mov-still-masked",
+   "input": "alice@example.mov",
+   "mustNotContain": [
+    "alice",
+    "example.mov",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-mov-uppercase-still-masked",
+   "input": "contact alice@example.MOV now",
+   "mustNotContain": [
+    "alice",
+    "example.MOV",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-mov-subdomain-still-masked",
+   "input": "mail alice@sub.example.mov.",
+   "mustNotContain": [
+    "alice",
+    "sub.example.mov",
+    "example.mov",
+    "sub.example"
+   ],
+   "mustContain": [
+    "mail [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-map-still-masked",
+   "input": "alice@example.map",
+   "mustNotContain": [
+    "alice",
+    "example.map",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-non-resource-company-masked",
+   "input": "alice@2x.company",
+   "mustNotContain": [
+    "alice",
+    "2x.company",
+    "company"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-non-resource-com-masked",
+   "input": "alice@2x.com",
+   "mustNotContain": [
+    "alice",
+    "2x.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-ai-not-density-masked",
+   "input": "alice@example.ai",
+   "mustNotContain": [
+    "alice",
+    "example.ai",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-real-tld-zip-not-density-masked",
+   "input": "alice@example.zip",
+   "mustNotContain": [
+    "alice",
+    "example.zip",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-zip-not-in-resource-rule-masked",
+   "input": "alice@2x.zip",
+   "mustNotContain": [
+    "alice",
+    "2x.zip"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-requires-numeric-multiplier",
+   "input": "icon@x.mov",
+   "mustNotContain": [
+    "icon",
+    "x.mov"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d220m-resource-density-domain-must-be-whole",
+   "input": "alice@2x.mov.example",
+   "mustNotContain": [
+    "alice",
+    "2x.mov.example",
+    "2x.mov"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
   }
  ]
 }
