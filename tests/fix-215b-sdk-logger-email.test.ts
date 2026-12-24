@@ -1,5 +1,7 @@
 // 派单 215-B（EMAIL-01 / Z2-211-01/02/06）：DSH 默认注入的共享 SDK logger（默认 console sink）
-// 在句末句点邮箱与截断边界上必须零明文/片段泄漏；只依赖 213-M 共享母版，不另写本地正则。
+// 在邮箱与截断边界上必须零明文/片段泄漏；只依赖共享母版，不另写本地正则。
+// 229-1 U1：ASCII "." "-" "*" 与紧贴右侧中文不在固定闭集，随地址跨度吞并；cap 由母版 maxLength
+// 完成，边界落入占位符/P2 坐标时回退到安全边界，行长可短于预算但仍计入 …[truncated]。
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -67,7 +69,7 @@ test("215-B DSH: shared SDK logger default sink masks SMTP rejected alice@exampl
       assert.match(line, /^\[sdk:error\] notify /, `prefix=${length}: default sink prefix/format kept`);
       assertNoEmailFragment(line, `default SDK sink prefix=${length}`);
       if (length <= 220) {
-        assert.ok(line.includes("SMTP rejected [邮箱已隐藏]."), `prefix=${length}: redacted reason with preserved sentence period expected: ${line}`);
+        assert.ok(line.includes("SMTP rejected [邮箱已隐藏]"), `prefix=${length}: redacted reason expected: ${line}`);
       }
     }
     // Minimal Z1 reproduction through the default sink.
@@ -76,7 +78,8 @@ test("215-B DSH: shared SDK logger default sink masks SMTP rejected alice@exampl
     logger.reset();
     logger.error({ err: new Error("SMTP rejected alice@example.com.") }, "notify");
     assert.equal(minimal.length, 1);
-    assert.ok(minimal[0]!.includes("SMTP rejected [邮箱已隐藏]."), `minimal sentence-final email masked: ${minimal[0]}`);
+    assert.ok(minimal[0]!.includes("SMTP rejected [邮箱已隐藏]"), `minimal sentence-final email masked: ${minimal[0]}`);
+    assert.ok(!minimal[0]!.includes("SMTP rejected [邮箱已隐藏]."), "old trailing-period expectation is gone");
   } finally {
     console.error = original.error;
     console.warn = original.warn;
@@ -109,11 +112,11 @@ function captureDefaultSdkError(err: Error, msg: string): string[] {
 }
 
 const EMAIL_CASES_218B: Array<[string, string, string[]]> = [
-  ["SMTP rejected alice@example.com-please", "SMTP rejected [邮箱已隐藏]-please", ["alice", "example.com", "example"]],
+  ["SMTP rejected alice@example.com-please", "SMTP rejected [邮箱已隐藏]", ["alice", "example.com", "example", "-please"]],
   ["alice@example.中国", "[邮箱已隐藏]", ["alice", "example", "中国"]],
   ["alice&bob@example.com", "[邮箱已隐藏]", ["alice", "bob", "example.com", "example", "&bob"]],
   ['"alice ops"@example.com', "[邮箱已隐藏]", ["alice", "ops", "example.com", "example"]],
-  ["联系 alice@例子.公司失败", "联系 [邮箱已隐藏]失败", ["alice", "例子", "公司"]],
+  ["联系 alice@例子.公司失败", "联系 [邮箱已隐藏]", ["alice", "例子", "公司", "失败"]],
 ];
 const HOME_218B = "C:/Users/synthetic-218b-home";
 
@@ -134,29 +137,33 @@ test("218-B DSH: default shared SDK logger and log-sanitize funnels mask hyphen-
       assert.ok(!line.toLowerCase().includes(token.toLowerCase()), `default SDK logger does not leak ${token} for ${input}: ${line}`);
     }
   }
+  // 229-1 U1 category C4: leading Chinese reason stays; glued CJK suffix is swallowed.
   const cjkTail = sanitizeLogText("联系 alice@例子.公司失败");
-  assert.equal(cjkTail, "联系 [邮箱已隐藏]失败", "CJK TLD boundary keeps the trailing prose word 失败");
-  assert.ok(cjkTail.endsWith("失败"), "the failure reason after the address is never swallowed");
-  assert.equal(redactAndCapLog("联系 alice@例子.公司失败", 800, HOME_218B).endsWith("失败"), true);
-  assert.equal(captureDefaultSdkError(new Error("联系 alice@例子.公司失败"), "notify")[0]!.includes("联系 [邮箱已隐藏]失败"), true);
+  assert.equal(cjkTail, "联系 [邮箱已隐藏]", "glued CJK suffix is swallowed with the address span");
+  assert.ok(cjkTail.startsWith("联系 "), "leading Chinese reason remains readable");
+  assert.ok(!cjkTail.includes("失败"), "old glued tail cannot survive");
+  assert.equal(redactAndCapLog("联系 alice@例子.公司失败", 800, HOME_218B), "联系 [邮箱已隐藏]");
+  assert.equal(captureDefaultSdkError(new Error("联系 alice@例子.公司失败"), "notify")[0]!.includes("联系 [邮箱已隐藏]"), true);
 });
 
-test("218-B DSH: log-sanitize funnels and default SDK logger keep icon@2x.webp and left-pad@1.3.0-rc readable", () => {
+test("218-B DSH (229-1 U2): log-sanitize funnels and SDK logger mask asset multipliers; exact P2 left-pad@1.3.0-rc stays readable", () => {
   const masks = ["[邮箱已隐藏]", "<REDACTED_EMAIL>", "[REDACTED]", "[redacted]"];
-  for (const input of [
-    "icon@2x.webp",
-    "Cannot decode icon@2x.webp",
-    "left-pad@1.3.0-rc",
-    "Cannot resolve package left-pad@1.3.0-rc from registry",
+  for (const [input, expected] of [
+    ["icon@2x.webp", "[邮箱已隐藏]"],
+    ["Cannot decode icon@2x.webp", "Cannot decode [邮箱已隐藏]"],
+    ["left-pad@1.3.0-rc", "left-pad@1.3.0-rc"],
+    ["Cannot resolve package left-pad@1.3.0-rc from registry", "Cannot resolve package left-pad@1.3.0-rc from registry"],
   ]) {
-    assert.equal(redactLogSecrets(input), input, `redactLogSecrets keeps ${input}`);
-    assert.equal(sanitizeLogText(input), input, `sanitizeLogText keeps ${input}`);
-    assert.equal(redactAndCapLog(input, 800, HOME_218B), input, `redactAndCapLog keeps ${input}`);
+    assert.equal(redactLogSecrets(input), expected, `redactLogSecrets exact output for ${input}`);
+    assert.equal(sanitizeLogText(input), expected, `sanitizeLogText exact output for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_218B), expected, `redactAndCapLog exact output for ${input}`);
     const lines = captureDefaultSdkError(new Error(input), "notify");
     assert.equal(lines.length, 1, `default SDK logger emits exactly one line for ${input}`);
-    assert.ok(lines[0]!.includes(input), `default SDK logger keeps ${input}: ${lines[0]}`);
-    for (const mask of masks) {
-      assert.ok(!lines[0]!.includes(mask), `default SDK logger does not emit ${mask} for ${input}: ${lines[0]}`);
+    assert.equal(lines[0], `[sdk:error] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`, `default SDK logger exact line for ${input}`);
+    if (expected.includes("[邮箱已隐藏]")) {
+      assert.ok(!expected.includes(input) && !expected.includes("icon@2x") && !lines[0]!.includes("icon@2x"), `U2 masks asset multiplier ${input}`);
+    } else {
+      for (const mask of masks) assert.ok(!lines[0]!.includes(mask), `default SDK logger no mask ${mask} for ${input}: ${lines[0]}`);
     }
   }
 });
@@ -192,14 +199,18 @@ test("220-B DSH: default shared SDK logger enforces the real default 800-char ca
     assert.equal(boundaryLines.length, 1, `keep=${keep}: default SDK logger emits exactly one line for boundary-straddling email`);
     const boundaryLine = boundaryLines[0]!;
     assert.match(boundaryLine, /^\[sdk:error\] notify /, `keep=${keep}: prefix/format kept for boundary-straddling email`);
-    assert.equal(boundaryLine.length, 800, `keep=${keep}: boundary-straddling email stays at the real default 800-char cap: ${boundaryLine.length}`);
+    // 229-1: the master never cuts a rendered placeholder in half. When the budget boundary
+    // falls inside [邮箱已隐藏] it backs off to the placeholder start and drops the whole token,
+    // so keep=2..7 legitimately end at 793/796 chars instead of filling every byte to 800.
+    assert.ok(boundaryLine.length <= 800, `keep=${keep}: boundary-straddling email never exceeds the real default 800-char cap: ${boundaryLine.length}`);
+    assert.ok(boundaryLine.length > 700, `keep=${keep}: real cap region still exercised: ${boundaryLine.length}`);
     assert.ok(boundaryLine.endsWith(TRUNCATION_MARKER), `keep=${keep}: truncated tail marker present`);
     // 先截断后脱敏会在这里留下原始邮箱的前 keep 个字符；先脱敏后截断则整封邮箱已被替换为占位符，绝不出现该原始片段。
     const rawFragmentWouldSurvive = BOUNDARY_EMAIL.slice(0, keep);
     assert.equal(rawFragmentWouldSurvive.length, keep);
     assert.ok(!boundaryLine.includes(rawFragmentWouldSurvive), `keep=${keep} (${zone}): raw email fragment "${rawFragmentWouldSurvive}" must not survive truncation; got: ${boundaryLine}`);
     if (keep >= 6) assert.ok(!boundaryLine.includes("@"), `keep=${keep} (${zone}): no raw @ may survive the boundary`);
-    if (keep >= 7) assert.ok(boundaryLine.includes("[邮箱已隐藏]"), `keep=${keep} (${zone}): the complete redaction placeholder precedes the boundary`);
+    if (keep >= 8) assert.ok(boundaryLine.includes("[邮箱已隐藏]"), `keep=${keep} (${zone}): the complete redaction placeholder precedes the boundary`);
   }
 });
 
@@ -209,7 +220,7 @@ const HOME_220M = "C:/Users/synthetic-220m-home";
 const EMAIL_CASES_220M: Array<[string, string]> = [
   ['"alice@example.com"@example.org', "[邮箱已隐藏]"],
   ["user@[192.168.1.1]", "[邮箱已隐藏]"],
-  ["alice@example.网站优化", "[邮箱已隐藏]优化"],
+  ["alice@example.网站优化", "[邮箱已隐藏]"],
   ["alice@example.mov", "[邮箱已隐藏]"],
 ];
 const defaultSdkLine220M = (expected: string): string =>
@@ -229,23 +240,26 @@ test("220-M DSH: default shared SDK logger and log-sanitize funnels mask quoted-
     assert.equal(redactAndCapLog(expected, 800, HOME_220M), expected, `220-M redactAndCapLog idempotent for ${input}`);
     assert.deepEqual(captureDefaultSdkError(new Error(expected), "notify"), lines, `220-M default shared SDK logger idempotent for ${input}`);
   }
-  assert.equal(sanitizeLogText("alice@example.网站优化"), "[邮箱已隐藏]优化", "220-M new delegated CJK TLD .网站 keeps trailing prose word 优化");
-  assert.ok(sanitizeLogText("alice@example.网站优化").endsWith("优化"), "220-M reason word after .网站 is never swallowed");
+  // 229-1 U1 category C4: old CJK TLD tail exception is gone; glued 优化 is swallowed.
+  assert.equal(sanitizeLogText("alice@example.网站优化"), "[邮箱已隐藏]");
+  assert.ok(!sanitizeLogText("alice@example.网站优化").includes("优化"));
 });
 
-test("220-M DSH: clip@2x.mov resource name stays verbatim and idempotent through log-sanitize funnels and default shared SDK logger", () => {
+test("220-M DSH (229-1 U2): clip@2x.mov resource multiplier is masked and idempotent through log-sanitize funnels and SDK logger", () => {
   const asset = "clip@2x.mov";
-  assert.equal(redactLogSecrets(asset), asset, "220-M redactLogSecrets keeps clip@2x.mov verbatim");
-  assert.equal(sanitizeLogText(asset), asset, "220-M sanitizeLogText keeps clip@2x.mov verbatim");
-  assert.equal(sanitizeLogText(asset, 200), asset, "220-M sanitizeLogText(cap=200) keeps clip@2x.mov verbatim");
-  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, "220-M redactAndCapLog keeps clip@2x.mov verbatim");
+  const masked = "[邮箱已隐藏]";
+  assert.equal(redactLogSecrets(asset), masked, "229-1 U2 redactLogSecrets masks clip@2x.mov");
+  assert.equal(sanitizeLogText(asset), masked, "229-1 U2 sanitizeLogText masks clip@2x.mov");
+  assert.equal(sanitizeLogText(asset, 200), masked, "229-1 U2 sanitizeLogText(cap=200) masks clip@2x.mov");
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), masked, "229-1 U2 redactAndCapLog masks clip@2x.mov");
   const lines = captureDefaultSdkError(new Error(asset), "notify");
-  assert.deepEqual(lines, [defaultSdkLine220M(asset)], "220-M default shared SDK logger keeps clip@2x.mov exactly");
-  assert.equal(redactLogSecrets(asset), asset, "220-M redactLogSecrets idempotent on clip@2x.mov");
-  assert.equal(sanitizeLogText(asset), asset, "220-M sanitizeLogText idempotent on clip@2x.mov");
-  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, "220-M redactAndCapLog idempotent on clip@2x.mov");
-  assert.deepEqual(captureDefaultSdkError(new Error(asset), "notify"), lines, "220-M default shared SDK logger idempotent on clip@2x.mov");
-  assert.ok(!lines[0]!.includes("[邮箱已隐藏]"), "220-M default shared SDK logger does not mis-mask clip@2x.mov");
+  assert.deepEqual(lines, [defaultSdkLine220M(masked)], "229-1 U2 default shared SDK logger masks clip@2x.mov");
+  assert.equal(redactLogSecrets(masked), masked, "redactLogSecrets idempotent on masked clip");
+  assert.equal(sanitizeLogText(masked), masked, "sanitizeLogText idempotent on masked clip");
+  assert.equal(redactAndCapLog(masked, 800, HOME_220M), masked, "redactAndCapLog idempotent on masked clip");
+  assert.deepEqual(captureDefaultSdkError(new Error(masked), "notify"), lines, "default shared SDK logger idempotent on masked clip");
+  assert.ok(lines[0]!.includes("[邮箱已隐藏]"), "U2 masks clip@2x.mov as non-P2 asset");
+  for (const leak of ["clip", "@2x", "mov"]) assert.ok(!lines[0]!.includes(leak), `clip asset fragment leaked: ${leak}`);
 });
 
 // 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
@@ -254,17 +268,17 @@ test("220-M DSH: clip@2x.mov resource name stays verbatim and idempotent through
 const HOME_224M = "C:/Users/synthetic-224m-home";
 const EMAIL_CASES_224M: Array<[string, string]> = [
   ["alice@example.vermögensberater", "[邮箱已隐藏]"],
-  ["alice@example.vermögensberatung.", "[邮箱已隐藏]."],
+  ["alice@example.vermögensberatung.", "[邮箱已隐藏]"],
   ["alice@v1.2.3-rc.example.com", "[邮箱已隐藏]"],
-  ["SMTP rejected alice@v2.0.0-beta.example.com.", "SMTP rejected [邮箱已隐藏]."],
+  ["SMTP rejected alice@v2.0.0-beta.example.com.", "SMTP rejected [邮箱已隐藏]"],
   ["pkg@1.2.3-rc.dev", "[邮箱已隐藏]"],
   ["pkg@1.2.3-rc.next", "[邮箱已隐藏]"],
   ["alice@v1.2.3-rc.example.zip", "[邮箱已隐藏]"],
   ["alice@example.com1", "[邮箱已隐藏]"],
-  ["SMTP rejected alice@example.com1.", "SMTP rejected [邮箱已隐藏]."],
+  ["SMTP rejected alice@example.com1.", "SMTP rejected [邮箱已隐藏]"],
   ["contact alice@example.co1m now", "contact [邮箱已隐藏] now"],
-  ["contact alice@example.com2024年", "contact [邮箱已隐藏]年"],
-  ["alice@example.com1-please", "[邮箱已隐藏]-please"],
+  ["contact alice@example.com2024年", "contact [邮箱已隐藏]"],
+  ["alice@example.com1-please", "[邮箱已隐藏]"],
 ];
 const defaultSdkLine224M = (expected: string): string =>
   `[sdk:error] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
@@ -286,7 +300,7 @@ test("224-M DSH: default shared SDK logger and log-sanitize funnels mask mixed I
   }
 });
 
-test("224-M DSH: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim", () => {
+test("224-M DSH (229-1 U2): asset/non-P2 forms are masked; exact P2 versions and coordinates stay verbatim", () => {
   const masks = ["[邮箱已隐藏]", "<REDACTED_EMAIL>", "[REDACTED]", "[redacted]"];
   for (const input of [
     "report@example.docx",
@@ -294,13 +308,27 @@ test("224-M DSH: asset extensions, numeric-density resources, complete versions 
     "clip@2x.mov",
     "data@2x.map",
     "icon@example.woff2",
+    "actions/checkout@v4.1.1",
+    "alice@example.c",
+    "alice@example.com1.2",
+  ]) {
+    const masked = "[邮箱已隐藏]";
+    assert.equal(redactLogSecrets(input), masked, `229-1 U2 redactLogSecrets masks ${input}`);
+    assert.equal(sanitizeLogText(input), masked, `229-1 U2 sanitizeLogText masks ${input}`);
+    assert.equal(sanitizeLogText(input, 200), masked, `229-1 U2 sanitizeLogText(cap=200) masks ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), masked, `229-1 U2 redactAndCapLog masks ${input}`);
+    const lines = captureDefaultSdkError(new Error(input), "notify");
+    assert.equal(lines.length, 1, `229-1 U2 default SDK logger emits exactly one line for ${input}`);
+    assert.deepEqual(lines, [defaultSdkLine224M(masked)], `229-1 U2 default SDK logger exact masked line for ${input}`);
+    assert.ok(!lines[0]!.includes(input) && !lines[0]!.includes(input.split("@")[0]), `229-1 U2 no local prefix leak for ${input}: ${lines[0]}`);
+    assert.equal(redactLogSecrets(masked), masked, `229-1 U2 redactLogSecrets idempotent on masked ${input}`);
+    assert.equal(sanitizeLogText(masked), masked, `229-1 U2 sanitizeLogText idempotent on masked ${input}`);
+  }
+  for (const input of [
     "pkg@2.0.0-beta.1",
     "pkg@1.3.0-rc",
     "pkg@1.2.3",
-    "actions/checkout@v4.1.1",
     "left-pad@1.3.0-rc",
-    "alice@example.c",
-    "alice@example.com1.2",
   ]) {
     assert.equal(redactLogSecrets(input), input, `224-M redactLogSecrets keeps ${input}`);
     assert.equal(sanitizeLogText(input), input, `224-M sanitizeLogText keeps ${input}`);

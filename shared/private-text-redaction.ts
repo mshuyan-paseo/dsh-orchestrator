@@ -1,70 +1,73 @@
 /**
- * private-text-redaction.ts — single shared authority for path / credential / email redaction
- * (dispatch 143-M, master template; synced to every plugin repo by scripts/sync-gates.mjs).
+ * private-text-redaction.ts — single shared authority for private-text redaction.
  *
- * Pure, zero-dependency, no Node APIs: safe to bundle in the desktop/mobile client, the plugin
- * server process and the zero-dependency generated bridge/launcher scripts. Only plain erasable
- * TypeScript syntax is used (no enum / namespace / parameter properties), so Node 24 type
- * stripping can import this file directly in tests and in the master selftest.
+ * Redesign 229-1 (approved phase-two master; maintained in scripts/templates and synced to the
+ * fleet byte-for-byte by scripts/sync-gates.mjs). Pure, zero-dependency, no Node APIs, erasable
+ * TypeScript only: safe for desktop/mobile bundles, server processes, generated runtime copies
+ * and Node 24 type stripping in tests.
  *
- * Public API
- *   redactPaths(text, options)            path spans only
- *   redactCredentialText(text)            credentials only (Bearer/Basic, URL userinfo+query,
- *                                         well-known token prefixes, whole PEM private-key blocks,
- *                                         key/value assignments, long secret-like runs)
- *   redactPrivateText(text, options)      paths -> structural credentials -> optional emails ->
- *                                         long-secret heuristic -> cap
- *                                         (paths are removed before the credential long-secret /
- *                                         URL rules so those heuristics can never bite a
- *                                         forward-slash absolute path first; when email masking is
- *                                         enabled, real addresses are masked BEFORE the broad
- *                                         >=32-char long-secret heuristic so a long local part or
- *                                         domain label can never be half-masked as [REDACTED]@domain)
+ * Public API (export names kept compatible with the previous master):
+ *   redactPaths(text, options)            path spans only; mode "all" (default) or explicit "home"
+ *   redactCredentialText(text, options)   legacy credentials-only helper (no path/email/network)
+ *   redactPrivateText(text, options)      the ONE full-text funnel (see pipeline below)
+ *   isSensitiveKeyName(raw)               semantic credential-key classifier (SDK key masking)
  *
- * Credential rules (rework 1)
- *   keys:     key identifiers are split on `_`, `-`, `.` and camel-case/acronym boundaries and
- *             are sensitive when their words END with token / secret / password / passwd / pwd /
- *             passphrase / authorization / cookie or a sensitive phrase (api key, access key,
- *             private key, secret key, session key, …). Covers PASEO_TOKEN, OPENAI_API_KEY,
- *             AWS_SECRET_ACCESS_KEY, clientSecret, my-api-key, X-Auth-Token, DB_PASSWORD, GH_TOKEN.
- *             Not sensitive: max_tokens, tokenizer, token-limit, token usage:, secretary, passwordless.
- *   forms:    key=value / key: value / quoted keys / JSON (incl. escaped quotes);
- *             whitespace-separated CLI options only for `--flag value` (e.g. --client-secret x).
- *   long runs: standard UUIDs and UUIDs embedded in ordinary word-prefixed identifiers
- *             (foreground-turn-<uuid>-22) are preserved unless they are a sensitive key's value
- *             (redacted earlier by the key/value rule). Uppercase+underscore error codes without
- *             digits (ERR_MODULE_NOT_FOUND_IN_PACKAGE_SCOPE) are preserved. 40+ hex and other
- *             >=32-char secret-like runs remain masked.
+ * Full funnel order (each stage claims on the current working text; non-URL replacements are
+ * inert placeholders that later recognizers cannot match; the literal "@" emitted by URL
+ * userinfo redaction is parked behind a private-use guard until the very end):
+ *   1. PEM private-key blocks (closed or unclosed fail-closed) -> credential placeholder
+ *   2. paths (mode default "all"; explicit "home" only for legacy callers that opt in)
+ *   3. structured credential forms before email:
+ *        URL userinfo + query, Authorization scheme + whole token, sensitive key/value and
+ *        Chinese credential labels. Email-like values are consumed here whole.
+ *   4. e-mail / "@" default mask (fixed closed delimiter set; see below) -> email placeholder
+ *   5. optional network identifiers (DEFAULT OFF; declarative `network` option per repo).
+ *      Fresh placeholders are parked behind opaque markers so stage 6 cannot rewrite them.
+ *   6. remaining credential heuristics: known token prefixes, JWT, >=32-char long runs
+ *   7. restore P2 tokens / URL "@" / network placeholders, then optional maxLength cap
  *
- * Path rules (character scanner, NOT stacked regular expressions)
- *   starts:   drive `C:\` / `C:/`, UNC `\\server\share` / `\\?\`, forward UNC `//server/share`,
- *             `file:/…` / `file:///…`, POSIX `/…`, home shorthand `~/…`. A path may directly
- *             follow `ENOENT:` / `detail:` style error/diagnostic prefixes (and any drive path may
- *             immediately follow a word, e.g. `logC:\private\a.txt`). Normal URLs, MIME types,
- *             dates, ratios, slash words, relative paths and ordinary command arguments never
- *             start a path span.
- *   quoted:   an opening ' or " directly before the start keeps the span whole; the same quote
- *             inside the path is an apostrophe when followed by a word character; a candidate
- *             closing quote must be followed by end / whitespace / punctuation / parenthesis and,
- *             when ambiguous, is re-checked against the following path segments. The other quote
- *             character is an ordinary path character. Quoted normal URLs are never touched.
- *   unquoted: spaces are consumed greedily ("better over-redact than leak") through `Program
- *             Files (x86)`, `O'Brien`, pure alphabetic tail words and extension-less directories.
- *             Stops at newline/CR/tab/control chars, full-width punctuation, straight/curly quotes
- *             that close a span, `: ` and `; ` style sentence separators, `;`, angle brackets,
- *             brackets, backtick, and before a following normal URL.
- *   modes:    mode "all" replaces home-class paths with homePlaceholder and every other absolute
- *             path with placeholder. mode "home" replaces only home-class paths (the supplied
- *             homeDirs plus generic `X:\Users\<name>`, `/home/<name>`, `/Users/<name>`, `~/…`
- *             forms) and leaves non-home absolute paths untouched for diagnostics.
- *   idempotent: placeholders contain no path start; a second pass is a no-op.
+ * E-mail rule (229-1 review decision U1/U2):
+ *   - Any "@" with non-delimiter content on both sides is masked as one whole span. No RFC
+ *     grammar, no TLD/IDN table, no asset-extension table, no prerelease word list.
+ *   - Expansion from "@" stops at whitespace/newlines and the CLOSED delimiter set
+ *       ASCII (both sides): , ; : < > ( ) [ ] "
+ *       Chinese (both sides): ，。；：、！？（）【】「」『』《》“”‘’…
+ *       ASCII right side only: ` (the review explicitly bars backtick as a LEFT delimiter
+ *       because RFC 5322 atext allows it in a local part; it cannot occur in a domain label,
+ *       so it remains a right-side stop).
+ *     Apostrophe ', pipe |, braces, & * = / ? # and backslash are NOT delimiters: they are
+ *     valid local-part punctuation or escape material and must stay inside the span.
+ *     The set is closed: do not add or remove characters for individual samples.
+ *   - "@" immediately preceded by a double quote extends left to the paired opening quote
+ *     (escaped quotes are skipped; an escaped quote inside a quoted local part is content).
+ *     If no opening quote pairs with it, the span extends to the start of the physical line.
+ *   - "@" immediately followed by "[" extends right through the next "]" (including it);
+ *     without a closing "]" it extends to the end of the physical line.
+ *   - Both sides must have content; "(@Override)" and "@scope/pkg" are untouched.
+ *   - Chinese prose directly glued to the address with no delimiter is part of the same span
+ *     and is masked with it (accepted); a listed punctuation delimiter always survives.
+ *   - Sole exception: a package coordinate (P2) is left verbatim when the ENTIRE span matches
+ *       [@scope/]name@v?MAJOR.MINOR.PATCH[-prerelease][+build]
+ *     (lower-case ASCII npm-style name) AND either it carries "+build" (not a DNS character)
+ *     or its final dot-label cannot be a delegated TLD by syntax: all digits, or contains an
+ *     ASCII digit and does not start with "xn--". Alphabetic final labels (com, next, canary,
+ *     beta...) always mask. No table lookup.
+ *   - Linear: left/right run boundaries, line bounds, next "]"/unescaped-quote pairing are
+ *     precomputed once (Int32Array), every "@" is checked O(1), covered spans are united with
+ *     a difference array; output is replaced once. No backtracking regex on user text.
  *
- * redactPrivateText options: { mode, homeDirs, placeholder, homePlaceholder, redactEmails,
- *   emailPlaceholder (string or (address) => string), maxLength, truncationMarker }. Redaction
- *   always happens BEFORE the final cap; the truncation marker is counted inside maxLength so the
- *   result is strictly <= maxLength.
+ * Compatibility notes:
+ *   - `redactEmails` is accepted for source compatibility but e-mail masking is always on in
+ *     redactPrivateText (privacy default; passing false no longer disables it).
+ *   - `emailPlaceholder` accepts only an inert fixed string. The legacy callback form remains
+ *     in the exported type for source compatibility, but callbacks are never invoked and fall
+ *     back to the default placeholder: partial masking of free text is retired (AG keeps its
+ *     structured-account `maskEmail` outside this module).
+ *   - Path home mode remains available ONLY when a caller explicitly passes mode:"home"; the
+ *     default is "all". See impl report for the per-repo inventory.
+ *   - `NON_EMAIL_ASSET_TLDS` and `PRERELEASE_VERSION_WORDS` remain exported as empty frozen
+ *     compatibility sets; the tables are deleted and never consulted.
  */
-
 export type RedactPathsMode = "all" | "home";
 
 export interface RedactPathsOptions {
@@ -79,33 +82,42 @@ export interface RedactPathsOptions {
 }
 
 /**
- * Email replacement: either a fixed string, or a callback invoked once for every recognized
- * complete address with that raw address text (quoted local parts and domain literals included).
- * The returned string is written verbatim at the address span; it then goes through the rest of
- * the funnel (long-secret heuristic, maxLength cap). Idempotence is guaranteed only for an inert
- * string placeholder (the default or a marker that cannot be re-recognized as an address): a
- * callback's output may itself contain @ or address-like text, so the caller owns its
- * purity/idempotence (224-M addendum).
+ * Legacy e-mail placeholder type. Only inert fixed strings are honoured; a function is kept
+ * in the union so older call sites still type-check, but it is never called (whole masking).
  */
 export type EmailPlaceholder = string | ((address: string) => string);
 
+/**
+ * Declarative network-identifier policy. DEFAULT IS OFF: omitting `network` or passing {} masks
+ * nothing beyond the standard path/credential/email rules. Repos opt in explicitly.
+ */
+export interface RedactionNetworkOptions {
+  /** Private DNS suffixes *.internal, *.local, *.corp, *.lan. Default false. */
+  internalHosts?: boolean;
+  /** "off" (default) | "private": RFC1918 + link-local + loopback; "all": every valid IPv4. */
+  ipv4?: "off" | "private" | "all";
+  /** "off" (default) | "private": ULA fc00::/7, link-local fe80::/10, loopback ::1. */
+  ipv6?: "off" | "private";
+  /** Keep loopback addresses visible (AG: exact 127.0.0.1; also ::1 for IPv6). Default false. */
+  preserveLoopback?: boolean;
+  internalHostPlaceholder?: string;
+  ipv4Placeholder?: string;
+  ipv6Placeholder?: string;
+}
+
 export interface RedactPrivateTextOptions extends RedactPathsOptions {
-  /** Also mask email addresses (default false: path/credential callers opt in explicitly). */
+  /** @deprecated accepted for compatibility; e-mail masking is unconditional in this funnel. */
   redactEmails?: boolean;
-  /**
-   * Replacement for email addresses when redactEmails is true. Default "[邮箱已隐藏]".
-   * An inert string (default or any marker not re-recognized as an address) is used verbatim for
-   * every address and stays idempotent. A callback receives each recognized raw address once and
-   * its return value is inserted verbatim; the caller is responsible for callback idempotence and
-   * for not returning unmasked private data.
-   */
+  /** Inert fixed string only; callbacks are ignored and fall back to the default. */
   emailPlaceholder?: EmailPlaceholder;
-  /** Replacement for credential values/tokens. Default "[REDACTED]" (e.g. local-daemon uses "<REDACTED>"). */
+  /** Replacement for credential values/tokens. Default "[REDACTED]". */
   credentialPlaceholder?: string;
   /** Optional strict maximum length applied AFTER all redaction. Omit for no cap. */
   maxLength?: number;
   /** Appendix counted INSIDE maxLength when truncating. Default "…". */
   truncationMarker?: string;
+  /** Declarative optional network masking; default off. `true` = internalHosts + private ipv4/ipv6. */
+  network?: boolean | RedactionNetworkOptions;
 }
 
 export interface RedactCredentialOptions {
@@ -118,7 +130,13 @@ export const DEFAULT_HOME_PLACEHOLDER = "~";
 export const DEFAULT_EMAIL_PLACEHOLDER = "[邮箱已隐藏]";
 export const DEFAULT_CREDENTIAL_PLACEHOLDER = "[REDACTED]";
 export const DEFAULT_TRUNCATION_MARKER = "…";
+export const DEFAULT_INTERNAL_HOST_PLACEHOLDER = "<INTERNAL_HOST>";
+export const DEFAULT_IP_PLACEHOLDER = "<IP>";
 
+/** @deprecated table deleted by redesign 229-1; empty frozen compatibility export only. */
+export const NON_EMAIL_ASSET_TLDS: ReadonlySet<string> = Object.freeze(new Set<string>());
+/** @deprecated word list deleted by redesign 229-1; empty frozen compatibility export only. */
+export const PRERELEASE_VERSION_WORDS: ReadonlySet<string> = Object.freeze(new Set<string>());
 /* ------------------------------------------------------------------ */
 /* character helpers                                                   */
 /* ------------------------------------------------------------------ */
@@ -1058,629 +1076,312 @@ function redactPemPrivateKeyBlocks(text: string, credentialPlaceholder: string):
   return last === 0 ? text : out + text.slice(last);
 }
 
-/**
- * Structural credential rules (steps 1-5b): URL userinfo/query, Authorization schemes, well-known
- * token prefixes/JWT, key/value assignments and Chinese credential labels. Split from the broad
- * long-run heuristic so redactPrivateText can run these precise rules before email masking (URL
- * userinfo must win over email recognition) and defer only step 6 until after emails are masked.
- */
-function redactStructuredCredentialText(text: string, credentialPlaceholder: string): string {
-  let out = text;
-  // 1. URL userinfo: scheme://user[:pass]@host -> scheme://[REDACTED]@host
-  out = out.replace(URL_USERINFO_RE, (_match, scheme: string) => `${scheme}${credentialPlaceholder}@`);
-  // 2. URL query strings: scheme://host/path?query[#frag] -> ...?[REDACTED][#frag]
-  out = out.replace(URL_QUERY_RE, (_match, base: string) => `${base}?${credentialPlaceholder}`);
-  // 3. Authorization schemes: Bearer / Basic tokens.
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, (_match, scheme: string) => `${scheme} ${credentialPlaceholder}`);
-  // 4. Whole PEM private-key blocks first: header + armour + every body line (incl. <32-char
-  // final line) + footer become one placeholder before token/JWT/key-value rules look inside.
-  out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
-  // 4b. Well-known token prefixes and JWTs.
-  out = out.replace(TOKEN_PREFIX_RE, () => credentialPlaceholder);
-  out = out.replace(JWT_RE, () => credentialPlaceholder);
-  // 5. Key/value assignments (quoted keys/values, JSON, escaped quotes).
-  out = redactKeyValuePairs(out, credentialPlaceholder);
-  // 5b. Chinese credential labels (dispatch 146).
-  out = redactChineseLabelPairs(out, credentialPlaceholder);
-  return out;
-}
-
-/**
- * Step 6: broad long secret-like runs (hex/base64 tokens, hashes, >=32 chars), preserving ordinary
- * UUID identifiers and uppercase+underscore error codes. Sensitive-key UUID values were already
- * redacted in step 5, so they never reach this preservation rule.
- */
-function redactLongSecretRuns(text: string, credentialPlaceholder: string): string {
-  return text.replace(LONG_SECRET_RUN_RE, (run) => (shouldMaskLongSecretRun(run) ? credentialPlaceholder : run));
-}
-
-/** Redact credential material from free-form text (no path/email handling, no cap). Idempotent. */
-export function redactCredentialText(text: string, options: RedactCredentialOptions = {}): string {
-  if (typeof text !== "string" || text.length === 0) return text;
-  const credentialPlaceholder = options.credentialPlaceholder ?? CREDENTIAL_PLACEHOLDER;
-  return redactLongSecretRuns(redactStructuredCredentialText(text, credentialPlaceholder), credentialPlaceholder);
-}
-
 /* ------------------------------------------------------------------ */
-/* emails                                                              */
+/* e-mails: fail-closed "@" span with a fixed closed delimiter set     */
 /* ------------------------------------------------------------------ */
 
 /**
- * ═════════════════════════════════════════════════════════════════════
- * 邮箱脱敏唯一契约（224-M 默认遮蔽重设计；后续复审直接引用本块）
- * ═════════════════════════════════════════════════════════════════════
- * 入口与顺序
- *   - 仅 redactPrivateText(text,{redactEmails:true}) 启用；redactCredentialText 不做邮箱。
- *   - 管道：路径 -> 结构化凭据（URL userinfo/query 必须先赢）-> 邮箱（本段）-> 长密钥启发式
- *     -> 可选 maxLength 截断。截断永远在脱敏之后；默认占位符 [邮箱已隐藏]，可由
- *     emailPlaceholder 覆盖：字符串对整个地址原样写入；回调 (address)=>string 对每个识别出的
- *     完整地址调用一次，入参为该地址原文（含引号本地部、域字面量，即被替换的完整 raw 切片），
- *     返回值原样写入该地址区间，之后照常经过长密钥与截断（回调输出不再被邮箱规则重扫）。
- *     本契约处理纯文本中的 addr-spec 形态，不解析 MIME/HTML。
- *
- * E1 总原则：隐私优先、默认遮蔽
- *   - 方向是“证明不属于邮箱才放行”，不是“证明是合法 TLD 才遮”。契约内形态在首次调用即整封
- *     识别并替换：默认/字符串占位符下本地部（含 quoted-string 的引号与转义内容）和域名/
- *     域字面量整体消失，不残留本地部、域名标签、TLD 或域字面量片段；回调占位符下整个地址
- *     原文交给回调一次、返回值原样写入（可保留可辨认部分打码），由调用方决定打码内容。
- *   - 例外只有 E3a 的三类，且都必须对整个域名成立；判断不出、未委派、未知文字、混合文字、
- *     末标签带数字一律视为邮箱。
- *   - 幂等：仅对默认/惰性字符串占位符（不含 @、不会被重识别为地址）保证：对输出再次调用
- *     redactPrivateText(out,同一 opts) 必须不变；带外层无效文本的 fallback、保留的非邮箱文本
- *     与 cap 截断输出同样幂等。回调的返回值原样写入、可能自身含 @ 或地址形态，其幂等性
- *     （以及是否泄漏）由回调调用方自行负责；本契约只保证一次调用中每个识别出的地址恰好回调一次。
- *
- * E2 本地部（@ 左侧）
- *   a) 普通 dot-atom / EAI 连续段：ASCII 字母数字、._%+-、Latin 字母；RFC 5322 atext 标点
- *      ! # $ & ' * / = ? ^ _ ` { | } ~ 可在内部（含连续）；仅前导的 atext 标点视为外部包裹
- *      并留在占位符外。非 ASCII Unicode 字母/组合符属 EAI；Latin-1/Extended 与 ASCII 同属
- *      Latin。EAI 正文边界：紧贴 ASCII 本地部的非 Latin 文字（中文正文）不属于本地部；Unicode
- *      直接邻接 @、或以 ./+/数字连接、或连成同一 run 时整体遮蔽。空格不是本地部字符：
- *      alice @example.com、alice@ example.com 不构成邮箱。
- *   b) quoted-string：未转义开口 " + 内容 + 未转义闭合 "，闭合引号后紧邻 @。内容长度
- *      1..128 UTF-16 code units，至少一个非空白字符，不得含 C0 控制符或 DEL；其余可打印字符
- *      （含空格、@、Unicode、转义引号/反斜杠）均可。字符前连续反斜杠为奇数则该字符被转义；
- *      闭合引号本身必须未转义。
- *   c) 引号区间优先：扫描 @ 前，对每个“未转义闭合 " 后紧邻 @”用与 b) 相同回看规则识别
- *      [open, close]；区间内 @ 登记为内部 @，不得先当独立邮箱。内部 @ 先验证外层 @ 后的域名
- *      （普通域名或域字面量，按 E3/E4）：外层有效则整个 quoted-string + 外层 @域名一次遮蔽
- *      为单一占位符（"alice@example.com"@example.org -> [邮箱已隐藏]）；外层无效（缺失、
- *      非邮箱资源名等）则回退普通规则各自遮内部地址，外层引号/文本保留
- *      （"alice@example.com"@2x.mov -> "[邮箱已隐藏]"@2x.mov）。无外层 @ 的包裹引号不构成
- *      区间；重叠候选取 open 最小再 close 最小。预识别与回看均线性有界（每候选 <=128）。
- *
- * E3 域名（@ 右侧）
- *   a) 默认遮蔽与连字符回滚：取 @ 后最大原始 run（ASCII 字母数字、点、连字符与 Unicode 字母/
- *      组合符）。先剥离尾部 ASCII . 与 -（留在正文），再对末标签按文字系统切分：ASCII/Latin
- *      标签遇非 Latin 字符即止（例子.com了解详情 -> 遮 例子.com，保留 了解详情）；非 Latin
- *      标签遇 Latin 字符即止（example.рфtest -> 遮 example.рф，保留 test）。末标签含 ASCII -
- *      且非 xn-- 形态时，回滚到该标签第一个 - 之前重新判定。回滚后域名有至少两个非空点分
- *      标签，且末标签以至少两个字母开头（\p{L}，任意文字；允许 ASCII 与变音符/组合符混写，
- *      如 vermögensberater、münchen、भारत），即视为邮箱并遮蔽整段地址。只检查开头字母段：
- *      其后的数字/连字符/字母不限，com1、co1m、com123abc、xn--fiqs8s 均合格；
- *      alice@example.com1 -> [邮箱已隐藏]；alice@example.com2024年 切分后遮
- *      example.com2024，保留 年；alice@example.com-please -> [邮箱已隐藏]-please。
- *      pkg@1.2.3-rc、pkg@release-1.3.0-rc 回滚后末标签为纯数字，自然不遮，不属例外也不另写
- *      规则。
- *      —— 例外只有三类，全部对回滚后的整个域名判定，不得只看尾段：
- *      (1) 资源扩展名：末标签 ∈ NON_EMAIL_ASSET_TLDS（E5，全部未委派），如 report@example.docx；
- *      (2) 数字密度资源名：整个域名符合 E5 的 数字倍率x.资源扩展名，如 clip@2x.mov；
- *      (3) 完整版本号：整个域名匹配 ^v?\d+(?:\.\d+){2,}(?:-预发布)?$（大小写不敏感，数字为
- *          ASCII）。预发布是 - 后以 . 分隔的标识，每个标识必须是纯数字、字母数字混合片段
- *          （同时含 ASCII 字母与数字，如 rc1、beta02、rc01）或预发布词表
- *          PRERELEASE_VERSION_WORDS 中的词：alpha、beta、rc、canary、pre、preview、nightly、
- *          snapshot、prerelease、experimental、insiders、milestone、candidate、devel。
- *          词表只收 IANA 快照未委派的词并由自测证明交集为空；真实 TLD dev、next 不得进入。
- *          例：pkg@1.2.3-alpha.beta、pkg@v2.0.0-rc.canary、pkg@1.2.3-rc1.beta 保留；
- *          alice@v1.2.3-rc.dev、alice@v1.2.3-rc.next 整封遮蔽。v1.2.3-rc.example.com、
- *          release-1.3.0-rc.example.com、example-1.2.3-rc.com、example.1.2.3-rc.com、
- *          v1.2.3-alpha.beta.example.co.uk 整个域名不是完整版本号，一律整封遮蔽。
- *      NON_EMAIL_ASSET_TLDS 的例外按整个域名的末标签判定；密度与版本例外按整个域名匹配。
- *      未委派后缀 example.invalid 与真实后缀 example.mov/.map/.ai/.zip 等一律默认遮蔽，
- *      不存在逐例白名单或“合法 TLD 名单”。
- *   b) 域字面量：@ 后紧邻 [ 时只按 RFC 字面量校验，合法则含 [ ] 整体属于地址并遮蔽；不做普通
- *      域名回退。合法仅两类：[d.d.d.d] IPv4，恰 4 段 ASCII 十进制，1..3 位，值 0..255（为
- *      隐私允许前导零）；[IPv6:addr]，标签大小写不敏感，addr 按 RFC 4291：1..8 个 1..4 位 hex
- *      组，至多一个 :: 且须压缩至少一组（有 :: 时显式组总数 <=7，无 :: 恰 8 组），支持末 32 位
- *      内嵌 IPv4（::ffff:192.0.2.128）。拒绝非数字/溢出/少段多段/端口/多个 ::/八组又带 ::/
- *      未带标签的 [2001:db8::1]/IPv4: 等标签/区域 ID %eth0/空格控制符非 ASCII/嵌套 [。
- *      内容上界 50；关闭 ] 只在固定窗口内查找，未闭合/超长立即判非字面量，线性有界。
- *
- * E4 TLD 与 Han 文种（默认放行面）
- *   - 非 Han 末标签不查委派表、不要求 TLD 白名单形态：ASCII（含任意大小写）、punycode
- *     xn--[a-z0-9-]{2,}、任意文字的非 Han Unicode 标签（рф、भारत、ελ、ストア、ASCII 与变音符
- *     混写的 vermögensberater/vermögensberatung）全部走默认遮蔽。真实 TLD .mov/.map 与资源
- *     例外无关：alice@example.mov、alice@sub.example.MOV、alice@example.map 必须整封遮蔽。
- *   - Han TLD：KNOWN_CJK_TLDS 固定为 IANA 根区
- *       https://data.iana.org/TLD/tlds-alpha-by-domain.txt
- *       Version 2026122400, Last Updated Thu Dec 24 07:07:01 2026 UTC
- *     的 151 个 XN-- 条目经 IDNA 解码后 59 个含 Script=Han 的已委派标签，另保留仅测试用、
- *     未委派的 "测试"。完整 1435 条快照离线保存为自测夹具 fixtures/iana-tlds-2026122400.txt，
- *     测试不联网。Han 标签仍按原码点最长前缀 label.startsWith(tld)：例子.公司失败 ->
- *     [邮箱已隐藏]失败；网站优化 -> [邮箱已隐藏]优化；嘉里大酒店优先于嘉里。
- *   - 表外 Han 回退（隐私优先，有意取舍）：末标签含 Han 但无表内前缀时先记住整体；若其前
- *     有点，尝试去掉该末标签后的较短域名：较短域名仍为邮箱形态时只遮较短地址并保留点及 Han
- *     尾（example.com.谢谢 -> [邮箱已隐藏].谢谢）；否则整段遮蔽原始候选（example.未知汉 ->
- *     [邮箱已隐藏]）。新清单才委派的 Han TLD 在表更新前按此保守回退；维护时整体替换表与
- *     自测常量，不逐例补丁；未来混入的假名/汉字条目沿用同一 startsWith 最长前缀逻辑。
- *
- * E5 两类结构性例外（集合适用于整个域名）
- *   - NON_EMAIL_ASSET_TLDS（80 项）只收 IANA 快照确认未委派的常见资源扩展名：webp、png、jpg、
- *     svg、avif、css、js、ts、json、html、xml、woff2、wasm、mp4、pdf、csv、txt、log、yaml、
- *     docx、tar、avi、mkv、svgz、psd、aiff、opus 等（全集见常量）。快照证明其 80 项与已委派
- *     TLD 交集为空；已委派的 .mov/.map 绝不在内。仅当整个域名的末标签（大小写不敏感）命中
- *     集合时保留：report@example.docx、note@example.tar；clip@example.mov、alice@example.map
- *     仍遮蔽。
- *   - 数字密度结构规则：整个域名恰为 ^\d+(?:\.\d+)?x\.([A-Za-z][A-Za-z0-9]*)$（大小写不敏感），
- *     且扩展名小写 ∈ DENSITY_RESOURCE_EXTENSIONS = NON_EMAIL_ASSET_TLDS ∪ {mov,map}。倍率是
- *     一个或多个 ASCII 数字，可选 . 再跟数字（1x、2x、2.5x、007x）。整个域名只有这两个标签、
- *     前标签为数字倍率加 x、后标签为资源扩展名才保留：clip@2x.mov、design@3x.psd、
- *     photo@1.5x.png、data@2x.map、CLIP@2X.MOV。只让渡这一结构，不整体白名单 .mov/.map：
- *     alice@example.mov、icon@x.mov、alice@2x.zip、alice@2x.ai、alice@2x.company、
- *     alice@2x.mov.example 均遮蔽；规则只看域名，与本地部无关（icon@2x.mov、alice@2x.mov 保留）。
- *   - 完整版本号见 E3a(3)。三类之外不存在任何保留分支；资源扩展名集合与预发布词表对快照的
- *     空交集由自测夹具断言，不靠注释声明。
- *
- * E6 边界与管道不变量
- *   - 句末 ASCII . / -、省略点、破折号、全角标点、空白、括号/尖括号/Markdown/反引号/引号包裹
- *     不进入地址；有效末标签后的 -word 后缀经回滚留在占位符外；以非地址字符分隔的多地址各自
- *     遮蔽。
- *   - 超长本地部/域名不截半：邮箱规则先于长密钥 >=32 字符启发式与 maxLength 截断；跨 cap
- *     边界不得残留任何本地部/域名/字面量片段。redactEmails=false 时不走本段（既有语义），
- *     回调不会被调用。回调返回值写入后同样受后续长密钥规则与 maxLength 截断约束。
- *   - 线性有界：域扫描、连字符回滚、整域名版本/密度匹配均为线性；100KB 对抗输入、IANA 全表
- *     穷举、例外闭合与固定种子属性测试见 private-text-redaction-selftest.mjs。
- *
- * E7 明确不支持项（不在本契约保证内，不按个例扩展）
- *   1) 纯标点本地部（!@example.com、...@example.com、+@example.com）：与正文运算符/包裹标点
- *      无法可靠区分；本地部修剪前导包裹标点后须有字母数字或 EAI 字符核心，否则不视为地址。
- *   2) 裸 emoji/符号本地部（😀@example.com、♞@example.com）：Unicode 符号/象形不属 L/M 或
- *      atext，与正文 emoji 不可判，不支持；quoted-string 内的 emoji 属可打印内容，按 E2b。
- *   3) 无分隔的多地址拼接（alice@example.comBob@example.org、a@b@c@example.com 等裸串）：
- *      字符连成单一 run 无法唯一切分，不承诺拆分。空白、逗号、分号、括号、尖括号、引号、
- *      全角标点分隔的多地址支持；quoted-string 外层 + 内部地址按 E2c。
- *   4) 带空白/注释的 addr-spec（alice @example.com、alice@ example.com、(comment)alice@…）：
- *      纯文本中空白是词边界，不跨空白或注释拼地址；<alice@example.com> 支持并保留 < >。
- *   5) 原始/非标准域字面量：无方括号 user@2001:db8::1、缺 IPv6: 标签、IPv4:、IPvFuture、
- *      通用地址标签、区域 ID %eth0、畸形/未闭合 [、超过 E3b 上界：不遮（防 @[任意文字] 误遮）。
- *   6) 非地址形态域名：单标签（localhost、intranet）、含下划线或非法标点、末标签以数字或
- *      不足两个字母开头（example.123、example.c、example.c0m、example.a1b2）、以 - 开头的
- *      候选不当作互联网邮箱；回滚后末标签为纯数字/不足两个字母开头的形态（含 E3a 的
- *      pkg@1.2.3-rc、pkg@release-1.3.0-rc）自然不遮，不属三类例外。ASCII - 结尾先作句末标点
- *      剥离并留在正文。默认遮蔽不核对委派，未委派的 example.invalid 照样遮蔽。
- *   7) 非 Han 的通用 Unicode 标签不做已知表/长前缀语义切分：整标签接受到文字边界，可能吞并
- *      紧随的同文字正文；需要中文式“TLD 后接正文”切分的仅 E4 的 Han 表与回退覆盖。
- *   8) 超过 MAX_QUOTED_LOCAL_LENGTH（128）或含控制符的 quoted-string、转义破坏致闭合引号被
- *      转义的病态引号串：不按 quoted local 识别；内部独立合法地址仍按普通规则处理，但不保证
- *      整段当一封地址。上限用于有界线性扫描与防滥用。
- *   9) 晚于 Version 2026122400 才委派的 Han TLD，以及对域名做 IDNA 归一化/等价映射（全半角、
- *      大小写折叠、NFC/NFD 归一）：不做在线查询或隐式归一；按表与原始码点匹配，未知 Han 尾走
- *      E4 保守回退。维护时整体更新表、夹具与测试常量，不逐例加分支。
+ * ASCII stops. The LEFT set deliberately omits backtick: RFC 5322 atext allows it in a local
+ * part, so it may never split the left side. A domain label cannot contain backtick, so the
+ * RIGHT set keeps it as a stop. This is the only asymmetry; the set is closed.
  */
+const EMAIL_ASCII_LEFT_STOPS: ReadonlySet<string> = new Set([",", ";", ":", "<", ">", "(", ")", "[", "]", "\""]);
+const EMAIL_ASCII_RIGHT_STOPS: ReadonlySet<string> = new Set([",", ";", ":", "<", ">", "(", ")", "[", "]", "\"", "`"]);
+const EMAIL_CJK_STOPS: ReadonlySet<string> = new Set(Array.from("，。；：、！？（）【】「」『』《》“”‘’…"));
+const EMAIL_WHITESPACE_RE = /\s/u;
 
-/** Latin-1 Supplement / Latin Extended-A+B / Latin Extended Additional letters (excluding × ÷). */
-function isLatinLetterCode(code: number): boolean {
-  return (
-    (code >= 0x00c0 && code <= 0x00d6) ||
-    (code >= 0x00d8 && code <= 0x00f6) ||
-    (code >= 0x00f8 && code <= 0x024f) ||
-    (code >= 0x1e00 && code <= 0x1eff)
-  );
+function isEmailLeftBreak(ch: string): boolean {
+  return EMAIL_WHITESPACE_RE.test(ch) || EMAIL_ASCII_LEFT_STOPS.has(ch) || EMAIL_CJK_STOPS.has(ch);
+}
+
+function isEmailRightBreak(ch: string): boolean {
+  return EMAIL_WHITESPACE_RE.test(ch) || EMAIL_ASCII_RIGHT_STOPS.has(ch) || EMAIL_CJK_STOPS.has(ch);
+}
+
+function isPhysicalLineBreakCode(code: number): boolean {
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
 }
 
 /**
- * Whole-domain resource-extension exception (224-M, contract E3a/E5): file/asset extensions that
- * are NOT delegated in the pinned IANA root zone snapshot (Version 2026122400, Last Updated
- * Thu Dec 24 07:07:01 2026 UTC). Under default masking every non-Han final label opening with
- * 2+ letters is email-shaped; only a domain whose final label is listed here stays readable, so
- * ordinary filenames such as `icon@2x.webp`, `banner@3x.png`, `app@2x.js`, `icon@2x.svgz`,
- * `design@3x.psd` or `report@example.docx` survive while real delegated suffixes are masked.
- * ONLY extensions absent from that IANA snapshot belong here; the master selftest reads this
- * exported runtime set and proves its intersection with the offline snapshot fixture is empty.
- * Real delegated TLDs that double as resource extensions (`.mov`, `.map`, `.zip`, `.ai`, `.md`,
- * `.py`, `.pl`, `.rs`, `.sh`, `.so`, `.ps`, …) must NOT be listed: they remain valid email TLDs.
- * Numeric density names such as `icon@2x.mov` or `data@2x.map` are kept by the whole-domain
- * structural rule below instead of by a TLD whitelist, so `alice@example.mov` /
- * `alice@example.map` stay whole-address masked.
- * 220-M additions verified against the snapshot: avi, mkv, svgz, psd, aiff, opus, docx, tar;
- * `map` was the only existing entry that the snapshot showed to be a real delegated TLD and was
- * moved out (its density forms are preserved structurally).
+ * P2 — the ONLY allowlist in the e-mail path. Whole span must be an ASCII npm-style package
+ * coordinate `[@scope/]name@v?MAJOR.MINOR.PATCH[-pre][+build]`. It is kept only when it cannot
+ * be a normal public mail domain by syntax: "+build" is not a DNS character; otherwise the
+ * final dot-label must be all digits, or contain an ASCII digit and not start with "xn--".
+ * Alphabetic final labels (com/dev/next/canary/beta...) are never kept.
  */
-export const NON_EMAIL_ASSET_TLDS: ReadonlySet<string> = new Set([
-  "webp", "png", "jpg", "jpeg", "jpe", "jfif", "gif", "svg", "avif", "ico", "bmp", "tif", "tiff",
-  "heic", "heif", "apng", "css", "js", "mjs", "cjs", "jsx", "tsx", "ts", "mts", "cts",
-  "json", "jsonc", "json5", "html", "htm", "xhtml", "xml", "xsl", "xslt", "wasm", "woff", "woff2",
-  "ttf", "otf", "eot", "scss", "sass", "less", "styl", "webm", "mp4", "mp3", "wav", "ogg", "flac",
-  "aac", "m4a", "pdf", "csv", "txt", "log", "yml", "yaml", "toml", "ini", "bak", "tmp", "lock",
-  "vue", "svelte", "pcss", "postcss", "webmanifest", "jsonl", "ndjson", "avifs", "jxl",
-  "avi", "mkv", "svgz", "psd", "aiff", "opus", "docx", "tar",
-]);
+const PACKAGE_COORDINATE_RE =
+  /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*@v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
-/**
- * 数字密度结构规则（契约 E5）：域名整体为“数字倍率x.资源扩展名”时是图片/资源密度后缀，不是
- * 邮箱。资源扩展名集合 = IANA 未委派资源集合 + 两个真实 TLD 资源扩展名 mov/map；不对任意 TLD
- * 生效（alice@2x.company、alice@2x.com、alice@2x.ai、alice@2x.zip 仍按邮箱遮蔽）。
- */
-const DENSITY_RESOURCE_EXTENSIONS = new Set<string>([...NON_EMAIL_ASSET_TLDS, "mov", "map"]);
-const EMAIL_DENSITY_SUFFIX_DOMAIN_RE = /^\d+(?:\.\d+)?x\.([a-z][a-z0-9]*)$/i;
-
-function isEmailDensitySuffixDomain(domain: string): boolean {
-  const matched = EMAIL_DENSITY_SUFFIX_DOMAIN_RE.exec(domain);
-  return matched !== null && DENSITY_RESOURCE_EXTENSIONS.has(matched[1].toLowerCase());
+function isAllowedPackageCoordinate(span: string): boolean {
+  if (span.length === 0 || span.length > 256) return false;
+  for (let i = 0; i < span.length; i += 1) {
+    const c = span.charCodeAt(i);
+    if (c < 0x21 || c > 0x7e) return false;
+  }
+  if (!PACKAGE_COORDINATE_RE.test(span)) return false;
+  // "+" cannot occur in a DNS domain at all, so build metadata makes the span harmless.
+  if (span.indexOf("+") >= 0) return true;
+  const right = span.slice(span.lastIndexOf("@") + 1);
+  const lastLabel = right.slice(right.lastIndexOf(".") + 1).toLowerCase();
+  if (/^\d+$/.test(lastLabel)) return true;
+  if (lastLabel.startsWith("xn--")) return false;
+  return /\d/.test(lastLabel);
 }
 
 /**
- * Prerelease identifiers accepted by the WHOLE-DOMAIN version exception (contract E3a).
- * Only words that are NOT delegated TLDs in the pinned IANA root zone snapshot may be listed;
- * the selftest proves the intersection with the snapshot fixture is empty. Real TLDs such as
- * `dev` and `next` are deliberately absent: `v1.2.3-rc.dev` / `v1.2.3-rc.next` stay masked.
+ * Whole-span "@" masker implementing review U1. Linear time and memory:
+ *   - left-contiguous run starts, right-contiguous run ends, physical line bounds and the next
+ *     closing "]" are precomputed in single passes;
+ *   - unescaped double quotes are paired with a stack (odd backslash runs escape a quote);
+ *   - every "@" produces at most one interval [start,end) in O(1);
+ *   - intervals are united through a difference array and the output is built once.
  */
-export const PRERELEASE_VERSION_WORDS: ReadonlySet<string> = new Set([
-  "alpha", "beta", "rc", "canary", "pre", "preview", "nightly",
-  "snapshot", "prerelease", "experimental", "insiders", "milestone", "candidate", "devel",
-]);
+function redactEmailsByBoundary(
+  text: string,
+  placeholder: string,
+  protectedMarker: string,
+): { text: string; protectedTokens: string[] } {
+  if (text.indexOf("@") < 0) return { text, protectedTokens: [] };
+  const n = text.length;
 
-/**
- * Whole-domain dotted numeric version: `v?数字(.数字){2,}`, optionally followed by `-` and
- * dot-separated prerelease identifiers ([0-9A-Za-z]+ only). The anchors are the point of the
- * rule: a version-shaped prefix such as `v1.2.3-rc.example.com` or `example-1.2.3-rc.com`
- * never matches, so real TLD suffixes are always masked. Every prerelease identifier must then
- * be pure digits, an alphanumeric mixed version fragment (`rc1`), or a vocabulary word.
- */
-const EMAIL_VERSION_DOMAIN_RE = /^v?\d+(?:\.\d+){2,}(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$/i;
-
-function isEmailVersionPrereleaseIdentifier(identifier: string): boolean {
-  if (/^\d+$/.test(identifier)) return true;
-  if (/[A-Za-z]/.test(identifier) && /\d/.test(identifier) && /^[A-Za-z0-9]+$/.test(identifier)) return true;
-  return PRERELEASE_VERSION_WORDS.has(identifier.toLowerCase());
-}
-
-function isEmailVersionDomain(domain: string): boolean {
-  const matched = EMAIL_VERSION_DOMAIN_RE.exec(domain);
-  if (matched === null) return false;
-  const prerelease = matched[1];
-  if (prerelease === undefined) return true;
-  return prerelease.split(".").every(isEmailVersionPrereleaseIdentifier);
-}
-
-const UNICODE_LETTER_RE = /^\p{L}$/u;
-const UNICODE_MARK_RE = /^\p{M}$/u;
-const LATIN_SCRIPT_RE = /^\p{Script=Latin}$/u;
-const HAN_SCRIPT_RE = /^\p{Script=Han}$/u;
-const IDN_PUNYCODE_TLD_RE = /^xn--[a-z0-9-]{2,}$/i;
-
-/**
- * IANA-delegated Han TLDs — FULL root-zone snapshot, pinned (dispatch 220-M, contract E4).
- *
- * Source : https://data.iana.org/TLD/tlds-alpha-by-domain.txt
- * Version: 2026122400, Last Updated Thu Dec 24 07:07:01 2026 UTC
- * Method : decoded every XN-- entry to Unicode (IDNA/UTS#46 via WHATWG domainToUnicode) and kept
- *          the 59 labels containing at least one Script=Han character. The snapshot has 151
- *          XN-- entries in total: 59 Han, 9 pure-kana (no Han; they run through the generic
- *          non-Han default-mask branch) and 0 entries mixing kana with Han.
- * Legacy : "测试" is NOT an IANA-delegated TLD (absent from the snapshot). It is kept only
- *          because the 217-M contract/tests already promised this test-only entry; it is not a
- *          claim that the TLD exists. Do not add other test-only or guessed Han labels.
- *
- * Han prose has no word delimiters, so a Han TLD label is resolved by LONGEST known prefix:
- * `例子.公司失败` masks `alice@例子.公司` and leaves `失败` outside; `例子.网站优化` masks
- * `alice@example.网站` and leaves `优化`; 嘉里大酒店 (5 chars) wins over 嘉里 (2 chars).
- * Table-external Han labels keep the deliberate privacy-first fallback documented in E4: prefer a
- * shorter valid domain before the separating dot, otherwise over-mask the undecidable Han tail.
- * To refresh, replace the 59 delegated entries wholesale from the new IANA snapshot (and update
- * the selftest expectation constant); never patch individual audit samples into this table.
- */
-const KNOWN_CJK_TLDS: readonly string[] = [
-  "佛山", "慈善", "集团", "在线", "点看", "八卦", "公益", "公司", "香格里拉", "网站",
-  "移动", "我爱你", "联通", "时尚", "微博", "淡马锡", "商标", "商店", "商城", "新闻",
-  "家電", "中文网", "中信", "中国", "中國", "娱乐", "谷歌", "電訊盈科", "购物", "通販",
-  "网店", "餐厅", "网络", "香港", "亚马逊", "食品", "飞利浦", "台湾", "台灣", "手机",
-  "澳門", "政府", "机构", "组织机构", "健康", "招聘", "大拿", "世界", "書籍", "网址",
-  "天主教", "游戏", "企业", "信息", "嘉里大酒店", "嘉里", "广东", "新加坡", "政务",
-  "测试", // legacy test-only entry: NOT delegated in IANA Version 2026122400
-];
-const KNOWN_CJK_TLDS_BY_LENGTH = KNOWN_CJK_TLDS.slice().sort((a, b) => b.length - a.length);
-const MAX_QUOTED_LOCAL_LENGTH = 128;
-const MAX_DOMAIN_LITERAL_CONTENT_LENGTH = 50; // "IPv6:" (5) + longest RFC 4291 IPv6 text (45)
-
-interface EmailCodePointInfo {
-  cp: number;
-  ch: string;
-  start: number;
-}
-
-function isAsciiAlphaNumericCode(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function readEmailCodePointAt(text: string, index: number): EmailCodePointInfo {
-  const first = text.charCodeAt(index);
-  if (first >= 0xd800 && first <= 0xdbff && index + 1 < text.length) {
-    const second = text.charCodeAt(index + 1);
-    if (second >= 0xdc00 && second <= 0xdfff) {
-      const cp = ((first - 0xd800) << 10) + (second - 0xdc00) + 0x10000;
-      return { cp, ch: String.fromCodePoint(cp), start: index };
+  // start index of the left-contiguous (non-break) run ending at each position.
+  const leftRunStart = new Int32Array(n);
+  let runStart = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    if (isEmailLeftBreak(text[pos]!)) {
+      runStart = pos + 1;
+      leftRunStart[pos] = runStart;
+    } else {
+      leftRunStart[pos] = runStart;
     }
   }
-  return { cp: first, ch: text.charAt(index), start: index };
-}
 
-function readEmailCodePointBefore(text: string, index: number): EmailCodePointInfo {
-  const second = text.charCodeAt(index - 1);
-  if (second >= 0xdc00 && second <= 0xdfff && index >= 2) {
-    const first = text.charCodeAt(index - 2);
-    if (first >= 0xd800 && first <= 0xdbff) {
-      const cp = ((first - 0xd800) << 10) + (second - 0xdc00) + 0x10000;
-      return { cp, ch: String.fromCodePoint(cp), start: index - 2 };
+  // exclusive end of the right-contiguous (non-break) run starting at each position.
+  const rightRunEnd = new Int32Array(n);
+  let runEnd = n;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    if (isEmailRightBreak(text[pos]!)) {
+      runEnd = pos;
+      rightRunEnd[pos] = pos;
+    } else {
+      rightRunEnd[pos] = runEnd;
     }
   }
-  return { cp: second, ch: text.charAt(index - 1), start: index - 1 };
-}
 
-function isUnicodeLetterCodePoint(info: EmailCodePointInfo): boolean {
-  return info.cp > 0x7f && UNICODE_LETTER_RE.test(info.ch);
-}
-
-function isUnicodeMarkCodePoint(info: EmailCodePointInfo): boolean {
-  return info.cp > 0x7f && UNICODE_MARK_RE.test(info.ch);
-}
-
-/**
- * Non-Latin Unicode letters (Han, Cyrillic, Devanagari, Arabic, …) used to keep EAI local parts
- * apart from Chinese prose glued to an ASCII local part. Latin-1/Latin Extended letters (josé,
- * münchen, Üser) belong to the Latin local/domain alphabet and never trigger this boundary.
- */
-function isNonLatinUnicodeLetter(info: EmailCodePointInfo): boolean {
-  if (info.cp <= 0x7f) return false;
-  if (isLatinLetterCode(info.cp)) return false;
-  if (!UNICODE_LETTER_RE.test(info.ch)) return false;
-  return !LATIN_SCRIPT_RE.test(info.ch);
-}
-
-function isLatinScriptCodePoint(info: EmailCodePointInfo): boolean {
-  if (info.cp <= 0x7f) return true;
-  if (isLatinLetterCode(info.cp)) return true;
-  return LATIN_SCRIPT_RE.test(info.ch);
-}
-
-/* ---- local part: RFC 5322 dot-atom atext, quoted-string, RFC 6531 EAI ---- */
-
-/** RFC 5322 local core: alphanumerics, the historical `._%+-` set and Latin letters. */
-function isEmailLocalCoreCode(code: number): boolean {
-  return isAsciiAlphaNumericCode(code) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45 || isLatinLetterCode(code);
-}
-
-/**
- * Remaining RFC 5322 atext punctuation (`! # $ & ' * / = ? ^ ` { | } ~`). These are accepted
- * INSIDE a local part (glued to core characters) but are trimmed when they only lead the scanned
- * run, so external Markdown/code/quote wrappers such as `**alice@…`, `` `alice@… `` or `'alice@…`
- * are never swallowed as part of the local part.
- */
-function isEmailAtextExtraCode(code: number): boolean {
-  switch (code) {
-    case 33: // !
-    case 35: // #
-    case 36: // $
-    case 38: // &
-    case 39: // '
-    case 42: // *
-    case 47: // /
-    case 61: // =
-    case 63: // ?
-    case 94: // ^
-    case 96: // `
-    case 123: // {
-    case 124: // |
-    case 125: // }
-    case 126: // ~
-      return true;
-    default:
-      return false;
+  // physical line bounds (used by quote fallback and unclosed "[" / "]").
+  const lineStartAt = new Int32Array(n);
+  let lineStart = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    lineStartAt[pos] = lineStart;
+    if (isPhysicalLineBreakCode(text.charCodeAt(pos))) lineStart = pos + 1;
   }
-}
-
-function isOrdinaryEmailLocalCodePoint(info: EmailCodePointInfo): boolean {
-  if (info.cp <= 0x7f) return isEmailLocalCoreCode(info.cp) || isEmailAtextExtraCode(info.cp);
-  return isLatinLetterCode(info.cp) || isUnicodeLetterCodePoint(info) || isUnicodeMarkCodePoint(info);
-}
-
-/**
- * A double quote is a real delimiter only when it is not escaped by an immediately preceding odd
- * backslash run (contract E2b). Counting stops at the first non-backslash, so over the whole text
- * every backslash is visited at most once per quote boundary: linear.
- */
-function isUnescapedDoubleQuote(text: string, quoteIndex: number): boolean {
-  let backslashes = 0;
-  let j = quoteIndex - 1;
-  while (j >= 0 && text.charCodeAt(j) === 92) {
-    backslashes += 1;
-    j -= 1;
-  }
-  return backslashes % 2 === 0;
-}
-
-/**
- * Find the opening quote of an RFC 5322 quoted-string local part whose closing quote is directly
- * before `@`. Only paired, non-empty, printable content up to a reasonable bound qualifies;
- * backslash-escaped quotes inside the content are skipped and the closing quote itself must be
- * unescaped. Every invocation inspects at most MAX_QUOTED_LOCAL_LENGTH + 2 code units.
- */
-function findQuotedEmailLocalStart(text: string, closingQuoteIndex: number, floor: number): number {
-  if (!isUnescapedDoubleQuote(text, closingQuoteIndex)) return -1;
-  const lowerBound = Math.max(floor, closingQuoteIndex - MAX_QUOTED_LOCAL_LENGTH - 2);
-  let i = closingQuoteIndex - 1;
-  while (i >= lowerBound) {
-    if (text.charCodeAt(i) === 34) {
-      let backslashes = 0;
-      let j = i - 1;
-      while (j >= floor && text.charCodeAt(j) === 92) {
-        backslashes += 1;
-        j -= 1;
-      }
-      if (backslashes % 2 === 0) {
-        const content = text.slice(i + 1, closingQuoteIndex);
-        if (content.length === 0 || content.length > MAX_QUOTED_LOCAL_LENGTH) return -1;
-        if (content.trim().length === 0) return -1;
-        if (/[\u0000-\u001f\u007f]/.test(content)) return -1;
-        return i;
-      }
+  const lineEndAt = new Int32Array(n);
+  let lineEnd = n;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    const code = text.charCodeAt(pos);
+    if (isPhysicalLineBreakCode(code)) {
+      lineEnd = pos;
+      lineEndAt[pos] = pos;
+    } else {
+      lineEndAt[pos] = lineEnd;
     }
-    i -= 1;
   }
-  return -1;
-}
 
-/**
- * EAI boundary (dispatch 217-M / 216-Z1-01). When a scanned run begins with non-Latin Unicode
- * (CJK prose such as `请联系alice@example.com` or `邮箱alice@example.com提示`) and is directly
- * followed by an ASCII/Latin letter with no separator, the leading Unicode run is surrounding
- * prose, not part of the ASCII local part. When Unicode is adjacent to `@`, or is joined to the
- * ASCII suffix by a separator (`用户.name`, `用户+tag`) or by digits (`订单123`), it is a
- * pure/mixed EAI local part and stays inside the mask.
- */
-function adjustEaiEmailLocalStart(text: string, rawStart: number, at: number): number {
-  if (rawStart >= at) return rawStart;
-  if (isNonLatinUnicodeLetter(readEmailCodePointBefore(text, at))) return rawStart;
-  if (!isNonLatinUnicodeLetter(readEmailCodePointAt(text, rawStart))) return rawStart;
-  let pos = rawStart;
-  while (pos < at) {
-    const info = readEmailCodePointAt(text, pos);
-    if (!isNonLatinUnicodeLetter(info) && !isUnicodeMarkCodePoint(info)) break;
-    pos += info.ch.length;
+  // next "]" at/after pos on the same physical line, or -1.
+  const nextCloseBracket = new Int32Array(n);
+  nextCloseBracket.fill(-1);
+  let closeBracket = -1;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    const code = text.charCodeAt(pos);
+    if (isPhysicalLineBreakCode(code)) closeBracket = -1;
+    else if (code === 93) closeBracket = pos;
+    nextCloseBracket[pos] = closeBracket;
   }
-  if (pos >= at) return rawStart;
-  const next = readEmailCodePointAt(text, pos);
-  if (isAsciiLetter(next.ch) || (isUnicodeLetterCodePoint(next) && !isNonLatinUnicodeLetter(next))) {
-    return pos;
-  }
-  return rawStart;
-}
 
-/**
- * Scan the local part to the left of `@`. Ordinary dot-atom/EAI runs are collected right-to-left
- * and leading atext punctuation (external wrappers) is trimmed. A directly adjacent closing double
- * quote selects a paired quoted-string local part instead.
- */
-function scanEmailLocalStart(text: string, at: number, last: number): number {
-  if (at <= last) return at;
-  const prev = readEmailCodePointBefore(text, at);
-  if (prev.cp === 34) {
-    const quotedStart = findQuotedEmailLocalStart(text, at - 1, last);
-    return quotedStart >= 0 ? quotedStart : at;
-  }
-  let rawStart = at;
-  while (rawStart > last) {
-    const info = readEmailCodePointBefore(text, rawStart);
-    if (!isOrdinaryEmailLocalCodePoint(info)) break;
-    rawStart = info.start;
-  }
-  while (rawStart < at) {
-    const info = readEmailCodePointAt(text, rawStart);
-    if (!isEmailAtextExtraCode(info.cp)) break;
-    rawStart += info.ch.length;
-  }
-  if (rawStart >= at) return at;
-  return adjustEaiEmailLocalStart(text, rawStart, at);
-}
-
-/* ---- domain: unified label/script scanner + TLD resolution ---- */
-
-function isEmailDomainCodePoint(info: EmailCodePointInfo): boolean {
-  if (info.cp <= 0x7f) return isAsciiAlphaNumericCode(info.cp) || info.cp === 46 || info.cp === 45;
-  return isUnicodeLetterCodePoint(info) || isUnicodeMarkCodePoint(info);
-}
-
-/**
- * Maximal raw domain run from `from`: every label may contain ASCII letters/digits/hyphens,
- * dots and Unicode IDN letters/marks (Latin Extended, Han, Cyrillic, Devanagari, …). The run is
- * deliberately collected in one pass regardless of which script its first label uses; label and
- * script boundaries are resolved semantically afterwards.
- */
-function scanEmailDomainRawEnd(text: string, from: number): number {
-  let end = from;
-  while (end < text.length) {
-    const info = readEmailCodePointAt(text, end);
-    if (!isEmailDomainCodePoint(info)) break;
-    end += info.ch.length;
-  }
-  return end;
-}
-
-/** Remove trailing ASCII `.` / `-` from a scanned domain so they stay outside the masked span. */
-function trimEmailTrailingPunctuation(text: string, from: number, end: number): number {
-  let trimmed = end;
-  while (trimmed > from) {
-    const c = text.charCodeAt(trimmed - 1);
-    if (c === 46 || c === 45) trimmed -= 1;
-    else break;
-  }
-  return trimmed;
-}
-
-/**
- * Default-accept predicate (contract E3a): true when the label opens with at least two Unicode
- * letters of any script. Combining marks may be interleaved (decomposed Latin accents, Indic
- * matras), which is what admits ASCII and accented letters in the same label
- * (`vermögensberater`, `vermögensberatung`, `münchen`, `भारत`). Only the opening letter run is
- * inspected: whatever follows (`com1`, `com2024`, `xn--fiqs8s`, `рф` + ASCII digits) does not
- * disqualify the label, so trailing digits can never turn a real address back into raw text.
- */
-function labelStartsWithTwoLetters(label: string): boolean {
-  let letters = 0;
-  for (const ch of label) {
-    if (UNICODE_LETTER_RE.test(ch)) {
-      letters += 1;
-      if (letters >= 2) return true;
+  // Pair unescaped double quotes. quoteOpenFor[closingQuote] = paired opening quote, or -1.
+  const quoteOpenFor = new Int32Array(n);
+  quoteOpenFor.fill(-1);
+  const openQuotes: number[] = [];
+  let backslashRun = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    const code = text.charCodeAt(pos);
+    // Quoted local parts never span physical lines; an opening quote on a previous line is not
+    // a valid pair for a closing quote here (the unmatched case masks to THIS line's start).
+    if (isPhysicalLineBreakCode(code)) {
+      openQuotes.length = 0;
+      backslashRun = 0;
       continue;
     }
-    if (UNICODE_MARK_RE.test(ch)) continue;
-    return false;
+    if (code === 92) {
+      backslashRun += 1;
+      continue;
+    }
+    if (code === 34) {
+      if (backslashRun % 2 === 0) {
+        const opened = openQuotes.length > 0 ? openQuotes.pop()! : -1;
+        if (opened >= 0) quoteOpenFor[pos] = opened;
+        else openQuotes.push(pos);
+      }
+    }
+    backslashRun = 0;
   }
-  return false;
-}
 
-/**
- * The three and only three whole-domain exceptions to default masking (contract E3a/E5):
- *   1. resource extension: the final label is one of the undelegated NON_EMAIL_ASSET_TLDS;
- *   2. numeric-density resource name: the WHOLE domain is `倍率x.资源扩展名` (E5);
- *   3. complete version: the WHOLE domain is `v?数字(.数字){2,}` with optional allowed prerelease.
- * Every predicate receives the entire candidate domain; nothing here inspects a bare tail.
- */
-function isNonEmailExceptionDomain(domain: string, tld: string): boolean {
-  if (NON_EMAIL_ASSET_TLDS.has(tld.toLowerCase())) return true;
-  if (isEmailDensitySuffixDomain(domain)) return true;
-  return isEmailVersionDomain(domain);
-}
-
-function containsHanScript(label: string): boolean {
-  for (const ch of label) {
-    if (HAN_SCRIPT_RE.test(ch)) return true;
+  const diff = new Int32Array(n + 1);
+  const allowedOriginal: Array<{ start: number; end: number }> = [];
+  let at = text.indexOf("@");
+  while (at >= 0) {
+    let start = -1;
+    if (at > 0) {
+      const prev = text[at - 1]!;
+      if (prev === "\"") {
+        const paired = quoteOpenFor[at - 1]!;
+        start = paired >= 0 ? paired : lineStartAt[at]!;
+      } else if (!isEmailLeftBreak(prev)) {
+        start = leftRunStart[at - 1]!;
+      }
+    }
+    let end = -1;
+    if (at + 1 < n) {
+      const next = text[at + 1]!;
+      if (next === "[") {
+        const close = nextCloseBracket[at + 1]!;
+        end = close >= 0 ? close + 1 : lineEndAt[at + 1]!;
+      } else if (!isEmailRightBreak(next)) {
+        end = rightRunEnd[at + 1]!;
+      }
+    }
+    if (start >= 0 && end > at + 1) {
+      // The allowlist applies to the whole candidate span, never to a sub-token. An allowed
+      // P2 coordinate is parked behind an opaque marker so later network/long-run heuristics
+      // cannot rewrite it; it is restored only after every recognizer has finished.
+      if (isAllowedPackageCoordinate(text.slice(start, end))) {
+        allowedOriginal.push({ start, end });
+      } else {
+        diff[start] = diff[start]! + 1;
+        diff[end] = diff[end]! - 1;
+      }
+    }
+    at = text.indexOf("@", at + 1);
   }
-  return false;
-}
 
-/** Longest known Chinese/Han TLD that prefixes `label` (0 when none matches). */
-function matchKnownCjkTldPrefix(label: string): number {
-  for (const tld of KNOWN_CJK_TLDS_BY_LENGTH) {
-    if (label.startsWith(tld)) return tld.length;
+  // Materialize masked intervals from the difference array.
+  const masked: Array<{ start: number; end: number }> = [];
+  let covered = 0;
+  let maskStart = -1;
+  for (let pos = 0; pos <= n; pos += 1) {
+    covered += diff[pos]!;
+    if (covered > 0) {
+      if (maskStart < 0) maskStart = pos;
+    } else if (maskStart >= 0) {
+      masked.push({ start: maskStart, end: pos });
+      maskStart = -1;
+    }
   }
-  return 0;
+
+  // An allowed coordinate swallowed by a higher-priority overlapping "@" span is not
+  // preserved. Remaining allowed spans are disjoint, sorted, and emitted as opaque markers.
+  const allowed = allowedOriginal
+    .filter((a) => !masked.some((m) => a.start < m.end && a.end > m.start))
+    .sort((a, b) => a.start - b.start);
+  let out = "";
+  const protectedTokens: string[] = [];
+  let allowedIndex = 0;
+  const appendRaw = (from: number, to: number): void => {
+    let cursor = from;
+    while (allowedIndex < allowed.length && allowed[allowedIndex]!.start < to) {
+      const span = allowed[allowedIndex]!;
+      if (span.start < cursor) {
+        allowedIndex += 1;
+        continue;
+      }
+      out += text.slice(cursor, span.start) + protectedMarker;
+      protectedTokens.push(text.slice(span.start, span.end));
+      cursor = span.end;
+      allowedIndex += 1;
+    }
+    out += text.slice(cursor, to);
+  };
+  let rawPos = 0;
+  for (const mask of masked) {
+    appendRaw(rawPos, mask.start);
+    out += placeholder;
+    rawPos = mask.end;
+  }
+  appendRaw(rawPos, n);
+  return { text: out, protectedTokens };
 }
 
-/* ---- RFC domain literals: [IPv4] and [IPv6:...] (dispatch 220-M, contract E3b) ---- */
+/* ------------------------------------------------------------------ */
+/* optional network identifiers (declarative, default OFF)             */
+/* ------------------------------------------------------------------ */
 
-/**
- * Dotted-decimal IPv4 literal inside `[...]`: exactly four ASCII-decimal octets, one to three
- * digits each, value 0..255. Leading zeros are accepted on purpose (privacy-first: an IP-like
- * literal must not leak just because a log zero-padded an octet); signs, spaces, ports, full-width
- * digits and non-ASCII characters are rejected. Linear in the (already bounded) content length.
- */
-function isValidEmailIpv4Literal(content: string): boolean {
-  const parts = content.split(".");
+const NETWORK_INTERNAL_HOST_RE = /\b(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+(?:internal|local|corp|lan)\b/gi;
+// Same candidate grammar as the former agent-evolver 228-A helper / legacy collector.
+const NETWORK_IPV6_RE =
+  /(?<![A-Za-z0-9_.:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4}|::)(?![A-Za-z0-9_.:])/g;
+const NETWORK_IPV4_CANDIDATE_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+
+interface NormalizedNetworkPolicy {
+  internalHosts: boolean;
+  ipv4: "off" | "private" | "all";
+  ipv6: "off" | "private";
+  preserveLoopback: boolean;
+  internalHostPlaceholder: string;
+  ipv4Placeholder: string;
+  ipv6Placeholder: string;
+}
+
+function normalizeNetworkPolicy(raw: RedactPrivateTextOptions["network"]): NormalizedNetworkPolicy | null {
+  if (raw === undefined || raw === null || raw === false) return null;
+  const options: RedactionNetworkOptions = raw === true
+    ? { internalHosts: true, ipv4: "private", ipv6: "private" }
+    : raw;
+  if (typeof options !== "object") return null;
+  const internalHosts = options.internalHosts === true;
+  const ipv4: NormalizedNetworkPolicy["ipv4"] = options.ipv4 === "all" ? "all" : options.ipv4 === "private" ? "private" : "off";
+  const ipv6: NormalizedNetworkPolicy["ipv6"] = options.ipv6 === "private" ? "private" : "off";
+  if (!internalHosts && ipv4 === "off" && ipv6 === "off") return null;
+  const ipv4Placeholder = inertPlaceholder(options.ipv4Placeholder, DEFAULT_IP_PLACEHOLDER);
+  return {
+    internalHosts,
+    ipv4,
+    ipv6,
+    preserveLoopback: options.preserveLoopback === true,
+    internalHostPlaceholder: inertPlaceholder(options.internalHostPlaceholder, DEFAULT_INTERNAL_HOST_PLACEHOLDER),
+    ipv4Placeholder,
+    ipv6Placeholder: inertPlaceholder(options.ipv6Placeholder, ipv4Placeholder),
+  };
+}
+
+function isPrivateNetworkIpv4(match: string, offset: number, full: string): boolean {
+  const parts = match.split(".");
   if (parts.length !== 4) return false;
-  for (let p = 0; p < parts.length; p += 1) {
-    const part = parts[p];
-    if (part.length < 1 || part.length > 3) return false;
+  const octets: number[] = [];
+  for (const part of parts) {
+    const value = Number(part);
+    if (!Number.isInteger(value) || value < 0 || value > 255) return false;
+    octets.push(value);
+  }
+  const before = full.slice(Math.max(0, offset - 16), offset);
+  const after = full.slice(offset + match.length);
+  // Keep version-like dotted numbers: v1.2.3.4 / @1.2.3.4 / version 10.0.0.7 / 1.2.3.4.5.
+  if (/[vV@]$/.test(before)) return false;
+  if (/(?:version|ver|release|build|v)\s*$/i.test(before)) return false;
+  if (/\d\.$/.test(before) || /^\.\d/.test(after)) return false;
+  const first = octets[0]!;
+  const second = octets[1]!;
+  return first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) ||
+    (first === 169 && second === 254) ||
+    first === 127;
+}
+
+function isValidIpv4(match: string): boolean {
+  const parts = match.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (part.length === 0 || part.length > 3) return false;
     let value = 0;
     for (let i = 0; i < part.length; i += 1) {
       const c = part.charCodeAt(i);
@@ -1692,346 +1393,296 @@ function isValidEmailIpv4Literal(content: string): boolean {
   return true;
 }
 
-/**
- * RFC 4291 IPv6 text form (without the enclosing brackets or `IPv6:` tag):
- *   - hex groups of 1..4 ASCII hex digits separated by `:`;
- *   - either exactly 8 groups, or at most one `::` compressing one or more zero groups so the
- *     explicit left + right groups total at most 7 (`::`, `::1`, `fe80::`, `2001:db8::1`);
- *   - optional embedded IPv4 dotted-decimal tail occupying the final 32 bits (two groups), e.g.
- *     `::ffff:192.0.2.128`.
- * Rejects multiple `::`, empty groups other than the single compression, too few/too many
- * groups, zone IDs (`%eth0`), whitespace and non-hex characters. Linear in the bounded content.
- */
-function isValidEmailIpv6Address(address: string): boolean {
-  if (address.length < 2 || address.length > 45) return false;
-  let working = address;
-  if (working.indexOf(".") >= 0) {
-    const lastColon = working.lastIndexOf(":");
-    if (lastColon < 0) return false;
-    const ipv4Tail = working.slice(lastColon + 1);
-    if (!isValidEmailIpv4Literal(ipv4Tail)) return false;
-    // The dotted tail is the last 32 bits == two 16-bit groups.
-    working = working.slice(0, lastColon + 1) + "0:0";
-  }
-  for (let i = 0; i < working.length; i += 1) {
-    const c = working.charCodeAt(i);
-    const isHex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
-    if (!isHex && c !== 58) return false;
-  }
-  const isValidGroup = (group: string): boolean => /^[0-9A-Fa-f]{1,4}$/.test(group);
-  const firstDoubleColon = working.indexOf("::");
-  if (firstDoubleColon >= 0) {
-    // A second `::` (including `:::`) is never valid.
-    if (working.indexOf("::", firstDoubleColon + 1) >= 0) return false;
-    const left = working.slice(0, firstDoubleColon);
-    const right = working.slice(firstDoubleColon + 2);
-    const leftGroups = left.length === 0 ? [] : left.split(":");
-    const rightGroups = right.length === 0 ? [] : right.split(":");
-    // `::` must stand for at least one zero group.
-    if (leftGroups.length + rightGroups.length > 7) return false;
-    for (let i = 0; i < leftGroups.length; i += 1) {
-      if (!isValidGroup(leftGroups[i])) return false;
-    }
-    for (let i = 0; i < rightGroups.length; i += 1) {
-      if (!isValidGroup(rightGroups[i])) return false;
-    }
-    return true;
-  }
-  const groups = working.split(":");
-  if (groups.length !== 8) return false;
-  for (let i = 0; i < groups.length; i += 1) {
-    if (!isValidGroup(groups[i])) return false;
-  }
-  return true;
+function isPrivateNetworkIpv6(candidate: string): boolean {
+  const lower = candidate.toLowerCase();
+  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return true;
+  const first = lower.startsWith("::") ? "" : (lower.split(":")[0] ?? "");
+  if (!/^[0-9a-f]{1,4}$/.test(first)) return false;
+  const hextet = Number.parseInt(first, 16);
+  return (hextet & 0xffc0) === 0xfe80 || // link-local fe80::/10
+    (hextet & 0xfe00) === 0xfc00;        // unique local fc00::/7
 }
 
-/**
- * Validate a domain literal starting at `bracketIndex` (`text[bracketIndex] === "["`). Returns the
- * index just after the closing `]`, or -1 when the construct is not a valid `[IPv4]` /
- * `[IPv6:...]` literal. The close-bracket search only inspects a fixed-size window
- * (MAX_DOMAIN_LITERAL_CONTENT_LENGTH + one closing bracket), so a flood of unclosed brackets,
- * `@[` pairs or arbitrarily long invalid content is linear and can never scan to end-of-text per
- * `@` (contract E3b).
- */
-function resolveEmailDomainLiteralEnd(text: string, bracketIndex: number): number {
-  const contentStart = bracketIndex + 1;
-  const maxClose = contentStart + MAX_DOMAIN_LITERAL_CONTENT_LENGTH;
-  const limit = Math.min(text.length - 1, maxClose);
-  let close = -1;
-  for (let i = contentStart; i <= limit; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c === 93) {
-      close = i;
-      break;
-    }
-    // Whitespace, C0 controls, DEL and a nested `[` can never belong to either literal form.
-    if (c <= 0x20 || c === 0x7f || c === 91) return -1;
+function redactNetworkIdentifiers(
+  text: string,
+  policy: NormalizedNetworkPolicy | null,
+  markers: ReadonlyMap<string, string>,
+): string {
+  if (policy === null || text.length === 0) return text;
+  const emit = (placeholder: string): string => markers.get(placeholder) ?? placeholder;
+  let out = text;
+  if (policy.internalHosts) {
+    out = out.replace(NETWORK_INTERNAL_HOST_RE, () => emit(policy.internalHostPlaceholder));
   }
-  if (close < 0) return -1;
-  const content = text.slice(contentStart, close);
-  if (content.length === 0 || content.length > MAX_DOMAIN_LITERAL_CONTENT_LENGTH) return -1;
-  if (content.length >= 5 && content.slice(0, 5).toLowerCase() === "ipv6:") {
-    return isValidEmailIpv6Address(content.slice(5)) ? close + 1 : -1;
+  if (policy.ipv6 === "private") {
+    out = out.replace(NETWORK_IPV6_RE, (match: string) => {
+      if (!isPrivateNetworkIpv6(match)) return match;
+      if (policy.preserveLoopback && (match === "::1" || match.toLowerCase() === "0:0:0:0:0:0:0:1")) return match;
+      return emit(policy.ipv6Placeholder);
+    });
   }
-  return isValidEmailIpv4Literal(content) ? close + 1 : -1;
-}
-
-/**
- * Validate a semantic domain candidate ending at `startEnd` and return the final consumed end
- * (which may be shorter than the candidate). Default direction (224-M, contract E3):
- *   - a final label containing ASCII `-` that is not syntactic punycode (`xn--[a-z0-9-]{2,}`)
- *     rolls the boundary back to just before its FIRST `-` and re-judges the shorter candidate
- *     (`example.com-please` -> mask `example.com`, leave `-please`); `my-domain.com`,
- *     `sub-1.my-host.co.uk` and `xn--bcher-kva.example` remain whole. `pkg@1.2.3-rc` and
- *     `pkg@release-1.3.0-rc` roll back to a purely numeric last label and are naturally not
- *     email-shaped (not an exception, no special branch);
- *   - after rollback a candidate is EMAIL BY DEFAULT when it has >=2 non-empty labels and its
- *     final label opens with 2+ Unicode letters of any script (ASCII + diacritics/combining
- *     marks, punycode, Cyrillic, Indic, kana, Han, …). Trailing digits or letters after that
- *     opening run do not matter (`com1`, `com2024`, `xn--fiqs8s`), so they are masked whole;
- *   - Han labels keep longest known-prefix truncation so following prose is preserved; unknown
- *     Han tails prefer the shorter email-shaped domain before the separating dot
- *     (`example.com.谢谢` -> mask `alice@example.com`, keep `.谢谢`) and otherwise mask the
- *     whole original candidate;
- *   - non-Han labels (mixed Latin, рф, भारत, ストア, …) are accepted whole to the label boundary.
- * Only isNonEmailExceptionDomain may reject an otherwise email-shaped candidate.
- * Returns -1 when no email-shaped domain exists.
- */
-function validateEmailDomainEnd(text: string, domainStart: number, startEnd: number): number {
-  let end = startEnd;
-  let fallbackWholeEnd = -1;
-  while (end > domainStart) {
-    const domain = text.slice(domainStart, end);
-    const labels = domain.split(".");
-    if (labels.length < 2) break;
-    let hasEmptyLabel = false;
-    for (let i = 0; i < labels.length; i += 1) {
-      if (labels[i].length === 0) {
-        hasEmptyLabel = true;
-        break;
+  if (policy.ipv4 !== "off") {
+    out = out.replace(NETWORK_IPV4_CANDIDATE_RE, (match: string, offset: number, full: string) => {
+      if (!isValidIpv4(match)) return match;
+      if (policy.preserveLoopback && match === "127.0.0.1") return match;
+      if (policy.ipv4 === "all") {
+        const before = full.slice(Math.max(0, offset - 16), offset);
+        const after = full.slice(offset + match.length);
+        if (/[vV@]$/.test(before)) return match;
+        if (/(?:version|ver|release|build|v)\s*$/i.test(before)) return match;
+        if (/\d\.$/.test(before) || /^\.\d/.test(after)) return match;
+        return emit(policy.ipv4Placeholder);
       }
-    }
-    if (hasEmptyLabel) break;
-    const tld = labels[labels.length - 1];
-    const tldStart = end - tld.length;
-    // Hyphen rollback (E3a/E6): a final label carrying `-` that is not syntactic punycode is not
-    // inspected as a TLD; the boundary rolls back to just before its first `-` and the shorter
-    // candidate is judged from scratch. `alice@example.com-please` -> mask `example.com`;
-    // `pkg@1.2.3-rc` / `pkg@release-1.3.0-rc` -> last label becomes purely numeric and the
-    // candidate naturally stops being email-shaped (no version exception is involved).
-    const hyphenIndex = tld.indexOf("-");
-    if (hyphenIndex >= 0 && !IDN_PUNYCODE_TLD_RE.test(tld)) {
-      if (hyphenIndex === 0) break;
-      end = tldStart + hyphenIndex;
-      continue;
-    }
-    // DEFAULT: mask. The only question is whether the final label opens with 2+ letters.
-    if (!labelStartsWithTwoLetters(tld)) break;
-    // Han keeps its own longest-prefix resolution and privacy-first unknown-tail fallback (E4).
-    if (containsHanScript(tld)) {
-      const matchedLength = matchKnownCjkTldPrefix(tld);
-      if (matchedLength > 0) return tldStart + matchedLength;
-      // Unknown Han tail: prefer the shorter valid domain before the separating dot; if that
-      // shorter candidate is not email-shaped either, the whole original candidate is masked.
-      if (fallbackWholeEnd < 0) fallbackWholeEnd = end;
-      end = tldStart - 1;
-      continue;
-    }
-    // Three whole-domain exceptions; anything else (including every delegated TLD, any
-    // trailing-digit label such as com1, and version-prefixed real domains) returns the mask end.
-    if (isNonEmailExceptionDomain(domain, tld)) break;
-    return end;
+      return isPrivateNetworkIpv4(match, offset, full) ? emit(policy.ipv4Placeholder) : match;
+    });
   }
-  if (fallbackWholeEnd >= 0) return fallbackWholeEnd;
-  return -1;
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* credential stages and final funnel                                  */
+/* ------------------------------------------------------------------ */
+
+function inertPlaceholder(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  if (value.length === 0 || value.length > 64) return fallback;
+  if (/[\s@\u0000-\u001f\u007f]/u.test(value)) return fallback;
+  return value;
 }
 
 /**
- * Resolve the semantic end of a raw scanned domain (dispatch 217-M):
- *   1. trim trailing `.` / `-` punctuation;
- *   2. inspect the final label by script: an ASCII/Latin label stops at the first non-Latin
- *      character (`例子.com了解详情` -> `例子.com`, leaving `了解详情`), while a non-Latin label
- *      stops before trailing ASCII/Latin characters (`example.рфtest` -> `example.рф`, `test`);
- *   3. drop trailing `.`/`-` created by that script cut, then resolve/validate the domain.
- * Returns -1 when no email-shaped domain exists.
+ * Pick a single private-use guard code unit absent from the source text and every configured
+ * placeholder. The literal "@" emitted by URL userinfo redaction is parked on this character
+ * until all later recognizers have run; it can therefore never be re-read as an e-mail token.
  */
-function resolveEmailDomainEnd(text: string, domainStart: number, rawEnd: number): number {
-  let end = trimEmailTrailingPunctuation(text, domainStart, rawEnd);
-  if (end <= domainStart) return -1;
-  let labelStart = domainStart;
-  for (let i = end - 1; i >= domainStart; i -= 1) {
-    if (text.charCodeAt(i) === 46) {
-      labelStart = i + 1;
-      break;
-    }
+function chooseAtGuard(haystack: string): string {
+  const used = new Set<number>();
+  for (let i = 0; i < haystack.length; i += 1) used.add(haystack.charCodeAt(i));
+  for (let cp = 0xe000; cp <= 0xf8ff; cp += 1) {
+    if (!used.has(cp)) return String.fromCharCode(cp);
   }
-  let cut = labelStart;
-  let scriptMode = 0; // 0 = unset, 1 = ASCII/Latin, 2 = other Unicode script
-  while (cut < end) {
-    const info = readEmailCodePointAt(text, cut);
-    let scriptClass: number;
-    if (isUnicodeMarkCodePoint(info)) {
-      // Combining marks belong to the preceding base script (Devanagari matras stay with भारत;
-      // a decomposed Latin accent stays with its Latin label).
-      scriptClass = scriptMode === 0 ? 2 : scriptMode;
-    } else if (isLatinScriptCodePoint(info)) {
-      scriptClass = 1;
-    } else {
-      scriptClass = 2;
-    }
-    if (scriptMode === 0) scriptMode = scriptClass;
-    else if (scriptClass !== scriptMode) break;
-    cut += info.ch.length;
+  for (let cp = 0xf0000; cp <= 0xffffd; cp += 1) {
+    const ch = String.fromCodePoint(cp);
+    if (!haystack.includes(ch)) return ch;
   }
-  let semanticEnd = cut;
-  while (semanticEnd > labelStart) {
-    const c = text.charCodeAt(semanticEnd - 1);
-    if (c === 46 || c === 45) semanticEnd -= 1;
-    else break;
-  }
-  if (semanticEnd <= labelStart) return -1;
-  return validateEmailDomainEnd(text, domainStart, semanticEnd);
+  let guard = "\ue000\ue001";
+  while (haystack.includes(guard)) guard += "\ue001";
+  return guard;
 }
 
-/** Resolve the domain right of `at`: RFC domain literal or ordinary semantic domain, else -1. */
-function resolveEmailDomainAfterAt(text: string, at: number): number {
-  if (at + 1 >= text.length) return -1;
-  if (text.charCodeAt(at + 1) === 91) {
-    // `[` after @ selects the domain-literal grammar only; arbitrary bracket text is not email.
-    return resolveEmailDomainLiteralEnd(text, at + 1);
-  }
-  const rawEnd = scanEmailDomainRawEnd(text, at + 1);
-  if (rawEnd <= at + 1) return -1;
-  return resolveEmailDomainEnd(text, at + 1, rawEnd);
+const AUTH_SCHEME_TOKEN_RE =
+  /\b(Bearer|Basic)(\s+)([^\s,;:<>()[\]"`，。；：、！？（）【】「」『』《》“”‘’…]+)/gi;
+
+/**
+ * Credential forms that must run BEFORE the e-mail stage so an address in a credential value
+ * is consumed whole and URL userinfo keeps its legacy render shape. `atSeparator` is a private
+ * guard in the full funnel and a literal "@" for the legacy credentials-only helper.
+ */
+function redactStructuredBeforeEmail(text: string, credentialPlaceholder: string, atSeparator: string): string {
+  let out = text;
+  // 1. URL userinfo: scheme://user[:pass]@host -> scheme://<cred><guard>host
+  out = out.replace(URL_USERINFO_RE, (_match, scheme: string) => `${scheme}${credentialPlaceholder}${atSeparator}`);
+  // 2. URL query strings: scheme://host/path?query[#frag] -> ...?<cred>[#frag]
+  out = out.replace(URL_QUERY_RE, (_match, base: string) => `${base}?${credentialPlaceholder}`);
+  // 3. Authorization: consume the ENTIRE following non-delimiter token, including any "@"
+  //    or long address-like local part (email stage never sees a half-masked fragment).
+  out = out.replace(AUTH_SCHEME_TOKEN_RE, (_match, scheme: string, spacing: string) => `${scheme}${spacing}${credentialPlaceholder}`);
+  // 4. Key/value assignments, escaped JSON, --flag value, CLI options.
+  out = redactKeyValuePairs(out, credentialPlaceholder);
+  // 5. Chinese credential labels (密码 / 口令 / 密钥 / 令牌).
+  out = redactChineseLabelPairs(out, credentialPlaceholder);
+  return out;
 }
 
-interface QuotedEmailLocalRange {
-  open: number;
-  close: number;
-  outerAt: number;
+function redactLongSecretRuns(text: string, credentialPlaceholder: string): string {
+  return text.replace(LONG_SECRET_RUN_RE, (run) => (shouldMaskLongSecretRun(run) ? credentialPlaceholder : run));
+}
+
+/** Remaining credential heuristics, deliberately AFTER the e-mail stage. */
+function redactResidualCredentialHeuristics(text: string, credentialPlaceholder: string): string {
+  let out = text.replace(TOKEN_PREFIX_RE, () => credentialPlaceholder);
+  out = out.replace(JWT_RE, () => credentialPlaceholder);
+  return redactLongSecretRuns(out, credentialPlaceholder);
 }
 
 /**
- * Contract E2c: before any inner `@` can be treated as an independent address, pair every
- * unescaped closing `"` that is directly followed by `@` with its opening quote using the same
- * bounded backward rule / backslash escaping / 128-code-unit limit as scanEmailLocalStart.
- * Returns a map from each internal `@` position to the paired range that owns it. A malformed
- * overlap is resolved deterministically in favour of the earliest opening quote (and then the
- * earliest closing quote). Each range spans at most 129 code units, so both pairing and filling
- * the map are bounded linear work over the whole input. The map is only consulted for `@`
- * positions; whether the outer domain is valid is decided lazily at that moment, which is what
- * enables the "outer invalid -> fall back to internal addresses" rule without a second pass.
+ * Legacy credentials-only helper (kept exported for compatibility; no production caller).
+ * It never handles paths, e-mails or network identifiers. E-mail-like strings are not a
+ * supported use of this API; full-text exits must call redactPrivateText.
  */
-function collectQuotedEmailInternalAts(text: string): Map<number, QuotedEmailLocalRange> {
-  const internalAtRanges = new Map<number, QuotedEmailLocalRange>();
-  let closing = text.indexOf('"');
-  while (closing >= 0) {
-    if (text.charCodeAt(closing + 1) === 64) {
-      const open = findQuotedEmailLocalStart(text, closing, 0);
-      if (open >= 0) {
-        const range: QuotedEmailLocalRange = { open, close: closing, outerAt: closing + 1 };
-        for (let p = open + 1; p < closing; p += 1) {
-          if (text.charCodeAt(p) !== 64) continue;
-          const existing = internalAtRanges.get(p);
-          if (existing === undefined || open < existing.open || (open === existing.open && closing < existing.close)) {
-            internalAtRanges.set(p, range);
+export function redactCredentialText(text: string, options: RedactCredentialOptions = {}): string {
+  if (typeof text !== "string" || text.length === 0) return text;
+  const credentialPlaceholder = inertPlaceholder(options.credentialPlaceholder, DEFAULT_CREDENTIAL_PLACEHOLDER);
+  let out = redactPemPrivateKeyBlocks(text, credentialPlaceholder);
+  out = redactStructuredBeforeEmail(out, credentialPlaceholder, "@");
+  return redactResidualCredentialHeuristics(out, credentialPlaceholder);
+}
+
+/**
+ * A raw UTF-16 slice may cut a rendered placeholder in half. Partial placeholders such as
+ * "?[R…" are no longer inert (the next call would treat them as a fresh query/prefix), which
+ * would break idempotence of capped output. Whenever the cut lands after the start of a
+ * non-whitespace token that contains a placeholder and before/at that placeholder's end
+ * (including truncating the raw key syntax immediately before the placeholder), drop the
+ * whole token instead; the truncation marker then follows whitespace/complete syntax and the
+ * prefix is a fixed point again. Single-character placeholders ("~") are skipped.
+ */
+function backOffCutInsidePlaceholder(out: string, cut: number, placeholders: readonly string[]): number {
+  let next = cut;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const placeholder of placeholders) {
+      let idx = out.indexOf(placeholder);
+      while (idx >= 0) {
+        const end = idx + placeholder.length;
+        let tokenStart = idx;
+        while (tokenStart > 0 && !/\s/u.test(out[tokenStart - 1]!)) tokenStart -= 1;
+        if (next > tokenStart && next <= end) {
+          if (tokenStart < next) {
+            next = tokenStart;
+            changed = true;
           }
         }
+        idx = out.indexOf(placeholder, idx + 1);
       }
     }
-    closing = text.indexOf('"', closing + 1);
   }
-  return internalAtRanges;
+  return next;
 }
 
 /**
- * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Implements the
- * sole contract in the email-section header comment (220-M; default mask 224-M):
- *   1. pre-pair quoted-string ranges whose closing quote is directly followed by `@`; an `@`
- *      inside such a range first checks the outer address as one whole email and only falls
- *      back to ordinary inner-address scanning when the outer domain is invalid;
- *   2. every other `@` is a candidate whose local part is scanned left with the RFC 5322
- *      atext / quoted-string / EAI rules and whose domain right is an RFC domain literal
- *      `[IPv4]` / `[IPv6:...]` or the unified label/script domain scanner above.
- * Only the semantic address span is replaced: trailing sentence punctuation, `-word` suffixes
- * after an accepted final label, CJK prose after the TLD/script boundary, external wrappers and
- * the three whole-domain non-email exceptions (resource extension, numeric density, complete
- * version) all stay outside the placeholder. `placeholder` is either a fixed string or a callback
- * invoked exactly once per recognized address with that address's raw original slice; its return
- * value is appended verbatim and the scan continues in the original text after the replaced span
- * (callback output is never re-scanned as email). Linear on adversarial
- * input: quoted look-back is bounded by MAX_QUOTED_LOCAL_LENGTH, domain-literal look-ahead by
- * MAX_DOMAIN_LITERAL_CONTENT_LENGTH, and every `@`/quote position is visited O(1) times.
- */
-function redactEmailsLinear(text: string, placeholder: EmailPlaceholder): string {
-  if (text.indexOf("@") < 0) return text;
-  const quotedInternalAts = collectQuotedEmailInternalAts(text);
-  let out = "";
-  let last = 0;
-  let at = text.indexOf("@");
-  while (at >= 0) {
-    // E2c: `at` is inside a paired quoted-string whose closing quote is directly followed by the
-    // outer `@`. If the outer domain is valid, the whole quoted local + outer domain is one
-    // address and is masked on the first call; otherwise fall through to ordinary inner rules.
-    const quotedRange = quotedInternalAts.get(at);
-    if (quotedRange !== undefined && quotedRange.open >= last && quotedRange.outerAt > at) {
-      const outerEnd = resolveEmailDomainAfterAt(text, quotedRange.outerAt);
-      if (outerEnd > quotedRange.outerAt + 1) {
-        const addressText = text.slice(quotedRange.open, outerEnd);
-        out += text.slice(last, quotedRange.open) + (typeof placeholder === "function" ? placeholder(addressText) : placeholder);
-        last = outerEnd;
-        at = text.indexOf("@", outerEnd);
-        continue;
-      }
-    }
-    const start = scanEmailLocalStart(text, at, last);
-    if (start < at) {
-      const semanticEnd = resolveEmailDomainAfterAt(text, at);
-      if (semanticEnd > at + 1) {
-        const addressText = text.slice(start, semanticEnd);
-        out += text.slice(last, start) + (typeof placeholder === "function" ? placeholder(addressText) : placeholder);
-        // Consume only through the semantic end; punctuation, `-word` suffixes, prose and any
-        // following `@…` remain available to the output and to the next iteration.
-        last = semanticEnd;
-        at = text.indexOf("@", semanticEnd);
-        continue;
-      }
-    }
-    at = text.indexOf("@", at + 1);
-  }
-  return last === 0 ? text : out + text.slice(last);
-}
-
-/* ------------------------------------------------------------------ */
-/* redactPrivateText                                                   */
-/* ------------------------------------------------------------------ */
-
-/**
- * Full private-text funnel: paths -> structural credentials -> optional emails -> long-secret
- * heuristic -> optional length cap. Redaction ALWAYS precedes truncation, so a partial
- * secret/path/email can never survive at the cap. When email masking is enabled, real addresses
- * are replaced whole BEFORE the broad >=32-char long-secret heuristic, while URL userinfo and
- * key/value rules still run first (so `https://user:pass@host/path` stays a credential).
+ * Full private-text funnel (the ONE authority for repo log/error/display exits).
+ * Stage order and invariants are documented at the top of this file.
  */
 export function redactPrivateText(text: string, options: RedactPrivateTextOptions = {}): string {
   let out = typeof text === "string" ? text : String(text ?? "");
-  // Path spans are removed first so the credential long-secret heuristic can never bite a
-  // forward-slash absolute path (`F:/Users/.../longname`) before the path scanner sees it.
-  out = redactPaths(out, options);
-  const credentialPlaceholder = options.credentialPlaceholder ?? CREDENTIAL_PLACEHOLDER;
-  out = redactStructuredCredentialText(out, credentialPlaceholder);
-  if (options.redactEmails) {
-    out = redactEmailsLinear(out, options.emailPlaceholder ?? DEFAULT_EMAIL_PLACEHOLDER);
+  if (out.length === 0) return out;
+  const safeOptions = options && typeof options === "object" ? options : {};
+
+  const pathPlaceholder = inertPlaceholder(safeOptions.placeholder, DEFAULT_PATH_PLACEHOLDER);
+  const homePlaceholder = inertPlaceholder(safeOptions.homePlaceholder, DEFAULT_HOME_PLACEHOLDER);
+  const credentialPlaceholder = inertPlaceholder(safeOptions.credentialPlaceholder, DEFAULT_CREDENTIAL_PLACEHOLDER);
+  // Compatibility: only inert strings are honoured. A legacy callback is ignored and falls
+  // back to the default whole-address placeholder (partial masking belongs to structured fields).
+  const emailPlaceholder = inertPlaceholder(
+    typeof safeOptions.emailPlaceholder === "string" ? safeOptions.emailPlaceholder : undefined,
+    DEFAULT_EMAIL_PLACEHOLDER,
+  );
+  const pathMode: RedactPathsMode = safeOptions.mode === "home" ? "home" : "all";
+  const networkPolicy = normalizeNetworkPolicy(safeOptions.network);
+  const atomicPlaceholders = new Set<string>();
+  for (const p of [pathPlaceholder, homePlaceholder, credentialPlaceholder, emailPlaceholder]) {
+    if (p.length >= 2) atomicPlaceholders.add(p);
   }
-  out = redactLongSecretRuns(out, credentialPlaceholder);
-  const maxLength = options.maxLength;
+  if (networkPolicy !== null) {
+    if (networkPolicy.internalHosts) atomicPlaceholders.add(networkPolicy.internalHostPlaceholder);
+    if (networkPolicy.ipv4 !== "off") atomicPlaceholders.add(networkPolicy.ipv4Placeholder);
+    if (networkPolicy.ipv6 !== "off") atomicPlaceholders.add(networkPolicy.ipv6Placeholder);
+  }
+  const atomicList = [...atomicPlaceholders].sort((a, b) => b.length - a.length);
+
+  // Guards are chosen once from the untouched source text and every configured placeholder.
+  // The URL "@" and protected P2 tokens are restored only after every recognizer has run.
+  const guardHaystack = out + "\u0000" + pathPlaceholder + "\u0000" + homePlaceholder + "\u0000" +
+    credentialPlaceholder + "\u0000" + emailPlaceholder + "\u0000" + JSON.stringify(safeOptions.network ?? null);
+  const atGuard = chooseAtGuard(guardHaystack);
+  const protectedMarker = chooseAtGuard(guardHaystack + atGuard);
+
+  // A final network placeholder can end in ">" (e.g. "<INTERNAL_HOST>") followed by a URL path
+  // "/x". On a second call the path scanner would otherwise see ">/x" as a POSIX path. Park
+  // already-present network placeholders behind opaque markers while recognizers run, then
+  // restore them verbatim; freshly produced placeholders are inserted later at stage 5.
+  let shieldReserved = guardHaystack + atGuard + protectedMarker;
+  const shields: Array<{ marker: string; placeholder: string }> = [];
+  const networkMarkers = new Map<string, string>();
+  if (networkPolicy !== null) {
+    const placeholders = new Set<string>();
+    if (networkPolicy.internalHosts) placeholders.add(networkPolicy.internalHostPlaceholder);
+    if (networkPolicy.ipv4 !== "off") placeholders.add(networkPolicy.ipv4Placeholder);
+    if (networkPolicy.ipv6 !== "off") placeholders.add(networkPolicy.ipv6Placeholder);
+    for (const placeholder of [...placeholders].sort((a, b) => b.length - a.length)) {
+      if (placeholder.length === 0) continue;
+      const marker = chooseAtGuard(shieldReserved);
+      shieldReserved += marker;
+      shields.push({ marker, placeholder });
+      networkMarkers.set(placeholder, marker);
+      out = out.split(placeholder).join(marker);
+    }
+  }
+
+  // 1. PEM private-key blocks: multiline, any inner bytes; must be claimed before everything.
+  out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
+
+  // 2. Absolute paths (default all; explicit legacy home only when caller asks).
+  out = redactPaths(out, {
+    mode: pathMode,
+    homeDirs: safeOptions.homeDirs,
+    placeholder: pathPlaceholder,
+    homePlaceholder,
+  });
+
+  // 3. Structured credential forms before e-mail.
+  out = redactStructuredBeforeEmail(out, credentialPlaceholder, atGuard);
+
+  // 4. Fail-closed e-mail / "@" span mask. `redactEmails:false` is intentionally ignored.
+  //    Allowed P2 package coordinates are parked behind an opaque marker and restored only
+  //    after every heuristic has finished.
+  const emailStage = redactEmailsByBoundary(out, emailPlaceholder, protectedMarker);
+  out = emailStage.text;
+
+  // 5. Optional network identifiers. Default OFF; only repos that declare `network` opt in.
+  //    Fresh placeholders are emitted as opaque markers and restored in stage 7.
+  out = redactNetworkIdentifiers(out, networkPolicy, networkMarkers);
+
+  // 6. Remaining credential heuristics (token prefixes, JWT, broad long runs). Network markers
+  //    are private-use characters: no token prefix/JWT/long-run regex can match inside them.
+  out = redactResidualCredentialHeuristics(out, credentialPlaceholder);
+
+  // 7. Restore parked P2 coordinates, the URL "@" and network placeholders, then apply maxLength last. A cap may
+  //    never split a restored raw P2 coordinate: cut back to its start and emit the marker
+  //    instead, so the capped output is still an idempotent fixed point.
+  if (emailStage.protectedTokens.length > 0) {
+    const pieces = out.split(protectedMarker);
+    if (pieces.length === emailStage.protectedTokens.length + 1) {
+      let restored = pieces[0]!;
+      for (let i = 0; i < emailStage.protectedTokens.length; i += 1) {
+        restored += emailStage.protectedTokens[i]! + pieces[i + 1]!;
+      }
+      out = restored;
+    }
+  }
+  if (out.indexOf(atGuard) >= 0) out = out.split(atGuard).join("@");
+  for (let i = shields.length - 1; i >= 0; i -= 1) {
+    const shield = shields[i]!;
+    if (out.indexOf(shield.marker) >= 0) out = out.split(shield.marker).join(shield.placeholder);
+  }
+
+  const maxLength = safeOptions.maxLength;
   if (maxLength !== undefined && Number.isFinite(maxLength)) {
     const limit = Math.max(0, Math.floor(maxLength));
     if (out.length > limit) {
-      const marker = options.truncationMarker ?? DEFAULT_TRUNCATION_MARKER;
+      const marker = safeOptions.truncationMarker ?? DEFAULT_TRUNCATION_MARKER;
       if (limit === 0) return "";
       if (marker.length >= limit) return marker.slice(0, limit);
-      return out.slice(0, limit - marker.length) + marker;
+      let cut = limit - marker.length;
+      cut = backOffCutInsidePlaceholder(out, cut, atomicList);
+      if (emailStage.protectedTokens.length > 0) {
+        // Locate each restored P2 token in final order; any full allowed coordinate in the
+        // output necessarily came from the protected-token queue.
+        let searchFrom = 0;
+        for (const token of emailStage.protectedTokens) {
+          const at = out.indexOf(token, searchFrom);
+          if (at < 0) break;
+          const end = at + token.length;
+          if (cut > at && cut < end) {
+            cut = at;
+            break;
+          }
+          searchFrom = end;
+        }
+      }
+      return out.slice(0, cut) + marker;
     }
   }
   return out;

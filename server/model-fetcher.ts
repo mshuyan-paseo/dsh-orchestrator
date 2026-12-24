@@ -39,6 +39,7 @@ export function redactSecretFromError(
   message: string,
   secret?: string,
   extraSecrets?: readonly string[],
+  cap?: { maxLength: number; truncationMarker?: string },
 ): string {
   // 派单 144-A（DSH01/05）：已知动态密钥先按原值精确替换（任意形态的供应商 key 都不是正则），
   // 随后统一委托 shared/private-text-redaction.ts：绝对路径、凭据/URL/key=value 与邮箱全部隐藏。
@@ -54,7 +55,12 @@ export function redactSecretFromError(
       }
     }
   }
-  return redactPrivateText(clean, { mode: "all", redactEmails: true, credentialPlaceholder: "[REDACTED]" });
+  return redactPrivateText(clean, {
+    mode: "all",
+    redactEmails: true,
+    credentialPlaceholder: "[REDACTED]",
+    ...(cap === undefined ? {} : { maxLength: cap.maxLength, truncationMarker: cap.truncationMarker ?? "…" }),
+  });
 }
 
 export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
@@ -144,7 +150,10 @@ export function summarizeHttpErrorBody(
   }
 
   // Redact BEFORE any length cap is returned to callers; raw detail never leaves this function.
-  const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets).slice(0, 240);
+  // 229-1: let the shared master apply the final 240-char cap (marker counted inside, never
+  // cuts a P2 coordinate or rendered placeholder). redactSecretFromError still receives the
+  // raw first-240 detail so exact known-secret replacement happens before masking/capping.
+  const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets, { maxLength: 240, truncationMarker: "…" });
   const base = cleanDetail ? `上游返回 HTTP ${statusCode}：${cleanDetail}` : `上游返回 HTTP ${statusCode}`;
   if (TRANSIENT_GATEWAY_STATUSES.has(statusCode)) {
     return `${base}（上游网关临时不可用，可稍后重试；若该网关未开放 /models，也可直接手动添加模型 ID 或从 ~/.dsh 导入）`;

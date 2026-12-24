@@ -33,11 +33,21 @@ export function preserveDiagnosticCodes(original: unknown, redacted: string): st
   return clean;
 }
 
-/** Redact first, then cap to `cap` chars (default 200) plus the ellipsis marker (legacy cap+1 shape). */
+/**
+ * Redact first, then cap through the shared master (229-1). The legacy shape allowed `cap`
+ * visible chars plus one ellipsis (total <= cap+1), so pass `maxLength: cap+1` with a counted
+ * `…` marker. The master never cuts inside a P2 package coordinate or a rendered placeholder;
+ * when the boundary lands inside one it backs off to a safe boundary (output may be shorter).
+ */
 export function sanitizeLogText(text: unknown, cap = 200): string {
-  const clean = preserveDiagnosticCodes(text, redactLogSecrets(text));
   if (cap <= 0) return "";
-  return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;
+  const clean = preserveDiagnosticCodes(text, redactLogSecrets(text));
+  return redactPrivateText(clean, {
+    ...LOG_OPTIONS,
+    homeDirs: [homedir()],
+    maxLength: cap + 1,
+    truncationMarker: "…",
+  });
 }
 
 export interface FailureThrottle {
