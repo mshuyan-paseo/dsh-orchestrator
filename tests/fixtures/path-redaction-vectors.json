@@ -1,5 +1,5 @@
 {
- "note": "合成样例，不含真实数据。母版由 scripts/templates/private-text-redaction.ts 提供；每条对原文、跨截断边界与重复执行验证：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项。前 20 条为派单 139 统一样例原文（返工 1 校验其内容散列不变）；其后为派单 142 Z1/Z2 报告中的漏项、凭据/邮箱样例与保留样例。可选 options 透传 redactPrivateText。",
+ "note": "合成样例，不含真实数据。母版由 scripts/templates/private-text-redaction.ts 提供；每条对原文、跨截断边界与重复执行验证：脱敏结果不得含 mustNotContain 任一项，必须含 mustContain 全部项。前 20 条为派单 139 统一样例原文（返工 1 校验其内容散列不变）；其后为派单 142 Z1/Z2 报告中的漏项、凭据/邮箱样例与保留样例。可选 options 透传 redactPrivateText。 派单 224-M（默认遮蔽 + 三类整域名例外）在末尾追加 d224-* 向量：混写变音符 IDN、版本前缀真实域名、com1 类数字尾标签与整域名版本/回滚正对照。",
  "vectors": [
   {
    "id": "win-quoted",
@@ -5834,6 +5834,493 @@
    ],
    "mustContain": [
     "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-idn-mixed-vermoegensberater-period",
+   "input": "SMTP rejected alice@example.vermögensberater.",
+   "mustNotContain": [
+    "alice",
+    "example.vermögensberater",
+    "vermögensberater",
+    "example"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-idn-mixed-vermoegensberatung-subdomain",
+   "input": "alice@sub.example.vermögensberatung",
+   "mustNotContain": [
+    "alice",
+    "sub.example.vermögensberatung",
+    "vermögensberatung",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-idn-mixed-vermoegensberatung-hyphen-suffix",
+   "input": "contact alice@example.vermögensberatung-please now",
+   "mustNotContain": [
+    "alice",
+    "vermögensberatung",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]-please now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-idn-mixed-vermoegensberater-multilevel-sentence",
+   "input": "bob@mail.corp.example.vermögensberater.",
+   "mustNotContain": [
+    "bob",
+    "mail.corp.example.vermögensberater",
+    "vermögensberater",
+    "corp.example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-idn-punycode-vermoegensberater-control",
+   "input": "alice@example.xn--vermgensberater-ctb",
+   "mustNotContain": [
+    "alice",
+    "xn--vermgensberater-ctb",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-v123rc-example-com",
+   "input": "alice@v1.2.3-rc.example.com",
+   "mustNotContain": [
+    "alice",
+    "v1.2.3-rc.example.com",
+    "example.com",
+    "v1.2.3-rc"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-release-example-com",
+   "input": "contact admin alice@release-1.3.0-rc.example.com for help",
+   "mustNotContain": [
+    "alice",
+    "release-1.3.0-rc.example.com",
+    "example.com",
+    "release-1.3.0-rc"
+   ],
+   "mustContain": [
+    "contact admin [邮箱已隐藏] for help"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-hyphen-label-com",
+   "input": "alice@example-1.2.3-rc.com",
+   "mustNotContain": [
+    "alice",
+    "example-1.2.3-rc.com",
+    "example-1.2.3-rc"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-service-beta1-multilevel",
+   "input": "alice@service-1.2.3-beta1.corp.example.com",
+   "mustNotContain": [
+    "alice",
+    "service-1.2.3-beta1.corp.example.com",
+    "example.com",
+    "service-1.2.3-beta1"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-app-v2beta-example-com",
+   "input": "alice@app-v2.0.0-beta.example.com",
+   "mustNotContain": [
+    "alice",
+    "app-v2.0.0-beta.example.com",
+    "example.com",
+    "app-v2.0.0-beta"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-alpha-beta-multitld",
+   "input": "alice@v1.2.3-alpha.beta.example.co.uk",
+   "mustNotContain": [
+    "alice",
+    "v1.2.3-alpha.beta.example.co.uk",
+    "example.co.uk",
+    "alpha.beta.example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-after-extra-label",
+   "input": "alice@example.1.2.3-rc.com",
+   "mustNotContain": [
+    "alice",
+    "example.1.2.3-rc.com",
+    "1.2.3-rc.com",
+    "example.1.2.3-rc"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-smtp-sentence",
+   "input": "SMTP rejected alice@v2.0.0-beta.example.com.",
+   "mustNotContain": [
+    "alice",
+    "v2.0.0-beta.example.com",
+    "example.com",
+    "v2.0.0-beta"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-prefixed-second-email",
+   "input": "alice@v1.2.3-rc.example.com bob@example.org",
+   "mustNotContain": [
+    "alice",
+    "bob",
+    "v1.2.3-rc.example.com",
+    "example.org",
+    "v1.2.3-rc"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] [邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-identifier-real-tld-dev-masked",
+   "input": "pkg@1.2.3-rc.dev",
+   "mustNotContain": [
+    "pkg",
+    "1.2.3-rc.dev",
+    "1.2.3-rc",
+    "rc.dev"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-identifier-real-tld-next-masked",
+   "input": "alice@v1.2.3-rc.next",
+   "mustNotContain": [
+    "alice",
+    "v1.2.3-rc.next",
+    "1.2.3-rc.next",
+    "rc.next"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-real-tld-zip-invalid-word-masked",
+   "input": "alice@v1.2.3-rc.example.zip",
+   "mustNotContain": [
+    "alice",
+    "v1.2.3-rc.example.zip",
+    "example.zip",
+    "rc.example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-version-word-not-in-vocabulary-masked",
+   "input": "alice@v1.2.3-rc.gamma",
+   "mustNotContain": [
+    "alice",
+    "v1.2.3-rc.gamma",
+    "rc.gamma",
+    "gamma"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-bare",
+   "input": "alice@example.com1",
+   "mustNotContain": [
+    "alice",
+    "example.com1",
+    "com1",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-sentence-dot",
+   "input": "SMTP rejected alice@example.com1.",
+   "mustNotContain": [
+    "alice",
+    "example.com1",
+    "com1",
+    "example"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-uppercase",
+   "input": "contact alice@example.COM1 now",
+   "mustNotContain": [
+    "alice",
+    "example.COM1",
+    "COM1",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-han-prose",
+   "input": "alice@example.com2024年",
+   "mustNotContain": [
+    "alice",
+    "example.com2024",
+    "com2024",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]年"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-digit-inside-label",
+   "input": "alice@example.co1m",
+   "mustNotContain": [
+    "alice",
+    "example.co1m",
+    "co1m",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-numeric-host-prefix",
+   "input": "user@163.com1",
+   "mustNotContain": [
+    "user",
+    "163.com1",
+    "com1",
+    "163"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-hyphen-suffix-rollback",
+   "input": "alice@example.com1-please",
+   "mustNotContain": [
+    "alice",
+    "example.com1",
+    "com1",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]-please"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-subdomain",
+   "input": "alice@sub.example.com1.cn",
+   "mustNotContain": [
+    "alice",
+    "sub.example.com1.cn",
+    "example.com1",
+    "com1",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-com1-mixed-letter-case",
+   "input": "alice@example.cOm1x",
+   "mustNotContain": [
+    "alice",
+    "example.cOm1x",
+    "cOm1x",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-nonemail-version-whole-prerelease-words",
+   "input": "deps pkg@1.2.3-alpha.beta and tool@v2.0.0-rc.canary",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "deps pkg@1.2.3-alpha.beta and tool@v2.0.0-rc.canary"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-nonemail-version-whole-mixed-fragments",
+   "input": "deps pkg@1.2.3-rc1.beta and tool@v2.0.0-alpha.rc2",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "deps pkg@1.2.3-rc1.beta and tool@v2.0.0-alpha.rc2"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-nonemail-version-whole-digits-and-words",
+   "input": "releases pkg@1.2.3-01.beta and tool@v2.0.0-4.rc.1",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "releases pkg@1.2.3-01.beta and tool@v2.0.0-4.rc.1"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d224-nonemail-version-hyphen-rollback-natural",
+   "input": "deps pkg@1.2.3-rc and pkg@release-1.3.0-rc and pkg@1.2.3-alpha",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "deps pkg@1.2.3-rc and pkg@release-1.3.0-rc and pkg@1.2.3-alpha"
    ],
    "options": {
     "redactEmails": true

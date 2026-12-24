@@ -247,3 +247,72 @@ test("220-M DSH: clip@2x.mov resource name stays verbatim and idempotent through
   assert.deepEqual(captureDefaultSdkError(new Error(asset), "notify"), lines, "220-M default shared SDK logger idempotent on clip@2x.mov");
   assert.ok(!lines[0]!.includes("[邮箱已隐藏]"), "220-M default shared SDK logger does not mis-mask clip@2x.mov");
 });
+
+// 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
+// 预发布词表外的真实 TLD、com1 类数字尾标签一律整封遮蔽；完整版本、资源扩展名、数字密度资源名
+// 与非邮箱令牌保持原样。DSH 本地日志漏斗与真实默认共享 SDK logger 精确输出并幂等。
+const HOME_224M = "C:/Users/synthetic-224m-home";
+const EMAIL_CASES_224M: Array<[string, string]> = [
+  ["alice@example.vermögensberater", "[邮箱已隐藏]"],
+  ["alice@example.vermögensberatung.", "[邮箱已隐藏]."],
+  ["alice@v1.2.3-rc.example.com", "[邮箱已隐藏]"],
+  ["SMTP rejected alice@v2.0.0-beta.example.com.", "SMTP rejected [邮箱已隐藏]."],
+  ["pkg@1.2.3-rc.dev", "[邮箱已隐藏]"],
+  ["pkg@1.2.3-rc.next", "[邮箱已隐藏]"],
+  ["alice@v1.2.3-rc.example.zip", "[邮箱已隐藏]"],
+  ["alice@example.com1", "[邮箱已隐藏]"],
+  ["SMTP rejected alice@example.com1.", "SMTP rejected [邮箱已隐藏]."],
+  ["contact alice@example.co1m now", "contact [邮箱已隐藏] now"],
+  ["contact alice@example.com2024年", "contact [邮箱已隐藏]年"],
+  ["alice@example.com1-please", "[邮箱已隐藏]-please"],
+];
+const defaultSdkLine224M = (expected: string): string =>
+  `[sdk:error] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
+
+test("224-M DSH: default shared SDK logger and log-sanitize funnels mask mixed IDN, version-prefixed real TLD and digit-suffix labels exactly and idempotently", () => {
+  for (const [input, expected] of EMAIL_CASES_224M) {
+    assert.equal(redactLogSecrets(input), expected, `224-M redactLogSecrets exact output for ${input}`);
+    assert.equal(sanitizeLogText(input), expected, `224-M sanitizeLogText(default) exact output for ${input}`);
+    assert.equal(sanitizeLogText(input, 200), expected, `224-M sanitizeLogText(cap=200) exact output for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), expected, `224-M redactAndCapLog exact output for ${input}`);
+    const lines = captureDefaultSdkError(new Error(input), "notify");
+    assert.deepEqual(lines, [defaultSdkLine224M(expected)], `224-M default shared SDK logger exact single line for ${input}`);
+    assert.ok(!expected.includes(input), `224-M no raw address survives for ${input}: ${expected}`);
+    assert.equal(redactLogSecrets(expected), expected, `224-M redactLogSecrets idempotent for ${input}`);
+    assert.equal(sanitizeLogText(expected), expected, `224-M sanitizeLogText idempotent for ${input}`);
+    assert.equal(sanitizeLogText(expected, 200), expected, `224-M sanitizeLogText(cap=200) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(expected, 800, HOME_224M), expected, `224-M redactAndCapLog idempotent for ${input}`);
+    assert.deepEqual(captureDefaultSdkError(new Error(expected), "notify"), lines, `224-M default shared SDK logger idempotent for ${input}`);
+  }
+});
+
+test("224-M DSH: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim", () => {
+  const masks = ["[邮箱已隐藏]", "<REDACTED_EMAIL>", "[REDACTED]", "[redacted]"];
+  for (const input of [
+    "report@example.docx",
+    "photo@1.5x.png",
+    "clip@2x.mov",
+    "data@2x.map",
+    "icon@example.woff2",
+    "pkg@2.0.0-beta.1",
+    "pkg@1.3.0-rc",
+    "pkg@1.2.3",
+    "actions/checkout@v4.1.1",
+    "left-pad@1.3.0-rc",
+    "alice@example.c",
+    "alice@example.com1.2",
+  ]) {
+    assert.equal(redactLogSecrets(input), input, `224-M redactLogSecrets keeps ${input}`);
+    assert.equal(sanitizeLogText(input), input, `224-M sanitizeLogText keeps ${input}`);
+    assert.equal(sanitizeLogText(input, 200), input, `224-M sanitizeLogText(cap=200) keeps ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), input, `224-M redactAndCapLog keeps ${input}`);
+    const lines = captureDefaultSdkError(new Error(input), "notify");
+    assert.equal(lines.length, 1, `224-M default SDK logger emits exactly one line for ${input}`);
+    assert.ok(lines[0]!.includes(input), `224-M default SDK logger keeps ${input}: ${lines[0]}`);
+    for (const mask of masks) {
+      assert.ok(!lines[0]!.includes(mask), `224-M default SDK logger does not emit ${mask} for ${input}: ${lines[0]}`);
+    }
+    assert.equal(redactLogSecrets(input), input, `224-M redactLogSecrets idempotent on ${input}`);
+    assert.equal(sanitizeLogText(input), input, `224-M sanitizeLogText idempotent on ${input}`);
+  }
+});
