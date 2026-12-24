@@ -135,6 +135,50 @@ test("checkForUpdates returns current when installed matches latest", async () =
   assert.equal(result.status, "current");
 });
 
+test("DSH-02: prerelease next update notification targets the advertised candidate, not @latest", async () => {
+  // Installed rc.4, latest still rc.4, next rc.5: the old notification told the user to run
+  // `@latest`, which reinstalled rc.4 forever. The command must come from the SAME decision
+  // candidate/channel that produced `available`, and keep the allow-scripts + interrupt warning.
+  const result = await checkDshUpdates(updateCtx("0.3.0-rc.4"), async () => ({
+    latest: "0.3.0-rc.4",
+    next: "0.3.0-rc.5",
+  }));
+  assert.equal(result.status, "available");
+  if (result.status !== "available") return;
+  assert.deepEqual(result.versions, ["0.3.0-rc.5"]);
+  const message = result.message ?? "";
+  assert.ok(
+    message.includes("@deepseek-ai/dsh@0.3.0-rc.5") || message.includes("@deepseek-ai/dsh@next"),
+    `update command must target the next candidate/channel: ${message}`,
+  );
+  assert.equal(
+    message.includes("@deepseek-ai/dsh@latest"),
+    false,
+    `must never suggest @latest when it would install an older version: ${message}`,
+  );
+  assert.ok(message.includes("--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"));
+  assert.match(message, /会打断运行中的 DSH 会话/);
+  assert.match(message, /插件不代为执行|不代执行/);
+});
+
+test("DSH-02: stable latest update notification installs the available stable candidate (regression)", async () => {
+  const result = await checkDshUpdates(updateCtx("0.3.0"), async () => ({
+    latest: "0.4.0",
+    next: "0.4.1-rc.1",
+  }));
+  assert.equal(result.status, "available");
+  if (result.status !== "available") return;
+  assert.deepEqual(result.versions, ["0.4.0"]);
+  const message = result.message ?? "";
+  assert.ok(
+    message.includes("@deepseek-ai/dsh@0.4.0") || message.includes("@deepseek-ai/dsh@latest"),
+    `stable latest update must stay installable: ${message}`,
+  );
+  assert.equal(message.includes("0.4.1-rc.1"), false, "stable installs must not be sent to next prerelease");
+  assert.ok(message.includes("--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"));
+  assert.match(message, /会打断运行中的 DSH 会话/);
+});
+
 test("checkForUpdates returns unknown without installedVersion", async () => {
   const result = await checkDshUpdates(updateCtx(undefined), async () => ({ latest: "0.4.0" }));
   assert.equal(result.status, "unknown");

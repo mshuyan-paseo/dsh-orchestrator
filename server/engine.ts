@@ -211,6 +211,14 @@ const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
 const MAX_NOTIFY_ATTEMPTS = 20;
 const MAX_FOLLOWUPS = 3;
+/** 派单 207-C DSH-05：升级后的千问 max 任务只允许两轮返工，之后必须交回主会话/跨主机降级。 */
+const MAX_ESCALATED_FOLLOWUPS = 2;
+
+/** Single source of truth for followup budgets: upgraded qianwen jobs stop at 2, legacy DeepSeek jobs keep 3. */
+function maxFollowups(job: Pick<ManagedJob, "escalation">): number {
+  return job.escalation ? MAX_ESCALATED_FOLLOWUPS : MAX_FOLLOWUPS;
+}
+
 /** 派单 166（R65）：升到千问 max 前，原 DeepSeek 任务须在最高档正常结束的最少轮数。 */
 const ESCALATION_REQUIRED_COMPLETED_ROUNDS = 2;
 const ESCALATION_REASON_MAX_LENGTH = 500;
@@ -647,9 +655,12 @@ export class DshOrchestrator {
         const extra = params.onAdmitted ? params.onAdmitted(picked, epoch) : (undefined as TExtra);
         return { kind: "ok" as const, picked, epoch, extra };
       } catch (err) {
-        // onAdmitted (e.g. durable job upsert) failed: the reserved slot must not leak,
-        // otherwise MAX_INFLIGHT fills permanently with phantom admissions.
+        // onAdmitted (e.g. durable job upsert or escalation conflict) failed: both the reserved
+        // admission slot and any half-open probe lease claimed above must not leak, otherwise
+        // MAX_INFLIGHT fills with phantom admissions or the only qwen candidate stays probe-locked
+        // for the 10-minute lease TTL (DSH-06).
         this.#releaseAdmission(params.jobId, epoch);
+        if (picked.isProbe) this.#store.releaseProbe(picked.candidate.modelId, params.jobId);
         throw err;
       }
     });
@@ -1201,51 +1212,66 @@ export class DshOrchestrator {
     for (;;) {
       if (context.signal?.aborted) return { status: "canceled", message: "任务在分配供应商时已被取消。" };
       const jobId = this.#randomId();
-      const begun = await this.#admit({
-        parentAgentId: context.agent.id,
-        jobId,
-        candidates,
-        excluded: new Set(triedModelIds),
-        onAdmitted: (picked) => {
-          if (escalation) {
-            // 并发互斥：同一原任务的升级任务只允许存在一个。此判断与 #store.upsertJob 同在
-            // #withSelectionLock 临界区内，后到的并发请求必定看到先到者已写入内存的升级任务。
-            if (this.#hasEscalationFrom(escalation.fromJobId)) {
-              throw new EscalationConflictError({ code: "e", detail: "e. 原任务已经升级过，不能重复创建升级任务（并发请求同样只允许一个升级任务）。" });
+      const admitOnce = () => this.#admit({
+          parentAgentId: context.agent.id,
+          jobId,
+          candidates,
+          excluded: new Set(triedModelIds),
+          onAdmitted: (picked) => {
+            if (escalation) {
+              // 并发互斥：同一原任务的升级任务只允许存在一个。此判断与 #store.upsertJob 同在
+              // #withSelectionLock 临界区内，后到的并发请求必定看到先到者已写入内存的升级任务。
+              if (this.#hasEscalationFrom(escalation.fromJobId)) {
+                throw new EscalationConflictError({ code: "e", detail: "e. 原任务已经升级过，不能重复创建升级任务（并发请求同样只允许一个升级任务）。" });
+              }
+              const latestSource = this.#store.getJob(escalation.fromJobId);
+              if (!latestSource || latestSource.parentAgentId !== context.agent.id) {
+                throw new EscalationConflictError({ code: "a", detail: "a. 原任务不存在或不属于当前父会话。" });
+              }
+              if (latestSource.phase.kind !== "terminal") {
+                throw new EscalationConflictError({ code: "b", detail: `b. 原任务尚未结束（当前阶段：${latestSource.phase.kind}），仍在运行或取消归档中，须等待其结束后再申请升级。` });
+              }
+              if (!latestSource.targetModel || !isDeepSeekModelName(latestSource.targetModel)) {
+                throw new EscalationConflictError({ code: "c", detail: "c. 原任务目标模型已不是 DeepSeek，只有 DeepSeek 任务才能升级到千问 max。" });
+              }
             }
-            const latestSource = this.#store.getJob(escalation.fromJobId);
-            if (!latestSource || latestSource.parentAgentId !== context.agent.id) {
-              throw new EscalationConflictError({ code: "a", detail: "a. 原任务不存在或不属于当前父会话。" });
-            }
-            if (latestSource.phase.kind !== "terminal") {
-              throw new EscalationConflictError({ code: "b", detail: `b. 原任务尚未结束（当前阶段：${latestSource.phase.kind}），仍在运行或取消归档中，须等待其结束后再申请升级。` });
-            }
-            if (!latestSource.targetModel || !isDeepSeekModelName(latestSource.targetModel)) {
-              throw new EscalationConflictError({ code: "c", detail: "c. 原任务目标模型已不是 DeepSeek，只有 DeepSeek 任务才能升级到千问 max。" });
-            }
-          }
-          const attempt = this.#makeAttempt(picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now);
-          const created: ManagedJob = {
-            jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
-            followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
-            targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
-            rounds: [],
-            ...(escalation ? { escalation: { fromJobId: escalation.fromJobId, fromModel: escalation.fromModel, reason: escalation.reason, at: picked.now } } : {}),
-            attempts: 1, triedModelIds: [picked.candidate.modelId],
-            triedSuppliers: [picked.candidate.supplier], lastError: null, createdAt: picked.now, updatedAt: picked.now,
-            phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
-          };
-          this.#store.upsertJob(created);
-          this.#spawning.add(created.jobId);
-          return created;
-        },
-      }).catch((error: unknown) => {
+            const attempt = this.#makeAttempt(picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now);
+            const created: ManagedJob = {
+              jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
+              followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
+              targetModel: effectiveTargetModel, requestedThinkingOptionId: effectiveRequestedThinking,
+              rounds: [],
+              ...(escalation ? { escalation: { fromJobId: escalation.fromJobId, fromModel: escalation.fromModel, reason: escalation.reason, at: picked.now } } : {}),
+              attempts: 1, triedModelIds: [picked.candidate.modelId],
+              triedSuppliers: [picked.candidate.supplier], lastError: null, createdAt: picked.now, updatedAt: picked.now,
+              phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
+            };
+            this.#store.upsertJob(created);
+            this.#spawning.add(created.jobId);
+            return created;
+          },
+        });
+      // DSH-06：升级准入与同一原任务的 followup/重置共用原 jobId 锁。预校验发生在 catalog await
+      // 之前，拿到锁后必须重新全量核验，再在锁内进入 #admit；否则终态源任务可能在窗口内被
+      // 并发返工改回 running，导致候选探针租约先被本请求 claim 又在 onAdmitted 抛 b 的场景。
+      // 锁顺序始终是 jobLock → selectionLock（与 followupJob 一致），不会反向死锁。
+      const begun = await (escalation
+        ? this.#withJobLock(escalation.fromJobId, async () => {
+            const revalidated = this.#validateEscalationRequest(input, context, catalog);
+            if (!revalidated.ok) return { kind: "revalidation_rejected" as const, result: revalidated.result };
+            return admitOnce();
+          })
+        : admitOnce()
+      ).catch((error: unknown) => {
         if (error instanceof EscalationConflictError) return { kind: "escalation_conflict" as const, condition: error.condition };
         throw error;
       });
 
       if (begun.kind === "stale") {
         throw new Error("dsh-orchestrator has been disposed.");
+      }
+      if (begun.kind === "revalidation_rejected") {
+        return begun.result;
       }
       if (begun.kind === "escalation_conflict") {
         return this.#escalationRejected(escalation?.fromJobId ?? "", [begun.condition]);
@@ -2294,12 +2320,15 @@ export class DshOrchestrator {
       if (job.phase.kind !== "terminal") {
         return { status: "job_running", jobId, agentId: job.phase.kind === "running" ? job.phase.runtime.childAgentId : "", message: `任务 ${jobId} 当前仍在运行中，请等待其完成回调后再发起返工。` };
       }
-      if (job.followupCount >= MAX_FOLLOWUPS) {
+      const followupLimit = maxFollowups(job);
+      if (job.followupCount >= followupLimit) {
         return {
           status: "followup_limit_reached",
           jobId,
-          limit: MAX_FOLLOWUPS,
-          message: `任务 ${jobId} 已返工 ${job.followupCount} 轮，达到上限 ${MAX_FOLLOWUPS}；请由主会话直接接手。`,
+          limit: followupLimit,
+          message: job.escalation
+            ? `任务 ${jobId} 已返工 ${job.followupCount} 轮，达到升级任务上限 ${followupLimit}；请由主会话直接接手（若当前会话同时带有跨主机主控规则，按规则转标准 Gemini Neon），不再换第三个 DSH 模型。`
+            : `任务 ${jobId} 已返工 ${job.followupCount} 轮，达到上限 ${followupLimit}；请由主会话直接接手。`,
         };
       }
 

@@ -2,8 +2,9 @@
  * R3 F5 回归（先红后绿）：
  *  条目 1（G1-1）会话 open 端到端时间预算加固：
  *   - 同 sessionId 重开等待上一代次 closeWaiters 必须有界超时（注入 closeWaiterTimeoutMs）；
- *   - openSetup 从派发前（路由/patch 激活前）到 ready 必须有端到端预算（注入 openSetupTimeoutMs，
- *     默认对齐 startupTimeoutMs）；超时走 cleanupOpenFailure + startAutoClose 诚实失败、释放资源，
+ *   - openSetup 从派发前（路由/patch 激活前）到 ready 必须有端到端预算（DSH-04 起默认
+ *     2×resolved startupTimeoutMs + 45s 有界 setup，覆盖 SDK 两阶段串行 initialize；测试可注入
+ *     openSetupTimeoutMs）；超时走 cleanupOpenFailure + startAutoClose 诚实失败、释放资源，
  *     晚到 inner 终态按 I3 安全吞掉。
  *  条目 2（G1-2）open/close 生命周期结构化脱敏单行日志：
  *   - open 派发 / ready 成功 / open 失败 / 终态关闭各一条 `[dsh-orchestrator] session ...`；
@@ -348,6 +349,79 @@ test(
       const leftover = await readdir(join(dir, "patches")).catch(() => [] as string[]);
       assert.equal(leftover.filter((f) => f.endsWith(".yml")).length, 0);
 
+      await conn.close();
+    } finally {
+      await proxy.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "DSH-04: default open budget covers SDK's two serial initialize phases when each is near its single-phase budget and their sum exceeds the old 60s-equivalent budget",
+  { timeout: 15_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-open-budget-two-phase-"));
+    const proxy = new LocalUpstreamProxy();
+    const activePatchFiles = new Set<string>();
+    try {
+      const mod = await import("../server/managed-provider.ts");
+      const startupTimeoutMs = 300;
+      const phaseMs = 200; // each phase < 300ms; phase1 + phase2 > old default open budget (300ms)
+      await proxy.ensureStarted();
+      const store = await makeManagedStore(dir);
+      const fake = makeStrictFake();
+      let connectCalls = 0;
+      const originalSend = fake.inner.send.bind(fake.inner);
+      // Faithful two-stage shape: base connect does the SDK probe initialize (phase 1), then the
+      // real session.open discards the probe and does another initialize before ready (phase 2).
+      fake.inner.send = async (input: ProviderInput) => {
+        await originalSend(input);
+        if (input.type === "session.open") {
+          await new Promise((resolve) => setTimeout(resolve, phaseMs));
+          fake.registered.add(input.sessionId);
+          fake.emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, capabilities: ["prompt.message"], restoration: "core", cwd: dir });
+          fake.emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+        }
+      };
+      const provider = createManagedDshProvider({
+        proxy,
+        supplierStore: store,
+        patchDir: join(dir, "patches"),
+        launcherPath: join(dir, "unused-launcher.mjs"),
+        activePatchFiles,
+        startupTimeoutMs,
+        // Deliberately no openSetupTimeoutMs: production default must scale to two serial phases.
+        createBaseProvider: () => ({
+          id: "dsh-managed",
+          label: "DSH",
+          connect: async () => {
+            connectCalls += 1;
+            await new Promise((resolve) => setTimeout(resolve, phaseMs));
+            return fake.inner;
+          },
+        }),
+      });
+      const conn = await connectManaged(provider);
+      const received: ProviderEvent[] = [];
+      conn.onEvent((event) => received.push(event));
+
+      const startedAt = Date.now();
+      await conn.send(openInput("open-two-phase", "sess-two-phase", dir));
+      await waitFor(() => received.some((e) => e.type === "session.ready" && e.requestId === "open-two-phase"), 5000);
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed > startupTimeoutMs, `test must exceed the old single-phase default (took ${elapsed}ms)`);
+      assert.equal(received.filter((e) => e.type === "session.ready" && e.requestId === "open-two-phase").length, 1);
+      assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "open-two-phase"), false);
+      assert.equal(connectCalls, 1, "shared base connect runs once for the open");
+      // Production: 2 serial SDK initialize budgets + bounded setup allowance (close-wait/proxy/patch).
+      const constant = (mod as unknown as { MANAGED_DSH_OPEN_SETUP_TIMEOUT_MS?: number }).MANAGED_DSH_OPEN_SETUP_TIMEOUT_MS;
+      assert.equal(typeof constant, "number", "production open setup budget must be exported for lock-step documentation/tests");
+      assert.ok(
+        (constant as number) >= 2 * mod.MANAGED_DSH_STARTUP_TIMEOUT_MS + mod.CLOSE_WAITER_TIMEOUT_MS,
+        `open budget ${String(constant)} must cover two serial ${mod.MANAGED_DSH_STARTUP_TIMEOUT_MS}ms initialize phases plus bounded close-wait/setup`,
+      );
+      assert.equal(mod.MANAGED_DSH_STARTUP_TIMEOUT_MS, 60_000, "single SDK initialize budget stays 60s");
       await conn.close();
     } finally {
       await proxy.close().catch(() => undefined);

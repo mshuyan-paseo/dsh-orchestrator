@@ -35,7 +35,8 @@
  * error text passed through verbatim).
  * Usage: node scripts/check-host-compile.mjs [pluginDir] [--managed-install]
  *
- * Manifest build contract (154-B / v0.3.1, verified against Paseo 0.22.3):
+ * Manifest build contract (154-B / v0.3.1, verified against the real Paseo host compiler and
+ * re-verified on the live Paseo 0.22.4 host by 206-M):
  *   The real host reads paseo-plugin.json `build` as argv arrays
  *   (`utils/spawn.js` -> `preparation-build.js runPluginBuild`), runs each in order
  *   with cwd = the freshly installed plugin directory and the daemon environment,

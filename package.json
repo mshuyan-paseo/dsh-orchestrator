@@ -23,7 +23,7 @@
     "verify:ui": "node --experimental-strip-types tests/ui-e2e/verify-ui.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.3",
+    "@getpaseo/plugin": "0.22.4",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
@@ -38,7 +38,7 @@
     "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.3",
+    "@getpaseo/client": "0.22.4",
     "ws": "8.23.2",
     "yaml": "^2.9.1"
   },

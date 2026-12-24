@@ -1226,3 +1226,247 @@ test("R65补丁: 重启后从未运行的取消尝试仍可升级，千问已运
     await harness.cleanup();
   }
 });
+
+test("DSH-05: escalated qianwen job hard-stops at two followups — third is rejected with limit 2 and handoff wording, and stays rejected after restart", async () => {
+  const harness = await createEngineHarness({ models: baseModels() });
+  let store2: StateStore | undefined;
+  let engine2: DshOrchestrator | undefined;
+  try {
+    const { escJobId } = await prepareEscalatedJob(harness);
+    let job = await triggerTurn(harness, escJobId, { kind: "completed" });
+    assert.equal(terminalStatus(job), "completed");
+    for (const round of [1, 2]) {
+      const rework = await harness.engine.followupJob(
+        { jobId: escJobId, prompt: `千问第 ${round} 轮返工` },
+        toolContext(harness.paseo),
+        harness.settings,
+      );
+      assert.equal(rework.status, "dispatched", `followup round ${round} must still be allowed: ${JSON.stringify(rework)}`);
+      job = await triggerTurn(harness, escJobId, { kind: "completed" });
+      assert.equal(terminalStatus(job), "completed");
+      assert.equal(job.followupCount, round);
+    }
+    const createdBeforeThird = harness.paseo.created.length;
+    const switchedBeforeThird = harness.daemon.switched.length;
+    const third = await harness.engine.followupJob(
+      { jobId: escJobId, prompt: "千问第 3 轮返工必须被程序硬止损拒绝" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(third.status, "followup_limit_reached", `third escalated followup must be rejected, got ${JSON.stringify(third)}`);
+    if (third.status === "followup_limit_reached") {
+      assert.equal(third.limit, 2, "escalated qianwen job's reported limit is two followups");
+      assert.match(third.message, /主会话/);
+      assert.match(third.message, /Gemini Neon/, "handoff wording must mention cross-host fallback channel");
+    }
+    assert.equal(harness.store.getJob(escJobId)?.followupCount, 2, "rejected followup must not increment count");
+    assert.equal(harness.store.getJob(escJobId)?.followupHistory.length, 2, "rejected followup must not mutate history");
+    assert.equal(harness.paseo.created.length, createdBeforeThird, "rejected followup must not spawn a replacement child");
+    assert.equal(harness.daemon.switched.length, switchedBeforeThird, "rejected followup must not switch models");
+
+    // Restart from the durable state: the escalation marker still drives limit 2.
+    await harness.store.flush();
+    store2 = new StateStore(harness.store.filePath);
+    await store2.load();
+    engine2 = new DshOrchestrator({
+      store: store2,
+      catalog: new ModelCatalogCache(0),
+      daemon: harness.daemon as never,
+      now: () => Date.now(),
+      rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
+    });
+    const afterRestart = await engine2.followupJob(
+      { jobId: escJobId, prompt: "重启后第 3 轮返工仍必须被拒" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(afterRestart.status, "followup_limit_reached", `after restart got ${JSON.stringify(afterRestart)}`);
+    if (afterRestart.status === "followup_limit_reached") {
+      assert.equal(afterRestart.limit, 2);
+      assert.match(afterRestart.message, /Gemini Neon/);
+    }
+    assert.equal(store2.getJob(escJobId)?.followupCount, 2);
+  } finally {
+    if (engine2) await engine2.dispose();
+    store2?.dispose();
+    await harness.cleanup();
+  }
+});
+
+test("DSH-05 regression: old DeepSeek jobs still keep the three-followup limit", async () => {
+  const harness = await createEngineHarness({ models: baseModels() });
+  try {
+    const sourceJobId = await prepareEscalationSource(harness); // initial round + 1 followup -> followupCount 1
+    for (const expected of [2, 3]) {
+      const rework = await harness.engine.followupJob(
+        { jobId: sourceJobId, prompt: `DeepSeek 第 ${expected} 轮返工` },
+        toolContext(harness.paseo),
+        harness.settings,
+      );
+      assert.equal(rework.status, "dispatched", `DeepSeek followup round ${expected} must remain allowed: ${JSON.stringify(rework)}`);
+      const job = await triggerTurn(harness, sourceJobId, { kind: "completed" });
+      assert.equal(terminalStatus(job), "completed");
+      assert.equal(job.followupCount, expected);
+      assert.equal(job.escalation, undefined);
+    }
+    const fourth = await harness.engine.followupJob(
+      { jobId: sourceJobId, prompt: "第 4 轮应被旧的 3 次上限拒绝" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(fourth.status, "followup_limit_reached", `got ${JSON.stringify(fourth)}`);
+    if (fourth.status === "followup_limit_reached") {
+      assert.equal(fourth.limit, 3, "old DeepSeek jobs keep limit 3");
+      assert.equal(fourth.message.includes("Gemini Neon"), false, "legacy DeepSeek limit message keeps its original handoff wording");
+    }
+    assert.equal(harness.store.getJob(sourceJobId)?.followupCount, 3);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("DSH-06: half-open escalation probe lease is rolled back when a concurrent followup makes the source non-terminal — worst-case interleaving", async () => {
+  const now = 1_800_000_000_000;
+  const harness = await createEngineHarness({ models: baseModels(), now: () => now, catalogTtlMs: 60_000 });
+  try {
+    const sourceJobId = await prepareEscalationSource(harness);
+    // Only one qwen4-max candidate (qw-new); remove the qwen4-max peer so it is the only selectable candidate.
+    harness.paseo.models = [
+      entry("tp1", DS_NEW, DS_LEVELS),
+      entry("tp2", DS_NEW, DS_LEVELS),
+      entry("qw-old", QWEN_OLD, QWEN_LEVELS),
+      entry("qw-new", QWEN_NEW, QWEN_LEVELS),
+      entry("glm1", GLM, ["low", "high", "max"]),
+    ];
+    const qwenCandidate = modelId("qw-new", QWEN_NEW);
+    harness.store.current.breakers[qwenCandidate] = {
+      modelId: qwenCandidate,
+      supplier: "qw-new",
+      modelName: QWEN_NEW,
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1, // effectiveState(now) === "half-open" with an expired/absent probe lease
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+    harness.catalog.invalidate();
+    const originalListModels = harness.paseo.providersApi.listModels;
+    let releaseSecondRefresh!: () => void;
+    const secondRefreshGate = new Promise<void>((resolve) => { releaseSecondRefresh = resolve; });
+    let noteSecondRefreshStarted!: () => void;
+    const secondRefreshStarted = new Promise<void>((resolve) => { noteSecondRefreshStarted = resolve; });
+    let listCalls = 0;
+    harness.paseo.providersApi.listModels = async () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        // Pre-validation sees a valid DeepSeek-only catalog; no qwen max yet, so dispatch must force-refresh.
+        return { models: [entry("tp1", DS_NEW, DS_LEVELS), entry("tp2", DS_NEW, DS_LEVELS)], error: null };
+      }
+      if (listCalls === 2) {
+        noteSecondRefreshStarted();
+        await secondRefreshGate;
+        return { models: harness.paseo.models, error: null };
+      }
+      return { models: harness.paseo.models, error: null };
+    };
+
+    // 1) Dispatch passes read-only escalation validation, then hangs on its forced catalog refresh.
+    const pendingEscalation = requestEscalation(harness, sourceJobId);
+    await secondRefreshStarted;
+
+    // 2) While dispatch is suspended after validation, a concurrent followup reworks the same DeepSeek
+    // source and makes it non-terminal (running). It uses the fresh catalog cache (no deadlock with refresh).
+    const concurrentFollowup = await harness.engine.followupJob(
+      { jobId: sourceJobId, prompt: "并发返工先改变原任务状态" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(concurrentFollowup.status, "dispatched", `concurrent followup failed: ${JSON.stringify(concurrentFollowup)}`);
+    assert.equal(harness.store.getJob(sourceJobId)?.phase.kind, "running");
+    assert.equal(listCalls, 2, "followup reuses the TTL-fresh catalog cache while the forced refresh is gated");
+
+    // 3) Release catalog refresh with qwen max available: old code claimed the half-open qwen probe and
+    // then onAdmitted threw EscalationConflictError (source now running), leaking the 10-minute lease.
+    releaseSecondRefresh();
+    const rejected = await pendingEscalation;
+    assert.equal(rejected.status, "escalation_rejected", `must reject because source is no longer terminal: ${JSON.stringify(rejected)}`);
+    if (rejected.status === "escalation_rejected") {
+      assert.deepEqual(rejected.missingConditions, ["b"]);
+      assert.match(rejected.message, /未创建任何任务/);
+    }
+    const breakerAfterReject = harness.store.current.breakers[qwenCandidate];
+    assert.equal(breakerAfterReject?.probeInFlightJobId, null, "rejected escalation must not leave a phantom probe lease");
+    assert.equal(breakerAfterReject?.probeLeaseExpiresAt, null, "rejected escalation must not leave a probe lease deadline");
+    assert.equal(harness.store.listJobs().length, 1, "rejected escalation creates no job");
+
+    // 4) Finish the concurrent DeepSeek followup, then the immediately retried legal escalation must be
+    // able to claim the same half-open qwen candidate instead of receiving probe_in_flight for 10 minutes.
+    harness.paseo.providersApi.listModels = originalListModels;
+    const finishedSource = await triggerTurn(harness, sourceJobId, { kind: "completed" });
+    assert.equal(terminalStatus(finishedSource), "completed");
+    assert.equal(finishedSource.followupCount, 2);
+    const retried = await requestEscalation(harness, sourceJobId);
+    assert.equal(retried.status, "dispatched", `next legal escalation must be admitted immediately, got ${JSON.stringify(retried)}`);
+    if (retried.status === "dispatched") {
+      assert.equal(retried.isProbe, true, "the half-open qwen candidate is selected as a probe");
+      assert.equal(retried.model, QWEN_NEW);
+      assert.equal(harness.store.current.breakers[qwenCandidate]?.probeInFlightJobId, retried.jobId);
+    }
+    assert.equal(harness.store.listJobs().length, 2);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("DSH-06: onAdmitted throwing after a half-open probe claim releases the probe lease and admissions slot", async () => {
+  const now = 1_800_100_000_000;
+  const harness = await createEngineHarness({ models: [entry("tp1", DS_NEW, DS_LEVELS)], now: () => now });
+  try {
+    const probeCandidate = modelId("tp1", DS_NEW);
+    harness.store.current.breakers[probeCandidate] = {
+      modelId: probeCandidate,
+      supplier: "tp1",
+      modelName: DS_NEW,
+      state: "open",
+      tripKind: "quota",
+      trippedAt: now - 10_000,
+      resetAt: now - 1,
+      lastError: "quota",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+    const originalUpsert = harness.store.upsertJob.bind(harness.store);
+    let failFirstAdmission = true;
+    harness.store.upsertJob = (job) => {
+      if (failFirstAdmission) {
+        failFirstAdmission = false;
+        throw new Error("simulated onAdmitted upsert failure");
+      }
+      originalUpsert(job);
+    };
+    await assert.rejects(
+      () => harness.engine.dispatchJob({ title: "half-open-admit-fail", prompt: "p" }, toolContext(harness.paseo), harness.settings),
+      /simulated onAdmitted upsert failure/,
+    );
+    assert.equal(harness.store.listJobs().length, 0);
+    assert.equal(harness.store.current.breakers[probeCandidate]?.probeInFlightJobId, null, "onAdmitted failure must release the claimed half-open probe");
+    assert.equal(harness.store.current.breakers[probeCandidate]?.probeLeaseExpiresAt, null, "probe lease deadline must be cleared");
+
+    const next = await harness.engine.dispatchJob({ title: "half-open-after-failure", prompt: "p" }, toolContext(harness.paseo), harness.settings);
+    assert.equal(next.status, "dispatched", `next dispatch must be admitted with the released probe lease: ${JSON.stringify(next)}`);
+    if (next.status === "dispatched") {
+      assert.equal(next.isProbe, true);
+      assert.equal(harness.store.current.breakers[probeCandidate]?.probeInFlightJobId, next.jobId);
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});

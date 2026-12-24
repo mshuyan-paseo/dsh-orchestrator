@@ -303,7 +303,8 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
     await writeFile(join(dir, "config.json"), JSON.stringify({ daemon: { listen: "127.0.0.1:6767" } }), "utf8");
 
     const events: string[] = [];
-    let observedSignal: AbortSignal | undefined;
+    let createApiScopeOptions: { signal?: AbortSignal } | undefined;
+    let callbackSignal: AbortSignal | undefined;
     let releaseSlowFn!: () => void;
 
     const client = new LocalDaemonClient({
@@ -318,7 +319,7 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
         },
       })) as unknown as NonNullable<import("../server/local-daemon.ts").LocalDaemonClientOptions["createClient"]>,
       createApi: ((_daemonClient: unknown, scopeOptions?: { signal?: AbortSignal }) => {
-        observedSignal = scopeOptions?.signal;
+        createApiScopeOptions = scopeOptions;
         return {
           dispose: async () => {
             events.push("api.dispose");
@@ -330,8 +331,10 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
       }) as unknown as NonNullable<import("../server/local-daemon.ts").LocalDaemonClientOptions["createApi"]>,
     });
 
-    const res = await client.withPaseoApi(async (paseo) => {
-      assert.equal(observedSignal?.aborted, false);
+    const res = await client.withPaseoApi(async (paseo, signal) => {
+      callbackSignal = signal;
+      assert.equal(createApiScopeOptions?.signal, undefined, "DSH-07: createPaseoApi must not own the abortable callback signal");
+      assert.equal(callbackSignal.aborted, false);
       const listed = await paseo.agents.list();
       return listed.entries.length;
     });
@@ -344,7 +347,8 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
       enteredResolve = r;
     });
     const slowPromise = client.withPaseoApi(
-      async () => {
+      async (_paseo, signal) => {
+        callbackSignal = signal;
         enteredResolve();
         await new Promise<void>((resolve) => {
           releaseSlowFn = resolve;
@@ -357,7 +361,7 @@ test("LocalDaemonClient.withPaseoApi manages short-lived PaseoApi lifecycle and 
     await client.dispose();
     await assert.rejects(() => slowPromise, /disposed/);
     releaseSlowFn?.();
-    assert.equal(observedSignal?.aborted, true);
+    assert.equal(callbackSignal?.aborted, true);
     assert.ok(Date.now() - disposedAt < 500);
     assert.ok(events.includes("api.dispose"));
     assert.ok(events.includes("client.close"));

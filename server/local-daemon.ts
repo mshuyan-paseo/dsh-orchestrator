@@ -15,11 +15,13 @@ import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemo
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import {
   assertResolutionReady,
+  createSanitizedSdkLogger,
   expandPaseoHomePrefix,
   normalizeLocalIpcEndpoint,
   resolveLocalDaemonCandidates,
   strictOwnerValidator,
   type LocalIpcEndpoint,
+  type SanitizedSdkLogger,
 } from "./local-daemon-connection.ts";
 
 // Address resolution, IPC validation and PASEO_HOME expansion live in the
@@ -36,6 +38,8 @@ export const defaultLocalDaemonClientFactory: typeof createLeanHostClient = crea
 export interface LocalDaemonClientOptions {
   createClient?: typeof createLeanHostClient;
   createApi?: typeof createPaseoApi;
+  /** DSH-07: shared sanitized + throttled SDK logger (injectable for deterministic tests). */
+  sdkLogger?: SanitizedSdkLogger;
   home?: string;
 }
 
@@ -110,6 +114,7 @@ export class LocalDaemonClient {
   readonly home: string;
   readonly #createClient: typeof createLeanHostClient;
   readonly #createApi: typeof createPaseoApi;
+  readonly #sdkLogger: SanitizedSdkLogger;
   readonly #clientId = `dsh-orchestrator-${process.pid}-${randomUUID().slice(0, 8)}`;
   #seq = 0;
   #client: DaemonHostClient | null = null;
@@ -122,6 +127,7 @@ export class LocalDaemonClient {
     this.home = options?.home ?? expandPaseoHomePrefix(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"));
     this.#createClient = options?.createClient ?? defaultLocalDaemonClientFactory;
     this.#createApi = options?.createApi ?? createPaseoApi;
+    this.#sdkLogger = options?.sdkLogger ?? createSanitizedSdkLogger();
   }
 
   async #abortClient(): Promise<void> {
@@ -137,6 +143,7 @@ export class LocalDaemonClient {
   async connect(connectTimeoutMs = 4_000): Promise<DaemonHostClient> {
     if (this.#disposed) throw new Error("LocalDaemonClient has been disposed.");
     if (this.#client && this.#client.getConnectionState().status === "connected") {
+      this.#sdkLogger.reset();
       return this.#client;
     }
     if (!this.#connecting) {
@@ -328,7 +335,12 @@ export class LocalDaemonClient {
         if (this.#disposed || abortController.signal.aborted) {
           throw new Error("withPaseoApi aborted");
         }
-        const api = this.#createApi(client, { signal: abortController.signal });
+        // DSH-07: do NOT attach the abortable per-call signal to the SDK API scope. The SDK's
+        // signal abort listener calls a bare console.error("API subscription cleanup failed")
+        // outside every logger/redaction funnel. The callback still receives abortController.signal
+        // for cooperative cancellation; cleanupHandles() explicitly disposes the API before closing
+        // the client, so cancelling early never owns the API lifetime through an SDK abort hook.
+        const api = this.#createApi(client);
         localApi = api;
         return await fn(api, abortController.signal);
       } finally {
@@ -378,6 +390,10 @@ export class LocalDaemonClient {
         clientType: "cli",
         connectTimeoutMs,
         reconnect: { enabled: false },
+        // DSH-07: the SDK default consoleLogger prints raw Error/objects to console.warn/error.
+        // Route every SDK diagnostic through the shared sanitized, length-capped, key-throttled
+        // logger; a successful connection/recovery below resets its throttle table.
+        logger: this.#sdkLogger,
         ...(endpoint.isOwnerIpc
           ? { transportFactory: createIpcTransportFactory(endpoint.socketPath ?? endpoint.endpoint) }
           : {}),
@@ -402,6 +418,8 @@ export class LocalDaemonClient {
         await client.close().catch(() => undefined);
         throw new Error("LocalDaemonClient connection was aborted or disposed.");
       }
+      // Healthy connection/recovery point: the next identical SDK failure logs immediately again.
+      this.#sdkLogger.reset();
       return client;
     };
     try {

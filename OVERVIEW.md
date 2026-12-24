@@ -9,11 +9,12 @@ stderr diagnostic inside the generated launcher passes a self-contained zero-dep
 `sanitizeLogText` funnel (email/Bearer/credential params/long secrets redacted before a 200-char
 cap; dispatch 100-C DSH-2), so launcher diagnostics never leak credential material.
 
-## Provider contract (Paseo >=0.22.2; SDK pins 0.22.3)
+## Provider contract (Paseo >=0.22.4; SDK pins 0.22.4)
 
-The plugin requires Paseo `>=0.22.2` (the development/release host runs `0.22.3`;
-`@getpaseo/plugin` and `@getpaseo/client` are pinned at `0.22.3`; the 0.22.2 and 0.22.3
-interfaces are byte-identical) and registers `dsh-managed`
+The plugin requires Paseo `>=0.22.4` (the development/release host runs `0.22.4`;
+`@getpaseo/plugin` and `@getpaseo/client` are pinned at `0.22.4`, with `@getpaseo/protocol`
+and `@getpaseo/relay` aligned in the lockfile; the manifest floor was raised to `>=0.22.4`
+by dispatch 207-C after the fleet was confirmed stable on 0.22.4) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
@@ -44,7 +45,7 @@ against the official `ProviderRegistration` contract:
   versions return `unknown`, never a throw. `installUrl` / `updateUrl` point at the public npm
   package page. **`update` is deliberately NOT implemented**: hosts have different install
   layouts, and an upgrade would interrupt running DSH sessions (including the orchestrator's
-  own). The manifest floor (`>=0.22.2`, dispatch 137-A C1) guarantees the host supports this field.
+own). The manifest floor (`>=0.22.4`, raised by dispatch 207-C; originally dispatch 137-A C1) guarantees the host supports this field.
 
 ## Mid-stream switch / resume notices (B-DSH-1, #13453)
 
@@ -82,6 +83,15 @@ schemas or relay E2EE, removing that heap load from every short-lived connection
 plugin calls lives on `DaemonClientCore`, so behavior is unchanged; the dual-track local endpoint
 resolution, owner-IPC credential boundary and one-shot stale-endpoint fallback described below all
 apply unchanged. The test injection type is `typeof createLeanHostClient`.
+
+DSH-07 (dispatch 207-C): `LocalDaemonClient` injects the shared `createSanitizedSdkLogger` from
+`server/local-daemon-connection.ts` into every lean client, so SDK diagnostics are redacted,
+length-capped and per-key throttled instead of flowing through the SDK default raw
+`consoleLogger`. Healthy connection/recovery calls `reset()`. `withPaseoApi` no longer passes its
+abortable per-call signal to `createPaseoApi` (the callback still receives it for cooperative
+cancellation); API teardown is explicit `dispose()` before `close()`, avoiding the SDK abort
+listener's bare `console.error`. The upstream SDK's own `console.error` fallback for API
+subscription cleanup remains an upstream boundary outside plugin-owned logs.
 
 ## User-facing notifications
 
@@ -438,19 +448,72 @@ no pre-response replay was observed, the dispatch precondition for enabling
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
 
-## SDK 0.22.3 pin (dependency alignment dispatch 154-A; originally dispatch 120-C; floor raised dispatch 137-A)
+## SDK 0.22.4 pin (dependency alignment dispatch 207-C; originally dispatch 120-C; floor raised dispatch 137-A/207-C)
 
-The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.3` (exactly
-upgraded from `0.22.2` by the dispatch 154-A release prerequisite; the two releases' interfaces
-are byte-identical), while
-`requirements.paseo` is `>=0.22.2` (dispatch 137-A C1, aligned with the shared `sync-gates.mjs`
-REQUIRED_PASEO; raised from the `>=0.22.0` floor of dispatch 100-C L-5). The development/release
-host already runs Paseo `0.22.3` (dispatch 154-A; dispatch 134-C corrected the stale "cage runs 0.22.1" narrative). Legacy
+The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.4` (exactly
+upgraded from `0.22.3` by dispatch 207-C DSH-01/AG-01/X-01; `package-lock.json` only moves
+`@getpaseo/{client,plugin,protocol,relay}` to `0.22.4`), while
+`requirements.paseo` is `>=0.22.4` (dispatch 207-C X-01, aligned with the shared `sync-gates.mjs`
+REQUIRED_PASEO; previously raised from `>=0.22.0` to `>=0.22.2` by dispatch 137-A C1). The
+development/release host already runs Paseo `0.22.4` (all four hosts confirmed stable on 0.22.4;
+dispatch 134-C corrected the stale "cage runs 0.22.1" narrative). Legacy
 `readLocalCredentialText` / `legacyLocalCredential` / `pid.sockPath` paths are retired in sync
 with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temporary type-only
 `zod-aot` dependency remains removed (upstream `0.22.1+` inlines `CompiledSchema`).
 
 ## Version notes
+
+### Unreleased（派单 207-C 集中根治；仅推 dev，版本保持 0.9.12，未发版）
+
+- **DSH-01 / X-01（SDK 0.22.4 对齐与底线）**：`package.json` 的 `@getpaseo/client`（runtime）与
+  `@getpaseo/plugin`（dev）精确升到 `0.22.4`；`npm install` 后 `package-lock.json` 仅
+  `@getpaseo/{client,plugin,protocol,relay}` 四包版本/解析地址/完整性变化，根 `dependencies` 仍只有
+  `@getpaseo/client`、`ws`、`yaml`，无测试/废弃依赖混入；`node_modules` 已安装对齐 0.22.4。
+  `paseo-plugin.json.requirements.paseo` 抬到 `>=0.22.4`；`sync-gates --apply` 同步共享门禁与
+  `local-daemon-connection.ts`（含 `createSanitizedSdkLogger`）。版本号保持 `0.9.12`，不改 tag/main、不装机。
+- **DSH-02（预发布更新命令与候选同源）**：`server/dsh-version.ts` 新增
+  `buildDshUpgradeCommand(target)` 并拆出 `DSH_NPM_PACKAGE`/`DSH_ALLOW_SCRIPTS`，`checkDshUpdates`
+  用本次 `resolveDshUpdateCandidate` 命中的精确 `decision.candidate` 生成
+  `npm i -g @deepseek-ai/dsh@<candidate> --allow-scripts=...`，不再在 `latest=rc.4/next=rc.5` 时写死
+  `@latest` 把用户装回 rc.4；保留 `--allow-scripts` 与「会打断会话、插件不代为执行」约束。稳定
+  `latest` 通知仍指向可安装的稳定候选，不误带 `next`。旧版本兼容的最低版本提示仍走
+  `DSH_UPGRADE_COMMAND`（`@latest`），`dsh-030-contract` 旧断言保持。
+- **DSH-03（上游 SDK 架构边界，未绕过）**：`runAcpProvider` 在 base connect 做一次能力探针
+  initialize，首个真实 `session.open` 又 `discardWarmProbe()` 后重新 `AcpRuntime.start`，是
+  `@getpaseo/plugin` 0.22.4 上游 SDK 的既有成本（冷首开实测 30.4–40.5s 的时间形状与之吻合）；
+  本仓坚持用户明确的「零空闲子进程、不后台预热」，不绕过 SDK 私有内部、不保留探针进程。消除
+  重复启动需上游提供跳过连接探针/复用探针的公开路径，届时再重新校准预算。
+- **DSH-04（单次 open 端到端预算对齐两阶段串行 initialize）**：新增导出
+  `MANAGED_DSH_INITIALIZE_PHASE_COUNT = 2`、`MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS = 45_000`、
+  `MANAGED_DSH_OPEN_SETUP_TIMEOUT_MS = 2 × 60_000 + 45_000 = 165_000ms`；未显式注入
+  `openSetupTimeoutMs` 时按 `2 × resolved startupTimeoutMs + 45_000` 计算（测试注入小
+  `startupTimeoutMs` 时同步缩放两阶段）。预算覆盖 base connect 探针 initialize（≤60s）+ 真实
+  session.open initialize/open（≤60s）+ 有界 setup（上一代 close 等待 ≤30s 与 proxy/patch 激活）。
+  仅约束本次 open 的等待，超时仍只结算一次 `failed` 并走既有有界 auto-close/清理；共享
+  base connect 始终使用自身完整 SDK 超时，不缩成发起者剩余预算（C2 回归保持）。
+- **DSH-05（升级千问任务返工硬止损 2 轮）**：`server/engine.ts` 新增同源
+  `maxFollowups(job) = job.escalation ? 2 : 3`；`followupJob` 入口、返回的 `limit` 与
+  `followup_limit_reached` 文案共用同一上限，升级任务第 3 次返工被拒（`limit:2`，提示主会话接手/
+  带跨主机规则按规则转标准 Gemini Neon），不修改计数/历史、不切模型、不新建子代理；旧 DeepSeek
+  任务仍允许并保留 3 次上限。升级标记持久化，重启后仍按 2 轮止损。
+- **DSH-06（half-open 探针租约与升级准入并发根治）**：`#admit` 在 `onAdmitted` 抛错的 catch 中
+  若 `picked.isProbe` 立即 `releaseProbe(modelId, params.jobId)` 并释放 admission；
+  `dispatchJob` 的升级准入以原任务 `escalation.fromJobId` 的 `#withJobLock` 包围「拿到锁后全量
+  重校验 + `#admit`」，锁顺序为 jobLock → selectionLock（与 `followupJob` 一致），消除预校验到
+  `onAdmitted` 之间被并发返工改回运行态的 TOCTOU；正常路径仍由 `onAdmitted` 在 selection lock
+  内二次核验 e/a/b/c。横扫同文件 `#withSelectionLock` 内核：只有 `#admit` 在 claim 探针后调用可抛
+  `onAdmitted`，另一处 `#pickCandidate` 仅同步返回候选，调用方既有各分支释放保持。补 half-open +
+  并发 followup 最坏时序对抗测试（旧代码租约泄漏 10 分钟、下一次合法升级误报 `probe_in_flight`）
+  与 onAdmitted 抛错释放探针回归。
+- **DSH-07（lean 连接注入共享脱敏限流 SDK logger + 安全停机）**：`LocalDaemonClient` 在构造时
+  取得同步母版的 `createSanitizedSdkLogger`（可注入测试替身），`#openClient` 传入
+  `logger: this.#sdkLogger`；正常连接/恢复（含已有 connected 快路径）调用 `reset()`。真实 SDK
+  logger 回归覆盖原始 Error/敏感对象/主目录/邮箱/Bearer/密钥脱敏、首条+每第 10 条节流与 recovery
+  重置。`withPaseoApi` 不再把可提前中止的 signal 传给 `createPaseoApi`（回调仍收到 signal 用于
+  协作取消），由显式 `api.dispose()`→`client.close()` 收尾，避免 SDK abort listener 裸
+  `console.error`；SDK 自身对订阅清理失败的 console.error 仍属上游残余边界。
+- **验证说明**：先红后绿证据、全量门禁日志与提交记录见
+  `artifacts/self-check-204/fix-207c/`（不入 Git）；本运行说明不宣称已发版、已装机或已完成线上实测。
 
 ### v0.9.12（2026-12-23）
 

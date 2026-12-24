@@ -12,8 +12,22 @@ export const MIN_DSH_VERSION = "0.3.0-rc.2";
  * koffi, node-pty and protobufjs. The list is unchanged for 0.3.0-rc.4 (rc.2 install tree +
  * rc.4 package audit, dispatch 32B §5.4).
  */
-export const DSH_UPGRADE_COMMAND =
-  "npm i -g @deepseek-ai/dsh@latest --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs";
+export const DSH_NPM_PACKAGE = "@deepseek-ai/dsh";
+export const DSH_ALLOW_SCRIPTS =
+  "@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs";
+
+/**
+ * Build the user-run upgrade command for an exact npm dist-tag or version. Update notifications
+ * pass their resolved `candidate` (DSH-02): a prerelease installed at rc.4 with `latest=rc.4` and
+ * `next=rc.5` must NOT be told to run `@latest`, which would reinstall rc.4 forever. The old
+ * minimum-version compatibility hint keeps `@latest` via DSH_UPGRADE_COMMAND below.
+ */
+export function buildDshUpgradeCommand(target: string): string {
+  const spec = target.trim() || "latest";
+  return `npm i -g ${DSH_NPM_PACKAGE}@${spec} --allow-scripts=${DSH_ALLOW_SCRIPTS}`;
+}
+
+export const DSH_UPGRADE_COMMAND = buildDshUpgradeCommand("latest");
 
 interface ParsedVersion {
   core: [number, number, number];

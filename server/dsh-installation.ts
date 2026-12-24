@@ -5,7 +5,7 @@ import type {
   ProviderUpdateCheck,
   ProviderUpdateCheckContext,
 } from "@getpaseo/plugin/server/provider";
-import { DSH_UPGRADE_COMMAND, parseDshVersion, resolveDshUpdateCandidate } from "./dsh-version.ts";
+import { buildDshUpgradeCommand, parseDshVersion, resolveDshUpdateCandidate } from "./dsh-version.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
 
 /**
@@ -269,6 +269,6 @@ export async function checkDshUpdates(
   return {
     status: "available",
     versions: [decision.candidate],
-    message: `发现新版本 ${decision.candidate}；升级可运行 ${DSH_UPGRADE_COMMAND}（会打断运行中的 DSH 会话，插件不代为执行）`,
+    message: `发现新版本 ${decision.candidate}；升级可运行 ${buildDshUpgradeCommand(decision.candidate)}（会打断运行中的 DSH 会话，插件不代为执行）`,
   };
 }

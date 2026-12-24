@@ -78,12 +78,16 @@ export interface ManagedDshProviderOptions {
    */
   closeWaiterTimeoutMs?: number;
   /**
-   * End-to-end budget for ONE session.open setup: previous-close wait → base connect →
-   * proxy/patch activation → dispatch → session.ready. The SDK's `call()` for session/new /
-   * session/load only races transport close (no deadline), so an alive-but-unresponsive child
-   * would otherwise hang the open indefinitely. Defaults to the resolved startupTimeoutMs
-   * (production semantics unchanged); tests inject a tiny positive value. On expiry the open
-   * fails honestly via cleanupOpenFailure (+ startAutoClose when already dispatched).
+   * End-to-end budget for ONE session.open setup: previous-close wait → base connect proof
+   * initialize (phase 1) → proxy/patch activation → real session.open initialize + open
+   * (phase 2) → session.ready. The SDK's two AcpRuntime.start calls run serially, each with its
+   * own `startupTimeoutMs` initialize budget, so this total defaults to
+   * `2 × resolved startupTimeoutMs + MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS` (DSH-04). It bounds
+   * ONLY this open's own wait; the shared base connect keeps its own full SDK timeout (C2).
+   * The SDK's `call()` for session/new / session/load only races transport close (no deadline),
+   * so an alive-but-unresponsive child would otherwise hang the open indefinitely. Tests may
+   * inject a tiny positive value. On expiry the open fails honestly once via cleanupOpenFailure
+   * (+ startAutoClose when already dispatched) with bounded cleanup.
    */
   openSetupTimeoutMs?: number;
 }
@@ -277,6 +281,17 @@ const AUTO_ACCEPT_KEY = "auto_accept";
 // Windows `dsh.cmd --profile acp` cold-start handshake (initialize + catalog /
 // session.open) can exceed 10s under load; give it a full 60s buffer.
 export const MANAGED_DSH_STARTUP_TIMEOUT_MS = 60_000;
+
+// DSH-04: the real SDK runs TWO serial initialize phases per first open — the base-connect
+// capability probe (`runAcpProvider.connect` → AcpRuntime.start) and the real session.open
+// (`discardWarmProbe()` → second AcpRuntime.start → initialize + session). Each gets its own
+// `startupTimeoutMs` (60s) budget. The plugin's open budget must cover both legal phases plus a
+// bounded setup allowance (previous-close wait ≤30s, proxy/patch fs activation and bookkeeping)
+// instead of stopping an open that the SDK is still entitled to complete.
+export const MANAGED_DSH_INITIALIZE_PHASE_COUNT = 2;
+export const MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS = 45_000;
+export const MANAGED_DSH_OPEN_SETUP_TIMEOUT_MS =
+  MANAGED_DSH_STARTUP_TIMEOUT_MS * MANAGED_DSH_INITIALIZE_PHASE_COUNT + MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS;
 
 // Bounded wait for a previous generation's close confirmation before a same-id reopen dispatches.
 // Kept well below the open end-to-end budget so a stuck previous generation fails the reopen
@@ -597,12 +612,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     typeof options.closeWaiterTimeoutMs === "number" && Number.isFinite(options.closeWaiterTimeoutMs) && options.closeWaiterTimeoutMs > 0
       ? options.closeWaiterTimeoutMs
       : CLOSE_WAITER_TIMEOUT_MS;
-  // End-to-end open budget defaults to the SAME startupTimeoutMs the SDK uses for initialize, so
-  // production semantics stay aligned; an injected startupTimeoutMs (loaded-machine E2E) scales it.
+  // DSH-04: default open budget covers SDK's two serial initialize phases (base probe + real
+  // session.open, each bounded by startupTimeoutMs) plus bounded setup (close-wait/proxy/patch).
+  // An injected startupTimeoutMs scales both phases coherently; an explicit openSetupTimeoutMs
+  // still wins for timing tests. Never use this initiator budget to shorten shared base connect.
   const openSetupTimeoutMs =
     typeof options.openSetupTimeoutMs === "number" && Number.isFinite(options.openSetupTimeoutMs) && options.openSetupTimeoutMs > 0
       ? options.openSetupTimeoutMs
-      : startupTimeoutMs;
+      : startupTimeoutMs * MANAGED_DSH_INITIALIZE_PHASE_COUNT + MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS;
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
