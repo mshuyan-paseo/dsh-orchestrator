@@ -3530,6 +3530,947 @@
    "options": {
     "redactEmails": true
    }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-please",
+   "input": "SMTP rejected alice@example.com-please",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]-please"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-sentence-period",
+   "input": "SMTP rejected alice@example.com-please.",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]-please."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-oncall",
+   "input": "user@example.com-oncall",
+   "mustNotContain": [
+    "user",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]-oncall"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-2fa",
+   "input": "alice@example.com-2fa",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]-2fa"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-double-hyphen-retry",
+   "input": "contact alice@example.com--retry",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]--retry"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-multiword",
+   "input": "contact alice@example.com-please-again",
+   "mustNotContain": [
+    "alice",
+    "example.com"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]-please-again"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-other-tld",
+   "input": "alice@example.co-please",
+   "mustNotContain": [
+    "alice",
+    "example.co",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]-please"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-domain-preserved",
+   "input": "contact alice@my-domain.com now",
+   "mustNotContain": [
+    "alice",
+    "my-domain.com",
+    "my-domain"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-subdomain-preserved",
+   "input": "contact alice@sub-1.my-host.co.uk now",
+   "mustNotContain": [
+    "alice",
+    "sub-1.my-host.co.uk",
+    "sub-1",
+    "my-host"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-punycode-label-hyphen-preserved",
+   "input": "contact alice@xn--bcher-kva.example now",
+   "mustNotContain": [
+    "alice",
+    "xn--bcher-kva.example",
+    "xn--bcher-kva",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-punycode-tld-hyphen-preserved",
+   "input": "contact alice@example.xn--fiqs8s now",
+   "mustNotContain": [
+    "alice",
+    "example.xn--fiqs8s",
+    "xn--fiqs8s"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-hyphen-suffix-cjk",
+   "input": "contact alice@example.com-请联系",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]-请联系"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-ascii-label-cn",
+   "input": "contact alice@example.中国 now",
+   "mustNotContain": [
+    "alice",
+    "example.中国",
+    "中国"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-ascii-label-gongsi",
+   "input": "contact alice@example.公司 now",
+   "mustNotContain": [
+    "alice",
+    "example.公司",
+    "公司"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-ascii-label-rf",
+   "input": "contact alice@example.рф now",
+   "mustNotContain": [
+    "alice",
+    "example.рф",
+    "рф"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-sub-gongsi",
+   "input": "contact alice@sub.例子.公司 now",
+   "mustNotContain": [
+    "alice",
+    "sub.例子.公司",
+    "例子",
+    "公司"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-latin-label-gongsi",
+   "input": "contact alice@münchen.公司 now",
+   "mustNotContain": [
+    "alice",
+    "münchen.公司",
+    "münchen",
+    "公司"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-sub-ascii-gongsi",
+   "input": "contact alice@sub.example.公司 now",
+   "mustNotContain": [
+    "alice",
+    "sub.example.公司",
+    "sub.example",
+    "example",
+    "公司"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-ascii-tld-cjk-adjacent",
+   "input": "alice@例子.com了解详情",
+   "mustNotContain": [
+    "alice",
+    "例子.com",
+    "例子",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]了解详情"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-prose-swallow",
+   "input": "联系 alice@例子.公司失败",
+   "mustNotContain": [
+    "alice",
+    "例子.公司",
+    "例子",
+    "公司"
+   ],
+   "mustContain": [
+    "联系 [邮箱已隐藏]失败"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-wangluo",
+   "input": "alice@例子.网络优化",
+   "mustNotContain": [
+    "alice",
+    "例子.网络",
+    "例子",
+    "网络"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]优化"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-zhongwenwang",
+   "input": "alice@例子.中文网很好",
+   "mustNotContain": [
+    "alice",
+    "例子.中文网",
+    "例子",
+    "中文网"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]很好"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-woaini",
+   "input": "alice@例子.我爱你世界",
+   "mustNotContain": [
+    "alice",
+    "例子.我爱你",
+    "例子",
+    "我爱你"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]世界"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-jigou",
+   "input": "alice@例子.机构公告",
+   "mustNotContain": [
+    "alice",
+    "例子.机构",
+    "例子",
+    "机构"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]公告"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-xianggang",
+   "input": "alice@例子.香港消息",
+   "mustNotContain": [
+    "alice",
+    "例子.香港",
+    "例子",
+    "香港"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]消息"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-taiwan",
+   "input": "alice@例子.台灣通知",
+   "mustNotContain": [
+    "alice",
+    "例子.台灣",
+    "例子",
+    "台灣"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]通知"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-prefix-cn",
+   "input": "alice@example.中国移动",
+   "mustNotContain": [
+    "alice",
+    "example.中国",
+    "example",
+    "中国"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]移动"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cjk-tld-prefix-gongsi",
+   "input": "alice@例子.公司网络",
+   "mustNotContain": [
+    "alice",
+    "例子.公司",
+    "例子",
+    "公司"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]网络"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-devanagari",
+   "input": "contact alice@example.भारत now",
+   "mustNotContain": [
+    "alice",
+    "example.भारत",
+    "भारत"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-cn-fullstop",
+   "input": "contact alice@example.中国。谢谢",
+   "mustNotContain": [
+    "alice",
+    "example.中国",
+    "中国"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]。谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-ascii-tld-dot-cjk-prose",
+   "input": "alice@example.com.谢谢",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "example"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏].谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-idn-sub-ascii-prose-swallow",
+   "input": "联系 alice@sub.example.公司失败",
+   "mustNotContain": [
+    "alice",
+    "sub.example.公司",
+    "sub.example",
+    "公司"
+   ],
+   "mustContain": [
+    "联系 [邮箱已隐藏]失败"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-hash",
+   "input": "alice#tag@example.com",
+   "mustNotContain": [
+    "alice#tag@example.com",
+    "alice",
+    "tag@example.com",
+    "#tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-slash",
+   "input": "alice/tag@example.com",
+   "mustNotContain": [
+    "alice/tag@example.com",
+    "alice",
+    "tag@example.com",
+    "/tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-equals",
+   "input": "alice=tag@example.com",
+   "mustNotContain": [
+    "alice=tag@example.com",
+    "alice",
+    "tag@example.com",
+    "=tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-tilde",
+   "input": "alice~tag@example.com",
+   "mustNotContain": [
+    "alice~tag@example.com",
+    "alice",
+    "tag@example.com",
+    "~tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-ampersand",
+   "input": "alice&bob@example.com",
+   "mustNotContain": [
+    "alice&bob@example.com",
+    "alice",
+    "bob@example.com",
+    "&bob"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-double-bang",
+   "input": "alice!!@example.com",
+   "mustNotContain": [
+    "alice!!@example.com",
+    "alice",
+    "alice!",
+    "alice!!@"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-dollar",
+   "input": "alice$tag@example.com",
+   "mustNotContain": [
+    "alice$tag@example.com",
+    "alice",
+    "$tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-star",
+   "input": "alice*tag@example.com",
+   "mustNotContain": [
+    "alice*tag@example.com",
+    "alice",
+    "*tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-question",
+   "input": "alice?tag@example.com",
+   "mustNotContain": [
+    "alice?tag@example.com",
+    "alice",
+    "?tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-caret",
+   "input": "alice^tag@example.com",
+   "mustNotContain": [
+    "alice^tag@example.com",
+    "alice",
+    "^tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-backtick",
+   "input": "alice`tag@example.com",
+   "mustNotContain": [
+    "alice`tag@example.com",
+    "alice",
+    "`tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-braces",
+   "input": "alice{tag}@example.com",
+   "mustNotContain": [
+    "alice{tag}@example.com",
+    "alice",
+    "{tag}"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-pipe",
+   "input": "alice|tag@example.com",
+   "mustNotContain": [
+    "alice|tag@example.com",
+    "alice",
+    "|tag"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-atext-all-punctuation",
+   "input": "alice!#$%&'*+-/=?^_`{|}~tag@example.com",
+   "mustNotContain": [
+    "alice!#$%&'*+-/=?^_`{|}~tag@example.com",
+    "alice",
+    "tag@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-wrapper-double-quoted-bold",
+   "input": "\"**alice@example.com.**\"",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "**alice"
+   ],
+   "mustContain": [
+    "\"**[邮箱已隐藏].**\""
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-wrapper-single-star",
+   "input": "*alice@example.com*",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "*alice"
+   ],
+   "mustContain": [
+    "*[邮箱已隐藏]*"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-quoted-local-smith",
+   "input": "contact \"alice smith\"@example.com now",
+   "mustNotContain": [
+    "alice",
+    "smith",
+    "alice smith",
+    "example.com"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-quoted-local-ops",
+   "input": "\"alice ops\"@example.com",
+   "mustNotContain": [
+    "alice",
+    "ops",
+    "alice ops",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-quoted-local-sentence-period",
+   "input": "SMTP rejected \"alice ops\"@example.com.",
+   "mustNotContain": [
+    "alice",
+    "ops",
+    "alice ops",
+    "example.com"
+   ],
+   "mustContain": [
+    "SMTP rejected [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-local",
+   "input": "用户@example.com",
+   "mustNotContain": [
+    "用户@example.com",
+    "用户",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-prose-prefix-ascii-local",
+   "input": "请联系alice@example.com。",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "联系alice"
+   ],
+   "mustContain": [
+    "请联系[邮箱已隐藏]。"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-prose-suffix-ascii-local",
+   "input": "邮箱alice@example.com提示",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "邮箱alice"
+   ],
+   "mustContain": [
+    "邮箱[邮箱已隐藏]提示"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-space-context",
+   "input": "请联系 用户@example.com 核对",
+   "mustNotContain": [
+    "用户@example.com",
+    "用户",
+    "example.com"
+   ],
+   "mustContain": [
+    "请联系 [邮箱已隐藏] 核对"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-dotted-mixed",
+   "input": "用户.name@example.com",
+   "mustNotContain": [
+    "用户.name@example.com",
+    "用户",
+    "name@example.com",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-plus-tag",
+   "input": "用户+tag@example.com",
+   "mustNotContain": [
+    "用户+tag@example.com",
+    "用户",
+    "tag@example.com",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-digits",
+   "input": "订单123@example.com",
+   "mustNotContain": [
+    "订单123@example.com",
+    "订单",
+    "123@example.com",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-cjk-idn-domain",
+   "input": "用户@例子.公司",
+   "mustNotContain": [
+    "用户@例子.公司",
+    "用户",
+    "例子",
+    "公司"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-mixed-suffix",
+   "input": "alice用户@example.com",
+   "mustNotContain": [
+    "alice",
+    "用户",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d217-email-eai-mixed-plus-cjk",
+   "input": "alice+用户@example.com",
+   "mustNotContain": [
+    "alice",
+    "用户",
+    "example.com"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
   }
  ]
 }

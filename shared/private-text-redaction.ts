@@ -877,14 +877,6 @@ function isLatinLetterCode(code: number): boolean {
   );
 }
 
-function isEmailLocalChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45 || isLatinLetterCode(code);
-}
-
-function isEmailDomainChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 45 || isLatinLetterCode(code);
-}
-
 /**
  * File/asset extensions that look like an alphabetic TLD but are never an email TLD in practice.
  * Keeps ordinary filenames such as `icon@2x.webp`, `banner@3x.png` or `app@2x.js` readable without
@@ -910,55 +902,228 @@ const NON_EMAIL_ASSET_TLDS = new Set([
 const EMAIL_VERSION_LIKE_DOMAIN_RE = /(?:^|[.-])v?\d+(?:\.\d+){2,}(?:-[0-9A-Za-z.-]+)?$/i;
 
 const UNICODE_LETTER_RE = /^\p{L}$/u;
+const UNICODE_MARK_RE = /^\p{M}$/u;
+const LATIN_SCRIPT_RE = /^\p{Script=Latin}$/u;
+const HAN_SCRIPT_RE = /^\p{Script=Han}$/u;
 const IDN_PUNYCODE_TLD_RE = /^xn--[a-z0-9-]{2,}$/i;
 const ASCII_TLD_RE = /^[a-z]{2,}$/i;
 
-/** True when every code point is a non-ASCII Unicode letter and there are at least two. */
-function isPureUnicodeLetterLabel(label: string): boolean {
-  let count = 0;
-  for (const ch of label) {
-    const cp = ch.codePointAt(0) as number;
-    if (cp <= 0x7f || !UNICODE_LETTER_RE.test(ch)) return false;
-    count += 1;
+/**
+ * Common delegated Chinese/Han IDN TLDs (dispatch 217-M). Han prose has no word delimiters, so a
+ * Han TLD label is resolved by LONGEST known prefix: `例子.公司失败` masks `alice@例子.公司` and
+ * leaves the diagnostic word `失败` outside the placeholder. Non-Han pure-Unicode TLDs (рф, भारत,
+ * …) do not use this table; they run to the normal non-letter boundary of their label.
+ */
+const KNOWN_CJK_TLDS: readonly string[] = [
+  "中国", "公司", "网络", "集团", "商城", "政务", "公益", "网址", "机构", "信息", "在线", "中文网",
+  "移动", "娱乐", "游戏", "商店", "购物", "商标", "我爱你", "手机", "世界", "餐厅", "招聘", "香港",
+  "台湾", "台灣", "澳門", "新加坡", "佛山", "广东", "慈善", "八卦", "新闻", "微博", "时尚", "健康", "测试",
+];
+const KNOWN_CJK_TLDS_BY_LENGTH = KNOWN_CJK_TLDS.slice().sort((a, b) => b.length - a.length);
+const MAX_QUOTED_LOCAL_LENGTH = 128;
+
+interface EmailCodePointInfo {
+  cp: number;
+  ch: string;
+  start: number;
+}
+
+function isAsciiAlphaNumericCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function readEmailCodePointAt(text: string, index: number): EmailCodePointInfo {
+  const first = text.charCodeAt(index);
+  if (first >= 0xd800 && first <= 0xdbff && index + 1 < text.length) {
+    const second = text.charCodeAt(index + 1);
+    if (second >= 0xdc00 && second <= 0xdfff) {
+      const cp = ((first - 0xd800) << 10) + (second - 0xdc00) + 0x10000;
+      return { cp, ch: String.fromCodePoint(cp), start: index };
+    }
   }
-  return count >= 2;
+  return { cp: first, ch: text.charAt(index), start: index };
+}
+
+function readEmailCodePointBefore(text: string, index: number): EmailCodePointInfo {
+  const second = text.charCodeAt(index - 1);
+  if (second >= 0xdc00 && second <= 0xdfff && index >= 2) {
+    const first = text.charCodeAt(index - 2);
+    if (first >= 0xd800 && first <= 0xdbff) {
+      const cp = ((first - 0xd800) << 10) + (second - 0xdc00) + 0x10000;
+      return { cp, ch: String.fromCodePoint(cp), start: index - 2 };
+    }
+  }
+  return { cp: second, ch: text.charAt(index - 1), start: index - 1 };
+}
+
+function isUnicodeLetterCodePoint(info: EmailCodePointInfo): boolean {
+  return info.cp > 0x7f && UNICODE_LETTER_RE.test(info.ch);
+}
+
+function isUnicodeMarkCodePoint(info: EmailCodePointInfo): boolean {
+  return info.cp > 0x7f && UNICODE_MARK_RE.test(info.ch);
 }
 
 /**
- * Validate the semantic domain AFTER trailing punctuation/hyphens have been trimmed. Requires at
- * least two non-empty labels and a plausible email TLD: 2+ ASCII letters that are not a known
- * asset/file extension, a punycode `xn--…` label, or a pure non-ASCII letter IDN TLD. Numeric
- * intermediate labels are allowed (`163.com`, `360.cn`, `139.com`); package versions are rejected.
+ * Non-Latin Unicode letters (Han, Cyrillic, Devanagari, Arabic, …) used to keep EAI local parts
+ * apart from Chinese prose glued to an ASCII local part. Latin-1/Latin Extended letters (josé,
+ * münchen, Üser) belong to the Latin local/domain alphabet and never trigger this boundary.
  */
-function isValidEmailDomain(domain: string): boolean {
-  if (domain.length === 0) return false;
-  if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) return false;
-  const labels = domain.split(".");
-  if (labels.length < 2) return false;
-  for (let i = 0; i < labels.length; i += 1) {
-    if (labels[i].length === 0) return false;
+function isNonLatinUnicodeLetter(info: EmailCodePointInfo): boolean {
+  if (info.cp <= 0x7f) return false;
+  if (isLatinLetterCode(info.cp)) return false;
+  if (!UNICODE_LETTER_RE.test(info.ch)) return false;
+  return !LATIN_SCRIPT_RE.test(info.ch);
+}
+
+function isLatinScriptCodePoint(info: EmailCodePointInfo): boolean {
+  if (info.cp <= 0x7f) return true;
+  if (isLatinLetterCode(info.cp)) return true;
+  return LATIN_SCRIPT_RE.test(info.ch);
+}
+
+/* ---- local part: RFC 5322 dot-atom atext, quoted-string, RFC 6531 EAI ---- */
+
+/** RFC 5322 local core: alphanumerics, the historical `._%+-` set and Latin letters. */
+function isEmailLocalCoreCode(code: number): boolean {
+  return isAsciiAlphaNumericCode(code) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45 || isLatinLetterCode(code);
+}
+
+/**
+ * Remaining RFC 5322 atext punctuation (`! # $ & ' * / = ? ^ ` { | } ~`). These are accepted
+ * INSIDE a local part (glued to core characters) but are trimmed when they only lead the scanned
+ * run, so external Markdown/code/quote wrappers such as `**alice@…`, `` `alice@… `` or `'alice@…`
+ * are never swallowed as part of the local part.
+ */
+function isEmailAtextExtraCode(code: number): boolean {
+  switch (code) {
+    case 33: // !
+    case 35: // #
+    case 36: // $
+    case 38: // &
+    case 39: // '
+    case 42: // *
+    case 47: // /
+    case 61: // =
+    case 63: // ?
+    case 94: // ^
+    case 96: // `
+    case 123: // {
+    case 124: // |
+    case 125: // }
+    case 126: // ~
+      return true;
+    default:
+      return false;
   }
-  const tld = labels[labels.length - 1];
-  if (ASCII_TLD_RE.test(tld)) return !NON_EMAIL_ASSET_TLDS.has(tld.toLowerCase());
-  if (IDN_PUNYCODE_TLD_RE.test(tld)) return true;
-  return isPureUnicodeLetterLabel(tld);
 }
 
-function isUnicodeIdnDomainChar(ch: string): boolean {
-  if (ch === "." || ch === "-") return true;
-  const cp = ch.codePointAt(0) as number;
-  if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) return true;
-  if (isLatinLetterCode(cp)) return true;
-  return cp > 0x7f && UNICODE_LETTER_RE.test(ch);
+function isOrdinaryEmailLocalCodePoint(info: EmailCodePointInfo): boolean {
+  if (info.cp <= 0x7f) return isEmailLocalCoreCode(info.cp) || isEmailAtextExtraCode(info.cp);
+  return isLatinLetterCode(info.cp) || isUnicodeLetterCodePoint(info) || isUnicodeMarkCodePoint(info);
 }
 
-function scanUnicodeDomainEnd(text: string, from: number): number {
+/**
+ * Find the opening quote of an RFC 5322 quoted-string local part whose closing quote is directly
+ * before `@`. Only paired, non-empty, printable content up to a reasonable bound qualifies;
+ * backslash-escaped quotes inside the content are skipped.
+ */
+function findQuotedEmailLocalStart(text: string, closingQuoteIndex: number, floor: number): number {
+  const lowerBound = Math.max(floor, closingQuoteIndex - MAX_QUOTED_LOCAL_LENGTH - 2);
+  let i = closingQuoteIndex - 1;
+  while (i >= lowerBound) {
+    if (text.charCodeAt(i) === 34) {
+      let backslashes = 0;
+      let j = i - 1;
+      while (j >= floor && text.charCodeAt(j) === 92) {
+        backslashes += 1;
+        j -= 1;
+      }
+      if (backslashes % 2 === 0) {
+        const content = text.slice(i + 1, closingQuoteIndex);
+        if (content.length === 0 || content.length > MAX_QUOTED_LOCAL_LENGTH) return -1;
+        if (content.trim().length === 0) return -1;
+        if (/[\u0000-\u001f\u007f]/.test(content)) return -1;
+        return i;
+      }
+    }
+    i -= 1;
+  }
+  return -1;
+}
+
+/**
+ * EAI boundary (dispatch 217-M / 216-Z1-01). When a scanned run begins with non-Latin Unicode
+ * (CJK prose such as `请联系alice@example.com` or `邮箱alice@example.com提示`) and is directly
+ * followed by an ASCII/Latin letter with no separator, the leading Unicode run is surrounding
+ * prose, not part of the ASCII local part. When Unicode is adjacent to `@`, or is joined to the
+ * ASCII suffix by a separator (`用户.name`, `用户+tag`) or by digits (`订单123`), it is a
+ * pure/mixed EAI local part and stays inside the mask.
+ */
+function adjustEaiEmailLocalStart(text: string, rawStart: number, at: number): number {
+  if (rawStart >= at) return rawStart;
+  if (isNonLatinUnicodeLetter(readEmailCodePointBefore(text, at))) return rawStart;
+  if (!isNonLatinUnicodeLetter(readEmailCodePointAt(text, rawStart))) return rawStart;
+  let pos = rawStart;
+  while (pos < at) {
+    const info = readEmailCodePointAt(text, pos);
+    if (!isNonLatinUnicodeLetter(info) && !isUnicodeMarkCodePoint(info)) break;
+    pos += info.ch.length;
+  }
+  if (pos >= at) return rawStart;
+  const next = readEmailCodePointAt(text, pos);
+  if (isAsciiLetter(next.ch) || (isUnicodeLetterCodePoint(next) && !isNonLatinUnicodeLetter(next))) {
+    return pos;
+  }
+  return rawStart;
+}
+
+/**
+ * Scan the local part to the left of `@`. Ordinary dot-atom/EAI runs are collected right-to-left
+ * and leading atext punctuation (external wrappers) is trimmed. A directly adjacent closing double
+ * quote selects a paired quoted-string local part instead.
+ */
+function scanEmailLocalStart(text: string, at: number, last: number): number {
+  if (at <= last) return at;
+  const prev = readEmailCodePointBefore(text, at);
+  if (prev.cp === 34) {
+    const quotedStart = findQuotedEmailLocalStart(text, at - 1, last);
+    return quotedStart >= 0 ? quotedStart : at;
+  }
+  let rawStart = at;
+  while (rawStart > last) {
+    const info = readEmailCodePointBefore(text, rawStart);
+    if (!isOrdinaryEmailLocalCodePoint(info)) break;
+    rawStart = info.start;
+  }
+  while (rawStart < at) {
+    const info = readEmailCodePointAt(text, rawStart);
+    if (!isEmailAtextExtraCode(info.cp)) break;
+    rawStart += info.ch.length;
+  }
+  if (rawStart >= at) return at;
+  return adjustEaiEmailLocalStart(text, rawStart, at);
+}
+
+/* ---- domain: unified label/script scanner + TLD resolution ---- */
+
+function isEmailDomainCodePoint(info: EmailCodePointInfo): boolean {
+  if (info.cp <= 0x7f) return isAsciiAlphaNumericCode(info.cp) || info.cp === 46 || info.cp === 45;
+  return isUnicodeLetterCodePoint(info) || isUnicodeMarkCodePoint(info);
+}
+
+/**
+ * Maximal raw domain run from `from`: every label may contain ASCII letters/digits/hyphens,
+ * dots and Unicode IDN letters/marks (Latin Extended, Han, Cyrillic, Devanagari, …). The run is
+ * deliberately collected in one pass regardless of which script its first label uses; label and
+ * script boundaries are resolved semantically afterwards.
+ */
+function scanEmailDomainRawEnd(text: string, from: number): number {
   let end = from;
   while (end < text.length) {
-    const cp = text.codePointAt(end) as number;
-    const ch = String.fromCodePoint(cp);
-    if (!isUnicodeIdnDomainChar(ch)) break;
-    end += ch.length;
+    const info = readEmailCodePointAt(text, end);
+    if (!isEmailDomainCodePoint(info)) break;
+    end += info.ch.length;
   }
   return end;
 }
@@ -975,13 +1140,166 @@ function trimEmailTrailingPunctuation(text: string, from: number, end: number): 
 }
 
 /**
- * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Matches
- * local@domain.tld where the domain ends in a valid email TLD. Trailing `.` / `-` punctuation is
- * trimmed from the scanned domain BEFORE TLD validation and never consumed by the mask, so
- * `alice@example.com.`, `alice@example.com...`, `alice@example.com-`, Markdown/code/angle/paren
- * wrappers and CJK-adjacent addresses are masked while preserving every external character.
- * Local parts may be long and include `+` tags / Latin letters / interior apostrophes; domains
- * may include subdomains and punycode or pure-Unicode IDN labels.
+ * True when every code point is a non-ASCII Unicode letter or combining mark with at least two
+ * letters (`рф`, `भारत`, `公司`, …). Marks are allowed so Indic/Arabic IDN labels validate.
+ */
+function isPureUnicodeIdnLabel(label: string): boolean {
+  let letters = 0;
+  for (const ch of label) {
+    const cp = ch.codePointAt(0) as number;
+    if (cp <= 0x7f) return false;
+    if (UNICODE_LETTER_RE.test(ch)) {
+      letters += 1;
+      continue;
+    }
+    if (UNICODE_MARK_RE.test(ch)) continue;
+    return false;
+  }
+  return letters >= 2;
+}
+
+function containsHanScript(label: string): boolean {
+  for (const ch of label) {
+    if (HAN_SCRIPT_RE.test(ch)) return true;
+  }
+  return false;
+}
+
+/** Longest known Chinese/Han TLD that prefixes `label` (0 when none matches). */
+function matchKnownCjkTldPrefix(label: string): number {
+  for (const tld of KNOWN_CJK_TLDS_BY_LENGTH) {
+    if (label.startsWith(tld)) return tld.length;
+  }
+  return 0;
+}
+
+/**
+ * Validate a semantic domain candidate ending at `startEnd` and return the final consumed end
+ * (which may be shorter than the candidate):
+ *   - ASCII TLD: 2+ letters, not an asset extension and not a SemVer/package-version domain;
+ *   - punycode `xn--…` TLD: valid as-is;
+ *   - any other TLD label containing `-` is not punycode: roll the domain boundary back to just
+ *     before the FIRST `-` of that TLD candidate (`example.com-please` -> `example.com`, leaving
+ *     `-please` outside) and re-validate; this keeps `my-domain.com`, `sub-1.my-host.co.uk` and
+ *     `xn--bcher-kva.example` whole while never letting a valid TLD leak behind `-word`;
+ *   - pure Unicode TLD: Han labels use longest known-prefix truncation so following prose is
+ *     preserved; unknown Han tails prefer the shorter valid domain before the separating dot
+ *     (`example.com.谢谢` -> mask `alice@example.com`, keep `.谢谢`) and otherwise stay whole;
+ *     non-Han Unicode TLDs (рф, भारत) are accepted whole to the label boundary.
+ */
+function validateEmailDomainEnd(text: string, domainStart: number, startEnd: number): number {
+  let end = startEnd;
+  let fallbackWholeEnd = -1;
+  while (end > domainStart) {
+    const domain = text.slice(domainStart, end);
+    const labels = domain.split(".");
+    if (labels.length < 2) break;
+    let hasEmptyLabel = false;
+    for (let i = 0; i < labels.length; i += 1) {
+      if (labels[i].length === 0) {
+        hasEmptyLabel = true;
+        break;
+      }
+    }
+    if (hasEmptyLabel) break;
+    const tld = labels[labels.length - 1];
+    const tldStart = end - tld.length;
+    if (ASCII_TLD_RE.test(tld)) {
+      if (NON_EMAIL_ASSET_TLDS.has(tld.toLowerCase())) break;
+      if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) break;
+      return end;
+    }
+    if (IDN_PUNYCODE_TLD_RE.test(tld)) {
+      if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) break;
+      return end;
+    }
+    const hyphenIndex = tld.indexOf("-");
+    if (hyphenIndex >= 0) {
+      if (hyphenIndex === 0) break;
+      end = tldStart + hyphenIndex;
+      continue;
+    }
+    if (isPureUnicodeIdnLabel(tld)) {
+      if (containsHanScript(tld)) {
+        const matchedLength = matchKnownCjkTldPrefix(tld);
+        if (matchedLength > 0) {
+          const matchedEnd = tldStart + matchedLength;
+          if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(text.slice(domainStart, matchedEnd))) break;
+          return matchedEnd;
+        }
+        if (tldStart > domainStart && text.charCodeAt(tldStart - 1) === 46) {
+          if (fallbackWholeEnd < 0) fallbackWholeEnd = end;
+          end = tldStart - 1;
+          continue;
+        }
+        if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) break;
+        return end;
+      }
+      if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) break;
+      return end;
+    }
+    break;
+  }
+  if (fallbackWholeEnd >= 0 && !EMAIL_VERSION_LIKE_DOMAIN_RE.test(text.slice(domainStart, fallbackWholeEnd))) {
+    return fallbackWholeEnd;
+  }
+  return -1;
+}
+
+/**
+ * Resolve the semantic end of a raw scanned domain (dispatch 217-M):
+ *   1. trim trailing `.` / `-` punctuation;
+ *   2. inspect the final label by script: an ASCII/Latin label stops at the first non-Latin
+ *      character (`例子.com了解详情` -> `例子.com`, leaving `了解详情`), while a non-Latin label
+ *      stops before trailing ASCII/Latin characters (`example.рфtest` -> `example.рф`, `test`);
+ *   3. drop trailing `.`/`-` created by that script cut, then validate/resolve the TLD.
+ * Returns -1 when no valid email domain exists.
+ */
+function resolveEmailDomainEnd(text: string, domainStart: number, rawEnd: number): number {
+  let end = trimEmailTrailingPunctuation(text, domainStart, rawEnd);
+  if (end <= domainStart) return -1;
+  let labelStart = domainStart;
+  for (let i = end - 1; i >= domainStart; i -= 1) {
+    if (text.charCodeAt(i) === 46) {
+      labelStart = i + 1;
+      break;
+    }
+  }
+  let cut = labelStart;
+  let scriptMode = 0; // 0 = unset, 1 = ASCII/Latin, 2 = other Unicode script
+  while (cut < end) {
+    const info = readEmailCodePointAt(text, cut);
+    let scriptClass: number;
+    if (isUnicodeMarkCodePoint(info)) {
+      // Combining marks belong to the preceding base script (Devanagari matras stay with भारत;
+      // a decomposed Latin accent stays with its Latin label).
+      scriptClass = scriptMode === 0 ? 2 : scriptMode;
+    } else if (isLatinScriptCodePoint(info)) {
+      scriptClass = 1;
+    } else {
+      scriptClass = 2;
+    }
+    if (scriptMode === 0) scriptMode = scriptClass;
+    else if (scriptClass !== scriptMode) break;
+    cut += info.ch.length;
+  }
+  let semanticEnd = cut;
+  while (semanticEnd > labelStart) {
+    const c = text.charCodeAt(semanticEnd - 1);
+    if (c === 46 || c === 45) semanticEnd -= 1;
+    else break;
+  }
+  if (semanticEnd <= labelStart) return -1;
+  return validateEmailDomainEnd(text, domainStart, semanticEnd);
+}
+
+/**
+ * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Every `@` is a
+ * candidate; the local part is scanned left with the full RFC 5322 atext / quoted-string / EAI
+ * rules and the domain right with the unified label/script scanner above. Only the semantic
+ * address span is replaced: trailing sentence punctuation, `-word` suffixes after a valid TLD,
+ * CJK prose after the TLD/script boundary, external wrappers and non-email asset/SemVer tokens
+ * all stay outside the placeholder. Linear on adversarial input.
  */
 function redactEmailsLinear(text: string, replacement: string): string {
   if (text.indexOf("@") < 0) return text;
@@ -989,50 +1307,19 @@ function redactEmailsLinear(text: string, replacement: string): string {
   let last = 0;
   let at = text.indexOf("@");
   while (at >= 0) {
-    let start = at;
-    while (start > last) {
-      const prevCode = text.charCodeAt(start - 1);
-      if (isEmailLocalChar(prevCode)) {
-        start -= 1;
-        continue;
-      }
-      // RFC atext apostrophe / exclamation mark inside a local part (o'brien, alice!): only when
-      // glued to an already-scanned local character, so an opening quote or prose `!alice@…`
-      // stays outside the address span.
-      const prevChar = text[start - 1];
-      if ((prevChar === "'" || prevChar === "!") && start - 2 >= last && isEmailLocalChar(text.charCodeAt(start - 2))) {
-        start -= 1;
-        continue;
-      }
-      break;
-    }
+    const start = scanEmailLocalStart(text, at, last);
     if (start < at) {
-      let end = at + 1;
-      while (end < text.length && isEmailDomainChar(text.charCodeAt(end))) end += 1;
-      let trimmedEnd = trimEmailTrailingPunctuation(text, at + 1, end);
-      let domain = text.slice(at + 1, trimmedEnd);
-      let valid = domain.length > 0 && isValidEmailDomain(domain);
-      if (!valid && end === at + 1) {
-        // Pure-Unicode IDN fallback, used only when the ASCII/Latin scanner consumed nothing (so
-        // ASCII domains followed by CJK prose, e.g. `alice@example.com提示`, stay primary).
-        const unicodeEnd = scanUnicodeDomainEnd(text, at + 1);
-        if (unicodeEnd > at + 1) {
-          const unicodeTrimmedEnd = trimEmailTrailingPunctuation(text, at + 1, unicodeEnd);
-          const unicodeDomain = text.slice(at + 1, unicodeTrimmedEnd);
-          if (unicodeDomain.length > 0 && isValidEmailDomain(unicodeDomain)) {
-            trimmedEnd = unicodeTrimmedEnd;
-            domain = unicodeDomain;
-            valid = true;
-          }
+      const rawEnd = scanEmailDomainRawEnd(text, at + 1);
+      if (rawEnd > at + 1) {
+        const semanticEnd = resolveEmailDomainEnd(text, at + 1, rawEnd);
+        if (semanticEnd > at + 1) {
+          out += text.slice(last, start) + replacement;
+          // Consume only through the semantic end; punctuation, `-word` suffixes, prose and any
+          // following `@…` remain available to the output and to the next iteration.
+          last = semanticEnd;
+          at = text.indexOf("@", semanticEnd);
+          continue;
         }
-      }
-      if (valid) {
-        out += text.slice(last, start) + replacement;
-        // Consume only through the semantic end; trailing dots/hyphens remain in the output and
-        // are still scanned for any following `@…`.
-        last = trimmedEnd;
-        at = text.indexOf("@", trimmedEnd);
-        continue;
       }
     }
     at = text.indexOf("@", at + 1);
