@@ -2677,6 +2677,859 @@
    "mustContain": [
     "public_key: abc"
    ]
+  },
+  {
+   "id": "d213-email-sentence-period",
+   "input": "mail alice@example.com.",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "mail [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-bare-period",
+   "input": "alice@example.com.",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-ellipsis",
+   "input": "alice@example.com...",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]..."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-trailing-hyphen",
+   "input": "alice@example.com-",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]-"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-emdash",
+   "input": "alice@example.com— next",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]— next"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-markdown-bold-period",
+   "input": "**alice@example.com.**",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "**[邮箱已隐藏].**"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-backtick-code-period",
+   "input": "`alice@example.com.`",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "`[邮箱已隐藏].`"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-parens-period",
+   "input": "(alice@example.com.)",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "([邮箱已隐藏].)"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-angle-brackets",
+   "input": "<alice@example.com>",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "<[邮箱已隐藏]>"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-cjk-period-adjacent",
+   "input": "请联系alice@example.com。谢谢",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "请联系[邮箱已隐藏]。谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-cjk-text-adjacent",
+   "input": "邮箱alice@example.com提示",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "邮箱[邮箱已隐藏]提示"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-period-then-cjk",
+   "input": "联系 alice@example.com.谢谢",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "联系 [邮箱已隐藏].谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-period-then-emdash",
+   "input": "alice@example.com.— next",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏].— next"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-plus-tag-subdomain-trailing-dot",
+   "input": "alice+tag@mail.example.co.uk.",
+   "mustNotContain": [
+    "alice",
+    "tag@",
+    "mail.example.co.uk",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-multiple-addresses-plain",
+   "input": "contacts alice@example.com and bob@example.org",
+   "mustNotContain": [
+    "alice",
+    "bob",
+    "example.com",
+    "example.org",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contacts [邮箱已隐藏] and [邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-multiple-mixed-punctuation",
+   "input": "first alice@example.com. second bob@example.org. third carol+tag@mail.example.co.uk-",
+   "mustNotContain": [
+    "alice",
+    "bob",
+    "carol",
+    "example.com",
+    "example.org",
+    "co.uk",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "first [邮箱已隐藏]. second [邮箱已隐藏]. third [邮箱已隐藏]-"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-31",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com denied",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-32",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com denied",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-36",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com denied",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-64",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com denied",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-dotted-prefix",
+   "input": "user.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com denied",
+   "mustNotContain": [
+    "user.",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-dotted-rfc-prefix",
+   "input": "first.last.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@corp.example.org",
+   "mustNotContain": [
+    "first.last.",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "corp.example.org",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-domain-label",
+   "input": "alice@dddddddddddddddddddddddddddddddddddddddd.example.com denied",
+   "mustNotContain": [
+    "alice",
+    "dddddddddddddddddddddddddddddddddddddddd",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏] denied"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-dispatch-example",
+   "input": "very-long-local-part-with-32-plus-chars@example.com.",
+   "mustNotContain": [
+    "very-long-local-part-with-32-plus-chars",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-and-long-domain",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.example.org.",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "example.org",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-trailing-dot",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com.",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-url-userinfo-query-and-long-email",
+   "input": "see https://svc:SyntheticSuperSecretPassw0rd@api.corp.invalid/v1?token=syntheticQueryToken123 and mail very-long-local-part-with-32-plus-chars@example.com.",
+   "mustNotContain": [
+    "svc",
+    "SyntheticSuperSecretPassw0rd",
+    "syntheticQueryToken123",
+    "very-long-local-part-with-32-plus-chars",
+    "example.com",
+    "@example.com",
+    "alice"
+   ],
+   "mustContain": [
+    "see https://[REDACTED]@api.corp.invalid/v1?[REDACTED] and mail [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-url-userinfo-short-host-preserved",
+   "input": "see https://user:pass@example.com/path",
+   "mustNotContain": [
+    "user",
+    "pass",
+    "[邮箱已隐藏]"
+   ],
+   "mustContain": [
+    "see https://[REDACTED]@example.com/path"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-url-userinfo-long-user-and-long-email",
+   "input": "https://uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu:SyntheticPass@example.com/path and vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv@example.org.",
+   "mustNotContain": [
+    "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+    "SyntheticPass",
+    "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv",
+    "example.org",
+    "@example.org"
+   ],
+   "mustContain": [
+    "https://[REDACTED]@example.com/path and [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-long-local-plus-long-secret",
+   "input": "mail aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com secret 0123456789abcdef0123456789abcdef",
+   "mustNotContain": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "example.com",
+    "@example.com",
+    "0123456789abcdef0123456789abcdef"
+   ],
+   "mustContain": [
+    "mail [邮箱已隐藏] secret [REDACTED]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-icon-2x-webp",
+   "input": "Cannot decode icon@2x.webp",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode icon@2x.webp"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-banner-3x-png",
+   "input": "Cannot decode banner@3x.png",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode banner@3x.png"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-assets-icon-2x-png",
+   "input": "Cannot decode assets/icon@2x.png",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode assets/icon@2x.png"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-sprite-3x-webp",
+   "input": "Cannot decode sprite@3x.webp",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot decode sprite@3x.webp"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-left-pad-version",
+   "input": "Cannot resolve package left-pad@1.3.0-rc from registry",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot resolve package left-pad@1.3.0-rc from registry"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-pkg-beta-version",
+   "input": "Cannot resolve package pkg@2.0.0-beta.1 from registry",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "Cannot resolve package pkg@2.0.0-beta.1 from registry"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-version-prerelease-endings",
+   "input": "deps left-pad@1.3.0-rc and pkg@2.0.0-beta and tool@1.2.3-alpha.1 and mypkg@1.2.3-rc.1",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "deps left-pad@1.3.0-rc and pkg@2.0.0-beta and tool@1.2.3-alpha.1 and mypkg@1.2.3-rc.1"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-asset-extensions-compound",
+   "input": "icon@2x.webp banner@3x.png photo@2x.jpg art@2x.jpeg anim@2x.gif vec@2x.svg next@2x.avif fav@2x.ico pix@2x.bmp style@2x.css app@2x.js lib@2x.ts mod@2x.mjs data@2x.json",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "icon@2x.webp banner@3x.png photo@2x.jpg art@2x.jpeg anim@2x.gif vec@2x.svg next@2x.avif fav@2x.ico pix@2x.bmp style@2x.css app@2x.js lib@2x.ts mod@2x.mjs data@2x.json"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-nonemail-medium-at-username",
+   "input": "see https://medium.com/@username",
+   "mustNotContain": [
+    "[邮箱已隐藏]",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "see https://medium.com/@username"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-163",
+   "input": "user@163.com",
+   "mustNotContain": [
+    "user",
+    "163.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-126",
+   "input": "user@126.com",
+   "mustNotContain": [
+    "user",
+    "126.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-qq",
+   "input": "user@qq.com",
+   "mustNotContain": [
+    "user",
+    "qq.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-360",
+   "input": "user@360.cn",
+   "mustNotContain": [
+    "user",
+    "360.cn",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-139",
+   "input": "user@139.com",
+   "mustNotContain": [
+    "user",
+    "139.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-numeric-local",
+   "input": "123456789@qq.com",
+   "mustNotContain": [
+    "123456789",
+    "qq.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "[邮箱已隐藏]"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-numeric-domain-with-punctuation",
+   "input": "contact 123456789@qq.com, or user@163.com.",
+   "mustNotContain": [
+    "123456789",
+    "qq.com",
+    "user",
+    "163.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏], or [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-real-tech-tld-preserved",
+   "input": "contact user@example.io or user@example.app or user@example.dev.",
+   "mustNotContain": [
+    "user",
+    "example.io",
+    "example.app",
+    "example.dev",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] or [邮箱已隐藏] or [邮箱已隐藏]."
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-apostrophe-local",
+   "input": "contact o'brien@example.com now",
+   "mustNotContain": [
+    "o'brien",
+    "brien@example.com",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-quoted-apostrophe-wrapper-preserved",
+   "input": "contact 'alice@example.com' now",
+   "mustNotContain": [
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact '[邮箱已隐藏]' now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-latin-local",
+   "input": "contact josé@example.com now",
+   "mustNotContain": [
+    "josé",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-latin-domain",
+   "input": "contact alice@münchen.de now",
+   "mustNotContain": [
+    "alice",
+    "münchen",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-atext-bang",
+   "input": "contact alice!@example.com now",
+   "mustNotContain": [
+    "alice!",
+    "alice",
+    "example.com",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-punycode-idn",
+   "input": "contact alice@xn--fsqu00a.xn--55qx5d now",
+   "mustNotContain": [
+    "alice",
+    "xn--fsqu00a",
+    "xn--55qx5d",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-unicode-idn",
+   "input": "contact alice@例子.公司 now",
+   "mustNotContain": [
+    "alice",
+    "例子.公司",
+    "例子",
+    "公司",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏] now"
+   ],
+   "options": {
+    "redactEmails": true
+   }
+  },
+  {
+   "id": "d213-email-unicode-idn-cjk-period",
+   "input": "contact alice@例子.公司。谢谢",
+   "mustNotContain": [
+    "alice",
+    "例子.公司",
+    "例子",
+    "公司",
+    "[REDACTED]"
+   ],
+   "mustContain": [
+    "contact [邮箱已隐藏]。谢谢"
+   ],
+   "options": {
+    "redactEmails": true
+   }
   }
  ]
 }

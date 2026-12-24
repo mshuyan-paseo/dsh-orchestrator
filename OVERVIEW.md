@@ -465,6 +465,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ### Unreleased（派单 207-C 集中根治；仅推 dev，版本保持 0.9.12，未发版）
 
+- **派单 215-B（EMAIL-01 / Z2-211-01/02/06，同步 213-M 共享脱敏母版；版本保持 `0.9.12`，仅推 `origin dev`）**：经 `sync-gates --apply --repos dsh-orchestrator` 将 `shared/private-text-redaction.ts`、`tests/fixtures/path-redaction-vectors.json`（292 条向量）以及共享模板 `server/local-daemon-connection.ts` 同步为 213-M 根治版。`LocalDaemonClient` 默认注入的共享 `createSanitizedSdkLogger()`（默认 console sink、800 字上限）在序列化预截断和最终行限长前均调用修正后的共享 `redactAndCapLog`，`SMTP rejected alice@example.com.` 的句末句点不再使 TLD 判定失败，也不需要本仓另写正则。新增 `tests/fix-215b-sdk-logger-email.test.ts`：经真实 `LocalDaemonClient.connect()` 注入的默认 logger 走真实默认 console sink，扫描 0–220 字前缀共 221 例，断言每例恰输出一条 `[sdk:error] notify …`、含 `SMTP rejected [邮箱已隐藏].` 且零 `alice`/`example`/`@example`/`alice@` 明文或片段。先红后绿证据与全套门禁日志见 `artifacts/self-check-204/fix-215b/`（不入 Git）。
 - **DSH-01 / X-01（SDK 0.22.4 对齐与底线）**：`package.json` 的 `@getpaseo/client`（runtime）与
   `@getpaseo/plugin`（dev）精确升到 `0.22.4`；`npm install` 后 `package-lock.json` 仅
   `@getpaseo/{client,plugin,protocol,relay}` 四包版本/解析地址/完整性变化，根 `dependencies` 仍只有

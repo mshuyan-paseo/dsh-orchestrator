@@ -12,10 +12,14 @@
  *   redactCredentialText(text)            credentials only (Bearer/Basic, URL userinfo+query,
  *                                         well-known token prefixes, key/value assignments,
  *                                         long secret-like runs)
- *   redactPrivateText(text, options)      paths -> credentials -> optional emails -> cap
+ *   redactPrivateText(text, options)      paths -> structural credentials -> optional emails ->
+ *                                         long-secret heuristic -> cap
  *                                         (paths are removed before the credential long-secret /
  *                                         URL rules so those heuristics can never bite a
- *                                         forward-slash absolute path first)
+ *                                         forward-slash absolute path first; when email masking is
+ *                                         enabled, real addresses are masked BEFORE the broad
+ *                                         >=32-char long-secret heuristic so a long local part or
+ *                                         domain label can never be half-masked as [REDACTED]@domain)
  *
  * Credential rules (rework 1)
  *   keys:     key identifiers are split on `_`, `-`, `.` and camel-case/acronym boundaries and
@@ -819,10 +823,13 @@ function shouldMaskLongSecretRun(run: string): boolean {
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/?#@]+@/gi;
 const URL_QUERY_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/[^\s?]+)\?[^\s#]*/gi;
 
-/** Redact credential material from free-form text (no path/email handling, no cap). Idempotent. */
-export function redactCredentialText(text: string, options: RedactCredentialOptions = {}): string {
-  if (typeof text !== "string" || text.length === 0) return text;
-  const credentialPlaceholder = options.credentialPlaceholder ?? CREDENTIAL_PLACEHOLDER;
+/**
+ * Structural credential rules (steps 1-5b): URL userinfo/query, Authorization schemes, well-known
+ * token prefixes/JWT, key/value assignments and Chinese credential labels. Split from the broad
+ * long-run heuristic so redactPrivateText can run these precise rules before email masking (URL
+ * userinfo must win over email recognition) and defer only step 6 until after emails are masked.
+ */
+function redactStructuredCredentialText(text: string, credentialPlaceholder: string): string {
   let out = text;
   // 1. URL userinfo: scheme://user[:pass]@host -> scheme://[REDACTED]@host
   out = out.replace(URL_USERINFO_RE, (_match, scheme: string) => `${scheme}${credentialPlaceholder}@`);
@@ -837,28 +844,144 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
   out = redactKeyValuePairs(out, credentialPlaceholder);
   // 5b. Chinese credential labels (dispatch 146).
   out = redactChineseLabelPairs(out, credentialPlaceholder);
-  // 6. Long secret-like runs (hex/base64 tokens, hashes), preserving ordinary UUID identifiers
-  //    and uppercase+underscore error codes. Sensitive-key UUID values were already redacted in
-  //    step 5, so they never reach this preservation rule.
-  out = out.replace(LONG_SECRET_RUN_RE, (run) => (shouldMaskLongSecretRun(run) ? credentialPlaceholder : run));
   return out;
+}
+
+/**
+ * Step 6: broad long secret-like runs (hex/base64 tokens, hashes, >=32 chars), preserving ordinary
+ * UUID identifiers and uppercase+underscore error codes. Sensitive-key UUID values were already
+ * redacted in step 5, so they never reach this preservation rule.
+ */
+function redactLongSecretRuns(text: string, credentialPlaceholder: string): string {
+  return text.replace(LONG_SECRET_RUN_RE, (run) => (shouldMaskLongSecretRun(run) ? credentialPlaceholder : run));
+}
+
+/** Redact credential material from free-form text (no path/email handling, no cap). Idempotent. */
+export function redactCredentialText(text: string, options: RedactCredentialOptions = {}): string {
+  if (typeof text !== "string" || text.length === 0) return text;
+  const credentialPlaceholder = options.credentialPlaceholder ?? CREDENTIAL_PLACEHOLDER;
+  return redactLongSecretRuns(redactStructuredCredentialText(text, credentialPlaceholder), credentialPlaceholder);
 }
 
 /* ------------------------------------------------------------------ */
 /* emails                                                              */
 /* ------------------------------------------------------------------ */
 
+/** Latin-1 Supplement / Latin Extended-A+B / Latin Extended Additional letters (excluding × ÷). */
+function isLatinLetterCode(code: number): boolean {
+  return (
+    (code >= 0x00c0 && code <= 0x00d6) ||
+    (code >= 0x00d8 && code <= 0x00f6) ||
+    (code >= 0x00f8 && code <= 0x024f) ||
+    (code >= 0x1e00 && code <= 0x1eff)
+  );
+}
+
 function isEmailLocalChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45;
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45 || isLatinLetterCode(code);
 }
 
 function isEmailDomainChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 45;
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 45 || isLatinLetterCode(code);
+}
+
+/**
+ * File/asset extensions that look like an alphabetic TLD but are never an email TLD in practice.
+ * Keeps ordinary filenames such as `icon@2x.webp`, `banner@3x.png` or `app@2x.js` readable without
+ * rejecting real numeric-label domains (`user@163.com`, `user@360.cn`, `user@139.com`, …).
+ * Deliberately excludes ccTLDs that double as source/data extensions (`.md`, `.py`, `.pl`, `.rs`,
+ * `.sh`, `.so`, `.zip`, `.mov`, `.ai`, `.ps`, …): those remain valid email TLDs.
+ */
+const NON_EMAIL_ASSET_TLDS = new Set([
+  "webp", "png", "jpg", "jpeg", "jpe", "jfif", "gif", "svg", "avif", "ico", "bmp", "tif", "tiff",
+  "heic", "heif", "apng", "css", "js", "mjs", "cjs", "jsx", "tsx", "ts", "mts", "cts", "map",
+  "json", "jsonc", "json5", "html", "htm", "xhtml", "xml", "xsl", "xslt", "wasm", "woff", "woff2",
+  "ttf", "otf", "eot", "scss", "sass", "less", "styl", "webm", "mp4", "mp3", "wav", "ogg", "flac",
+  "aac", "m4a", "pdf", "csv", "txt", "log", "yml", "yaml", "toml", "ini", "bak", "tmp", "lock",
+  "vue", "svelte", "pcss", "postcss", "webmanifest", "jsonl", "ndjson", "avifs", "jxl",
+]);
+
+/**
+ * SemVer / package-version shaped domains: `1.3.0-rc`, `2.0.0-beta.1`, `v2.0.0-rc`,
+ * `release-1.3.0-rc`. Only domains whose tail is a dotted numeric version (optionally with a
+ * prerelease suffix) are excluded; `163.com`, `126.com`, `qq.com`, `360.cn`, `139.com` and
+ * ordinary domains such as `mail.example.co.uk` never match.
+ */
+const EMAIL_VERSION_LIKE_DOMAIN_RE = /(?:^|[.-])v?\d+(?:\.\d+){2,}(?:-[0-9A-Za-z.-]+)?$/i;
+
+const UNICODE_LETTER_RE = /^\p{L}$/u;
+const IDN_PUNYCODE_TLD_RE = /^xn--[a-z0-9-]{2,}$/i;
+const ASCII_TLD_RE = /^[a-z]{2,}$/i;
+
+/** True when every code point is a non-ASCII Unicode letter and there are at least two. */
+function isPureUnicodeLetterLabel(label: string): boolean {
+  let count = 0;
+  for (const ch of label) {
+    const cp = ch.codePointAt(0) as number;
+    if (cp <= 0x7f || !UNICODE_LETTER_RE.test(ch)) return false;
+    count += 1;
+  }
+  return count >= 2;
+}
+
+/**
+ * Validate the semantic domain AFTER trailing punctuation/hyphens have been trimmed. Requires at
+ * least two non-empty labels and a plausible email TLD: 2+ ASCII letters that are not a known
+ * asset/file extension, a punycode `xn--…` label, or a pure non-ASCII letter IDN TLD. Numeric
+ * intermediate labels are allowed (`163.com`, `360.cn`, `139.com`); package versions are rejected.
+ */
+function isValidEmailDomain(domain: string): boolean {
+  if (domain.length === 0) return false;
+  if (EMAIL_VERSION_LIKE_DOMAIN_RE.test(domain)) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  for (let i = 0; i < labels.length; i += 1) {
+    if (labels[i].length === 0) return false;
+  }
+  const tld = labels[labels.length - 1];
+  if (ASCII_TLD_RE.test(tld)) return !NON_EMAIL_ASSET_TLDS.has(tld.toLowerCase());
+  if (IDN_PUNYCODE_TLD_RE.test(tld)) return true;
+  return isPureUnicodeLetterLabel(tld);
+}
+
+function isUnicodeIdnDomainChar(ch: string): boolean {
+  if (ch === "." || ch === "-") return true;
+  const cp = ch.codePointAt(0) as number;
+  if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) return true;
+  if (isLatinLetterCode(cp)) return true;
+  return cp > 0x7f && UNICODE_LETTER_RE.test(ch);
+}
+
+function scanUnicodeDomainEnd(text: string, from: number): number {
+  let end = from;
+  while (end < text.length) {
+    const cp = text.codePointAt(end) as number;
+    const ch = String.fromCodePoint(cp);
+    if (!isUnicodeIdnDomainChar(ch)) break;
+    end += ch.length;
+  }
+  return end;
+}
+
+/** Remove trailing ASCII `.` / `-` from a scanned domain so they stay outside the masked span. */
+function trimEmailTrailingPunctuation(text: string, from: number, end: number): number {
+  let trimmed = end;
+  while (trimmed > from) {
+    const c = text.charCodeAt(trimmed - 1);
+    if (c === 46 || c === 45) trimmed -= 1;
+    else break;
+  }
+  return trimmed;
 }
 
 /**
  * Linear email masker (no `[chars]+@[chars]+` backtracking on long token runs). Matches
- * local@domain.tld where the domain ends in a 2+ letter alphabetic TLD.
+ * local@domain.tld where the domain ends in a valid email TLD. Trailing `.` / `-` punctuation is
+ * trimmed from the scanned domain BEFORE TLD validation and never consumed by the mask, so
+ * `alice@example.com.`, `alice@example.com...`, `alice@example.com-`, Markdown/code/angle/paren
+ * wrappers and CJK-adjacent addresses are masked while preserving every external character.
+ * Local parts may be long and include `+` tags / Latin letters / interior apostrophes; domains
+ * may include subdomains and punycode or pure-Unicode IDN labels.
  */
 function redactEmailsLinear(text: string, replacement: string): string {
   if (text.indexOf("@") < 0) return text;
@@ -867,25 +990,52 @@ function redactEmailsLinear(text: string, replacement: string): string {
   let at = text.indexOf("@");
   while (at >= 0) {
     let start = at;
-    while (start > last && isEmailLocalChar(text.charCodeAt(start - 1))) start -= 1;
-    let end = at + 1;
-    while (end < text.length && isEmailDomainChar(text.charCodeAt(end))) end += 1;
-    let domain = text.slice(at + 1, end);
-    // Trim trailing dots/hyphens so the TLD test is exact.
-    let tldLen = 0;
-    while (domain.length - tldLen > 0) {
-      const c = domain.charCodeAt(domain.length - tldLen - 1);
-      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) tldLen += 1;
-      else break;
+    while (start > last) {
+      const prevCode = text.charCodeAt(start - 1);
+      if (isEmailLocalChar(prevCode)) {
+        start -= 1;
+        continue;
+      }
+      // RFC atext apostrophe / exclamation mark inside a local part (o'brien, alice!): only when
+      // glued to an already-scanned local character, so an opening quote or prose `!alice@…`
+      // stays outside the address span.
+      const prevChar = text[start - 1];
+      if ((prevChar === "'" || prevChar === "!") && start - 2 >= last && isEmailLocalChar(text.charCodeAt(start - 2))) {
+        start -= 1;
+        continue;
+      }
+      break;
     }
-    const valid = start < at && tldLen >= 2 && domain.slice(0, domain.length - tldLen).lastIndexOf(".") >= 0;
-    if (valid) {
-      out += text.slice(last, start) + replacement;
-      last = end;
-      at = text.indexOf("@", end);
-    } else {
-      at = text.indexOf("@", at + 1);
+    if (start < at) {
+      let end = at + 1;
+      while (end < text.length && isEmailDomainChar(text.charCodeAt(end))) end += 1;
+      let trimmedEnd = trimEmailTrailingPunctuation(text, at + 1, end);
+      let domain = text.slice(at + 1, trimmedEnd);
+      let valid = domain.length > 0 && isValidEmailDomain(domain);
+      if (!valid && end === at + 1) {
+        // Pure-Unicode IDN fallback, used only when the ASCII/Latin scanner consumed nothing (so
+        // ASCII domains followed by CJK prose, e.g. `alice@example.com提示`, stay primary).
+        const unicodeEnd = scanUnicodeDomainEnd(text, at + 1);
+        if (unicodeEnd > at + 1) {
+          const unicodeTrimmedEnd = trimEmailTrailingPunctuation(text, at + 1, unicodeEnd);
+          const unicodeDomain = text.slice(at + 1, unicodeTrimmedEnd);
+          if (unicodeDomain.length > 0 && isValidEmailDomain(unicodeDomain)) {
+            trimmedEnd = unicodeTrimmedEnd;
+            domain = unicodeDomain;
+            valid = true;
+          }
+        }
+      }
+      if (valid) {
+        out += text.slice(last, start) + replacement;
+        // Consume only through the semantic end; trailing dots/hyphens remain in the output and
+        // are still scanned for any following `@…`.
+        last = trimmedEnd;
+        at = text.indexOf("@", trimmedEnd);
+        continue;
+      }
     }
+    at = text.indexOf("@", at + 1);
   }
   return last === 0 ? text : out + text.slice(last);
 }
@@ -895,18 +1045,23 @@ function redactEmailsLinear(text: string, replacement: string): string {
 /* ------------------------------------------------------------------ */
 
 /**
- * Full private-text funnel: paths -> credentials -> optional emails -> optional length cap.
- * Redaction ALWAYS precedes truncation, so a partial secret/path can never survive at the cap.
+ * Full private-text funnel: paths -> structural credentials -> optional emails -> long-secret
+ * heuristic -> optional length cap. Redaction ALWAYS precedes truncation, so a partial
+ * secret/path/email can never survive at the cap. When email masking is enabled, real addresses
+ * are replaced whole BEFORE the broad >=32-char long-secret heuristic, while URL userinfo and
+ * key/value rules still run first (so `https://user:pass@host/path` stays a credential).
  */
 export function redactPrivateText(text: string, options: RedactPrivateTextOptions = {}): string {
   let out = typeof text === "string" ? text : String(text ?? "");
   // Path spans are removed first so the credential long-secret heuristic can never bite a
   // forward-slash absolute path (`F:/Users/.../longname`) before the path scanner sees it.
   out = redactPaths(out, options);
-  out = redactCredentialText(out, { credentialPlaceholder: options.credentialPlaceholder });
+  const credentialPlaceholder = options.credentialPlaceholder ?? CREDENTIAL_PLACEHOLDER;
+  out = redactStructuredCredentialText(out, credentialPlaceholder);
   if (options.redactEmails) {
     out = redactEmailsLinear(out, options.emailPlaceholder ?? DEFAULT_EMAIL_PLACEHOLDER);
   }
+  out = redactLongSecretRuns(out, credentialPlaceholder);
   const maxLength = options.maxLength;
   if (maxLength !== undefined && Number.isFinite(maxLength)) {
     const limit = Math.max(0, Math.floor(maxLength));
