@@ -1,8 +1,8 @@
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
 import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { formatSanitizedYamlIssue, parseYamlSilently } from "./safe-yaml.ts";
 import type {
   ManagedModelConfig,
   ManagedSupplierConfig,
@@ -94,7 +94,11 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
     return { ok: true, entries: [] };
   }
   try {
-    const parsed: unknown = parseYaml(text);
+    // 240-O R106 D4: silent yaml parsing; warnings/errors only expose a redacted category and
+    // line/column — never the directive/source excerpt the yaml default logger would print.
+    const parsed: unknown = parseYamlSilently(text, (issue) => {
+      console.warn(`[dsh-orchestrator] YAML warning in DSH patch file (${redactHomePath(filePath)}): ${formatSanitizedYamlIssue(issue)}`);
+    });
     if (parsed === null || parsed === undefined) {
       return { ok: true, entries: [] };
     }

@@ -398,6 +398,9 @@
   - `tests/review-106-d3.test.ts` :: `240-O R106 D3: openProxiedHttpRequest clears its connect timer when request setup throws synchronously`
   - `tests/review-106-d3.test.ts` :: `240-O R106 D3: fetchUpstreamModels rejects invalid stored/request headers before any transport and leaves no timers behind`
   - `tests/ui-e2e/verify-ui.mjs` :: `240-O R106 D3：真实浏览器保存非法请求头被拒并指出具体请求头，编辑器保留且存储不变`
+  - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-patch YAML warnings never hit default stderr and only log a sanitized category with line/column`
+  - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-patch YAML parse errors log only the error category and line/column, not source excerpts`
+  - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-sync import and export YAML parsing entries stay silent on default output and sanitize warnings`
 
 ## 非目标与显式取舍
 

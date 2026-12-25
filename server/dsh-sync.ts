@@ -1,8 +1,9 @@
 import { chmod, copyFile, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { stringify as stringifyYaml } from "yaml";
 import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { formatSanitizedYamlIssue, parseYamlSilently, type SanitizedYamlIssue } from "./safe-yaml.ts";
 import {
   assertValidHttpHeaders,
   clampMaxTokensForContextWindow,
@@ -84,7 +85,7 @@ export function splitTopLevelPatchEntries(rawText: string): { header: string; en
 
 function parseSliceObject(rawSlice: string): Record<string, unknown> | null {
   try {
-    const parsed = parseYaml(rawSlice) as unknown;
+    const parsed = parseYamlSilently(rawSlice, (issue) => warnSanitizedYaml("DSH patch slice", issue)) as unknown;
     if (Array.isArray(parsed) && parsed.length > 0 && isPlainRecord(parsed[0])) {
       return parsed[0];
     }
@@ -92,6 +93,11 @@ function parseSliceObject(rawSlice: string): Record<string, unknown> | null {
     // Custom YAML tags in unrelated blocks are handled cleanly by skipping non-target slices.
   }
   return null;
+}
+
+/** 240-O R106 D4: only category + line/column ever leave the parser; source lines never do. */
+function warnSanitizedYaml(context: string, issue: SanitizedYamlIssue): void {
+  console.warn(`[dsh-orchestrator] YAML warning (${context}): ${formatSanitizedYamlIssue(issue)}`);
 }
 
 /**
@@ -136,7 +142,7 @@ async function atomicWriteFile(filePath: string, content: string, mode = 0o600):
 async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
   const raw = await readOptionalFile(join(dshHome, ".credentials.yaml"));
   if (!raw || !raw.trim()) return {};
-  const parsed = parseYaml(raw) as unknown;
+  const parsed = parseYamlSilently(raw, (issue) => warnSanitizedYaml("credentials", issue)) as unknown;
   if (!isPlainRecord(parsed) || !isPlainRecord(parsed.refs)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed.refs)) {
@@ -461,7 +467,7 @@ async function exportSuppliersToLocalDshSerialized(options: ExportToLocalDshOpti
     // 1) .credentials.yaml — merge active DSH_ORCH_* refs and prune stale ones first.
     let credsDoc: Record<string, unknown> = { version: 1, records: {}, refs: {} };
     if (existingCredsRaw && existingCredsRaw.trim()) {
-      const parsedCreds = parseYaml(existingCredsRaw) as unknown;
+      const parsedCreds = parseYamlSilently(existingCredsRaw, (issue) => warnSanitizedYaml("credentials", issue)) as unknown;
       if (isPlainRecord(parsedCreds)) {
         credsDoc = { ...parsedCreds };
       }
