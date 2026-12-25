@@ -420,6 +420,8 @@
   - `tests/review-106-r2-d1.test.ts` :: `240-O-r2 必修-01: Windows env-name comparison is case-insensitive so differently cased same binding is still stripped with its secret`
   - `tests/review-106-r2-s1.test.ts` :: `240-O-r2 建议-01: save and imports reject API keys with CR/LF/control/non-Latin-1 characters, persist nothing, and name the API Key without echoing it`
   - `tests/review-106-r2-s1.test.ts` :: `240-O-r2 建议-01: legacy persisted invalid API key loads tolerantly but proxy and models fetch isolate it as invalid_upstream_config with failureKind none (never 502/breaker)`
+  - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: forward/unresolved aliases throw SanitizedYamlParseError with fixed YAML_ALIAS_UNRESOLVED and never leak the alias text`
+  - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: alias-budget and recursive alias conversion failures map to fixed YAML_TOJS_ERROR without raw English/alias leakage`
 
 ## 非目标与显式取舍
 
