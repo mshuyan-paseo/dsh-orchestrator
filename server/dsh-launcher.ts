@@ -580,6 +580,7 @@ const LAUNCHER_BODY = String.raw`// dsh-launcher: zero-dependency launcher for d
 // stripped from the child env). Ordinary persistent launches keep the zero-decode fast path.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
@@ -986,6 +987,9 @@ if (!targetCmd) {
 const patchFile = process.env.DSH_ORCH_PATCH_FILE?.trim();
 const stripElectronEnv = process.env.DSH_ORCH_STRIP_ELECTRON_ENV === "1";
 const allowProbeImage = process.env.DSH_ORCH_ALLOW_PROBE_IMAGE === "1";
+// R96 startup timing side-channel: managed-provider assigns a per-launch file; the launcher writes
+// only numeric PIDs/timings when the first DSH protocol bytes arrive. Empty means disabled.
+const startupTraceFile = process.env.DSH_ORCH_STARTUP_TRACE_FILE?.trim() ?? "";
 const probeLaunch = !patchFile;
 // Layer B: connection-level probe launches (DSH_ORCH_EPHEMERAL_PROBE="1") and ephemeral
 // business sessions (DSH_ORCH_EPHEMERAL_SESSION="1") self-clean their header-only native session
@@ -1013,6 +1017,8 @@ deleteEnvKey(childEnv, "DSH_ORCH_ALLOW_PROBE_IMAGE");
 // Internal orchestration flags must NEVER reach the dsh grandchild (any casing on Windows).
 deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_PROBE");
 deleteEnvKey(childEnv, "DSH_ORCH_EPHEMERAL_SESSION");
+// Internal startup-timing side-channel must never reach the dsh grandchild.
+deleteEnvKey(childEnv, "DSH_ORCH_STARTUP_TRACE_FILE");
 if (stripElectronEnv) {
   deleteEnvKey(childEnv, "ELECTRON_RUN_AS_NODE");
 }
@@ -1037,6 +1043,7 @@ if (isWindows) {
   if (!shim) directTarget = candidate;
 }
 
+const spawnStartedAt = performance.now();
 let child;
 if (shim) {
   child = spawn(shim.nodeCmd, [...shim.shimArgs, shim.scriptPath, ...finalArgs], {
@@ -1067,6 +1074,32 @@ if (shim) {
     stdio: STDIO,
     shell: false,
     windowsHide: true,
+  });
+}
+const spawnFinishedAt = performance.now();
+
+// R96: process creation (Node performance.now() zero) → first DSH protocol output. Written once,
+// synchronously, BEFORE the first line is forwarded, so the plugin can read a complete file as
+// soon as its initialize response / session.ready arrives. Only numeric fields; a failed write
+// (read-only dir, etc.) is swallowed and never affects protocol forwarding or exit code.
+if (startupTraceFile !== "") {
+  child.stdout.once("data", () => {
+    try {
+      writeFileSync(
+        startupTraceFile,
+        JSON.stringify({
+          version: 1,
+          launcherPid: process.pid,
+          childPid: typeof child.pid === "number" ? child.pid : null,
+          bootMs: Math.max(0, Math.round(spawnStartedAt)),
+          spawnMs: Math.max(0, Math.round(spawnFinishedAt - spawnStartedAt)),
+          firstResponseMs: Math.max(0, Math.round(performance.now())),
+        }),
+        "utf8",
+      );
+    } catch {
+      // Observability side-channel must never affect protocol forwarding.
+    }
   });
 }
 
