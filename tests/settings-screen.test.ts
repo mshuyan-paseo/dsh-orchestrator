@@ -189,7 +189,10 @@ test("top description is a single sentence and the master switch keeps its contr
   mockSnapshotRpc(makeSnapshot());
   const handle = await renderReady();
   const text = textContent(handle.tree);
-  assert.ok(text.includes("由主会话按任务复杂度自动决策模型与推理强度，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。"));
+  // 240-O R106 D7: scheduling model is program-locked DeepSeek; the main agent only chooses the
+  // reasoning level (with program-verified escalation), never the model.
+  assert.ok(text.includes("调度默认由程序固定为 DeepSeek，主会话只按任务复杂度选择推理等级；高难度任务经程序核验后可升级到千问 max，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。"));
+  assert.equal(text.includes("自动决策模型"), false, "the old model-auto-decision wording must be gone");
   // The old four-line parenthetical description is gone.
   assert.ok(!text.includes("自动为主会话注入"));
   assert.ok(!text.includes("全耗尽后立即交回主代理自行完成"));
@@ -311,9 +314,10 @@ test("strategy section renders auto-decision policy row and hides all manual mod
   assert.equal(findSection(handle.tree, "模型与执行约束"), null, "the old stacked section is gone");
 
   const policyRow = findByTestId(handle.tree, "dsh-auto-model-policy")!;
-  assert.equal(policyRow.props.label, "模型与推理决策");
-  assert.equal(policyRow.props.hint, "由主会话按任务复杂度自动选型，免手动指定");
-  assert.ok(textContent(policyRow).includes("自动决策"));
+  assert.equal(policyRow.props.label, "调度模型与推理等级");
+  assert.equal(policyRow.props.hint, "调度模型由程序固定为 DeepSeek（高难度仅经程序核验升级千问 max），主会话只按任务复杂度选择推理等级，不自由选型");
+  assert.ok(textContent(policyRow).includes("程序锁定 DeepSeek"));
+  assert.equal(textContent(policyRow).includes("自动决策"), false, "the status pill must not claim automatic model decisions");
 
   const autoAccept = findByTestId(handle.tree, "dsh-auto-accept")!;
   assert.equal(autoAccept.props.label, "自动批准子代理权限");

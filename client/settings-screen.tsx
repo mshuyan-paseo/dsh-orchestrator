@@ -422,7 +422,7 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
   return (
     <View style={{ gap: 20, paddingBottom: 24 }}>
       <Text style={{ color: muted }}>
-        由主会话按任务复杂度自动决策模型与推理强度，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。
+        调度默认由程序固定为 DeepSeek，主会话只按任务复杂度选择推理等级；高难度任务经程序核验后可升级到千问 max，按供应商健康度自动切源，额度耗尽后在次月 1 日 00:00 自动恢复。
       </Text>
 
       <SettingsCard>
@@ -510,10 +510,10 @@ export function OrchestratorSettingsScreen({ theme }: PluginSurfaceProps) {
               />
               <SettingsRow
                 testID="dsh-auto-model-policy"
-                label="模型与推理决策"
-                hint="由主会话按任务复杂度自动选型，免手动指定"
+                label="调度模型与推理等级"
+                hint="调度模型由程序固定为 DeepSeek（高难度仅经程序核验升级千问 max），主会话只按任务复杂度选择推理等级，不自由选型"
               >
-                {statusPill("自动决策", theme.colors.statusSuccess, theme.colors.surface2)}
+                {statusPill("程序锁定 DeepSeek", theme.colors.statusSuccess, theme.colors.surface2)}
               </SettingsRow>
               <SettingsSwitch
                 testID="dsh-auto-accept"
