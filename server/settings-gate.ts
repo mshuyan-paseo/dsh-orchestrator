@@ -64,7 +64,8 @@ export class SettingsGate {
 
   #applyInvalid(error: string | null): void {
     this.#status = "invalid";
-    this.#error = error ?? "settings validation failed";
+    // 240-DO-r116-r2 O-01: host invalid-state errors and subscription updates are display text too.
+    this.#error = sanitizeDisplayText(error ?? "settings validation failed");
   }
 
   /**

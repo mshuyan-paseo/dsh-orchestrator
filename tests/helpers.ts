@@ -333,6 +333,7 @@ export async function createEngineHarness(
     catalogTtlMs?: number;
     corruptState?: boolean;
     supplierStore?: SupplierStore;
+    chainLockObserver?: (event: { rootJobId: string; phase: "enter" | "exit" }) => void;
   } = {},
 ): Promise<EngineHarness> {
   const dir = await mkdtemp(join(tmpdir(), "dsh-engine-test-"));
@@ -375,6 +376,7 @@ export async function createEngineHarness(
     notifyRetryDelaysMs: options.notifyRetryDelaysMs ?? [5, 5],
     ...(options.userNotifications ? { userNotifications: options.userNotifications } : {}),
     ...(options.supplierStore ? { supplierStore: options.supplierStore } : {}),
+    ...(options.chainLockObserver ? { chainLockObserver: options.chainLockObserver } : {}),
     rpcTimeoutMs: { create: 5_000, send: 5_000, timeline: 5_000, probe: 1_000 },
   });
 

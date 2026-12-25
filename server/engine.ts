@@ -51,6 +51,34 @@ import {
 } from "./state-store.ts";
 import { inspectAttemptTimeline, maxEntrySeq } from "./timeline.ts";
 
+/**
+ * 240-DO-r116-r2 S-01/M3: FIFO keyed async mutex used by the escalation chain. Same-key critical
+ * sections are strictly serialized (including across awaits); different keys run independently.
+ * A throwing critical section still releases the queue for the next waiter.
+ */
+export class KeyedSerialLock {
+  readonly #queues = new Map<string, Promise<void>>();
+
+  async run<T>(key: string, run: () => T | Promise<T>): Promise<T> {
+    const previous = this.#queues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((done) => { release = done; });
+    const tail = previous.then(() => gate, () => gate);
+    this.#queues.set(key, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await run();
+    } finally {
+      release();
+      if (this.#queues.get(key) === tail) this.#queues.delete(key);
+    }
+  }
+
+  async drain(): Promise<void> {
+    await Promise.allSettled([...this.#queues.values()]);
+  }
+}
+
 export interface DispatchInput {
   title: string;
   prompt: string;
@@ -189,6 +217,11 @@ export interface EngineDeps {
   userNotifications?: PluginNotifications;
   rpcTimeoutMs?: Partial<RpcTimeouts>;
   activeWatchdogMs?: number;
+  /**
+   * Diagnostic/test observer for escalation-chain lock critical sections. Receives only the chain
+   * root jobId and enter/exit phase — never job payloads or credentials.
+   */
+  chainLockObserver?: (event: { rootJobId: string; phase: "enter" | "exit" }) => void;
 }
 
 export interface RpcTimeouts { create: number; send: number; timeline: number; probe: number }
@@ -478,7 +511,8 @@ export class DshOrchestrator {
    * synchronous state changes — never across real I/O awaits — so a gated followup can never block
    * a retry (and vice versa) while still making check-and-commit atomic relative to each other.
    */
-  readonly #chainQueues = new Map<string, Promise<void>>();
+  readonly #chainLock = new KeyedSerialLock();
+  readonly #chainLockObserver?: (event: { rootJobId: string; phase: "enter" | "exit" }) => void;
   readonly #closeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #saveFailures = new Map<string, number>();
@@ -513,6 +547,7 @@ export class DshOrchestrator {
     this.#userNotifications = deps.userNotifications;
     this.#timeouts = { ...DEFAULT_RPC_TIMEOUTS, ...(deps.rpcTimeoutMs ?? {}) };
     this.#watchdogMs = deps.activeWatchdogMs ?? ACTIVE_JOB_WATCHDOG_MS;
+    this.#chainLockObserver = deps.chainLockObserver;
   }
 
   get store(): StateStore { return this.#store; }
@@ -529,7 +564,7 @@ export class DshOrchestrator {
     this.#unreadableSince.clear();
     this.#admitted.clear();
     await Promise.allSettled([...this.#jobQueues.values()].map((queue) => queue.catch(() => undefined)));
-    await Promise.allSettled([...this.#chainQueues.values()].map((queue) => queue.catch(() => undefined)));
+    await this.#chainLock.drain();
     await this.#selectionQueue.catch(() => undefined);
     if (this.#reconciling) await this.#reconciling.catch(() => undefined);
     await this.#store.flush().catch(() => undefined);
@@ -598,18 +633,14 @@ export class DshOrchestrator {
   }
 
   async #withEscalationChainLock<T>(rootJobId: string, run: () => T | Promise<T>): Promise<T> {
-    const previous = this.#chainQueues.get(rootJobId) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((done) => { release = done; });
-    const tail = previous.then(() => gate, () => gate);
-    this.#chainQueues.set(rootJobId, tail);
-    await previous.catch(() => undefined);
-    try {
-      return await run();
-    } finally {
-      release();
-      if (this.#chainQueues.get(rootJobId) === tail) this.#chainQueues.delete(rootJobId);
-    }
+    return this.#chainLock.run(rootJobId, async () => {
+      this.#chainLockObserver?.({ rootJobId, phase: "enter" });
+      try {
+        return await run();
+      } finally {
+        this.#chainLockObserver?.({ rootJobId, phase: "exit" });
+      }
+    });
   }
 
   async #persistSafe(nowMs: number, label: string): Promise<void> {
@@ -1733,9 +1764,12 @@ export class DshOrchestrator {
       ? {
           parentAgentId: job.parentAgentId,
           sourceAgentId: params.notification.sourceAgentId,
-          // 240-DO-r116 F-02: the terminal notification is persisted in the outbox and sent to the
-          // parent agent; redact its finished text through the shared credential funnel first.
-          text: sanitizeDisplayText(params.notification.text),
+          // 240-DO-r116-r2 R2-REG-01: only error/failure/exhausted/abnormal notifications pass the
+          // full private-text redaction funnel. A completed turn's notification is the parent-facing
+          // business delivery summary (agent final output) and must stay byte-for-byte verbatim —
+          // paths, emails and example URLs in the delivered work are legitimate payload. Error-only
+          // fields (job.lastError, notification.lastError, notificationError) remain sanitized below.
+          text: params.status === "completed" ? params.notification.text : sanitizeDisplayText(params.notification.text),
           messageId: terminalMessageId(job, params.status),
           attempts: 0,
           lastAttemptAt: null,

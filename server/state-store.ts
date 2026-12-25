@@ -269,10 +269,15 @@ export class StateStore {
           }
           if (job.phase.kind === "terminal") {
             if (job.phase.notification) {
-              const cleanText = sanitizeDisplayText(job.phase.notification.text);
-              if (cleanText !== job.phase.notification.text) {
-                job.phase.notification.text = cleanText;
-                sanitizedPersistedErrors += 1;
+              // 240-DO-r116-r2 R2-REG-01: a completed job's pending notification is the successful
+              // business delivery summary (agent final output). Never rewrite it on load; only
+              // failed/exhausted/abnormal notifications are error text and get sanitized below.
+              if (job.phase.status !== "completed") {
+                const cleanText = sanitizeDisplayText(job.phase.notification.text);
+                if (cleanText !== job.phase.notification.text) {
+                  job.phase.notification.text = cleanText;
+                  sanitizedPersistedErrors += 1;
+                }
               }
               job.phase.notification.lastError = cleanNullableError(job.phase.notification.lastError);
             }

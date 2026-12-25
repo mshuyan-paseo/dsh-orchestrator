@@ -21,6 +21,7 @@ import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
 import { createFailureThrottle, preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -883,7 +884,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       } catch (err) {
         return {
           available: false,
-          diagnostic: err instanceof Error ? err.message : String(err),
+          // 240-DO-r116-r2 O-01: status diagnostics are display text too (command path/email/credentials).
+          diagnostic: sanitizeDisplayText(err instanceof Error ? err.message : String(err)),
         };
       }
     },
@@ -1046,6 +1048,129 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (typeof error.diagnostic === "string") safe.diagnostic = redactSessionErrorText(error.diagnostic);
         return safe;
       };
+      // 240-DO-r116-r2 R2-F01/R2-F02: bounded recursive redaction for structured error payloads.
+      // Every string leaf is funneled through redactSessionErrorText (supplier secrets + shared
+      // mode=all path/credential/email redaction); numbers/booleans/null stay untouched. Cycles,
+      // excessive depth/node counts and oversized strings fail closed to placeholders instead of
+      // recursing unbounded or letting an uninspected tail escape.
+      const MAX_ERROR_PAYLOAD_DEPTH = 32;
+      const MAX_ERROR_PAYLOAD_NODES = 4096;
+      const MAX_ERROR_PAYLOAD_STRING_CHARS = 256 * 1024;
+      const ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER = "[REDACTED]";
+      const ERROR_PAYLOAD_CYCLE_PLACEHOLDER = "[Circular]";
+      const NOTICE_STRUCTURAL_STRING_KEYS: ReadonlySet<string> = new Set(["id"]);
+      type ErrorPayloadSanitizeResult = { value: unknown; changed: boolean };
+      const sanitizeErrorPayloadValue = (
+        input: unknown,
+        options?: { skipStringKeys?: ReadonlySet<string>; maxDepth?: number; maxNodes?: number; maxChars?: number },
+      ): ErrorPayloadSanitizeResult => {
+        const skipStringKeys = options?.skipStringKeys;
+        const maxDepth = options?.maxDepth ?? MAX_ERROR_PAYLOAD_DEPTH;
+        const maxNodes = options?.maxNodes ?? MAX_ERROR_PAYLOAD_NODES;
+        const maxChars = options?.maxChars ?? MAX_ERROR_PAYLOAD_STRING_CHARS;
+        const seenAncestors = new WeakSet<object>();
+        const budgetState = { nodes: 0, chars: 0 };
+        const walk = (value: unknown, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
+          if (typeof value === "string") {
+            if (budgetState.chars + value.length > maxChars) {
+              return { value: ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER, changed: true };
+            }
+            budgetState.chars += value.length;
+            const clean = redactSessionErrorText(value);
+            return { value: clean, changed: clean !== value };
+          }
+          if (value === null || typeof value !== "object") return { value, changed: false };
+          if (depth >= maxDepth || budgetState.nodes >= maxNodes) {
+            return { value: ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER, changed: true };
+          }
+          if (seenAncestors.has(value)) {
+            return { value: ERROR_PAYLOAD_CYCLE_PLACEHOLDER, changed: true };
+          }
+          budgetState.nodes += 1;
+          seenAncestors.add(value);
+          try {
+            if (Array.isArray(value)) {
+              let changed = false;
+              const cleanArray = new Array<unknown>(value.length);
+              for (let index = 0; index < value.length; index += 1) {
+                const child = walk(value[index], depth + 1);
+                cleanArray[index] = child.value;
+                if (child.changed) changed = true;
+              }
+              return changed ? { value: cleanArray, changed: true } : { value, changed: false };
+            }
+            const objectNode = value as Record<string, unknown>;
+            let changed = false;
+            const cleanObject: Record<string, unknown> = {};
+            for (const key of Object.keys(objectNode)) {
+              const rawChild = objectNode[key];
+              if (skipKeys?.has(key) && typeof rawChild === "string") {
+                cleanObject[key] = rawChild;
+                continue;
+              }
+              const child = walk(rawChild, depth + 1);
+              cleanObject[key] = child.value;
+              if (child.changed) changed = true;
+            }
+            return changed ? { value: cleanObject, changed: true } : { value, changed: false };
+          } finally {
+            seenAncestors.delete(value);
+          }
+        };
+        return walk(input, 0, skipStringKeys);
+      };
+      // Failed tool calls may carry raw stdout/stderr/log text in `detail` as well as in `error`.
+      // Only failure-output fields are sanitized; succeeded/normal timeline content stays verbatim.
+      const sanitizeFailedToolCallDetail = (detail: unknown): ErrorPayloadSanitizeResult => {
+        if (!detail || typeof detail !== "object" || Array.isArray(detail)) return { value: detail, changed: false };
+        const detailNode = detail as Record<string, unknown>;
+        const cleanStringField = (target: Record<string, unknown>, field: string): boolean => {
+          const rawField = target[field];
+          if (typeof rawField !== "string") return false;
+          const result = sanitizeErrorPayloadValue(rawField);
+          if (!result.changed) return false;
+          target[field] = result.value;
+          return true;
+        };
+        if (detailNode.type === "shell") {
+          const cleanDetail = { ...detailNode };
+          return cleanStringField(cleanDetail, "output") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
+        }
+        if (detailNode.type === "worktree_setup") {
+          const cleanDetail = { ...detailNode };
+          let changed = cleanStringField(cleanDetail, "log");
+          if (Array.isArray(detailNode.commands)) {
+            let commandsChanged = false;
+            const cleanCommands = detailNode.commands.map((commandEntry) => {
+              if (!commandEntry || typeof commandEntry !== "object" || Array.isArray(commandEntry)) return commandEntry;
+              const commandClone = { ...(commandEntry as Record<string, unknown>) };
+              return cleanStringField(commandClone, "log") ? ((commandsChanged = true), commandClone) : commandEntry;
+            });
+            if (commandsChanged) {
+              cleanDetail.commands = cleanCommands;
+              changed = true;
+            }
+          }
+          return changed ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
+        }
+        if (detailNode.type === "sub_agent") {
+          const cleanDetail = { ...detailNode };
+          return cleanStringField(cleanDetail, "log") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
+        }
+        if (detailNode.type === "plain_text") {
+          const cleanDetail = { ...detailNode };
+          return cleanStringField(cleanDetail, "text") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
+        }
+        if (detailNode.type === "fetch") {
+          const cleanDetail = { ...detailNode };
+          return cleanStringField(cleanDetail, "result") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
+        }
+        if (detailNode.type === "unknown" && detailNode.output !== undefined) {
+          const result = sanitizeErrorPayloadValue(detailNode.output);
+          if (result.changed) return { value: { ...detailNode, output: result.value }, changed: true };
+        }
+        return { value: detail, changed: false };
+      };
       const sanitizeProviderEventForHost = (event: ProviderEvent): ProviderEvent => {
         switch (event.type) {
           case "request.failed":
@@ -1059,6 +1184,13 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               : event;
           case "session.turn":
             return event.error ? { ...event, error: sanitizeProviderError(event.error) } : event;
+          case "session.notice": {
+            // 240-DO-r116-r2 R2-F01: SDK steer/runtime failures surface as session.notice. Redact
+            // every notice string except the structural id (title/description/message/extras),
+            // returning a new event/notice copy and never mutating the inner notice object.
+            const sanitizedNotice = sanitizeErrorPayloadValue(event.notice, { skipStringKeys: NOTICE_STRUCTURAL_STRING_KEYS });
+            return sanitizedNotice.changed ? { ...event, notice: sanitizedNotice.value as never } : event;
+          }
           case "timeline.item": {
             // 240-DO-r116 F-02: error-bearing timeline items are an error exit too. Sanitize only
             // error text fields (error/notification message, [System Error] assistant text and
@@ -1077,30 +1209,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               return clean === item.text ? event : { ...event, item: { ...item, text: clean } };
             }
             if (item.type === "tool_call" && item.status === "failed") {
-              const raw = item.error;
-              if (typeof raw === "string" && raw.trim()) {
-                const clean = redactSessionErrorText(raw);
-                return clean === raw ? event : { ...event, item: { ...item, error: clean } };
-              }
-              if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-                const toolErrorRecord = raw as Record<string, unknown>;
-                const rawMessageValue = toolErrorRecord.message;
-                const rawDiagnosticValue = toolErrorRecord.diagnostic;
-                const cleanMessage = typeof rawMessageValue === "string" ? redactSessionErrorText(rawMessageValue) : rawMessageValue;
-                const cleanDiagnostic = typeof rawDiagnosticValue === "string" ? redactSessionErrorText(rawDiagnosticValue) : rawDiagnosticValue;
-                if (cleanMessage !== rawMessageValue || cleanDiagnostic !== rawDiagnosticValue) {
-                  return {
-                    ...event,
-                    item: {
-                      ...item,
-                      error: {
-                        ...toolErrorRecord,
-                        ...(typeof rawMessageValue === "string" ? { message: cleanMessage } : {}),
-                        ...(typeof rawDiagnosticValue === "string" ? { diagnostic: cleanDiagnostic } : {}),
-                      } as never,
-                    },
-                  };
-                }
+              // R2-F02: error is an arbitrary JsonValue; recursively redact all nested strings
+              // (MCP content[], stderr, stack, details, arrays...) and failed raw-output detail fields.
+              const sanitizedError = sanitizeErrorPayloadValue(item.error);
+              const sanitizedDetail = sanitizeFailedToolCallDetail(item.detail);
+              if (sanitizedError.changed || sanitizedDetail.changed) {
+                return {
+                  ...event,
+                  item: {
+                    ...item,
+                    ...(sanitizedError.changed ? { error: sanitizedError.value as never } : {}),
+                    ...(sanitizedDetail.changed ? { detail: sanitizedDetail.value as never } : {}),
+                  },
+                };
               }
             }
             return event;
