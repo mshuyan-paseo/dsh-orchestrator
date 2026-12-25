@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { types as utilTypes } from "node:util";
 import { runAcpProvider, type AcpTransformer, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderCatalog,
@@ -1048,11 +1049,21 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (typeof error.diagnostic === "string") safe.diagnostic = redactSessionErrorText(error.diagnostic);
         return safe;
       };
-      // 240-DO-r116-r2 R2-F01/R2-F02: bounded recursive redaction for structured error payloads.
-      // Every string leaf is funneled through redactSessionErrorText (supplier secrets + shared
-      // mode=all path/credential/email redaction); numbers/booleans/null stay untouched. Cycles,
-      // excessive depth/node counts and oversized strings fail closed to placeholders instead of
-      // recursing unbounded or letting an uninspected tail escape.
+      // 240-DO-r116-r2/r3 R2-F01/R2-F02/R3-01/R3-02/R3-03: bounded descriptor-driven redaction
+      // for structured error payloads. Only JSON-safe data is accepted:
+      // - strings/bigint are funneled through redactSessionErrorText (supplier secrets + shared
+      //   mode=all path/credential/email redaction); finite numbers/booleans/null stay untouched;
+      // - accessors (getters/setters) are NEVER invoked: replaced with a fixed placeholder;
+      // - functions/symbols/undefined and every non-JSON primitive fail closed to placeholders,
+      //   so no callable `toJSON()` can survive into host JSON.stringify;
+      // - Map → array of [key,value] pairs, Set → array, Error → plain object (name/message/stack +
+      //   safe own fields), Date → ISO string, RegExp → redacted string, custom classes → plain
+      //   own-enumerable-data records, all remaining native/unknown objects → "[REDACTED]";
+      // - cycles → "[Circular]", depth/node/slot/key/string budgets overflow → "[REDACTED]";
+      // - output objects are written with Object.defineProperty only (own JSON "__proto__" keys
+      //   remain own data properties and can never pollute the clone prototype);
+      // - arrays reserve length slots up front and iterate only actual own index descriptors, so
+      //   huge/sparse arrays never scan holes, never expand them, and preserve holes on change.
       const MAX_ERROR_PAYLOAD_DEPTH = 32;
       const MAX_ERROR_PAYLOAD_NODES = 4096;
       const MAX_ERROR_PAYLOAD_STRING_CHARS = 256 * 1024;
@@ -1060,6 +1071,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const ERROR_PAYLOAD_CYCLE_PLACEHOLDER = "[Circular]";
       const NOTICE_STRUCTURAL_STRING_KEYS: ReadonlySet<string> = new Set(["id"]);
       type ErrorPayloadSanitizeResult = { value: unknown; changed: boolean };
+      const defineErrorPayloadOwn = (target: object, key: string, value: unknown): void => {
+        Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+      };
+      const isArrayIndexKey = (key: string): boolean => {
+        if (key.length === 0 || key.length > 10) return false;
+        if (key.length > 1 && key.charCodeAt(0) === 48) return false;
+        const parsed = Number(key);
+        return Number.isInteger(parsed) && parsed >= 0 && parsed < 4294967295 && String(parsed) === key;
+      };
       const sanitizeErrorPayloadValue = (
         input: unknown,
         options?: { skipStringKeys?: ReadonlySet<string>; maxDepth?: number; maxNodes?: number; maxChars?: number },
@@ -1070,106 +1090,256 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         const maxChars = options?.maxChars ?? MAX_ERROR_PAYLOAD_STRING_CHARS;
         const seenAncestors = new WeakSet<object>();
         const budgetState = { nodes: 0, chars: 0 };
-        const walk = (value: unknown, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
-          if (typeof value === "string") {
-            if (budgetState.chars + value.length > maxChars) {
-              return { value: ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER, changed: true };
-            }
-            budgetState.chars += value.length;
-            const clean = redactSessionErrorText(value);
-            return { value: clean, changed: clean !== value };
-          }
-          if (value === null || typeof value !== "object") return { value, changed: false };
-          if (depth >= maxDepth || budgetState.nodes >= maxNodes) {
-            return { value: ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER, changed: true };
-          }
-          if (seenAncestors.has(value)) {
-            return { value: ERROR_PAYLOAD_CYCLE_PLACEHOLDER, changed: true };
-          }
+        const overflowResult = (): ErrorPayloadSanitizeResult => ({ value: ERROR_PAYLOAD_OVERFLOW_PLACEHOLDER, changed: true });
+        const cycleResult = (): ErrorPayloadSanitizeResult => ({ value: ERROR_PAYLOAD_CYCLE_PLACEHOLDER, changed: true });
+        const sanitizeStringLeaf = (raw: string): ErrorPayloadSanitizeResult => {
+          if (budgetState.chars + raw.length > maxChars) return overflowResult();
+          budgetState.chars += raw.length;
+          const clean = redactSessionErrorText(raw);
+          return { value: clean, changed: clean !== raw };
+        };
+        const reserveSlots = (count: number): boolean => {
+          if (!Number.isInteger(count) || count < 0 || budgetState.nodes + count > maxNodes) return false;
+          budgetState.nodes += count;
+          return true;
+        };
+        const consumeNode = (): boolean => {
+          if (budgetState.nodes >= maxNodes) return false;
           budgetState.nodes += 1;
-          seenAncestors.add(value);
-          try {
-            if (Array.isArray(value)) {
-              let changed = false;
-              const cleanArray = new Array<unknown>(value.length);
-              for (let index = 0; index < value.length; index += 1) {
-                const child = walk(value[index], depth + 1);
-                cleanArray[index] = child.value;
-                if (child.changed) changed = true;
-              }
-              return changed ? { value: cleanArray, changed: true } : { value, changed: false };
+          return true;
+        };
+        const readInheritedDescriptor = (target: object, key: string): { found: boolean; accessor: boolean; value?: unknown } => {
+          let current: object | null = target;
+          let hops = 0;
+          while (current && hops < 32) {
+            const descriptor = Object.getOwnPropertyDescriptor(current, key);
+            if (descriptor) {
+              if ("value" in descriptor) return { found: true, accessor: false, value: descriptor.value };
+              return { found: true, accessor: true };
             }
-            const objectNode = value as Record<string, unknown>;
-            let changed = false;
-            const cleanObject: Record<string, unknown> = {};
-            for (const key of Object.keys(objectNode)) {
-              const rawChild = objectNode[key];
+            current = Object.getPrototypeOf(current);
+            hops += 1;
+          }
+          return { found: false, accessor: false };
+        };
+        let walk: (value: unknown, depth: number, skipKeys?: ReadonlySet<string>) => ErrorPayloadSanitizeResult;
+        const walkArrayValue = (arrayValue: unknown[], depth: number): ErrorPayloadSanitizeResult => {
+          const lengthDescriptor = Object.getOwnPropertyDescriptor(arrayValue, "length");
+          if (!lengthDescriptor || !("value" in lengthDescriptor) || typeof lengthDescriptor.value !== "number") return overflowResult();
+          const length = lengthDescriptor.value;
+          if (!Number.isInteger(length) || length < 0 || length > maxNodes || !reserveSlots(length)) return overflowResult();
+          const descriptors = Object.getOwnPropertyDescriptors(arrayValue);
+          const cleanArray = new Array<unknown>(length);
+          let changed = false;
+          let hasExtraOwnProps = false;
+          for (const key of Object.keys(descriptors)) {
+            if (key === "length") continue;
+            if (!isArrayIndexKey(key)) {
+              // Non-index own members (e.g. a callable own toJSON) are never copied to the clean
+              // array; mark changed so a safe clone is emitted instead of the original array.
+              hasExtraOwnProps = true;
+              continue;
+            }
+            const descriptor = descriptors[key];
+            if (!descriptor || descriptor.enumerable !== true) continue;
+            const index = Number(key);
+            if (index >= length) continue;
+            let child: ErrorPayloadSanitizeResult;
+            if (!("value" in descriptor)) child = overflowResult();
+            else child = walk(descriptor.value, depth + 1);
+            if (child.changed) changed = true;
+            Object.defineProperty(cleanArray, key, { value: child.value, writable: true, enumerable: true, configurable: true });
+          }
+          const arrayProto = Object.getPrototypeOf(arrayValue);
+          return changed || hasExtraOwnProps || arrayProto !== Array.prototype
+            ? { value: cleanArray, changed: true }
+            : { value: arrayValue, changed: false };
+        };
+        const walkRecordValue = (objectValue: object, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
+          const descriptors = Object.getOwnPropertyDescriptors(objectValue);
+          const enumerableKeys: string[] = [];
+          let needsClone = false;
+          for (const key of Object.keys(descriptors)) {
+            if (descriptors[key]?.enumerable === true) enumerableKeys.push(key);
+            else needsClone = true;
+          }
+          if (!reserveSlots(enumerableKeys.length)) return overflowResult();
+          const cleanObject: Record<string, unknown> = {};
+          let changed = false;
+          for (const key of enumerableKeys) {
+            const descriptor = descriptors[key]!;
+            let child: ErrorPayloadSanitizeResult;
+            if (!("value" in descriptor)) {
+              child = overflowResult();
+            } else {
+              const rawChild = descriptor.value;
               if (skipKeys?.has(key) && typeof rawChild === "string") {
-                cleanObject[key] = rawChild;
+                if (budgetState.chars + rawChild.length > maxChars) return overflowResult();
+                budgetState.chars += rawChild.length;
+                defineErrorPayloadOwn(cleanObject, key, rawChild);
                 continue;
               }
-              const child = walk(rawChild, depth + 1);
-              cleanObject[key] = child.value;
-              if (child.changed) changed = true;
+              child = walk(rawChild, depth + 1);
             }
-            return changed ? { value: cleanObject, changed: true } : { value, changed: false };
+            if (child.changed) changed = true;
+            defineErrorPayloadOwn(cleanObject, key, child.value);
+          }
+          const objectProto = Object.getPrototypeOf(objectValue);
+          const plainPrototype = objectProto === null || objectProto === Object.prototype;
+          // Custom class instances (including prototype methods such as toJSON) and records with
+          // non-enumerable own members are always emitted as a fresh plain data-only clone.
+          return changed || needsClone || !plainPrototype
+            ? { value: cleanObject, changed: true }
+            : { value: objectValue, changed: false };
+        };
+        const walkErrorValue = (errorObject: object, depth: number): ErrorPayloadSanitizeResult => {
+          const cleanObject: Record<string, unknown> = {};
+          for (const field of ["name", "message", "stack"] as const) {
+            const read = readInheritedDescriptor(errorObject, field);
+            if (!read.found) continue;
+            if (!reserveSlots(1)) return overflowResult();
+            const child = read.accessor ? overflowResult() : walk(read.value, depth + 1);
+            defineErrorPayloadOwn(cleanObject, field, child.value);
+          }
+          const descriptors = Object.getOwnPropertyDescriptors(errorObject);
+          const extraKeys = Object.keys(descriptors).filter((key) => key !== "name" && key !== "message" && key !== "stack");
+          if (!reserveSlots(extraKeys.length)) return overflowResult();
+          for (const key of extraKeys) {
+            const descriptor = descriptors[key]!;
+            let child: ErrorPayloadSanitizeResult;
+            if (!("value" in descriptor)) child = overflowResult();
+            else child = walk(descriptor.value, depth + 1);
+            defineErrorPayloadOwn(cleanObject, key, child.value);
+          }
+          return { value: cleanObject, changed: true };
+        };
+        const walkMapValue = (mapValue: unknown, depth: number): ErrorPayloadSanitizeResult => {
+          const sizeGetter = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
+          let size: number;
+          try {
+            if (!sizeGetter) return overflowResult();
+            size = sizeGetter.call(mapValue);
+          } catch {
+            return overflowResult();
+          }
+          if (!Number.isInteger(size) || size < 0 || !reserveSlots(size)) return overflowResult();
+          const entries: unknown[] = [];
+          try {
+            const iterator = Map.prototype.entries.call(mapValue as Map<unknown, unknown>);
+            for (const pair of iterator) {
+              const cleanKey = walk(pair[0], depth + 1);
+              const cleanValue = walk(pair[1], depth + 1);
+              entries.push([cleanKey.value, cleanValue.value]);
+            }
+          } catch {
+            return overflowResult();
+          }
+          return { value: entries, changed: true };
+        };
+        const walkSetValue = (setValue: unknown, depth: number): ErrorPayloadSanitizeResult => {
+          const sizeGetter = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+          let size: number;
+          try {
+            if (!sizeGetter) return overflowResult();
+            size = sizeGetter.call(setValue);
+          } catch {
+            return overflowResult();
+          }
+          if (!Number.isInteger(size) || size < 0 || !reserveSlots(size)) return overflowResult();
+          const elements: unknown[] = [];
+          try {
+            const iterator = Set.prototype.values.call(setValue as Set<unknown>);
+            for (const rawElement of iterator) {
+              elements.push(walk(rawElement, depth + 1).value);
+            }
+          } catch {
+            return overflowResult();
+          }
+          return { value: elements, changed: true };
+        };
+        const walkDateValue = (dateValue: unknown): ErrorPayloadSanitizeResult => {
+          let iso: string;
+          try {
+            const time = Date.prototype.getTime.call(dateValue);
+            if (!Number.isFinite(time)) return { value: null, changed: true };
+            iso = Date.prototype.toISOString.call(dateValue);
+          } catch {
+            return overflowResult();
+          }
+          const clean = sanitizeStringLeaf(iso);
+          return { value: clean.value, changed: true };
+        };
+        const walkRegExpValue = (regexValue: unknown): ErrorPayloadSanitizeResult => {
+          let rendered: string;
+          try {
+            const sourceGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+            const flagsGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
+            if (!sourceGetter || !flagsGetter) return overflowResult();
+            rendered = `/${String(sourceGetter.call(regexValue))}/${String(flagsGetter.call(regexValue))}`;
+          } catch {
+            return overflowResult();
+          }
+          const clean = sanitizeStringLeaf(rendered);
+          return { value: clean.value, changed: true };
+        };
+        walk = (value: unknown, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
+          if (typeof value === "string") {
+            return sanitizeStringLeaf(value);
+          }
+          if (value === null || typeof value === "boolean") return { value, changed: false };
+          if (typeof value === "number") return Number.isFinite(value) ? { value, changed: false } : { value: null, changed: true };
+          if (typeof value === "bigint") {
+            const decimal = value.toString();
+            if (budgetState.chars + decimal.length > maxChars) return overflowResult();
+            budgetState.chars += decimal.length;
+            const clean = redactSessionErrorText(decimal);
+            return { value: clean, changed: true };
+          }
+          // Functions (including callable toJSON), symbols, undefined and any other non-JSON
+          // primitive fail closed to a fixed placeholder string.
+          if (typeof value !== "object") return overflowResult();
+          if (depth >= maxDepth) return overflowResult();
+          if (seenAncestors.has(value)) return cycleResult();
+          if (!consumeNode()) return overflowResult();
+          seenAncestors.add(value);
+          try {
+            if (Array.isArray(value)) return walkArrayValue(value as unknown[], depth);
+            // Native brand checks cannot be spoofed by Symbol.toStringTag and never invoke user
+            // getters; they run before the tag fallback so real builtins with a custom tag are
+            // still converted instead of being mistaken for plain/custom records.
+            if (utilTypes.isMap(value)) return walkMapValue(value, depth);
+            if (utilTypes.isSet(value)) return walkSetValue(value, depth);
+            if (utilTypes.isNativeError(value)) return walkErrorValue(value, depth);
+            if (utilTypes.isDate(value)) return walkDateValue(value);
+            if (utilTypes.isRegExp(value)) return walkRegExpValue(value);
+            let tag: string;
+            try {
+              tag = Object.prototype.toString.call(value);
+            } catch {
+              return overflowResult();
+            }
+            if (tag === "[object Map]") return walkMapValue(value, depth);
+            if (tag === "[object Set]") return walkSetValue(value, depth);
+            if (tag === "[object Error]") return walkErrorValue(value, depth);
+            if (tag === "[object Date]") return walkDateValue(value);
+            if (tag === "[object RegExp]") return walkRegExpValue(value);
+            if (tag === "[object Object]") return walkRecordValue(value, depth, skipKeys);
+            return overflowResult();
+          } catch {
+            return overflowResult();
           } finally {
             seenAncestors.delete(value);
           }
         };
         return walk(input, 0, skipStringKeys);
       };
-      // Failed tool calls may carry raw stdout/stderr/log text in `detail` as well as in `error`.
-      // Only failure-output fields are sanitized; succeeded/normal timeline content stays verbatim.
+      // Failed tool calls may carry raw stdout/stderr/log text in `detail` as well as in `error`
+      // (including accessors or callable members). R3-01/R3-02/R3-03: run the whole failed detail
+      // through the same bounded descriptor-driven sanitizer; succeeded/normal timeline items never
+      // reach this branch, so normal business content stays verbatim.
       const sanitizeFailedToolCallDetail = (detail: unknown): ErrorPayloadSanitizeResult => {
         if (!detail || typeof detail !== "object" || Array.isArray(detail)) return { value: detail, changed: false };
-        const detailNode = detail as Record<string, unknown>;
-        const cleanStringField = (target: Record<string, unknown>, field: string): boolean => {
-          const rawField = target[field];
-          if (typeof rawField !== "string") return false;
-          const result = sanitizeErrorPayloadValue(rawField);
-          if (!result.changed) return false;
-          target[field] = result.value;
-          return true;
-        };
-        if (detailNode.type === "shell") {
-          const cleanDetail = { ...detailNode };
-          return cleanStringField(cleanDetail, "output") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
-        }
-        if (detailNode.type === "worktree_setup") {
-          const cleanDetail = { ...detailNode };
-          let changed = cleanStringField(cleanDetail, "log");
-          if (Array.isArray(detailNode.commands)) {
-            let commandsChanged = false;
-            const cleanCommands = detailNode.commands.map((commandEntry) => {
-              if (!commandEntry || typeof commandEntry !== "object" || Array.isArray(commandEntry)) return commandEntry;
-              const commandClone = { ...(commandEntry as Record<string, unknown>) };
-              return cleanStringField(commandClone, "log") ? ((commandsChanged = true), commandClone) : commandEntry;
-            });
-            if (commandsChanged) {
-              cleanDetail.commands = cleanCommands;
-              changed = true;
-            }
-          }
-          return changed ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
-        }
-        if (detailNode.type === "sub_agent") {
-          const cleanDetail = { ...detailNode };
-          return cleanStringField(cleanDetail, "log") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
-        }
-        if (detailNode.type === "plain_text") {
-          const cleanDetail = { ...detailNode };
-          return cleanStringField(cleanDetail, "text") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
-        }
-        if (detailNode.type === "fetch") {
-          const cleanDetail = { ...detailNode };
-          return cleanStringField(cleanDetail, "result") ? { value: cleanDetail, changed: true } : { value: detail, changed: false };
-        }
-        if (detailNode.type === "unknown" && detailNode.output !== undefined) {
-          const result = sanitizeErrorPayloadValue(detailNode.output);
-          if (result.changed) return { value: { ...detailNode, output: result.value }, changed: true };
-        }
-        return { value: detail, changed: false };
+        return sanitizeErrorPayloadValue(detail);
       };
       const sanitizeProviderEventForHost = (event: ProviderEvent): ProviderEvent => {
         switch (event.type) {
