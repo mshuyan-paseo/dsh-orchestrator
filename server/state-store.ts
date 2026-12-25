@@ -775,7 +775,14 @@ export class StateStore {
               at: job.escalation.at,
             },
           } : {}),
-          ...(job.rounds ? { rounds: job.rounds.map((round) => ({ round: round.round, thinkingOptionId: round.thinkingOptionId, outcome: round.outcome })) } : {}),
+          ...(job.rounds ? {
+            rounds: job.rounds.map((round) => ({
+              round: round.round,
+              thinkingOptionId: round.thinkingOptionId,
+              outcome: round.outcome,
+              ...(round.thinkingUnknown === true ? { thinkingUnknown: true } : {}),
+            })),
+          } : {}),
           ...(job.requestedThinkingOptionId ? { requestedThinkingOptionId: job.requestedThinkingOptionId } : {}),
           triedSuppliers: [...job.triedSuppliers],
           createdAt: job.createdAt, updatedAt: job.updatedAt,

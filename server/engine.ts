@@ -256,6 +256,39 @@ function sanitizeEscalationReason(reason: string): string {
 function thinkingRuntimeFields(resolved: string | null): { thinkingOptionId?: string; thinkingEnabled: boolean } {
   return resolved === null ? { thinkingEnabled: false } : { thinkingOptionId: resolved, thinkingEnabled: true };
 }
+
+/**
+ * 240-O R106 D5: recover the applied reasoning fields from a persisted AttemptSpec.
+ * - concrete level → thinkingOptionId + thinkingEnabled:true
+ * - explicit null → model does not support reasoning: thinkingEnabled:false (no level)
+ * - legacy missing field → unknown: omit both instead of guessing the highest/default level
+ */
+function runtimeThinkingFieldsFromAttempt(attempt: Pick<AttemptSpec, "thinkingOptionId">): { thinkingOptionId?: string; thinkingEnabled?: boolean } {
+  if (typeof attempt.thinkingOptionId === "string" && attempt.thinkingOptionId.trim()) {
+    return { thinkingOptionId: attempt.thinkingOptionId.trim(), thinkingEnabled: true };
+  }
+  if (attempt.thinkingOptionId === null) return { thinkingEnabled: false };
+  return {};
+}
+
+/** Preserve an existing runtime binding's thinking knowledge (including legacy "unknown"). */
+function preservedRuntimeThinkingFields(runtime: RuntimeBinding | null): { thinkingOptionId?: string; thinkingEnabled?: boolean } {
+  if (!runtime) return {};
+  const id = typeof runtime.thinkingOptionId === "string" && runtime.thinkingOptionId.trim() ? runtime.thinkingOptionId.trim() : undefined;
+  return {
+    ...(id ? { thinkingOptionId: id } : {}),
+    ...(typeof runtime.thinkingEnabled === "boolean" ? { thinkingEnabled: runtime.thinkingEnabled } : {}),
+  };
+}
+
+/** Round settlement record for the runtime that actually ran; unknown legacy data stays unknown. */
+function roundThinkingFields(previousRuntime: RuntimeBinding | null): { thinkingOptionId: string | null; thinkingUnknown?: true } {
+  if (!previousRuntime) return { thinkingOptionId: null };
+  const id = typeof previousRuntime.thinkingOptionId === "string" ? previousRuntime.thinkingOptionId.trim() : "";
+  if (id) return { thinkingOptionId: id };
+  if (previousRuntime.thinkingEnabled === false) return { thinkingOptionId: null };
+  return { thinkingOptionId: null, thinkingUnknown: true };
+}
 const MAX_INFLIGHT = 6;
 const MAX_LIST_PAGES = 20;
 
@@ -762,8 +795,10 @@ export class DshOrchestrator {
     };
   }
 
-  #makeAttempt(candidate: DshModelCandidate, attempt: number, providerId: string, promptMessageId: string, breakerTripCount: number, isProbe: boolean, now: number): AttemptSpec {
-    return { providerId, modelId: candidate.modelId, supplier: candidate.supplier, promptMessageId, attempt: Math.max(1, attempt), breakerTripCount, isProbe, startedAt: now };
+  #makeAttempt(candidate: DshModelCandidate, attempt: number, providerId: string, promptMessageId: string, breakerTripCount: number, isProbe: boolean, now: number, thinkingOptionId: string | null): AttemptSpec {
+    // 240-O R106 D5: persist the actual resolved reasoning level per attempt (null = explicitly
+    // non-thinking), so a restart/reconcile can restore it instead of recording an empty level.
+    return { providerId, modelId: candidate.modelId, supplier: candidate.supplier, promptMessageId, attempt: Math.max(1, attempt), breakerTripCount, isProbe, startedAt: now, thinkingOptionId };
   }
 
   async #resolveDirectory(paseo: PaseoApi, workspaceId: string): Promise<{ kind: "ok"; directory: string } | { kind: "missing" } | { kind: "unsupported" } | { kind: "error"; message: string }> {
@@ -1014,7 +1049,7 @@ export class DshOrchestrator {
     if (job.phase.kind !== "terminal") return true;
     if (job.firstPromptDelivered === true) return true;
     if (job.phase.runtime !== null) return true;
-    return Boolean(job.rounds?.some((round) => round.outcome === "completed" || round.outcome === "all_exhausted" || round.thinkingOptionId !== null));
+    return Boolean(job.rounds?.some((round) => round.outcome === "completed" || round.outcome === "all_exhausted" || round.thinkingOptionId !== null || round.thinkingUnknown === true));
   }
 
   #hasEscalationFrom(sourceJobId: string): boolean {
@@ -1105,13 +1140,19 @@ export class DshOrchestrator {
               detail: `d. 原任务记录缺少逐轮推理等级与结局（旧记录无法证明曾在 ${safeFrom} 实际声明的最高档 ${sanitizePromptConfigText(highest)} 上正常结束至少两轮；不猜测旧轮次）。`,
             });
           } else {
+            const unknownCompleted = source.rounds.filter(
+              (round) => round && round.outcome === "completed" && round.thinkingUnknown === true,
+            ).length;
             const completedAtHighest = source.rounds.filter(
-              (round) => round && round.outcome === "completed" && typeof round.thinkingOptionId === "string" && round.thinkingOptionId === highest,
+              (round) => round && round.outcome === "completed" && round.thinkingUnknown !== true && typeof round.thinkingOptionId === "string" && round.thinkingOptionId === highest,
             ).length;
             if (completedAtHighest < ESCALATION_REQUIRED_COMPLETED_ROUNDS) {
+              const unknownNote = unknownCompleted > 0
+                ? `其中 ${unknownCompleted} 轮的实际推理等级未知（旧记录未持久化实际等级，不猜测为最高档），不计入最高档正常结束轮数。`
+                : "";
               missing.push({
                 code: "d",
-                detail: `d. 原任务在模型 ${safeFrom} 实际声明的最高档 ${sanitizePromptConfigText(highest)} 上正常结束 ${completedAtHighest} 轮，未达到至少 2 轮（须在该最高档上正常结束至少两轮；非最高档轮次不计；限流、断网、取消、报错轮次不计）。`,
+                detail: `d. 原任务在模型 ${safeFrom} 实际声明的最高档 ${sanitizePromptConfigText(highest)} 上正常结束 ${completedAtHighest} 轮，未达到至少 2 轮（须在该最高档上正常结束至少两轮；非最高档轮次不计；限流、断网、取消、报错轮次不计）。${unknownNote}`,
               });
             }
           }
@@ -1235,7 +1276,10 @@ export class DshOrchestrator {
                 throw new EscalationConflictError({ code: "c", detail: "c. 原任务目标模型已不是 DeepSeek，只有 DeepSeek 任务才能升级到千问 max。" });
               }
             }
-            const attempt = this.#makeAttempt(picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now);
+            const attempt = this.#makeAttempt(
+              picked.candidate, 1, this.#providerId, `dsh-orch:prompt:${jobId}:1`, picked.breakerTripCount, picked.isProbe, picked.now,
+              resolveSchedulingThinkingOption(effectiveRequestedThinking, picked.candidate),
+            );
             const created: ManagedJob = {
               jobId, title: input.title.trim() || "DSH 子任务", prompt: input.prompt, originalPrompt: input.prompt,
               followupHistory: [], followupCount: 0, parentAgentId: context.agent.id, workspaceId: target.workspaceId, cwd: target.cwd,
@@ -1598,9 +1642,7 @@ export class DshOrchestrator {
       ...(previousRounds ?? []),
       {
         round: (previousRounds?.length ?? 0) + 1,
-        thinkingOptionId: typeof previousRuntime?.thinkingOptionId === "string" && previousRuntime.thinkingOptionId.trim()
-          ? previousRuntime.thinkingOptionId.trim()
-          : null,
+        ...roundThinkingFields(previousRuntime),
         outcome: params.status,
       },
     ];
@@ -1855,7 +1897,8 @@ export class DshOrchestrator {
     try {
       // Reusing the child must really apply BOTH a new model and a new reasoning level. A
       // thinking-only change (same model) still needs the in-place config apply; never ignore it.
-      const appliedThinking = runtimeOf(job)?.thinkingOptionId;
+      const previousRuntime = runtimeOf(job);
+      const appliedThinking = previousRuntime?.thinkingOptionId;
       const desiredThinking = params.thinkingOptionId ?? undefined;
       const thinkingChanged = appliedThinking !== undefined && appliedThinking !== desiredThinking;
       if (params.switchedSupplier || thinkingChanged || params.forceConfigApply) {
@@ -1886,15 +1929,19 @@ export class DshOrchestrator {
 
       const before = snapshotJob(job);
       const now = this.#now();
+      // If no config switch was applied in place (reusing the child as-is), keep the existing
+      // runtime's thinking knowledge. In particular a legacy unknown binding must stay unknown
+      // rather than being relabelled with a requested level that was never re-applied.
+      const reusedThinkingFields = appliedRuntime ? thinkingRuntimeFields(params.thinkingOptionId) : preservedRuntimeThinkingFields(previousRuntime);
       this.#applyRunning({
         job,
-        attempt: this.#makeAttempt(candidate, params.attempt, params.providerId, params.messageId, params.breakerTripCount, params.isProbe, now),
+        attempt: this.#makeAttempt(candidate, params.attempt, params.providerId, params.messageId, params.breakerTripCount, params.isProbe, now, params.thinkingOptionId),
         runtime: {
           childAgentId: params.childAgentId,
           providerId: params.providerId,
           modelId: candidate.modelId,
           supplier: candidate.supplier,
-          ...thinkingRuntimeFields(params.thinkingOptionId),
+          ...reusedThinkingFields,
         },
         resumeMessageId: params.messageId,
         afterSeq: params.afterSeq,
@@ -2005,7 +2052,7 @@ export class DshOrchestrator {
     // params.requestedThinking is already job-scoped by the caller, so the replacement child keeps
     // the job's pinned reasoning level across failovers and follow-ups.
     const resolvedThinking = resolveSchedulingThinkingOption(params.requestedThinking, candidate);
-    const spec = this.#makeAttempt(candidate, attempt, params.providerId, `dsh-orch:prompt:${job.jobId}:${attempt}`, params.breakerTripCount, params.isProbe, now);
+    const spec = this.#makeAttempt(candidate, attempt, params.providerId, `dsh-orch:prompt:${job.jobId}:${attempt}`, params.breakerTripCount, params.isProbe, now, resolvedThinking);
     job.phase = {
       kind: "spawning",
       attempt: spec,
@@ -2724,6 +2771,7 @@ export class DshOrchestrator {
             providerId: job.phase.attempt.providerId,
             modelId: job.phase.attempt.modelId,
             supplier: job.phase.attempt.supplier,
+            ...runtimeThinkingFieldsFromAttempt(job.phase.attempt),
           },
           resumeMessageId: null,
           afterSeq: null,
@@ -3204,7 +3252,13 @@ ${reason}
           const now = this.#now();
           this.#applyRunning({
             job, attempt: phase.attempt,
-            runtime: { childAgentId: found.foundId, providerId: phase.attempt.providerId, modelId: phase.attempt.modelId, supplier: phase.attempt.supplier },
+            runtime: {
+              childAgentId: found.foundId,
+              providerId: phase.attempt.providerId,
+              modelId: phase.attempt.modelId,
+              supplier: phase.attempt.supplier,
+              ...runtimeThinkingFieldsFromAttempt(phase.attempt),
+            },
             resumeMessageId: null, afterSeq: null, priorTurnIds: [], nowMs: now,
           });
           await this.#commitJob(job, "reconcile bound spawning job", true, epoch);

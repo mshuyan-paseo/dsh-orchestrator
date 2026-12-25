@@ -401,6 +401,9 @@
   - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-patch YAML warnings never hit default stderr and only log a sanitized category with line/column`
   - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-patch YAML parse errors log only the error category and line/column, not source excerpts`
   - `tests/review-106-d4.test.ts` :: `240-O R106 D4: dsh-sync import and export YAML parsing entries stay silent on default output and sanitize warnings`
+  - `tests/review-106-d5.test.ts` :: `240-O R106 D5: per-attempt actual thinking level is persisted and restored by reconcile after restart, so two max rounds still allow escalation`
+  - `tests/review-106-d5.test.ts` :: `240-O R106 D5: an early turn binding a persisted spawning attempt restores the actual max level instead of recording null`
+  - `tests/review-106-d5.test.ts` :: `240-O R106 D5: legacy attempts without a persisted level are recorded as unknown and never counted as the highest tier`
 
 ## 非目标与显式取舍
 

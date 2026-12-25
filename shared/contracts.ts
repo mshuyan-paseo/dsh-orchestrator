@@ -57,6 +57,7 @@ export const JobRoundRecordSchema = z.object({
   round: z.number().int().positive(),
   thinkingOptionId: z.string().nullable(),
   outcome: JobRoundOutcomeSchema,
+  thinkingUnknown: z.boolean().optional(),
 });
 export type JobRoundRecordSummary = z.infer<typeof JobRoundRecordSchema>;
 

@@ -15,6 +15,13 @@ export interface AttemptSpec {
   breakerTripCount: number;
   isProbe: boolean;
   startedAt: number;
+  /**
+   * 240-O R106 D5: actual resolved reasoning level applied for this attempt. A concrete string is
+   * the mapped declared level; `null` means the selected model explicitly does not support
+   * reasoning (thinkingEnabled=false). Absent on legacy state means the actual level is UNKNOWN —
+   * never infer the highest or a default level from it.
+   */
+  thinkingOptionId?: string | null;
 }
 
 /** Child-side binding confirmed by the daemon; a later switch failure never rolls it back. */
@@ -61,6 +68,11 @@ export interface JobRoundRecord {
   round: number;
   thinkingOptionId: string | null;
   outcome: JobRoundOutcome;
+  /**
+   * 240-O R106 D5: true when the runtime binding predates persisted per-attempt levels and the
+   * actual level cannot be proven. Such rounds are excluded from highest-tier escalation proof.
+   */
+  thinkingUnknown?: boolean;
 }
 
 export interface PendingNotification {
@@ -200,7 +212,7 @@ function unknownFields(raw: RawRecord, known: ReadonlySet<string>): RawRecord {
 }
 
 const ESCALATION_KEYS = new Set(["fromJobId", "fromModel", "reason", "at"]);
-const ROUND_KEYS = new Set(["round", "thinkingOptionId", "outcome"]);
+const ROUND_KEYS = new Set(["round", "thinkingOptionId", "outcome", "thinkingUnknown"]);
 
 function asEscalation(raw: unknown): JobEscalation | null {
   const record = asRecord(raw);
@@ -223,8 +235,15 @@ function asRounds(raw: unknown): JobRoundRecord[] | undefined {
     const rawThinking = record.thinkingOptionId;
     if (rawThinking !== null && rawThinking !== undefined && typeof rawThinking !== "string") continue;
     const thinkingOptionId = typeof rawThinking === "string" && rawThinking.trim() ? rawThinking.trim() : null;
+    const thinkingUnknown = record.thinkingUnknown === true;
     const round = Math.max(1, Math.floor(asNumber(record.round, index + 1)));
-    rounds.push({ ...unknownFields(record, ROUND_KEYS), round, thinkingOptionId, outcome } as JobRoundRecord);
+    rounds.push({
+      ...unknownFields(record, ROUND_KEYS),
+      round,
+      thinkingOptionId,
+      ...(thinkingUnknown ? { thinkingUnknown: true } : {}),
+      outcome,
+    } as JobRoundRecord);
   }
   return rounds;
 }
@@ -245,13 +264,23 @@ const KNOWN_JOB_KEYS = new Set([
 function asAttempt(raw: unknown): AttemptSpec | null {
   const record = asRecord(raw);
   if (!record || !asString(record.modelId)) return null;
-  return {
+  const attempt: AttemptSpec = {
     providerId: asString(record.providerId), modelId: asString(record.modelId),
     supplier: asString(record.supplier, "default"), promptMessageId: asString(record.promptMessageId),
     attempt: Math.max(1, Math.floor(asNumber(record.attempt, 1))),
     breakerTripCount: Math.max(0, Math.floor(asNumber(record.breakerTripCount, 0))),
     isProbe: record.isProbe === true, startedAt: asNumber(record.startedAt, Date.now()),
   };
+  // Preserve the distinction between persisted null (explicit non-thinking), a concrete level,
+  // and a legacy field that is absent (unknown). Invalid values are treated as unknown.
+  if (Object.prototype.hasOwnProperty.call(record, "thinkingOptionId")) {
+    if (record.thinkingOptionId === null) {
+      attempt.thinkingOptionId = null;
+    } else if (typeof record.thinkingOptionId === "string" && record.thinkingOptionId.trim()) {
+      attempt.thinkingOptionId = record.thinkingOptionId.trim();
+    }
+  }
+  return attempt;
 }
 
 function asRuntime(raw: unknown): RuntimeBinding | null {
