@@ -422,6 +422,7 @@
   - `tests/review-106-r2-s1.test.ts` :: `240-O-r2 建议-01: legacy persisted invalid API key loads tolerantly but proxy and models fetch isolate it as invalid_upstream_config with failureKind none (never 502/breaker)`
   - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: forward/unresolved aliases throw SanitizedYamlParseError with fixed YAML_ALIAS_UNRESOLVED and never leak the alias text`
   - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: alias-budget and recursive alias conversion failures map to fixed YAML_TOJS_ERROR without raw English/alias leakage`
+  - `tests/review-106-r2-d2.test.ts` :: `240-O-r2 可选-01: complete delimiter-bearing known secrets ending exactly at the read limit are replaced before trailing-token trimming`
 
 ## 非目标与显式取舍
 

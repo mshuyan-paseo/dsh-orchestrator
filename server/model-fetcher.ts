@@ -81,6 +81,20 @@ export function sanitizeTruncatedErrorBody(
 ): string {
   if (!truncated) return bodyText;
   let text = bodyText;
+  // 240-O-r2 可选-01: a COMPLETE known secret may legitimately contain delimiters (`:` or a
+  // space, e.g. `part1:part2secret` / `Basic dXNlcjpwYXNz`) and end exactly at the read limit.
+  // Replace full known secrets first so trailing-token trimming can never cut them into a prefix
+  // fragment. Use an internal sentinel during replacement so overlapping secrets cannot corrupt
+  // each other, then render the normal placeholder.
+  const fullSecrets = knownSecrets.map((rawSecret) => rawSecret?.trim() ?? "").filter((secret) => secret.length >= 4);
+  if (fullSecrets.length > 0) {
+    let sentinel = "\u0000[REDACTED]\u0000";
+    while (fullSecrets.some((secret) => sentinel.includes(secret))) sentinel += "\u0000";
+    for (const secret of [...fullSecrets].sort((left, right) => right.length - left.length)) {
+      if (text.includes(secret)) text = text.split(secret).join(sentinel);
+    }
+    text = text.split(sentinel).join("[REDACTED]");
+  }
   // Strip a trailing suffix that could be the beginning of a known dynamic secret. Repeat because
   // removing one partial secret can expose another one directly before it.
   let stripped = true;
