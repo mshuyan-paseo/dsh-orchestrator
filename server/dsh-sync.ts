@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import {
+  assertValidHttpHeaders,
   clampMaxTokensForContextWindow,
   compatForPreset,
   detectCompatPreset,
@@ -287,6 +288,9 @@ export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }
         ? rawProvider.apiKeyEnv.trim()
         : undefined;
 
+    // 240-O R106 D3: local ~/.dsh import is an import entry too; reject illegal header names or
+    // values and name the concrete header before any supplier record is produced.
+    assertValidHttpHeaders(headersObj);
     const supplier = ManagedSupplierConfigSchema.parse({
       id,
       displayName,

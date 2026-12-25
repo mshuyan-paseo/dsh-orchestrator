@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import type { ProviderCatalog, ProviderModel } from "@getpaseo/plugin/server/provider";
 import {
+  assertValidHttpHeaders,
   clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
   isDeepSeekModelName,
@@ -82,6 +83,10 @@ function pruneRoutingRoles(doc: SupplierRegistryDocument): void {
 
 function normalizeSupplierForStore(raw: ManagedSupplierConfig): ManagedSupplierConfig {
   const parsed = ManagedSupplierConfigSchema.parse(raw);
+  // 240-O R106 D3: strict header validation on every save/import mutation entry. Legacy load()
+  // intentionally stays tolerant so previously persisted bad headers surface as a configuration
+  // error at request time instead of locking the whole registry read-only.
+  assertValidHttpHeaders(parsed.headers);
   return {
     ...parsed,
     models: parsed.models.map((m) => ({

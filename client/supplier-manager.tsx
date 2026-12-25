@@ -33,6 +33,8 @@ import {
   clampMaxTokensForContextWindow,
   cloneReasoningEfforts,
   compatForPreset,
+  describeInvalidHttpHeaders,
+  findInvalidHttpHeaders,
   inferModelDefaults,
   inferOfficialThinkingProfile,
   isDeepSeekModelName,
@@ -152,6 +154,10 @@ function parseHeadersText(text: string): Record<string, string> {
     const value = line.slice(colon + 1).trim();
     if (!name) throw new Error(`自定义请求头名不能为空：${line}`);
     headers[name] = value;
+  }
+  // 240-O R106 D3: live validation uses the same Node-compatible rules as the server store.
+  if (findInvalidHttpHeaders(headers).length > 0) {
+    throw new Error(`自定义请求头不合法：${describeInvalidHttpHeaders(headers)}。请修改或删除对应请求头后重试。`);
   }
   return headers;
 }

@@ -24,7 +24,7 @@ export interface StructuredUpstreamFailure {
 
 /** Task-level faults: switching suppliers cannot help. */
 const NON_QUOTA_CODES = new Set([
-  DSH_NON_QUOTA_ERROR_CODE, "context_length_exceeded", "content_filter", "datainspectionfailed",
+  DSH_NON_QUOTA_ERROR_CODE, "invalid_upstream_config", "context_length_exceeded", "content_filter", "datainspectionfailed",
   "aborted", "canceled",
 ]);
 const HARD_QUOTA_CODES = new Set([

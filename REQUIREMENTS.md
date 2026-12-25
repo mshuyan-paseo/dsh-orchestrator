@@ -392,6 +392,12 @@
   - `tests/review-106-d2.test.ts` :: `240-O R106 D2: summarizeHttpErrorBody redacts the complete body before the 240-char cap (plain and extra-secret boundaries)`
   - `tests/review-106-d2.test.ts` :: `240-O R106 D2: oversized HTTP error bodies are read only up to the explicit error cap and still summarized`
   - `tests/review-106-d2.test.ts` :: `240-O R106 D2: truncated error-body boundary never keeps a partial known secret or cut token fragment`
+  - `tests/review-106-d3.test.ts` :: `240-O R106 D3: shared header validation matches Node's actual header name and value rules`
+  - `tests/review-106-d3.test.ts` :: `240-O R106 D3: save and every import entry reject invalid header names/values naming the header and writing nothing`
+  - `tests/review-106-d3.test.ts` :: `240-O R106 D3: legacy persisted invalid headers still load, but upstream proxy reports a configuration error without any upstream call or breaker trip`
+  - `tests/review-106-d3.test.ts` :: `240-O R106 D3: openProxiedHttpRequest clears its connect timer when request setup throws synchronously`
+  - `tests/review-106-d3.test.ts` :: `240-O R106 D3: fetchUpstreamModels rejects invalid stored/request headers before any transport and leaves no timers behind`
+  - `tests/ui-e2e/verify-ui.mjs` :: `240-O R106 D3：真实浏览器保存非法请求头被拒并指出具体请求头，编辑器保留且存储不变`
 
 ## 非目标与显式取舍
 

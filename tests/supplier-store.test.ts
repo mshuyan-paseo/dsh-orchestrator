@@ -95,7 +95,9 @@ test("SupplierStore persists providers and isolated secrets atomically with mask
     // Rename tp2 -> tp2-renamed preserves stored secret when apiKey omitted
     await store.upsertSupplier({
       previousId: "tp2",
-      supplier: makeSupplier("tp2-renamed", ["glm-5.3"]),
+      // 240-O R106 D1: keep the same origin while renaming; changing both id and origin with a
+      // blank key is now rejected and must supply a new key or clear the old one.
+      supplier: makeSupplier("tp2-renamed", ["glm-5.3"], { baseURL: "https://tp2.example.com/v1" }),
     });
     assert.equal(store.getSecret("tp2"), undefined);
     assert.equal(store.getSecret("tp2-renamed"), "sk-second-secret-4321");

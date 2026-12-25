@@ -169,6 +169,58 @@ export function sameUrlOrigin(a: string, b: string): boolean {
   }
 }
 
+/**
+ * 240-O R106 D3: supplier custom request headers are validated with the same rules Node's HTTP
+ * client enforces (`validateHeaderName` / `validateHeaderValue`), shared by the editor, store
+ * save/import and the server-side request entry points so an illegal header can neither be saved
+ * nor turn into a synchronous `http.request` throw at request time.
+ * - Header name: RFC 9110 token, i.e. `[!#$%&'*+\-.^_`|~0-9A-Za-z]+`.
+ * - Header value: only HTAB (0x09), visible ASCII/space (0x20-0x7E) and obs-text bytes (0x80-0xFF).
+ */
+const HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_HEADER_VALUE_PATTERN = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+export function isValidHttpHeaderName(name: string): boolean {
+  return typeof name === "string" && HTTP_HEADER_NAME_PATTERN.test(name);
+}
+
+export function isValidHttpHeaderValue(value: string): boolean {
+  return typeof value === "string" && HTTP_HEADER_VALUE_PATTERN.test(value);
+}
+
+export interface InvalidHttpHeader {
+  name: string;
+  reason: "invalid_name" | "invalid_value";
+}
+
+export function findInvalidHttpHeaders(headers: Readonly<Record<string, string>>): InvalidHttpHeader[] {
+  const invalid: InvalidHttpHeader[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (!isValidHttpHeaderName(name)) {
+      invalid.push({ name, reason: "invalid_name" });
+    } else if (!isValidHttpHeaderValue(value)) {
+      invalid.push({ name, reason: "invalid_value" });
+    }
+  }
+  return invalid;
+}
+
+/** Names the concrete invalid headers without ever echoing a header value. */
+export function describeInvalidHttpHeaders(headers: Readonly<Record<string, string>>): string {
+  return findInvalidHttpHeaders(headers)
+    .map((item) =>
+      item.reason === "invalid_name"
+        ? `请求头 ${JSON.stringify(item.name)} 名称不合法（只能是 HTTP token：ASCII 字母数字与 !#$%&'*+-.^_\`|~，不能含空格、冒号、控制字符或非 ASCII 字符）`
+        : `请求头 ${JSON.stringify(item.name)} 的值含非法字符（只允许 Tab、可打印 ASCII 与 Latin-1 字符，不能含换行、回车、其它控制字符或非 Latin-1 字符）`,
+    )
+    .join("；");
+}
+
+export function assertValidHttpHeaders(headers: Readonly<Record<string, string>>): void {
+  if (findInvalidHttpHeaders(headers).length === 0) return;
+  throw new Error(`自定义请求头不合法：${describeInvalidHttpHeaders(headers)}。请修改或删除对应请求头后重试。`);
+}
+
 export interface RedactedHeaderResolution {
   /** Request headers after backfilling every placeholder that is allowed to resolve. */
   headers: Record<string, string>;

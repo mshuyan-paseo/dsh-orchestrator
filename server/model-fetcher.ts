@@ -1,4 +1,4 @@
-import { inferModelDefaults, isSecretBearingHeaderName, type DiscoveredModel } from "../shared/suppliers.ts";
+import { assertValidHttpHeaders, inferModelDefaults, isSecretBearingHeaderName, type DiscoveredModel } from "../shared/suppliers.ts";
 import { createResponseDecompressor, openProxiedHttpRequest } from "./upstream-proxy.ts";
 import { PLUGIN_VERSION } from "../shared/version.ts";
 import { redactPrivateText } from "../shared/private-text-redaction.ts";
@@ -288,14 +288,15 @@ async function executeSingleModelsFetch(params: {
       disposeWatch.unref?.();
     }
 
-    cancelOutbound = openProxiedHttpRequest({
-      targetUrl,
-      method: "GET",
-      headers: requestHeaders,
-      timeoutMs,
-      env,
-      selfPort: null,
-      onResponse: (res) => {
+    try {
+      cancelOutbound = openProxiedHttpRequest({
+        targetUrl,
+        method: "GET",
+        headers: requestHeaders,
+        timeoutMs,
+        env,
+        selfPort: null,
+        onResponse: (res) => {
         const statusCode = res.statusCode ?? 502;
         const decompressor = createResponseDecompressor(res.headers);
         const stream: NodeJS.ReadableStream = decompressor ? res.pipe(decompressor) : res;
@@ -341,12 +342,17 @@ async function executeSingleModelsFetch(params: {
         if (decompressor) {
           res.on("error", finishError);
         }
-      },
-      onError: finishError,
-      onClientRequest: (clientReq) => {
-        clientReq.end();
-      },
-    });
+        },
+        onError: finishError,
+        onClientRequest: (clientReq) => {
+          clientReq.end();
+        },
+      });
+    } catch (err) {
+      // 240-O R106 D3: synchronous transport setup failures (e.g. invalid header) still go through
+      // finishError so the overall timer, dispose watch and abort listener are cleaned up.
+      finishError(err);
+    }
   });
 }
 
@@ -452,6 +458,10 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
       }
     }
   }
+
+  // 240-O R106 D3: reject illegal header names/values (including legacy stored headers or an API
+  // Key that would make Authorization invalid) before starting any timer or outbound request.
+  assertValidHttpHeaders(requestHeaders);
 
   let rawBody: { statusCode: number; bodyText: string; errorBodyTruncated?: boolean };
   try {

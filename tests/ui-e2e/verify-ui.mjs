@@ -363,6 +363,40 @@ try {
     assert.equal(store.getDocument().suppliers.find((s) => s.id === 'tokenplan-alpha').headers['X-Api-Key'], REAL_SECRET_HEADER);
   });
 
+  await test('240-O R106 D3：真实浏览器保存非法请求头被拒并指出具体请求头，编辑器保留且存储不变', async () => {
+    const providersBefore = await readFile(join(tempDir, 'providers.json'), 'utf8');
+    const secretsBefore = await readFile(join(tempDir, 'secrets.json'), 'utf8');
+    await page.locator('[data-testid="dsh-add-supplier-btn"]').click();
+    await page.waitForSelector('[data-testid="dsh-supplier-editor"]');
+    await fillEditor({
+      name: 'Bad Header Probe',
+      baseURL: 'https://bad-header.example.com/v1',
+      apiKey: 'sk-fake-ui-invalid-header-key-0001',
+      headers: 'Bad Name: value',
+    });
+    await addManualModel('bad-header-model');
+    const inlineError = page.locator('[data-testid="dsh-editor-headers-error"]');
+    await inlineError.waitFor({ state: 'visible' });
+    const inlineText = await inlineError.textContent();
+    const inlineRect = await rectOf('[data-testid="dsh-editor-headers-error"]');
+    assert.ok(inlineText.includes('Bad Name'), `inline header error must name the concrete header: ${inlineText}`);
+    assert.ok(inlineRect && inlineRect.height > 0, `inline header error must be visible with real pixels: ${JSON.stringify(inlineRect)}`);
+    await saveEditor();
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-toast-host] [role="alert"]')].some((n) => n.textContent.includes('Bad Name')));
+    const toast = await toastWith('Bad Name');
+    assert.ok(toast && toast.height > 0, `rejected save toast must render with real pixels: ${JSON.stringify(toast)}`);
+    await quietRpc();
+    assert.equal(await page.locator('[data-testid="dsh-managed-supplier-bad-header-probe"]').count(), 0, 'invalid header supplier must never be saved');
+    assert.equal(await readFile(join(tempDir, 'providers.json'), 'utf8'), providersBefore, 'providers.json unchanged');
+    assert.equal(await readFile(join(tempDir, 'secrets.json'), 'utf8'), secretsBefore, 'secrets.json unchanged');
+    assert.ok(await page.locator('[data-testid="dsh-supplier-editor"]').isVisible(), 'editor stays open for correction');
+    // Change the header to a valid token and cancel: nothing from this rejected draft persists.
+    await page.locator('[data-testid="dsh-editor-headers"]').fill('X-Good: value');
+    await inlineError.waitFor({ state: 'detached' });
+    await page.locator('[data-testid="dsh-editor-cancel"]').click();
+    await page.waitForSelector('[data-testid="dsh-supplier-editor"]', { state: 'detached' });
+  });
+
   await test('真实点击「测试连通性」：loading 在途无结果 → 结果态文本像素可见', async () => {
     await page.locator('[data-testid="dsh-edit-supplier-tokenplan-alpha"]').click();
     await page.waitForSelector('[data-testid="dsh-supplier-editor"]');

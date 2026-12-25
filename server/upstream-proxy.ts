@@ -25,7 +25,7 @@ import {
 } from "./errors.ts";
 import { redactSecretFromError } from "./model-fetcher.ts";
 import { sanitizeLogText } from "./log-sanitize.ts";
-import { isSecretBearingHeaderName } from "../shared/suppliers.ts";
+import { describeInvalidHttpHeaders, findInvalidHttpHeaders, isSecretBearingHeaderName } from "../shared/suppliers.ts";
 
 export interface SessionUpstreamFailure extends StructuredUpstreamFailure {
   seq: number;
@@ -642,17 +642,25 @@ export function openProxiedHttpRequest(params: {
     const requestFn = isHttps ? httpsRequest : httpRequest;
     const label = isHttps ? "Upstream TLS handshake" : "Upstream TCP connect";
     armConnectTimeout(label);
-    attachReq(
-      requestFn(
-        targetUrl.toString(),
-        {
-          method,
-          headers: { ...headers },
-        },
-        handleResponse,
-      ),
-      { tls: isHttps, label },
-    );
+    try {
+      attachReq(
+        requestFn(
+          targetUrl.toString(),
+          {
+            method,
+            headers: { ...headers },
+          },
+          handleResponse,
+        ),
+        { tls: isHttps, label },
+      );
+    } catch (err) {
+      // 240-O R106 D3: http.request/https.request validate headers synchronously. A throw here
+      // must not leave the armed connect timer (or a partially created request) behind.
+      clearConnectTimer();
+      destroyActiveTransport();
+      throw err;
+    }
     return cleanup;
   }
 
@@ -663,24 +671,30 @@ export function openProxiedHttpRequest(params: {
   if (targetUrl.protocol === "http:") {
     const label = "Outbound HTTP proxy connect";
     armConnectTimeout(label);
-    attachReq(
-      proxyReqFn(
-        {
-          protocol: outboundProxy.protocol,
-          hostname: outboundProxy.hostname,
-          port: proxyPort,
-          method,
-          path: targetUrl.toString(),
-          headers: {
-            ...headers,
-            host: targetUrl.host,
-            ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+    try {
+      attachReq(
+        proxyReqFn(
+          {
+            protocol: outboundProxy.protocol,
+            hostname: outboundProxy.hostname,
+            port: proxyPort,
+            method,
+            path: targetUrl.toString(),
+            headers: {
+              ...headers,
+              host: targetUrl.host,
+              ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+            },
           },
-        },
-        handleResponse,
-      ),
-      { tls: outboundProxy.protocol === "https:", label },
-    );
+          handleResponse,
+        ),
+        { tls: outboundProxy.protocol === "https:", label },
+      );
+    } catch (err) {
+      clearConnectTimer();
+      destroyActiveTransport();
+      throw err;
+    }
     return cleanup;
   }
 
@@ -688,67 +702,82 @@ export function openProxiedHttpRequest(params: {
   // the CONNECT authority is correctly `[...]:port` here — do NOT add another layer of brackets.
   const connectAuthority = `${targetUrl.hostname}:${effectivePort(targetUrl)}`;
   armConnectTimeout("Outbound proxy CONNECT");
-  const cReq = proxyReqFn({
-    protocol: outboundProxy.protocol,
-    hostname: outboundProxy.hostname,
-    port: proxyPort,
-    method: "CONNECT",
-    path: connectAuthority,
-    headers: {
-      host: connectAuthority,
-      ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
-    },
-  });
+  let cReq: ClientRequest;
+  try {
+    cReq = proxyReqFn({
+      protocol: outboundProxy.protocol,
+      hostname: outboundProxy.hostname,
+      port: proxyPort,
+      method: "CONNECT",
+      path: connectAuthority,
+      headers: {
+        host: connectAuthority,
+        ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+      },
+    });
+  } catch (err) {
+    clearConnectTimer();
+    destroyActiveTransport();
+    throw err;
+  }
   connectReq = cReq;
 
   cReq.on("error", failOnce);
   cReq.on("connect", (connectRes, socket, head) => {
-    tunnelSocket = socket;
-    if (head.length > 0) {
-      socket.unshift(head);
-    }
-    if (closed) {
-      clearConnectTimer();
-      socket.destroy();
-      return;
-    }
-    const connectStatus = connectRes.statusCode ?? 502;
-    if (connectStatus < 200 || connectStatus >= 300) {
-      clearConnectTimer();
-      socket.destroy();
-      failOnce(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
-      return;
-    }
-    armConnectTimeout("Upstream TLS handshake");
-    const tlsSock = tlsConnect({
-      socket,
-      servername: resolveTlsServerName(targetUrl.hostname),
-    });
-    tlsTunnelSocket = tlsSock;
-    tlsSock.on("error", (err) => {
-      failOnce(err instanceof Error ? err : new Error(String(err)));
-    });
-    tlsSock.on("close", () => {
-      // A clean FIN before any response is a hang-up too; after the response (or an explicit
-      // cancel via cleanup) this is normal teardown and must not synthesize an error.
-      if (!responseReceived && !closed) {
-        failOnce(new Error("Upstream tunnel socket closed before response (socket hang up)."));
+    try {
+      tunnelSocket = socket;
+      if (head.length > 0) {
+        socket.unshift(head);
       }
-    });
+      if (closed) {
+        clearConnectTimer();
+        socket.destroy();
+        return;
+      }
+      const connectStatus = connectRes.statusCode ?? 502;
+      if (connectStatus < 200 || connectStatus >= 300) {
+        clearConnectTimer();
+        socket.destroy();
+        failOnce(new Error(`Outbound proxy CONNECT rejected with HTTP ${connectStatus}`));
+        return;
+      }
+      armConnectTimeout("Upstream TLS handshake");
+      const tlsSock = tlsConnect({
+        socket,
+        servername: resolveTlsServerName(targetUrl.hostname),
+      });
+      tlsTunnelSocket = tlsSock;
+      tlsSock.on("error", (err) => {
+        failOnce(err instanceof Error ? err : new Error(String(err)));
+      });
+      tlsSock.on("close", () => {
+        // A clean FIN before any response is a hang-up too; after the response (or an explicit
+        // cancel via cleanup) this is normal teardown and must not synthesize an error.
+        if (!responseReceived && !closed) {
+          failOnce(new Error("Upstream tunnel socket closed before response (socket hang up)."));
+        }
+      });
 
-    attachReq(
-      httpsRequest(
-        targetUrl.toString(),
-        {
-          method,
-          headers: { ...headers },
-          agent: false,
-          createConnection: () => tlsSock,
-        },
-        handleResponse,
-      ),
-      { tls: true, label: "Upstream TLS handshake", preTlsSocket: tlsSock },
-    );
+      attachReq(
+        httpsRequest(
+          targetUrl.toString(),
+          {
+            method,
+            headers: { ...headers },
+            agent: false,
+            createConnection: () => tlsSock,
+          },
+          handleResponse,
+        ),
+        { tls: true, label: "Upstream TLS handshake", preTlsSocket: tlsSock },
+      );
+    } catch (err) {
+      // Synchronous setup failures inside the CONNECT callback (e.g. invalid header values on the
+      // tunnelled request) must be reported once and must clear the handshake/connect timer.
+      clearConnectTimer();
+      destroyActiveTransport();
+      failOnce(err instanceof Error ? err : new Error(String(err)));
+    }
   });
   cReq.end();
   return cleanup;
@@ -1376,6 +1405,32 @@ export class LocalUpstreamProxy {
 
     const requestStartSeq = this.#failureSeq;
     const routeExtraSecrets = collectRouteExtraSecrets(routeEntry);
+
+    // 240-O R106 D3: legacy providers.json may still contain illegal custom headers (new saves
+    // and imports reject them). Never let such a header reach http.request (which would throw
+    // synchronously): report a concrete configuration error instead, and do NOT classify it as an
+    // upstream supplier failure so it can never trip a breaker.
+    if (routeEntry.headers && findInvalidHttpHeaders(routeEntry.headers).length > 0) {
+      req.resume();
+      const configMessage = `供应商自定义请求头配置错误（不会发送到上游）：${describeInvalidHttpHeaders(routeEntry.headers)}。请修改供应商配置后重试。`;
+      if (table.sessionId.trim()) {
+        this.#setSessionFailure({
+          sessionId: table.sessionId,
+          supplier: parsed.supplier,
+          httpStatus: 400,
+          rawCode: "invalid_upstream_config",
+          rawType: null,
+          rawMessage: configMessage,
+          retryAfterMs: null,
+          requestId: null,
+          fromStream: false,
+          failureKind: "none",
+          observedAt: this.#now(),
+        });
+      }
+      writeJsonError(res, 400, "invalid_upstream_config", configMessage);
+      return;
+    }
 
     const forwardHeaders: Record<string, string | string[]> = {};
     for (const [name, value] of Object.entries(req.headers)) {
