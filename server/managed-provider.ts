@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { runAcpProvider, type AcpTransformer, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
 import type {
@@ -18,7 +20,7 @@ import type {
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
-import { preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { createFailureThrottle, preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -45,6 +47,11 @@ import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
 
 export { DSH_LAUNCHER_SOURCE };
+
+/** R96: a session open slower than this gets exactly one structured, redacted stage summary. */
+export const DSH_SLOW_STARTUP_THRESHOLD_MS = 5_000;
+/** Internal env var carrying the per-launch startup-trace side-channel path to our launcher. */
+export const DSH_STARTUP_TRACE_ENV = "DSH_ORCH_STARTUP_TRACE_FILE";
 
 export interface ManagedDshProviderOptions {
   proxy: LocalUpstreamProxy;
@@ -90,6 +97,12 @@ export interface ManagedDshProviderOptions {
    * (+ startAutoClose when already dispatched) with bounded cleanup.
    */
   openSetupTimeoutMs?: number;
+  /**
+   * R96 test-only override for the slow-startup summary threshold. Production always uses
+   * DSH_SLOW_STARTUP_THRESHOLD_MS (5000ms); a smaller value lets tests exercise the slow path
+   * without sleeping five seconds. Non-positive/non-finite values are ignored.
+   */
+  startupSummaryThresholdMs?: number;
 }
 
 /**
@@ -129,6 +142,85 @@ export function hasAnyImageCapableManagedModel(
 
 type TimerHandle = ReturnType<typeof setTimeout>;
 type SessionPhase = "opening" | "open" | "closing" | "closed";
+
+/**
+ * R96 per-generation startup stage checkpoints. All timestamps are monotonic `performance.now()`
+ * readings taken at record creation and at each awaited stage boundary in openSetup; durations are
+ * derived only when a slow summary is actually emitted. Null means the stage was never reached
+ * (typically an open that failed earlier). No user/config text is stored here.
+ */
+interface OpenStartupTrace {
+  startedPerf: number;
+  setupEnteredPerf: number | null;
+  prevCloseDonePerf: number | null;
+  loadDonePerf: number | null;
+  probeDonePerf: number | null;
+  /**
+   * R96-B: probe connection wait actually paid synchronously by THIS open. 0 when the first open
+   * hits an already-prewarmed activeInner; remaining wait when it joins an in-flight prewarm;
+   * full probe duration for a cold start or a retry after prewarm failure. null = not reached.
+   */
+  probeConnectMs: number | null;
+  proxyDonePerf: number | null;
+  configDonePerf: number | null;
+  dispatchDonePerf: number | null;
+  openedPerf: number | null;
+  summaryEmitted: boolean;
+  /** R96 hardening: terminal startup outcome recorded once (ready/failed/aborted) for idempotent finalization. */
+  terminalFinalized: boolean;
+  terminalOutcome: "ready" | "failed" | "aborted" | null;
+  /** Kept for the whole generation/connection cleanup lifetime; never cleared on the first unlink attempt (R2). */
+  sessionTracePath: string | null;
+}
+
+/**
+ * Launcher-written timing side-channel. The launcher only ever writes these integer fields;
+ * the reader nevertheless whitelists/validates them so a corrupt, partial, hostile or oversized
+ * file can at most drop observability fields — it can never inject text into a log line.
+ */
+interface LauncherStartupTrace {
+  launcherPid: number | null;
+  childPid: number | null;
+  bootMs: number | null;
+  spawnMs: number | null;
+  firstResponseMs: number | null;
+}
+
+const LAUNCHER_TRACE_MAX_PID = 0x7fffffff;
+const LAUNCHER_TRACE_MAX_MS = 86_400_000;
+
+function launcherTracePid(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= LAUNCHER_TRACE_MAX_PID ? value : null;
+}
+
+function launcherTraceMs(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= LAUNCHER_TRACE_MAX_MS ? Math.round(value) : null;
+}
+
+function readLauncherStartupTrace(filePath: string | null): LauncherStartupTrace | null {
+  if (!filePath) return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const raw = parsed as Record<string, unknown>;
+    if (raw.version !== 1) return null;
+    return {
+      launcherPid: launcherTracePid(raw.launcherPid),
+      childPid: launcherTracePid(raw.childPid),
+      bootMs: launcherTraceMs(raw.bootMs),
+      spawnMs: launcherTraceMs(raw.spawnMs),
+      firstResponseMs: launcherTraceMs(raw.firstResponseMs),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort cleanup of the tiny side-channel file; never awaited on the startup path. */
+function removeStartupTraceFile(filePath: string | null): void {
+  if (!filePath) return;
+  void unlink(filePath).catch(() => undefined);
+}
 
 /**
  * v0.3.9 redesign (DISPATCH 4.2 / CHECKPOINT1-REVIEW 修正 1、2): one record per sessionId generation.
@@ -198,6 +290,15 @@ interface SessionRecord {
   ownedTimers: Set<TimerHandle>;
   /** Wall-clock arrival of the host session.open (record creation); baseline for lifecycle elapsedMs. */
   openStartedAt: number;
+  /** R96 monotonic startup stage checkpoints and trace side-channel cleanup state. */
+  startupTrace: OpenStartupTrace;
+  /**
+   * R96 hardening (R3): resolved by every terminal/cancel/abort path of this generation. send()
+   * races the setup slot against this gate so a pre-dispatch await that never settles (store load /
+   * proxy start) can never leave send(session.open) pending forever after the open is settled.
+   */
+  openSendGate: Promise<void>;
+  releaseOpenSendGate: () => void;
   /** End-to-end open budget timer (dispatch→ready, incl. pre-dispatch setup); null once settled/cleared. */
   openBudgetTimer: TimerHandle | null;
   /** Reopen waiters blocked until this generation confirms closed (修正 2). */
@@ -620,6 +721,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     typeof options.openSetupTimeoutMs === "number" && Number.isFinite(options.openSetupTimeoutMs) && options.openSetupTimeoutMs > 0
       ? options.openSetupTimeoutMs
       : startupTimeoutMs * MANAGED_DSH_INITIALIZE_PHASE_COUNT + MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS;
+  const startupSummaryThresholdMs =
+    typeof options.startupSummaryThresholdMs === "number" &&
+    Number.isFinite(options.startupSummaryThresholdMs) &&
+    options.startupSummaryThresholdMs > 0
+      ? options.startupSummaryThresholdMs
+      : DSH_SLOW_STARTUP_THRESHOLD_MS;
+  // R96-B: background prewarm failures are throttled across connections of this provider instance
+  // (first + every 10th consecutive failure); any successful base connect resets the streak.
+  // Interactive (first-open) connect failures keep their existing always-logged behavior.
+  const prewarmFailureLogThrottle = createFailureThrottle();
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
@@ -835,6 +946,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_PROBE");
       deleteEnvKeyCaseInsensitive(wrappedEnv, "DSH_ORCH_EPHEMERAL_SESSION");
       wrappedEnv.DSH_ORCH_EPHEMERAL_PROBE = "1";
+      // R96: the capability-probe launcher reports its PIDs + creation→first-response timing
+      // through a tiny per-connection side-channel file. Stale host variants are stripped first.
+      const probeStartupTracePath = join(resolvedPatchDir, `.startup-probe-${randomUUID()}.json`);
+      deleteEnvKeyCaseInsensitive(wrappedEnv, DSH_STARTUP_TRACE_ENV);
+      wrappedEnv[DSH_STARTUP_TRACE_ENV] = probeStartupTracePath;
       const wrappedLaunch: ProviderLaunch = {
         command: process.execPath,
         args: [launcherPath, baseCmd, ...baseArgs],
@@ -864,6 +980,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       let unsubscribeInner: (() => void) | null = null;
       let innerPromise: Promise<ProviderConnection> | null = null;
       let innerClosePromise: Promise<void> | null = null;
+      // R96 hardening (R4): metadata for the in-flight single-flight base connect attempt. Any
+      // interactive ensureInner() joining a pending prewarm marks the attempt so a shared failure
+      // is guaranteed to emit one warning even when the pure-background streak is throttled.
+      let innerAttempt: { fromPrewarm: boolean; hasInteractiveWaiter: boolean } | null = null;
       // Only fall back to the full default set when capabilities were not provided at all;
       // an explicit empty array is respected as an empty capability set.
       const deferredCapabilitiesBase = Array.isArray(request.capabilities)
@@ -881,8 +1001,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           : deferredCapabilitiesBase;
       let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
+      // R96 hardening (R3): in deferred mode a prewarmed activeInner may already exist before the
+      // first real session.open reaches dispatch. Preserve the pre-B non-blocking send() contract
+      // for EVERY open until the first deferred generation actually dispatches, rather than
+      // burning a one-shot exemption on an attempt that may fail validation or time out pre-setup.
+      let hasDispatchedManagedSession = false;
       let connectionQueueTail: Promise<void> = Promise.resolve();
       let attemptStartedAt = connectStartedAt;
+      // R96 observability: filled when the single-flight base (probe) connection settles. The
+      // probe launcher's trace file is consumed and removed exactly once at that point.
+      let probeLauncherTrace: LauncherStartupTrace | null = null;
+      let baseConnectTraceMs: number | null = null;
+      // R96 hardening (R1/R2): connection-level pending trace cleanup set. Session and probe trace
+      // paths stay here for the connection lifetime so close()/late settle/terminal retries can
+      // idempotently unlink a file that a launcher writes after an earlier unlink attempt.
+      const startupTracePaths = new Set<string>([probeStartupTracePath]);
+      const cleanupAllStartupTraceFiles = (): void => {
+        for (const filePath of startupTracePaths) removeStartupTraceFile(filePath);
+      };
 
       // 140-A（DSH-F2）：session 错误文本统一漏斗——供应商密钥 + sk- 形状 + 主目录归一，
       // 覆盖日志、宿主 session 错误（failRequest/failPrompt）、lastError 三条去向；此处不截断，
@@ -1015,15 +1151,100 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           `[dsh-orchestrator] session open started sessionId=${oneLine(record.sessionId, 80)} supplier=${oneLine(supplier, 60)} model=${oneLine(model, 120)} generation=${record.generation}`,
         );
       };
+      // ---- R96 slow-startup stage summary (only when the WHOLE open exceeds the threshold) ----
+      // Cheap by construction: openSetup only records performance.now() at existing await boundaries.
+      // Formatting, launcher-trace parsing and the single log line happen only on the slow path;
+      // the fast path merely schedules unlink of the tiny side-channel file. Every emitted token is
+      // either a constant enum, a rounded non-negative integer, or the sanitized sessionId.
+      const startupDuration = (from: number | null, to: number | null): string => {
+        if (from === null || to === null) return "-";
+        const delta = to - from;
+        return Number.isFinite(delta) && delta >= 0 ? String(Math.round(delta)) : "-";
+      };
+      const startupTracePid = (value: number | null | undefined): string =>
+        typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= LAUNCHER_TRACE_MAX_PID ? String(value) : "-";
+      const startupTraceMs = (value: number | null | undefined): string =>
+        typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= LAUNCHER_TRACE_MAX_MS ? String(Math.round(value)) : "-";
+      const emitStartupSummary = (record: SessionRecord, outcome: "ready" | "failed", finishedPerf: number): void => {
+        const trace = record.startupTrace;
+        if (trace.summaryEmitted) return;
+        const totalMs = Math.max(0, finishedPerf - trace.startedPerf);
+        if (!(totalMs > startupSummaryThresholdMs)) return;
+        trace.summaryEmitted = true;
+        const sessionTrace = readLauncherStartupTrace(trace.sessionTracePath);
+        const probe = probeLauncherTrace;
+        const line = [
+          "[dsh-orchestrator] dsh-managed slow startup summary",
+          `sessionId=${oneLine(sanitizeLogText(record.sessionId, 80), 80)}`,
+          `generation=${record.generation}`,
+          `outcome=${outcome}`,
+          `totalMs=${Math.round(totalMs)}`,
+          `queueMs=${startupDuration(trace.startedPerf, trace.setupEnteredPerf)}`,
+          `prevCloseMs=${startupDuration(trace.setupEnteredPerf, trace.prevCloseDonePerf)}`,
+          `loadMs=${startupDuration(trace.prevCloseDonePerf, trace.loadDonePerf)}`,
+          `probeMs=${startupDuration(trace.loadDonePerf, trace.probeDonePerf)}`,
+          // R96-B: probeConnectMs is the probe wait paid by THIS open (0 on a prewarmed hit);
+          // probeWarmMs preserves the actual baseProvider.connect() duration (background or cold).
+          `probeConnectMs=${startupTraceMs(trace.probeConnectMs)}`,
+          `probeWarmMs=${startupTraceMs(baseConnectTraceMs)}`,
+          `proxyMs=${startupDuration(trace.probeDonePerf, trace.proxyDonePerf)}`,
+          `configMs=${startupDuration(trace.proxyDonePerf, trace.configDonePerf)}`,
+          `dispatchMs=${startupDuration(trace.configDonePerf, trace.dispatchDonePerf)}`,
+          `openedMs=${startupDuration(trace.dispatchDonePerf, trace.openedPerf)}`,
+          `readyMs=${outcome === "ready" ? startupDuration(trace.openedPerf, finishedPerf) : "-"}`,
+          `probeLauncherPid=${startupTracePid(probe?.launcherPid)}`,
+          `probeChildPid=${startupTracePid(probe?.childPid)}`,
+          `probeBootMs=${startupTraceMs(probe?.bootMs)}`,
+          `probeSpawnMs=${startupTraceMs(probe?.spawnMs)}`,
+          `probeFirstResponseMs=${startupTraceMs(probe?.firstResponseMs)}`,
+          `sessionLauncherPid=${startupTracePid(sessionTrace?.launcherPid)}`,
+          `sessionChildPid=${startupTracePid(sessionTrace?.childPid)}`,
+          `sessionBootMs=${startupTraceMs(sessionTrace?.bootMs)}`,
+          `sessionSpawnMs=${startupTraceMs(sessionTrace?.spawnMs)}`,
+          `sessionFirstResponseMs=${startupTraceMs(sessionTrace?.firstResponseMs)}`,
+        ].join(" ");
+        // Defense-in-depth: the composed line is already numeric/enum-only; run it through the
+        // shared redaction funnel with a generous cap so it can never be truncated mid-field.
+        const safeLine = sanitizeLogText(line, 2048);
+        if (outcome === "failed") console.warn(safeLine);
+        else console.info(safeLine);
+      };
+      /**
+       * R96 hardening (R1/R2): the single idempotent generation startup finalizer.
+       * - Records the terminal outcome once; only ready/failed terminals may emit the slow summary.
+       * - Every call (including "cleanup"/aborted/duplicate terminals) retries deletion of the
+       *   retained session trace path. The path is NEVER cleared on first unlink, so a launcher
+       *   that writes its first packet after timeout settlement is still reclaimed at
+       *   confirmGenerationClosed / retireUnconfirmedAutoClose / close().
+       */
+      const finalizeGenerationStartup = (
+        record: SessionRecord,
+        outcome: "ready" | "failed" | "aborted" | "cleanup",
+        finishedPerf: number = performance.now(),
+      ): void => {
+        const trace = record.startupTrace;
+        if (outcome !== "cleanup" && !trace.terminalFinalized) {
+          trace.terminalFinalized = true;
+          trace.terminalOutcome = outcome;
+          if (outcome === "ready" || outcome === "failed") emitStartupSummary(record, outcome, finishedPerf);
+        }
+        removeStartupTraceFile(trace.sessionTracePath);
+      };
+      const terminalStartupOutcome = (record: SessionRecord): "ready" | "failed" | "aborted" =>
+        record.openOutcome === "ready" ? "ready" : record.openOutcome === "aborted" ? "aborted" : "failed";
       const logSessionReady = (record: SessionRecord): void => {
+        const finishedPerf = performance.now();
         console.info(
           `[dsh-orchestrator] session open ready ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt}`,
         );
+        finalizeGenerationStartup(record, "ready", finishedPerf);
       };
       const logSessionOpenFailed = (record: SessionRecord, message: string): void => {
+        const finishedPerf = performance.now();
         console.warn(
           `[dsh-orchestrator] session open failed ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt} reason=${shortFailureReason(message)}`,
         );
+        finalizeGenerationStartup(record, "failed", finishedPerf);
       };
       const logSessionClosed = (record: SessionRecord, cause: string): void => {
         const line = `[dsh-orchestrator] session closed ${sessionLogFields(record)} elapsedMs=${Date.now() - record.openStartedAt} cause=${oneLine(cause, 40)}`;
@@ -1109,6 +1330,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (sessionsById.get(record.sessionId) === record) sessionsById.delete(record.sessionId);
         if (awaitingCloseById.get(record.sessionId) === record) awaitingCloseById.delete(record.sessionId);
         record.phase = "closed";
+        // R96 hardening (R3): reaching any terminal map removal always releases a pending send().
+        record.releaseOpenSendGate();
       };
 
       const settleOutstandingRequests = (record: SessionRecord) => {
@@ -1174,6 +1397,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
        * registry entry until the SDK's request.completed(close) arrives (SDK order: closed→completed).
        */
       const confirmGenerationClosed = (record: SessionRecord, forwardEvent: ProviderEvent | null) => {
+        // R96 hardening (R1/R2/R3): terminal startup accounting + trace retry happen for every
+        // confirmed close (including opens aborted by session.closed / session.runtime_failed).
+        const finishedPerf = performance.now();
+        record.releaseOpenSendGate();
+        finalizeGenerationStartup(record, terminalStartupOutcome(record), finishedPerf);
         clearRecordTimers(record);
         settleOutstandingRequests(record);
         releaseRecordResources(record, false);
@@ -1232,6 +1460,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       ): boolean => {
         if (record.openOutcome !== "pending") return false;
         record.openOutcome = outcome.kind;
+        // R96 hardening (R3): settlement (ready or failed, including budget expiry while setup is
+        // still suspended on a never-settling store/proxy await) must release send(session.open).
+        record.releaseOpenSendGate();
         if (record.openBudgetTimer) {
           clearTimeout(record.openBudgetTimer);
           record.ownedTimers.delete(record.openBudgetTimer);
@@ -1264,6 +1495,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         // If a prior settlement already flipped the latch, leave it; resource cleanup below is
         // idempotent (resourcesReleased) and reclaims any late-created patch file either way.
         if (record.openOutcome === "pending") record.openOutcome = "aborted";
+        record.releaseOpenSendGate();
+        // R96 hardening (R1/R2): aborted opens emit no summary, but go through the same retained
+        // generation trace cleanup so an early unlink never orphans a late launcher write.
+        finalizeGenerationStartup(record, "aborted");
         clearRecordTimers(record);
         if (extraPatchPath && extraPatchPath !== record.patchFilePath && extraPatchPath !== record.reservedPatchPath) {
           await cleanupPatchFile(extraPatchPath).catch(() => undefined);
@@ -1291,6 +1526,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
        * the opened handler), so an ephemeral record with a currently-null id must still be retained.
        */
       const retireUnconfirmedAutoClose = (record: SessionRecord, reason: string) => {
+        // R96 hardening (R1/R2/R3): retry retained generation trace cleanup and release any
+        // still-waiting send() even though the child exit was never confirmed (close() sweeps again).
+        const finishedPerf = performance.now();
+        record.releaseOpenSendGate();
+        finalizeGenerationStartup(record, terminalStartupOutcome(record), finishedPerf);
         clearRecordTimers(record);
         if (record.autoClose) {
           record.autoClose.failedExhausted = true;
@@ -1347,6 +1587,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const startAutoClose = (record: SessionRecord) => {
         record.phase = "closing";
         record.openSettled = true;
+        record.releaseOpenSendGate();
         if (record.openBudgetTimer) {
           clearTimeout(record.openBudgetTimer);
           record.ownedTimers.delete(record.openBudgetTimer);
@@ -1374,20 +1615,34 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // end-to-end budget must NOT shorten it (fix-r4 rework, C2): a caller's budget only settles
       // that caller's own wait via settleOpen, while the shared connect keeps running so a late
       // success is reused by later opens and a late failure resets innerPromise via the path below.
-      const ensureInner = (): Promise<ProviderConnection> => {
+      const ensureInner = (origin: "interactive" | "prewarm" = "interactive"): Promise<ProviderConnection> => {
         if (activeInner) return Promise.resolve(activeInner);
         if (!innerPromise) {
           const startedAt = Date.now();
+          const startedPerf = performance.now();
+          const attempt = { fromPrewarm: origin === "prewarm", hasInteractiveWaiter: origin === "interactive" };
+          innerAttempt = attempt;
           attemptStartedAt = startedAt;
-          innerPromise = baseProvider
-            .connect({
+          let connectPromise: Promise<ProviderConnection>;
+          try {
+            // Convert a synchronous throw from an injected/legacy provider into a handled
+            // rejection too: background prewarm must never throw out of connect().
+            connectPromise = Promise.resolve(baseProvider.connect({
               ...request,
               ...(deferredMode ? { capabilities: deferredCapabilities } : {}),
               launch: wrappedLaunch,
-            })
-            .then(
+            }));
+          } catch (err) {
+            connectPromise = Promise.reject(err);
+          }
+          innerPromise = connectPromise.then(
               (inner) => {
                 const elapsedMs = Date.now() - startedAt;
+                baseConnectTraceMs = Math.max(0, Math.round(performance.now() - startedPerf));
+                probeLauncherTrace = readLauncherStartupTrace(probeStartupTracePath);
+                removeStartupTraceFile(probeStartupTracePath);
+                if (innerAttempt === attempt) innerAttempt = null;
+                prewarmFailureLogThrottle.reset();
                 if (deferredMode || elapsedMs > 5_000) {
                   console.info(
                     `[dsh-orchestrator] dsh-managed base connect completed in ${elapsedMs}ms (deferred=${deferredMode}, cmd=${redactHomePath(baseCmd)})`,
@@ -1398,8 +1653,21 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               },
               (err) => {
                 const elapsedMs = Date.now() - startedAt;
+                baseConnectTraceMs = Math.max(0, Math.round(performance.now() - startedPerf));
+                probeLauncherTrace = readLauncherStartupTrace(probeStartupTracePath);
+                removeStartupTraceFile(probeStartupTracePath);
                 // M1（派单 137-A）：dsh 启动/连接错误可含 home 内 cmd/.dsh 路径，整段归一 ~。
-                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`);
+                // R96-B：后台预热失败沿用既有脱敏/限长 warn 与状态重置，但按 provider 实例节流
+                //（首次 + 每第10次连续失败；成功后 reset），首开交互式重试仍保持原每次都记录。
+                // R96 hardening (R4): if any interactive open joined this pending attempt, the
+                // shared failure must emit one warning even when the pure-background streak was throttled.
+                // The prewarm attempt still advances the consecutive-failure counter so later
+                // pure-background attempts keep the same every-tenth schedule.
+                const throttledLog = attempt.fromPrewarm ? prewarmFailureLogThrottle.next() : false;
+                if (!attempt.fromPrewarm || attempt.hasInteractiveWaiter || throttledLog) {
+                  console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`);
+                }
+                if (innerAttempt === attempt) innerAttempt = null;
                 if (!closed) {
                   innerPromise = null;
                   attemptStartedAt = Date.now();
@@ -1407,6 +1675,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 throw err;
               },
             );
+        } else if (origin === "interactive" && innerAttempt) {
+          // R96 hardening (R4): remember interactive waiters on a pending background prewarm.
+          innerAttempt.hasInteractiveWaiter = true;
         }
         return innerPromise;
       };
@@ -1492,6 +1763,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           if (event.type === "session.opened") {
             record.seenOpened = true;
             record.openSettled = true;
+            // R96: arrived at the plugin; the span from send() to here includes the SDK's real
+            // session process spawn/initialize/session-new/open, which is the slow tail we trace.
+            record.startupTrace.openedPerf = performance.now();
             // Real inner capabilities BEFORE deferred clipping: authoritative fallback for
             // the per-request image preflight when no managed model record matches.
             record.innerOpenedCapabilities = new Set(event.capabilities ?? []);
@@ -2188,6 +2462,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
       // ---- open setup (runs in the session's serial queue) ----
       const openSetup = async (record: SessionRecord, input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> => {
+        // R96: monotonic stage checkpoints only (a few performance.now() reads at existing await
+        // boundaries). Nothing is formatted or logged here; the single summary is emitted later
+        // only if the whole open exceeds the threshold.
+        const trace = record.startupTrace;
+        trace.setupEnteredPerf = performance.now();
+        trace.sessionTracePath = join(resolvedPatchDir, `.startup-session-${record.routeToken}.json`);
+        // R96 hardening (R1/R2): retain the path at connection level until close() so a late first
+        // packet written after an early unlink is still reclaimed by later terminal/close passes.
+        startupTracePaths.add(trace.sessionTracePath);
         // End-to-end open budget (G1-1): armed at setup entry so it covers the previous-close wait,
         // base connect, proxy/patch activation AND dispatch→ready. It bounds ONLY this open's own
         // wait: on expiry settleOpen fails this generation, while the shared single-flight base
@@ -2245,6 +2528,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               waitTimer.unref?.();
               prev.closeWaiters.push(waiter);
             });
+            trace.prevCloseDonePerf = performance.now();
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -2260,6 +2544,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               return;
             }
           }
+          if (trace.prevCloseDonePerf === null) trace.prevCloseDonePerf = performance.now();
           // v0.7.4: validate an explicit model against the managed suppliers BEFORE the (possibly
           // tens of seconds long) inner connect. A stale id (renamed/disabled supplier) is remapped
           // to the same model under an enabled supplier; with no such model the open fails at once
@@ -2277,6 +2562,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 await abortClosedOpen(record);
                 return;
               }
+              trace.loadDonePerf = performance.now();
               failManagedOpen(record, "托管供应商配置加载失败", err);
               return;
             }
@@ -2289,10 +2575,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               const selection = checkManagedModelSelection(options.supplierStore.getDocument(), requested);
               if (selection.kind === "malformed") {
                 // 早于 ensureInner() 零进程开销快速失败（真实线上案例 [tokenplan,qwen4-max]）。
+                trace.loadDonePerf = performance.now();
                 failManagedOpen(record, malformedModelMessage(selection.raw));
                 return;
               }
               if (selection.kind === "missing") {
+                trace.loadDonePerf = performance.now();
                 failManagedOpen(
                   record,
                   `所选模型 ${oneLine(requested, 120)} 已不在任何启用的托管供应商中（供应商可能已改名、停用或移除该模型），请在会话中重新选择模型`,
@@ -2307,11 +2595,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               }
             }
           }
+          trace.loadDonePerf = performance.now();
 
           let innerConn: ProviderConnection;
+          // R96-B: distinguish a prewarmed activeInner hit (≈0 wait for this open) from joining an
+          // in-flight prewarm / cold-starting a probe (remaining or full synchronous wait).
+          const innerWasPrewarmed = activeInner !== null;
+          const probeWaitStartedPerf = performance.now();
           try {
             innerConn = await ensureInner();
           } catch (err) {
+            const probeWaitDonePerf = performance.now();
+            trace.probeDonePerf = probeWaitDonePerf;
+            trace.probeConnectMs = innerWasPrewarmed ? 0 : Math.max(0, Math.round(probeWaitDonePerf - probeWaitStartedPerf));
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -2319,6 +2615,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             settleOpen(record, { kind: "failed", emitFailed: true, message: errorMessage(err) });
             return;
           }
+          trace.probeDonePerf = performance.now();
+          trace.probeConnectMs = innerWasPrewarmed ? 0 : Math.max(0, Math.round(trace.probeDonePerf - probeWaitStartedPerf));
           if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
@@ -2335,6 +2633,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           try {
             proxyBaseUrl = (await options.proxy.ensureStarted()).baseUrl;
           } catch (err) {
+            trace.proxyDonePerf = performance.now();
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -2347,6 +2646,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               `[dsh-orchestrator] Local upstream proxy unavailable; falling back to direct connection for session ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
             );
           }
+          trace.proxyDonePerf ??= performance.now();
           if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
@@ -2386,6 +2686,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           nextEnv.DSH_ORCH_EPHEMERAL_PROBE = "0";
           nextEnv.DSH_ORCH_EPHEMERAL_SESSION = record.ephemeral ? "1" : "0";
           nextEnv.DSH_ORCH_ALLOW_PROBE_IMAGE = "0";
+          // R96: this generation's real-session launcher reports its own PIDs/timings via a
+          // per-generation side-channel file; strip stale host variants, then set canonical.
+          deleteEnvKeyCaseInsensitive(nextEnv, DSH_STARTUP_TRACE_ENV);
+          if (trace.sessionTracePath) nextEnv[DSH_STARTUP_TRACE_ENV] = trace.sessionTracePath;
           if (record.ephemeral) {
             record.ephemeralDshHome = effectiveDshHome ?? null;
           }
@@ -2414,6 +2718,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
                   Object.assign(nextEnv, overlay.extraEnv);
                 } else {
+                  trace.configDonePerf = performance.now();
                   failManagedOpen(
                     record,
                     `托管供应商配置未生成有效路由${overlay.skippedReason ? `（${overlay.skippedReason}）` : ""}`,
@@ -2442,6 +2747,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 await abortClosedOpen(record);
                 return;
               }
+              trace.configDonePerf = performance.now();
               if (useManagedStore) {
                 failManagedOpen(record, "托管会话补丁构建失败", err);
                 return;
@@ -2459,6 +2765,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
 
           if (useManagedStore && proxyBaseUrl === null) {
+            trace.configDonePerf = performance.now();
             failManagedOpen(record, "本地上游代理不可用");
             return;
           }
@@ -2467,7 +2774,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             return;
           }
 
+          if (trace.configDonePerf === null) trace.configDonePerf = performance.now();
           record.openDispatched = true;
+          if (deferredMode) hasDispatchedManagedSession = true;
           try {
             // v0.7.2 leak fix: providerOptions MUST be destructured out as well. When the host
             // sends only `{ auto_accept: true }`, strippedProviderOptions is undefined and the
@@ -2503,7 +2812,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 ...(strippedProviderOptions !== undefined ? { providerOptions: strippedProviderOptions } : {}),
               },
             });
+            trace.dispatchDonePerf = performance.now();
           } catch (err) {
+            if (trace.dispatchDonePerf === null) trace.dispatchDonePerf = performance.now();
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -2564,6 +2875,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           // reopening an existing native session — never ephemeral, even with persist:false.
           const isResuming = input.persistence !== undefined && input.persistence !== null;
           const ephemeral = input.config.persist === false && !isResuming;
+          let resolveOpenSend!: () => void;
+          const openSendGate = new Promise<void>((resolve) => { resolveOpenSend = resolve; });
           const record: SessionRecord = {
             sessionId: input.sessionId,
             routeToken: randomUUID(),
@@ -2589,6 +2902,24 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             fallbackCloseTimer: null,
             ownedTimers: new Set(),
             openStartedAt: Date.now(),
+            startupTrace: {
+              startedPerf: performance.now(),
+              setupEnteredPerf: null,
+              prevCloseDonePerf: null,
+              loadDonePerf: null,
+              probeDonePerf: null,
+              probeConnectMs: null,
+              proxyDonePerf: null,
+              configDonePerf: null,
+              dispatchDonePerf: null,
+              openedPerf: null,
+              summaryEmitted: false,
+              terminalFinalized: false,
+              terminalOutcome: null,
+              sessionTracePath: null,
+            },
+            openSendGate,
+            releaseOpenSendGate: resolveOpenSend,
             openBudgetTimer: null,
             closeWaiters: [],
             patchFilePath: null,
@@ -2626,8 +2957,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           // cannot complete synchronously: the real host tracks open completion via the session.ready
           // event (plugin-provider.js openSession awaits `ready`, not send()), so send() returns once
           // the open is queued and the dispatch proceeds asynchronously when the previous gen closes.
+          // R96 hardening (R3): race the setup slot against the generation's terminal gate. A
+          // budget timeout / abort / confirm / close releases the gate even when openSetup stays
+          // suspended on a never-settling store/proxy await, so send(session.open) can never hang
+          // permanently for any attempt (first, concurrent second, or after a failed validation).
           const mustWaitPrevClose = awaitingCloseById.has(input.sessionId);
-          if (activeInner && !mustWaitPrevClose) await slot;
+          const deferredBeforeFirstDispatch = deferredMode && !hasDispatchedManagedSession;
+          if (activeInner && !mustWaitPrevClose && !deferredBeforeFirstDispatch) {
+            await Promise.race([slot, record.openSendGate]);
+          }
           return;
         }
 
@@ -2722,6 +3060,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const close = async (): Promise<void> => {
         if (closed) return;
         closed = true;
+        // R96 hardening (R1/R2): delete every known session/probe trace path immediately, even
+        // while a prewarm probe or an opening child is still pending. Paths stay in the connection
+        // set so finishCleanup and a late probe settle retry idempotently for late launcher writes.
+        cleanupAllStartupTraceFiles();
         // Settle every outstanding host request BEFORE clearing listeners (I3). Include generations
         // retired by an unconfirmed auto-close error (fix-r4 D2) so their deferred Layer A is swept.
         const allRecords = [...sessionsById.values(), ...awaitingCloseById.values(), ...pendingTerminalCleanups];
@@ -2742,6 +3084,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           // Latch the open outcome so a setup coroutine resumed after close cannot re-settle.
           if (record.openOutcome === "pending") record.openOutcome = "failed";
+          record.releaseOpenSendGate();
+          finalizeGenerationStartup(record, terminalStartupOutcome(record), performance.now());
           for (const reqId of record.pendingConfigRequests.keys()) failOnce(reqId, "连接已关闭");
           record.pendingConfigRequests.clear();
           for (const cmid of record.pendingPromptClientMessageIds) failPrompt(record.sessionId, cmid, "连接已关闭");
@@ -2768,6 +3112,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         listeners.clear();
         generationCounterBySession.clear();
         const finishCleanup = async () => {
+          // R96 hardening (R1/R2): second idempotent pass after the bounded inner-close wait has
+          // completed; launchers that wrote a first packet after close() started are reclaimed.
+          cleanupAllStartupTraceFiles();
           for (const record of allRecords) releaseRecordResources(record, true);
           // Layer A: runs only AFTER closeInnerOnce / the bounded inner-close race, i.e. once
           // the inner DSH child processes have exited (Windows file-lock safety). Sweep every
@@ -2829,11 +3176,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         await finishCleanup();
       };
 
-      // When suppliers are managed by the plugin store, skip eager `dsh.cmd` spawning during
-      // connect() so catalog discovery is instant and child processes only boot on `session.open`.
+      // When suppliers are managed by the plugin store, return static deferred capabilities
+      // immediately so connect()/catalog discovery never wait for DSH. R96-B: the real capability
+      // probe is still started non-blockingly in the background right here (the host calls
+      // connect() during its plugin-provider registration/catalog warm-up), so it can complete
+      // while the plugin is idle instead of inside the user's first session.open.
       if (options.supplierStore?.hasActiveManagedSuppliers()) {
         deferredMode = true;
         advertisedCapabilitiesSet = new Set(deferredCapabilities);
+        // Single-flight with the first open (ensureInner shares innerPromise). The rejection is
+        // already logged (redacted/capped/throttled) and innerPromise is reset by ensureInner's
+        // rejection handler; this catch only consumes it so it can never be unhandledRejection.
+        void ensureInner("prewarm").catch(() => undefined);
         return {
           version: 1,
           capabilities: deferredCapabilities,
