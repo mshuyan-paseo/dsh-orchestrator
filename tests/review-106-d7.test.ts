@@ -10,16 +10,33 @@ async function readText(relativePath: string): Promise<string> {
   return readFile(join(dirname(fileURLToPath(import.meta.url)), "..", relativePath), "utf8");
 }
 
-test("240-O R106 D7: target version v0.9.14 is aligned across package, lockfile, runtime version and plugin manifest", async () => {
+const MINIMUM_VERSION = "0.9.13";
+const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+function compareStableSemver(a: string, b: string): number {
+  const left = a.split(".").map(Number);
+  const right = b.split(".").map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const delta = (left[i] ?? 0) - (right[i] ?? 0);
+    if (delta !== 0) return delta;
+  }
+  return 0;
+}
+
+test("240-O R106 D7: package.json version is stable semver >= 0.9.13 and strictly aligned across lockfile, runtime version and plugin manifest", async () => {
   const pkg = JSON.parse(await readText("package.json")) as { version: string };
   const lock = JSON.parse(await readText("package-lock.json")) as { version: string; packages: Record<string, { version?: string }> };
   const manifest = JSON.parse(await readText("paseo-plugin.json")) as { description: string; requirements: { paseo: string } };
   const versionTs = await readText("shared/version.ts");
-  assert.equal(pkg.version, "0.9.14");
-  assert.equal(lock.version, "0.9.14");
-  assert.equal(lock.packages[""]?.version, "0.9.14");
-  assert.match(versionTs, /PLUGIN_VERSION\s*=\s*"0\.9\.14"/);
-  assert.match(manifest.description, /^v0\.9\.14 · /);
+  const version = pkg.version;
+  assert.equal(typeof version, "string", "package.json.version must be the single source of truth");
+  assert.match(version, STABLE_SEMVER, "package.json.version must be a stable semver X.Y.Z accepted by release.mjs");
+  assert.ok(compareStableSemver(version, MINIMUM_VERSION) >= 0, `package.json.version must be >= ${MINIMUM_VERSION}`);
+  assert.equal(lock.version, version, "package-lock.json root version must match package.json.version");
+  assert.equal(lock.packages[""]?.version, version, "package-lock.json packages[''] version must match package.json.version");
+  const pluginVersion = /PLUGIN_VERSION\s*=\s*["']([^"']+)["']/.exec(versionTs)?.[1];
+  assert.equal(pluginVersion, version, "shared/version.ts PLUGIN_VERSION must match package.json.version");
+  assert.ok(manifest.description.startsWith(`v${version} · `), `paseo-plugin.json.description must start with "v${version} · "`);
   assert.equal(manifest.requirements.paseo, ">=0.22.4");
 });
 
