@@ -1130,16 +1130,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           if (!Number.isInteger(length) || length < 0 || length > maxNodes || !reserveSlots(length)) return overflowResult();
           const descriptors = Object.getOwnPropertyDescriptors(arrayValue);
           const cleanArray = new Array<unknown>(length);
-          let changed = false;
-          let hasExtraOwnProps = false;
           for (const key of Object.keys(descriptors)) {
             if (key === "length") continue;
-            if (!isArrayIndexKey(key)) {
-              // Non-index own members (e.g. a callable own toJSON) are never copied to the clean
-              // array; mark changed so a safe clone is emitted instead of the original array.
-              hasExtraOwnProps = true;
-              continue;
-            }
+            if (!isArrayIndexKey(key)) continue; // non-index own members (e.g. toJSON) are never copied
             const descriptor = descriptors[key];
             if (!descriptor || descriptor.enumerable !== true) continue;
             const index = Number(key);
@@ -1147,25 +1140,22 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             let child: ErrorPayloadSanitizeResult;
             if (!("value" in descriptor)) child = overflowResult();
             else child = walk(descriptor.value, depth + 1);
-            if (child.changed) changed = true;
             Object.defineProperty(cleanArray, key, { value: child.value, writable: true, enumerable: true, configurable: true });
           }
-          const arrayProto = Object.getPrototypeOf(arrayValue);
-          return changed || hasExtraOwnProps || arrayProto !== Array.prototype
-            ? { value: cleanArray, changed: true }
-            : { value: arrayValue, changed: false };
+          // 240-DO-r116-r4 R4-REG-01: ALWAYS return a freshly constructed plain array. Hidden
+          // non-enumerable own numeric indices (data or accessor) are never copied and never
+          // invoke getters; they become holes, so the original array can never reach the host
+          // where JSON.stringify would re-read hidden slots.
+          return { value: cleanArray, changed: true };
         };
         const walkRecordValue = (objectValue: object, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
           const descriptors = Object.getOwnPropertyDescriptors(objectValue);
           const enumerableKeys: string[] = [];
-          let needsClone = false;
           for (const key of Object.keys(descriptors)) {
             if (descriptors[key]?.enumerable === true) enumerableKeys.push(key);
-            else needsClone = true;
           }
           if (!reserveSlots(enumerableKeys.length)) return overflowResult();
           const cleanObject: Record<string, unknown> = {};
-          let changed = false;
           for (const key of enumerableKeys) {
             const descriptor = descriptors[key]!;
             let child: ErrorPayloadSanitizeResult;
@@ -1181,16 +1171,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               }
               child = walk(rawChild, depth + 1);
             }
-            if (child.changed) changed = true;
             defineErrorPayloadOwn(cleanObject, key, child.value);
           }
-          const objectProto = Object.getPrototypeOf(objectValue);
-          const plainPrototype = objectProto === null || objectProto === Object.prototype;
-          // Custom class instances (including prototype methods such as toJSON) and records with
-          // non-enumerable own members are always emitted as a fresh plain data-only clone.
-          return changed || needsClone || !plainPrototype
-            ? { value: cleanObject, changed: true }
-            : { value: objectValue, changed: false };
+          // 240-DO-r116-r4: ALWAYS return a freshly constructed plain object. Non-enumerable own
+          // members, symbol keys and prototype methods never survive; no original reference
+          // escapes to the host and no accessor is invoked.
+          return { value: cleanObject, changed: true };
         };
         const walkErrorValue = (errorObject: object, depth: number): ErrorPayloadSanitizeResult => {
           const cleanObject: Record<string, unknown> = {};
@@ -1282,7 +1268,32 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           const clean = sanitizeStringLeaf(rendered);
           return { value: clean.value, changed: true };
         };
+        // R4/O-01: classify custom class instances via the prototype chain and the constructor's
+        // native-code marker only. Never read Symbol.toStringTag (which would invoke a user getter)
+        // and never use legacy tag-string conversion. A proxy prototype or non-data constructor
+        // fails closed as an unknown object.
+        const isCustomClassPrototype = (proto: object): boolean => {
+          if (utilTypes.isProxy(proto)) return false;
+          let ctorDescriptor: PropertyDescriptor | undefined;
+          try {
+            ctorDescriptor = Object.getOwnPropertyDescriptor(proto, "constructor");
+          } catch {
+            return false;
+          }
+          if (!ctorDescriptor || !("value" in ctorDescriptor) || typeof ctorDescriptor.value !== "function") return false;
+          if (utilTypes.isProxy(ctorDescriptor.value)) return false;
+          let source: string;
+          try {
+            source = Function.prototype.toString.call(ctorDescriptor.value);
+          } catch {
+            return false;
+          }
+          return !/\{\s*\[native code\]\s*\}/.test(source);
+        };
         walk = (value: unknown, depth: number, skipKeys?: ReadonlySet<string>): ErrorPayloadSanitizeResult => {
+          // 240-DO-r116-r4 R4-REG-02: reject every Proxy at the very entry before any trap can run.
+          // Proxies have unstable [[Get]]/descriptor behavior and are never cloned or passed through.
+          if (utilTypes.isProxy(value)) return overflowResult();
           if (typeof value === "string") {
             return sanitizeStringLeaf(value);
           }
@@ -1305,25 +1316,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           try {
             if (Array.isArray(value)) return walkArrayValue(value as unknown[], depth);
             // Native brand checks cannot be spoofed by Symbol.toStringTag and never invoke user
-            // getters; they run before the tag fallback so real builtins with a custom tag are
-            // still converted instead of being mistaken for plain/custom records.
+            // getters. R4/O-01: dispatch uses ONLY native brands + Object.getPrototypeOf; the legacy
+            // tag-string fallback path is removed completely, so tag getters are never consulted.
             if (utilTypes.isMap(value)) return walkMapValue(value, depth);
             if (utilTypes.isSet(value)) return walkSetValue(value, depth);
             if (utilTypes.isNativeError(value)) return walkErrorValue(value, depth);
             if (utilTypes.isDate(value)) return walkDateValue(value);
             if (utilTypes.isRegExp(value)) return walkRegExpValue(value);
-            let tag: string;
-            try {
-              tag = Object.prototype.toString.call(value);
-            } catch {
-              return overflowResult();
-            }
-            if (tag === "[object Map]") return walkMapValue(value, depth);
-            if (tag === "[object Set]") return walkSetValue(value, depth);
-            if (tag === "[object Error]") return walkErrorValue(value, depth);
-            if (tag === "[object Date]") return walkDateValue(value);
-            if (tag === "[object RegExp]") return walkRegExpValue(value);
-            if (tag === "[object Object]") return walkRecordValue(value, depth, skipKeys);
+            const objectProto = Object.getPrototypeOf(value);
+            if (objectProto === null || objectProto === Object.prototype) return walkRecordValue(value, depth, skipKeys);
+            if (isCustomClassPrototype(objectProto)) return walkRecordValue(value, depth, skipKeys);
             return overflowResult();
           } catch {
             return overflowResult();
