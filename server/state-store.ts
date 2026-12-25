@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import type { JobSummary, SupplierStatus } from "../shared/contracts.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
 import { redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import {
   QUOTA_RESET_POLICY,
   QUOTA_RESET_POLICY_ID,
@@ -77,6 +78,12 @@ const activeAttemptOf = (job: ManagedJob) =>
   job.phase.kind === "spawning" ? job.phase.attempt : job.phase.kind === "running" ? job.phase.activeAttempt : null;
 const runtimeOf = (job: ManagedJob) => (job.phase.kind === "spawning" ? null : job.phase.runtime);
 const describeError = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+/**
+ * 240-DO-r116 F-02: single persisted/display error funnel. The shared private-text-redaction
+ * mode=all (sk-/Bearer/URL userinfo/email/absolute paths) runs BEFORE the 500-char cap, so neither
+ * breaker.lastError nor job.lastError/snapshot copy can retain credential fragments.
+ */
+const sanitizeStoredError = (text: unknown): string => sanitizeLogText(text, 499);
 const isRetryableFsError = (error: unknown): boolean => ["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException | null)?.code ?? "");
 const sameEntry = (a: BreakerEntry | undefined, b: BreakerEntry | undefined): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
@@ -173,9 +180,11 @@ export class StateStore {
       }
       // M1（派单 137-A）：#loadBlockedError/#runtimeWriteDegradedError → persistenceError → 设置屏
       // hint 原样渲染（client/settings-screen.tsx），backup/fs 错误内 home 路径必须在源头归一 ~。
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file: invalid state was quarantined to ${redactAbsolutePaths(backup)}; running in write-protected degraded mode`;
+      // Path-level masking stays as the inner 140-A layer; the outer sanitizeDisplayText adds the
+      // shared credential/email funnel over the finished diagnostic text (R116 F-02).
+      this.#loadBlockedError = sanitizeDisplayText(`Refusing to overwrite corrupted state file: invalid state was quarantined to ${redactAbsolutePaths(backup)}; running in write-protected degraded mode`);
     } catch (backupError) {
-      this.#loadBlockedError = `Refusing to overwrite corrupted state file after backup failure: ${redactAbsolutePaths(describeError(backupError))}`;
+      this.#loadBlockedError = sanitizeDisplayText(`Refusing to overwrite corrupted state file after backup failure: ${redactAbsolutePaths(describeError(backupError))}`);
     }
     console.warn(`[dsh-orchestrator] Failed to load state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
   }
@@ -202,7 +211,7 @@ export class StateStore {
           await new Promise((resolve) => setTimeout(resolve, this.#retryDelaysMs[attempt]));
           continue;
         }
-        this.#loadBlockedError = `Refusing to overwrite state file after read failure: ${redactAbsolutePaths(describeError(error))}`;
+        this.#loadBlockedError = sanitizeDisplayText(`Refusing to overwrite state file after read failure: ${redactAbsolutePaths(describeError(error))}`);
         this.#state = emptyState();
         console.warn(`[dsh-orchestrator] Failed to read state file, enabling write protection: ${sanitizeLogText(redactHomePath(error instanceof Error ? error.message : String(error)))}`);
         void this.#cleanupOrphanArtifacts().catch(() => undefined);
@@ -230,15 +239,47 @@ export class StateStore {
       // and keep the rest instead of quarantining the whole file into write-protected degradation.
       const droppedBreakers: string[] = [];
       const droppedJobs: string[] = [];
+      // 240-DO-r116 F-02: legacy state files may already contain plaintext credentials in error /
+      // notification fields. Sanitize them on load (and persist the cleaned copy below) so a
+      // restart can never re-emit historical plaintext through snapshot or pending notifications.
+      let sanitizedPersistedErrors = 0;
+      const cleanNullableError = (value: string | null): string | null => {
+        if (value === null) return null;
+        const clean = sanitizeStoredError(value);
+        if (clean !== value) sanitizedPersistedErrors += 1;
+        return clean;
+      };
       for (const [key, value] of Object.entries(breakerRaw)) {
         const entry = sanitizeBreakerEntry(value);
-        if (entry) next.breakers[key] = entry;
-        else droppedBreakers.push(key);
+        if (entry) {
+          entry.lastError = cleanNullableError(entry.lastError);
+          next.breakers[key] = entry;
+        } else droppedBreakers.push(key);
       }
       for (const [key, value] of Object.entries(jobsRaw)) {
         const job = sanitizeJob(value);
-        if (job) next.jobs[key] = job;
-        else droppedJobs.push(key);
+        if (job) {
+          job.lastError = cleanNullableError(job.lastError);
+          if (job.escalation) {
+            const cleanReason = sanitizeStoredError(job.escalation.reason);
+            if (cleanReason !== job.escalation.reason) {
+              job.escalation.reason = cleanReason;
+              sanitizedPersistedErrors += 1;
+            }
+          }
+          if (job.phase.kind === "terminal") {
+            if (job.phase.notification) {
+              const cleanText = sanitizeDisplayText(job.phase.notification.text);
+              if (cleanText !== job.phase.notification.text) {
+                job.phase.notification.text = cleanText;
+                sanitizedPersistedErrors += 1;
+              }
+              job.phase.notification.lastError = cleanNullableError(job.phase.notification.lastError);
+            }
+            job.phase.notificationError = cleanNullableError(job.phase.notificationError);
+          }
+          next.jobs[key] = job;
+        } else droppedJobs.push(key);
       }
       if (droppedBreakers.length > 0 || droppedJobs.length > 0) {
         console.warn(
@@ -279,7 +320,7 @@ export class StateStore {
       this.#consecutiveWriteFailures = 0;
       // Persist every load-time sanitization (dropped entries, normalized leases, quota migration)
       // exactly once, so later restarts neither re-warn nor keep re-normalizing the same file.
-      if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0) {
+      if (droppedBreakers.length > 0 || droppedJobs.length > 0 || normalizedProbeLeases > 0 || migratedQuotaBreakers > 0 || sanitizedPersistedErrors > 0) {
         await this.save().catch((saveError) => {
           console.warn(`[dsh-orchestrator] Failed to persist sanitized state after load: ${sanitizeLogText(redactHomePath(saveError instanceof Error ? saveError.message : String(saveError)))}`);
         });
@@ -399,7 +440,7 @@ export class StateStore {
     if (/write aborted:/.test(message)) return;
     this.#consecutiveWriteFailures += 1;
     if (this.#consecutiveWriteFailures >= 3) {
-    this.#runtimeWriteDegradedError = `State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${redactAbsolutePaths(message)}`;
+    this.#runtimeWriteDegradedError = sanitizeDisplayText(`State persistence degraded after ${this.#consecutiveWriteFailures} consecutive write failures: ${redactAbsolutePaths(message)}`);
     }
   }
 
@@ -614,9 +655,10 @@ export class StateStore {
     opts?: { retryAfterMs?: number | null },
   ): number {
     const entry = this.#ensureEntry(candidate);
-    // 140-A（DSH-F1）：breaker.lastError → 设置屏 hint 逐字渲染（M1 同族展示出口），
-    // 先归一主目录、后截断；store 内部抛错仍保留原始错误供程序判断。
-    const lastError = redactHomePath(errorMessage).slice(0, 500);
+    // 240-DO-r116 F-02: breaker.lastError 落盘与设置屏 hint 共用同一展示副本——先经共享
+    // 凭据脱敏漏斗（sk-/Bearer/URL userinfo/邮箱/全路径）再限长 500；绝不裸截断或只遮路径。
+    // 分类用的是调用方局部原始文本，账本只保存净化后的展示副本。
+    const lastError = sanitizeStoredError(errorMessage);
 
     if (kind === "quota_exhausted") {
       const monthly = QUOTA_RESET_POLICY.nextResetAt(nowMs);
@@ -703,8 +745,9 @@ export class StateStore {
         modelId: candidate.modelId, supplier: candidate.supplier, modelName: candidate.modelName,
         state: this.effectiveState(candidate.modelId, nowMs), tripKind: entry?.state === "open" ? entry.tripKind : null,
         trippedAt: entry?.trippedAt ?? null, resetAt: entry?.resetAt ?? null,
-        // 140-A 补充：显示级摘要——持久化账本保留非主目录路径供排障，UI 摘要全路径遮罩。
-        lastError: entry?.lastError ? redactAbsolutePaths(entry.lastError) : null,
+        // 240-DO-r116 F-02: display/snapshot funnel — redact credentials + full paths again
+        // (idempotent defense in depth for legacy or externally injected values).
+        lastError: entry?.lastError ? sanitizeStoredError(entry.lastError) : null,
         tripCount: entry?.tripCount ?? 0, probeInFlightJobId: probeActive ? entry!.probeInFlightJobId : null,
         probeLeaseExpiresAt: probeActive ? entry!.probeLeaseExpiresAt : null, lastSuccessAt: entry?.lastSuccessAt ?? null,
       });
@@ -770,8 +813,8 @@ export class StateStore {
             escalation: {
               fromJobId: job.escalation.fromJobId,
               fromModel: job.escalation.fromModel,
-              // 原因文本走现有显示级脱敏与 500 字上限（创建时已做一次，展示出口再做一次幂等防线）。
-              reason: redactAbsolutePaths(job.escalation.reason).slice(0, 500),
+              // 原因文本走共享显示级凭据脱敏与 500 字上限（创建时已做一次，展示出口再做幂等防线）。
+              reason: sanitizeStoredError(job.escalation.reason),
               at: job.escalation.at,
             },
           } : {}),
@@ -787,9 +830,9 @@ export class StateStore {
           ...(job.requestedThinkingOptionId ? { requestedThinkingOptionId: job.requestedThinkingOptionId } : {}),
           triedSuppliers: [...job.triedSuppliers],
           createdAt: job.createdAt, updatedAt: job.updatedAt,
-          lastError: job.lastError ? redactAbsolutePaths(job.lastError) : null,
+          lastError: job.lastError ? sanitizeStoredError(job.lastError) : null,
           ...(phase.kind === "terminal" && phase.notificationFailedAt !== null ? { notificationFailedAt: phase.notificationFailedAt } : {}),
-          ...(phase.kind === "terminal" && phase.notificationError !== null ? { notificationError: redactAbsolutePaths(phase.notificationError) } : {}),
+          ...(phase.kind === "terminal" && phase.notificationError !== null ? { notificationError: sanitizeStoredError(phase.notificationError) } : {}),
         };
       });
   }

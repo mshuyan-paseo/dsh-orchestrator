@@ -1059,6 +1059,52 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               : event;
           case "session.turn":
             return event.error ? { ...event, error: sanitizeProviderError(event.error) } : event;
+          case "timeline.item": {
+            // 240-DO-r116 F-02: error-bearing timeline items are an error exit too. Sanitize only
+            // error text fields (error/notification message, [System Error] assistant text and
+            // failed tool_call error payloads); normal user/assistant/reasoning content is untouched.
+            const item = event.item;
+            if (item.type === "error") {
+              const clean = redactSessionErrorText(item.message);
+              return clean === item.message ? event : { ...event, item: { ...item, message: clean } };
+            }
+            if (item.type === "notification" && item.level === "error") {
+              const clean = redactSessionErrorText(item.message);
+              return clean === item.message ? event : { ...event, item: { ...item, message: clean } };
+            }
+            if (item.type === "assistant_message" && item.text.trimStart().startsWith("[System Error]")) {
+              const clean = redactSessionErrorText(item.text);
+              return clean === item.text ? event : { ...event, item: { ...item, text: clean } };
+            }
+            if (item.type === "tool_call" && item.status === "failed") {
+              const raw = item.error;
+              if (typeof raw === "string" && raw.trim()) {
+                const clean = redactSessionErrorText(raw);
+                return clean === raw ? event : { ...event, item: { ...item, error: clean } };
+              }
+              if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                const toolErrorRecord = raw as Record<string, unknown>;
+                const rawMessageValue = toolErrorRecord.message;
+                const rawDiagnosticValue = toolErrorRecord.diagnostic;
+                const cleanMessage = typeof rawMessageValue === "string" ? redactSessionErrorText(rawMessageValue) : rawMessageValue;
+                const cleanDiagnostic = typeof rawDiagnosticValue === "string" ? redactSessionErrorText(rawDiagnosticValue) : rawDiagnosticValue;
+                if (cleanMessage !== rawMessageValue || cleanDiagnostic !== rawDiagnosticValue) {
+                  return {
+                    ...event,
+                    item: {
+                      ...item,
+                      error: {
+                        ...toolErrorRecord,
+                        ...(typeof rawMessageValue === "string" ? { message: cleanMessage } : {}),
+                        ...(typeof rawDiagnosticValue === "string" ? { diagnostic: cleanDiagnostic } : {}),
+                      } as never,
+                    },
+                  };
+                }
+              }
+            }
+            return event;
+          }
           default:
             return event;
         }

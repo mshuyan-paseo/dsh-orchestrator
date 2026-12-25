@@ -3,7 +3,15 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { AvailableModel } from "../shared/contracts.ts";
 import { DEFAULT_TARGET_MODEL, LEGACY_MANUAL_DEFAULT_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
 import { compareDeepSeekModelNames, isDeepSeekModelName, isQwenMaxModelName } from "../shared/suppliers.ts";
-import { redactAbsolutePaths, sanitizeLogText } from "./log-sanitize.ts";
+import { redactAbsolutePaths as redactPathSegmentsOnly, sanitizeLogText } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
+
+/**
+ * 240-DO-r116 F-02: catalog error display funnel. Keeps the historical path-masking call shape
+ * for existing wiring checks while delegating to the shared mode=all private-text redaction
+ * (credentials sk-/Bearer/URL userinfo, email, absolute paths) used by every error exit.
+ */
+const redactAbsolutePaths = (text: string): string => sanitizeDisplayText(redactPathSegmentsOnly(text));
 
 export interface RawProviderModel {
   id: string;
@@ -574,6 +582,8 @@ export class ModelCatalogCache {
               list: Array.isArray(result?.models) ? (result.models as RawProviderModel[]) : [],
               // M1（派单 137-A）：catalog.error → discoveryError → 设置屏 hint 原样渲染，
               // 错误文本内 home 路径必须在源头归一 ~（UI 展示边界）。
+              // 240-DO-r116 F-02: catalog.error feeds snapshot.discoveryError / tool diagnostics;
+              // redactAbsolutePaths here is the full shared credential funnel (see top of file).
               error: typeof result?.error === "string" && result.error.trim() ? redactAbsolutePaths(result.error.trim()) : null,
             };
           } catch (error) {

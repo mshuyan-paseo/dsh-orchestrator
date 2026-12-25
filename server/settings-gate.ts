@@ -1,5 +1,5 @@
 import type { PluginSettings } from "@getpaseo/plugin/server";
-import { redactAbsolutePaths } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import {
   DEFAULT_SETTINGS,
   orchestratorSettingsSchema,
@@ -86,7 +86,7 @@ export class SettingsGate {
       if (superseded()) return this.#state();
       this.#status = "read_error";
       // 140-A（DSH-F1）：read_error 文本经工具 gate 提示与设置面展示，主目录先归一。
-      this.#error = `读取设置失败：${redactAbsolutePaths(error instanceof Error ? error.message : String(error))}`;
+      this.#error = `读取设置失败：${sanitizeDisplayText(error instanceof Error ? error.message : String(error))}`;
     }
     return this.#state();
   }

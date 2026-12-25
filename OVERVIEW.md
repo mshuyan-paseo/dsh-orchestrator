@@ -463,6 +463,13 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
+### Unreleased
+
+- **240-DO-r116（v0.9.14 终审 F-01/F-02 必修 + 历史标注；版本号保持 `0.9.14`，不推 dev/main、不打 tag、不重载插件）**：
+  - **F-01 并发升级单飞与 `replacedBy` 复合原子性**：`server/engine.ts` 新增按升级链根任务（`job.escalation?.fromJobId ?? job.jobId`）串行化的链互斥 `#withEscalationChainLock`。升级重试在源任务 `#withJobLock`、链互斥与 `#admit` selection lock 下重新核验并标记旧从未运行尝试 `replacedBy`；旧尝试 `followupJob` 在每个关键 `await`（模型目录、强制刷新、子代理 refresh、时间线尾、每次准入）之后从实时 `StateStore` 重读复验 `replacedBy` 与终态，并在 `#admit` 的 selection lock 内增加 `preGuard` 原子复验后再允许预留名额/探针；真正置 `spawning`/`running` 的复活提交（`#spawnReplacement` / `#resumeInPlace`）在链互斥内同步复验当前记录后才落状态。重试失败时移除新任务与回滚标记在同一链临界区完成并带 CAS 防误删他人标记。确定性交错回归：并发触发失败旧尝试 followup × 升级重试时只有一方成功、`runningEscalations <= 1`、不存在 `running/spawning + replacedBy` 撕裂态；先提交的 followup 保持旧任务运行且无标记，后到重试被条件 e 拒绝。
+  - **F-02 错误出口统一共享凭据脱敏**：`server/engine.ts`、`server/state-store.ts` 及相邻错误汇总出口（`server/models.ts` 的 `catalog.error`/`discoveryError` 链、`server/managed-provider.ts` 的时间线错误项 `message`/失败工具错误字段、`server/settings-gate.ts`）统一经既有共享漏斗（`sanitizeDisplayText` / `sanitizeLogText` → `redactPrivateText` mode `all`，覆盖 `sk-` 形状密钥、Bearer 令牌、URL userinfo、邮箱、绝对路径），先脱敏后按既有 500 字帽截断；分类用的原始错误只保留局部临时变量（`rawErrorMessage`/`classifyErrorMessage`），不再作为持久化/通知/展示输入。`job.lastError`、落盘的父会话通知 `notification.text` 与 `notificationError`、用户通知正文、`buildSnapshot` 的 `recentJobs`/`suppliers`、熔断账本 `breaker.lastError`、`StateStore.load` 读取历史明文错误（并在加载时净化回写）均以 `[REDACTED]`/`[邮箱已隐藏]`/`[路径已隐藏]` 等占位符呈现，真实凭据零明文泄露；未改动 `shared/private-text-redaction.ts` 与共享向量。
+  - **S-01 历史口径与验收同步**：本文件 v0.9.13 的 DSH-03 历史「零空闲/不后台预热」条目补注已被 R96-B / 方案 B 取代；`REQUIREMENTS.md` 顶部与 `## 需求变更记录` 记录 R116，并新增 REQ-16 验收条目与 6 条专项测试绑定。新增 `tests/review-116-f01.test.ts`（2 例）与 `tests/review-116-f02.test.ts`（4 例）：基线 `02fe78c` 上 F-01 1 pass / 1 fail（`runningEscalations=2 oldPhase=running oldReplacedBy=<newJobId> torn=1 created=4`），F-02 0 pass / 4 fail（`job.lastError`/`breaker.lastError`/加载结果/账本明文泄露）；修复后 6/6 全绿。
+
 ### v0.9.14（2026-12-25）
 
 - **派单 240-O / R106（v0.9.14 终审 7 项修复；仅推 `fix/r106-review`，不推 dev/main、不打 tag、不发版、不装载线上插件）**：
@@ -504,7 +511,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 - **DSH-03（上游 SDK 架构边界，未绕过）**：`runAcpProvider` 在 base connect 做一次能力探针
   initialize，首个真实 `session.open` 又 `discardWarmProbe()` 后重新 `AcpRuntime.start`，是
   `@getpaseo/plugin` 0.22.4 上游 SDK 的既有成本（冷首开实测 30.4–40.5s 的时间形状与之吻合）；
-  本仓坚持用户明确的「零空闲子进程、不后台预热」，不绕过 SDK 私有内部、不保留探针进程。消除
+  本仓坚持用户明确的「零空闲子进程、不后台预热」，不绕过 SDK 私有内部、不保留探针进程。（该历史取舍已被 R96-B / 方案 B 取代：2026-12-25 起托管 deferred 后台预热真实探测，当前契约见 v0.9.14 与 REQUIREMENTS「非目标与显式取舍」。）消除
   重复启动需上游提供跳过连接探针/复用探针的公开路径，届时再重新校准预算。
 - **DSH-04（单次 open 端到端预算对齐两阶段串行 initialize）**：新增导出
   `MANAGED_DSH_INITIALIZE_PHASE_COUNT = 2`、`MANAGED_DSH_OPEN_SETUP_ALLOWANCE_MS = 45_000`、
