@@ -193,12 +193,12 @@ export interface InvalidHttpHeader {
   reason: "invalid_name" | "invalid_value";
 }
 
-export function findInvalidHttpHeaders(headers: Readonly<Record<string, string>>): InvalidHttpHeader[] {
+export function findInvalidHttpHeaders(headers: Readonly<Record<string, string | readonly string[]>>): InvalidHttpHeader[] {
   const invalid: InvalidHttpHeader[] = [];
   for (const [name, value] of Object.entries(headers)) {
     if (!isValidHttpHeaderName(name)) {
       invalid.push({ name, reason: "invalid_name" });
-    } else if (!isValidHttpHeaderValue(value)) {
+    } else if (typeof value === "string" ? !isValidHttpHeaderValue(value) : !Array.isArray(value) || value.some((part) => typeof part !== "string" || !isValidHttpHeaderValue(part))) {
       invalid.push({ name, reason: "invalid_value" });
     }
   }
@@ -206,7 +206,7 @@ export function findInvalidHttpHeaders(headers: Readonly<Record<string, string>>
 }
 
 /** Names the concrete invalid headers without ever echoing a header value. */
-export function describeInvalidHttpHeaders(headers: Readonly<Record<string, string>>): string {
+export function describeInvalidHttpHeaders(headers: Readonly<Record<string, string | readonly string[]>>): string {
   return findInvalidHttpHeaders(headers)
     .map((item) =>
       item.reason === "invalid_name"
@@ -216,7 +216,7 @@ export function describeInvalidHttpHeaders(headers: Readonly<Record<string, stri
     .join("；");
 }
 
-export function assertValidHttpHeaders(headers: Readonly<Record<string, string>>): void {
+export function assertValidHttpHeaders(headers: Readonly<Record<string, string | readonly string[]>>): void {
   if (findInvalidHttpHeaders(headers).length === 0) return;
   throw new Error(`自定义请求头不合法：${describeInvalidHttpHeaders(headers)}。请修改或删除对应请求头后重试。`);
 }

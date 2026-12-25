@@ -418,6 +418,8 @@
   - `tests/settings-screen.test.ts` :: `strategy section renders auto-decision policy row and hides all manual model/thinking controls`
   - `tests/review-106-r2-d1.test.ts` :: `240-O-r2 必修-01: real importFromLocalDsh cross-origin import drops the env-resolved secret when stripping the same-name apiKeyEnv binding`
   - `tests/review-106-r2-d1.test.ts` :: `240-O-r2 必修-01: Windows env-name comparison is case-insensitive so differently cased same binding is still stripped with its secret`
+  - `tests/review-106-r2-s1.test.ts` :: `240-O-r2 建议-01: save and imports reject API keys with CR/LF/control/non-Latin-1 characters, persist nothing, and name the API Key without echoing it`
+  - `tests/review-106-r2-s1.test.ts` :: `240-O-r2 建议-01: legacy persisted invalid API key loads tolerantly but proxy and models fetch isolate it as invalid_upstream_config with failureKind none (never 502/breaker)`
 
 ## 非目标与显式取舍
 

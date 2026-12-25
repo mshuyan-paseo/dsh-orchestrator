@@ -113,6 +113,16 @@ function sameApiKeyEnvName(left: string | undefined, right: string | undefined):
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+/**
+ * 240-O-r2 建议-01: a stored API Key is injected as `Authorization: Bearer <key>`, so it must
+ * consist of legal HTTP header value characters. Reject CR/LF, other controls and non-Latin-1
+ * without ever echoing the key value.
+ */
+function assertValidApiKeyValue(apiKey: string, label = "API Key"): void {
+  if (isValidHttpHeaderValue(apiKey)) return;
+  throw new Error(`${label} 含非法字符：必须是合法 HTTP 头值字符（可打印 ASCII、Latin-1 或制表符），不能含换行、回车、其它控制字符或非 Latin-1 字符。请重新填写合法的 API Key。`);
+}
+
 function normalizeSecretsMap(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const root = raw as Record<string, unknown>;
@@ -637,6 +647,7 @@ export class SupplierStore {
       const sameOrigin = previousSupplier !== null && sameUrlOrigin(previousSupplier.baseURL, normalized.baseURL);
       const originChanged = previousSupplier !== null && !sameOrigin;
       const trimmedKey = input.apiKey?.trim();
+      if (trimmedKey) assertValidApiKeyValue(trimmedKey);
       const storedSecret = previousSupplier ? nextSecrets[previousSupplier.id]?.trim() ?? "" : "";
       const previousApiKeyEnv = previousSupplier?.apiKeyEnv?.trim() ?? "";
       const nextApiKeyEnv = normalized.apiKeyEnv?.trim() ?? "";
@@ -783,6 +794,10 @@ export class SupplierStore {
       const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
       const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
       const envDerivedSecretIds = new Set(params.envDerivedSecretIds ?? []);
+      for (const [id, rawSecret] of Object.entries(params.secrets ?? {})) {
+        const candidate = typeof rawSecret === "string" ? rawSecret.trim() : "";
+        if (candidate) assertValidApiKeyValue(candidate, `导入失败：供应商 ${JSON.stringify(id)} 的 API Key`);
+      }
       let strippedRedactedHeaderCount = 0;
       let strippedApiKeyEnvCount = 0;
 

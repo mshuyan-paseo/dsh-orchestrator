@@ -1406,32 +1406,6 @@ export class LocalUpstreamProxy {
     const requestStartSeq = this.#failureSeq;
     const routeExtraSecrets = collectRouteExtraSecrets(routeEntry);
 
-    // 240-O R106 D3: legacy providers.json may still contain illegal custom headers (new saves
-    // and imports reject them). Never let such a header reach http.request (which would throw
-    // synchronously): report a concrete configuration error instead, and do NOT classify it as an
-    // upstream supplier failure so it can never trip a breaker.
-    if (routeEntry.headers && findInvalidHttpHeaders(routeEntry.headers).length > 0) {
-      req.resume();
-      const configMessage = `供应商自定义请求头配置错误（不会发送到上游）：${describeInvalidHttpHeaders(routeEntry.headers)}。请修改供应商配置后重试。`;
-      if (table.sessionId.trim()) {
-        this.#setSessionFailure({
-          sessionId: table.sessionId,
-          supplier: parsed.supplier,
-          httpStatus: 400,
-          rawCode: "invalid_upstream_config",
-          rawType: null,
-          rawMessage: configMessage,
-          retryAfterMs: null,
-          requestId: null,
-          fromStream: false,
-          failureKind: "none",
-          observedAt: this.#now(),
-        });
-      }
-      writeJsonError(res, 400, "invalid_upstream_config", configMessage);
-      return;
-    }
-
     const forwardHeaders: Record<string, string | string[]> = {};
     for (const [name, value] of Object.entries(req.headers)) {
       const lower = name.toLowerCase();
@@ -1458,6 +1432,34 @@ export class LocalUpstreamProxy {
       forwardHeaders.authorization = `Bearer ${routeEntry.apiKey}`;
     }
     forwardHeaders["accept-encoding"] = "identity";
+
+    // 240-O R106 D3 + 240-O-r2 建议-01: validate the FINAL outbound header set (incoming headers
+    // + custom ones + injected Authorization after redaction/stripping). Legacy state may contain
+    // illegal custom headers or an illegal API key (new saves/imports reject both): never let them
+    // reach http.request (which would throw synchronously and could be misrecorded as an upstream
+    // 502). Report a concrete configuration error instead and keep failureKind "none" so it can
+    // never trip a breaker.
+    if (findInvalidHttpHeaders(forwardHeaders).length > 0) {
+      req.resume();
+      const configMessage = `供应商出站请求头配置错误（不会发送到上游）：${describeInvalidHttpHeaders(forwardHeaders)}。请修改供应商配置或重新填写合法的 API Key 后重试。`;
+      if (table.sessionId.trim()) {
+        this.#setSessionFailure({
+          sessionId: table.sessionId,
+          supplier: parsed.supplier,
+          httpStatus: 400,
+          rawCode: "invalid_upstream_config",
+          rawType: null,
+          rawMessage: configMessage,
+          retryAfterMs: null,
+          requestId: null,
+          fromStream: false,
+          failureKind: "none",
+          observedAt: this.#now(),
+        });
+      }
+      writeJsonError(res, 400, "invalid_upstream_config", configMessage);
+      return;
+    }
 
     let clientClosed = false;
     let cancelOutbound: () => void = () => {};
