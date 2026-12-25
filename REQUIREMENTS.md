@@ -368,6 +368,28 @@
   - `tests/model-escalation.test.ts` :: `DSH-06: half-open escalation probe lease is rolled back when a concurrent followup makes the source non-terminal — worst-case interleaving`
   - `tests/model-escalation.test.ts` :: `DSH-06: onAdmitted throwing after a half-open probe claim releases the probe lease and admissions slot`
 
+### REQ-15：v0.9.14 R106 终审问题修复（D1～D7）
+- 状态：`active`
+- 来源：用户原始指令（派单 240-O / R106，2026-12-25）：按 v0.9.13 终审逐项修复 D1～D7，目标版本 v0.9.14。
+- 原始需求：在不触碰并行会话文件（`server/managed-provider.ts`、`server/dsh-launcher.ts`、`shared/private-text-redaction.ts`）的前提下，逐项修复密钥跨源泄漏、错误正文脱敏截断顺序与读取上限、非法请求头校验与熔断误判/定时器残留、YAML 默认 stderr 输出、对账恢复推理等级丢失、升级旧尝试被 followup 复活，以及设置说明/文档口径；每项先红后绿，D1/D3 具备真实无头浏览器用例，并同步需求与测试绑定。
+- 验收场景与真实宿主契约：
+  1. **D1 密钥/环境变量绑定跨源保护**：`sameUrlOrigin`（协议+主机+端口，默认端口归一）是 API Key、`apiKeyEnv` 与敏感请求头复用的唯一判断。编辑供应商时地址跨源、原存有密钥且本次既未填写新密钥也未选择清除，服务端在零落盘（providers.json/secrets.json 字节不变、内存不变）前拒绝并提示“修改服务器地址后请重新填写 API Key，或选择清除后再保存”；同源仅改路径/查询仍沿用旧密钥；同时修改 ID 与地址同样受约束；显式填写新密钥或 `clearApiKey` 允许跨源并正确迁移/删除旧密钥。`apiKeyEnv` 作为表单明示填写的环境变量名，编辑器提供可见输入框；跨源原样带回旧变量名时拒绝并指明变量名，要求用户在本表单中重新填写确认（`confirmApiKeyEnv` 仅在草稿内实际编辑后携带）或清空该字段；同源改路径无需重新确认。导入（本机 `~/.dsh` 与 JSON/外部包）与测试连通性、获取模型入口一律不得把旧密钥或旧环境变量绑定带到新 origin；本机导入跨源同变量名同样剥离并计数，显式新密钥允许。真实浏览器编辑态在地址跨源后不再出现“留空则沿用”/“留空保持原密钥不变”，拒绝文案真实渲染可见且磁盘不变。
+  2. **D2 错误正文脱敏先于截断并有界读取**：模型目录/连通性 HTTP 错误正文先对完整正文脱敏再按 240 字上限截断，截断边界不得残留已知密钥或通用密钥片段；错误正文读取有明确上限，达到上限边界（包括密钥被读取上限切断）同样不得残留密钥片段；正常成功响应仍受 8MB 总体限制并保持现有错误摘要、HTML 标题清理与重试语义。
+  3. **D3 请求头按 Node 规则统一校验**：共享层按 Node `validateHeaderName`/`validateHeaderValue` 实际规则（合法 HTTP token 名称；值仅允许 tab、0x20–0x7E、0x80–0xFF）校验自定义请求头。保存与导入（含 JSON 导入、本机 `~/.dsh` 导入、显式新密钥/清除等所有入口）拒绝非法名称或值并指出具体请求头，零落盘；真实浏览器编辑器即时显示并拒绝保存，存在像素可见的具体请求头错误且存储不变。旧数据已含非法头时仍可读取，但上游代理与模型目录/测试入口在发请求前给出配置错误（`invalid_upstream_config`），不计入熔断/不把错误归因为上游 502 `supplier_unavailable`；`openProxiedHttpRequest` 与 `executeSingleModelsFetch` 的同步异常路径清理连接/总体定时器、dispose 监听与 abort 监听，不得残留定时器。
+  4. **D4 YAML 解析统一静默**：`server/dsh-patch.ts` 与 `server/dsh-sync.ts` 全部 `yaml` 解析入口关闭库的默认日志/stderr（含仅含警告的未知指令文档）；解析错误与需要提示的警告只输出脱敏后的类别（错误码）与行列，不输出含源码行的原始消息/指令内容；解析语义（错误时按原逻辑失败/跳过、正常文档返回值）保持不变。
+  5. **D5 推理等级随尝试持久化并在恢复时还原**：每次尝试的实际推理等级（解析后的档位；明确不支持推理为 null）随 `AttemptSpec` 落盘；重启后由对账或早到回合从 spawning 恢复为 running 时，运行时绑定还原该尝试的实际等级，终结轮次记录真实档位，最高档两轮正常结束后的合法升级不再被误拒；后续返工/切源尝试同样持久化实际档位。旧状态文件缺少该字段时运行时等级如实标为未知（不猜测最高档或任何默认档）；未知等级的已完成轮次不计入最高档正常结束轮数，升级核验拒绝并说明无法证明；从未运行任务的合成结算记录保持原形状兼容。
+  6. **D6 被替换的升级旧尝试持久拒绝 followup**：升级重试创建新任务时，将同一原任务下从未运行的旧升级尝试持久标记 `replacedBy=<新任务ID>`（随新任务落盘；新任务明确创建失败被移除时回滚标记，后续再次重试改指向最新任务）；`dsh_followup` 对被替换旧任务明确拒绝并返回新任务 ID，提示改用新任务，不创建/复活子会话；重启后标记与拒绝结论保持有效。
+  7. **D7 文案口径更正**：设置屏顶部说明与“模型与推理决策”行改为与真实行为一致（程序固定 DeepSeek，AI 只按任务复杂度选择推理等级；高难度经程序核验升级千问 max，模型不由主会话自由选型）；REQUIREMENTS 头部更新到 v0.9.14 并保留历史条目；`windows` 用量说明澄清为 `UsageReport.windows` 字段在所有平台恒为 `[]`（供应商不提供数值余量，不是 Windows 平台限制）；OVERVIEW 版本说明新增 v0.9.14 当前版本条目并更正遗留版本口径，历史条目保留；package/package-lock/version.ts/paseo-plugin.json 对齐 0.9.14。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/review-106-d1.test.ts` :: `240-O R106 D1: cross-origin save with a blank API key is rejected with the exact prompt and persists nothing`
+  - `tests/review-106-d1.test.ts` :: `240-O R106 D1: same-origin path change still reuses the stored API key; cross-origin accepts a new key or explicit clear`
+  - `tests/review-106-d1.test.ts` :: `240-O R106 D1: renaming the supplier id together with a cross-origin address cannot carry the old key`
+  - `tests/review-106-d1.test.ts` :: `240-O R106 D1: apiKeyEnv must be explicitly re-confirmed on cross-origin save, while same-origin path changes keep it`
+  - `tests/review-106-d1.test.ts` :: `240-O R106 D1: local and external imports never carry a stored key or env binding to a new origin`
+  - `tests/supplier-header-redaction.test.ts` :: `240-O R106 D1: cross-origin save without placeholders still requires a new API Key or explicit clear (old keep-on-blank assertion updated)`
+  - `tests/ui-e2e/verify-ui.mjs` :: `240-O R106 D1：跨源改地址后密钥留空被拒，界面不再显示留空沿用，拒绝保存且磁盘不变`
+
 ## 非目标与显式取舍
 
 - **DSH-01 显式架构取舍（派单 134-C 文档化，维持现设计）**：托管模式坚持「零空闲子进程」deferred connect——connect() 不预热 base，闭源 `dsh` 子进程仅在首次 session.open 时按需启动。实测重载后首开 ~25s 中 base connect 占 78%（19.65s，外部 dsh CLI 进程启动主导，插件侧串行开销仅 ~0.5s），热开 ~5s。可经 connect 后背景预热 ensureInner 把首开降至 ~5s，但代价是每次重载即使不开会话也常驻一个 dsh 连接进程——与零空闲子进程设计冲突，用户取舍为**有意保留按需启动，不加后台预热**（audit-133-g1 DSH-01 可选优化结论）。

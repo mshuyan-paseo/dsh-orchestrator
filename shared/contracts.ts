@@ -205,6 +205,7 @@ export const upsertSupplier = defineRpc({
     apiKey: z.string().optional(),
     clearApiKey: z.boolean().optional(),
     previousId: z.string().trim().min(1).optional(),
+    confirmApiKeyEnv: z.boolean().optional(),
   }),
   output: z.object({
     registry: SupplierRegistryStateSchema,

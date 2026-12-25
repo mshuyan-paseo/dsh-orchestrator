@@ -42,6 +42,12 @@ interface UpsertSupplierInput {
   apiKey?: string;
   clearApiKey?: boolean;
   previousId?: string;
+  /**
+   * 240-O R106 D1：apiKeyEnv 是用户在表单中明示填写的环境变量名。跨源修改服务器地址时，
+   * 仅原样带回旧绑定不算重新确认；客户端只有在本轮草稿里由用户重新填写（含改回同名）后
+   * 才随请求携带该确认标记。清空、换成新变量名或同源改路径都不需要它。
+   */
+  confirmApiKeyEnv?: boolean;
 }
 
 export function defaultProvidersFilePath(stateFilePath = defaultStateFilePath()): string {
@@ -604,15 +610,33 @@ export class SupplierStore {
         throw new Error(`供应商 ID "${normalized.id}" 已存在，请更换其他 ID`);
       }
 
-      // P4-10: the SINGLE origin-based placeholder decision, shared with import and fetch/test.
-      // Same origin → backfill placeholders from the stored real values. Cross origin with
-      // placeholders still in the request → reject the save and name the headers that must be
-      // re-entered; old secret headers are never silently carried to a new origin. The API Key
-      // "留空则沿用" semantics below are deliberately unchanged.
+      // P4-10 + 240-O R106 D1: sameUrlOrigin is the SINGLE criterion for reusing every stored
+      // credential (API Key, apiKeyEnv binding and secret headers) across save/import/fetch/test.
+      // Same origin (even with a path/query edit) keeps the stored values; a cross-origin edit
+      // requires an explicitly new API Key, an explicit clear, re-entered secret headers and a
+      // re-confirmed apiKeyEnv binding. Rejections happen before any mutation/write.
       const previousSupplier = targetIndex >= 0 ? nextDoc.suppliers[targetIndex]! : null;
+      const sameOrigin = previousSupplier !== null && sameUrlOrigin(previousSupplier.baseURL, normalized.baseURL);
+      const originChanged = previousSupplier !== null && !sameOrigin;
+      const trimmedKey = input.apiKey?.trim();
+      const storedSecret = previousSupplier ? nextSecrets[previousSupplier.id]?.trim() ?? "" : "";
+      const previousApiKeyEnv = previousSupplier?.apiKeyEnv?.trim() ?? "";
+      const nextApiKeyEnv = normalized.apiKeyEnv?.trim() ?? "";
+      const rejectionReasons: string[] = [];
+      if (originChanged && storedSecret && !trimmedKey && !input.clearApiKey) {
+        rejectionReasons.push("修改服务器地址后请重新填写 API Key，或选择清除后再保存");
+      }
+      if (originChanged && previousApiKeyEnv && nextApiKeyEnv === previousApiKeyEnv && input.confirmApiKeyEnv !== true) {
+        rejectionReasons.push(
+          `修改服务器地址后请重新确认环境变量名绑定（apiKeyEnv）再保存：${previousApiKeyEnv}（请在本表单中重新填写该环境变量名以确认继续用于新地址，或清空该字段以清除绑定）`,
+        );
+      }
       const resolution = resolveRedactedHeaders(previousSupplier, normalized);
-      if (previousSupplier && resolution.unresolved.length > 0 && !sameUrlOrigin(previousSupplier.baseURL, normalized.baseURL)) {
-        throw new Error(`修改服务器地址后请重新填写以下敏感请求头（或删除对应行）再保存：${resolution.unresolved.join("、")}`);
+      if (originChanged && resolution.unresolved.length > 0) {
+        rejectionReasons.push(`修改服务器地址后请重新填写以下敏感请求头（或删除对应行）再保存：${resolution.unresolved.join("、")}`);
+      }
+      if (rejectionReasons.length > 0) {
+        throw new Error(rejectionReasons.join("；"));
       }
       normalized.headers = resolution.headers;
       if (targetIndex >= 0) {
@@ -623,7 +647,6 @@ export class SupplierStore {
 
       pruneRoutingRoles(nextDoc);
 
-      const trimmedKey = input.apiKey?.trim();
       if (input.clearApiKey) {
         delete nextSecrets[normalized.id];
         if (previousId && previousId !== normalized.id) delete nextSecrets[previousId];
@@ -742,27 +765,35 @@ export class SupplierStore {
       for (const supplier of validated) {
         const idx = nextDoc.suppliers.findIndex((existing) => existing.id === supplier.id);
         const existing = idx >= 0 ? nextDoc.suppliers[idx]! : null;
-        const sameBaseUrl = existing !== null && existing.baseURL === supplier.baseURL;
+        // 240-O R106 D1: origin (protocol + host + port) is the only reuse criterion, matching
+        // save/fetch/test. A path-only edit is still the same origin; a cross-origin import must
+        // never inherit the stored secret or the previous environment-variable binding.
+        const sameOrigin = existing !== null && sameUrlOrigin(existing.baseURL, supplier.baseURL);
         const incomingSecret = params.secrets?.[supplier.id]?.trim();
 
         if (params.stripExternalApiKeyEnv && supplier.apiKeyEnv) {
-          if (existing && sameBaseUrl && existing.apiKeyEnv === supplier.apiKeyEnv) {
-            // 本机既有供应商在相同地址下已配置完全相同的环境变量名：保留。
+          if (existing && sameOrigin && existing.apiKeyEnv === supplier.apiKeyEnv) {
+            // 本机既有供应商在相同 origin 下已配置完全相同的环境变量名：保留。
           } else {
             strippedApiKeyEnvCount += 1;
-            if (existing && sameBaseUrl && existing.apiKeyEnv) {
-              // 仅忽略外部传入的新环境变量名，同地址下保留本机既有绑定，避免无故断开认证。
+            if (existing && sameOrigin && existing.apiKeyEnv) {
+              // 仅忽略外部传入的新环境变量名，同 origin 下保留本机既有绑定，避免无故断开认证。
               supplier.apiKeyEnv = existing.apiKeyEnv;
             } else {
               delete supplier.apiKeyEnv;
             }
           }
         } else if (params.stripExternalApiKeyEnv && !supplier.apiKeyEnv) {
-          // 外部导入省略 apiKeyEnv：同地址纯环境变量绑定供应商保留本机绑定，避免被静默清空导致 401；
-          // 跨 baseURL 绝不保留，防止本机凭据通道被发往新地址。
-          if (existing && sameBaseUrl && existing.apiKeyEnv && !incomingSecret) {
+          // 外部导入省略 apiKeyEnv：同 origin 纯环境变量绑定供应商保留本机绑定，避免被静默清空导致 401；
+          // 跨 origin 绝不保留，防止本机凭据通道被发往新地址。
+          if (existing && sameOrigin && existing.apiKeyEnv && !incomingSecret) {
             supplier.apiKeyEnv = existing.apiKeyEnv;
           }
+        } else if (existing && !sameOrigin && existing.apiKeyEnv && supplier.apiKeyEnv === existing.apiKeyEnv) {
+          // 本机 ~/.dsh 导入（无 strip 标记）也不能把既有环境变量绑定原样带到新 origin：
+          // 与外部导入一致地剥离并计数，需在新地址下重新选择/确认环境变量名。
+          strippedApiKeyEnvCount += 1;
+          delete supplier.apiKeyEnv;
         }
 
         // P4-10: the SAME single origin-based decision as save/fetch/test. Import keeps its
@@ -778,8 +809,9 @@ export class SupplierStore {
         }
         if (incomingSecret) {
           nextSecrets[supplier.id] = incomingSecret;
-        } else if (params.stripExternalApiKeyEnv && existing && !sameBaseUrl) {
-          // 跨地址且未随导入提供新密钥：绝不把本机旧密钥绑定给新 baseURL。
+        } else if (existing && !sameOrigin) {
+          // 跨 origin 且未随导入提供新密钥：无论导入入口都绝不把本机旧密钥绑定给新 baseURL。
+          // 同源仅改路径时保留已存密钥（沿用同一 origin 的凭据）。
           delete nextSecrets[supplier.id];
         }
       }

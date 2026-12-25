@@ -37,6 +37,7 @@ import {
   inferOfficialThinkingProfile,
   isDeepSeekModelName,
   reasoningEffortsFromLevels,
+  sameUrlOrigin,
   selectedThinkingLevels,
   slugifySupplierId,
   type CompatPreset,
@@ -82,6 +83,10 @@ interface SupplierDraft {
   headersText: string;
   models: ManagedModelConfig[];
   apiKeyEnv: string;
+  /** Origin of the persisted supplier when the draft was opened; null for a brand-new draft. */
+  storedBaseURL: string | null;
+  /** True once the user explicitly types in the apiKeyEnv field during this draft session. */
+  apiKeyEnvEdited: boolean;
 }
 
 function emptyDraft(): SupplierDraft {
@@ -100,6 +105,8 @@ function emptyDraft(): SupplierDraft {
     headersText: "",
     models: [],
     apiKeyEnv: "",
+    storedBaseURL: null,
+    apiKeyEnvEdited: false,
   };
 }
 
@@ -127,6 +134,8 @@ function draftFromSupplier(supplier: SupplierPublicView): SupplierDraft {
       reasoningEfforts: cloneReasoningEfforts(m.reasoningEfforts),
     })),
     apiKeyEnv: supplier.apiKeyEnv ?? "",
+    storedBaseURL: supplier.baseURL,
+    apiKeyEnvEdited: false,
   };
 }
 
@@ -729,6 +738,9 @@ export function SupplierManagerSection({
   };
 
   const hasRegistryLoadError = Boolean(registry?.loadError);
+  // 240-O R106 D1: once the edited address leaves the stored origin, the editor must stop
+  // advertising keep-on-blank for the API Key. sameUrlOrigin is the single shared criterion.
+  const draftOriginChanged = Boolean(draft && draft.storedBaseURL !== null && !sameUrlOrigin(draft.storedBaseURL, draft.baseURL.trim()));
 
   const handleSaveDraft = async () => {
     if (hasRegistryLoadError) return;
@@ -788,6 +800,7 @@ export function SupplierManagerSection({
         ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
         ...(draft.clearApiKey ? { clearApiKey: true } : {}),
         ...(draft.previousId ? { previousId: draft.previousId } : {}),
+        ...(draft.apiKeyEnvEdited && draft.apiKeyEnv.trim() ? { confirmApiKeyEnv: true } : {}),
       });
       if (!mountedRef.current) return;
       applyRegistry(res.registry);
@@ -1213,7 +1226,9 @@ export function SupplierManagerSection({
             <View style={{ gap: 6 }}>
               <Text style={{ color: muted, fontSize: 12 }}>
                 API Key
-                {draft.hasStoredKey && !draft.clearApiKey
+                {draft.hasStoredKey && !draft.clearApiKey && draftOriginChanged
+                  ? `（已保存 ${draft.apiKeyMasked ?? "****"}；服务器地址已变更，旧密钥不会发送到新地址，请重新填写 API Key 或选择清除）`
+                  : draft.hasStoredKey && !draft.clearApiKey
                   ? `（已保存 ${draft.apiKeyMasked ?? "****"}，留空则沿用）`
                   : draft.hasStoredKey && draft.clearApiKey
                     ? "（保存后将清除已存密钥；输入新密钥可改为替换）"
@@ -1222,7 +1237,11 @@ export function SupplierManagerSection({
               <TextInput
                 testID="dsh-editor-api-key"
                 value={draft.apiKey}
-                placeholder={draft.hasStoredKey && !draft.clearApiKey ? "留空保持原密钥不变" : "输入 sk-..."}
+                placeholder={draft.hasStoredKey && !draft.clearApiKey && draftOriginChanged
+                  ? "修改服务器地址后请重新填写 API Key，或选择清除"
+                  : draft.hasStoredKey && !draft.clearApiKey
+                    ? "留空保持原密钥不变"
+                    : "输入 sk-..."}
                 placeholderTextColor={muted}
                 secureTextEntry
                 editable={!isLocked}
@@ -1262,6 +1281,26 @@ export function SupplierManagerSection({
                     />
                   )}
                 </View>
+              )}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: muted, fontSize: 12 }}>
+                API Key 环境变量名（可选，表单中明示填写）
+              </Text>
+              <TextInput
+                testID="dsh-editor-api-key-env"
+                value={draft.apiKeyEnv}
+                placeholder="例如 DSH_ORCH_MY_PROVIDER（留空则不使用环境变量绑定）"
+                placeholderTextColor={muted}
+                editable={!isLocked}
+                onChangeText={(text) => setDraft((prev) => (prev ? { ...prev, apiKeyEnv: text, apiKeyEnvEdited: true } : prev))}
+                style={inputStyle}
+              />
+              {draftOriginChanged && draft.apiKeyEnv.trim() && !draft.apiKeyEnvEdited && (
+                <Text testID="dsh-editor-api-key-env-reconfirm" style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+                  服务器地址已跨源：原环境变量绑定不会自动沿用，请在本表单中重新填写确认，或清空该字段后再保存。
+                </Text>
               )}
             </View>
 

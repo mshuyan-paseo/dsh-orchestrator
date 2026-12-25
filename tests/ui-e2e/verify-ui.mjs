@@ -334,6 +334,24 @@ try {
     assert.deepEqual(view.headers, { 'X-Api-Key': '[REDACTED]' });
   });
 
+  await test('240-O R106 D1：跨源改地址后密钥留空被拒，界面不再显示留空沿用，拒绝保存且磁盘不变', async () => {
+    const editorText = await page.locator('[data-testid="dsh-supplier-editor"]').textContent();
+    assert.equal(editorText.includes('留空则沿用'), false, `cross-origin editor must not keep the keep-on-blank wording: ${editorText}`);
+    const keyInput = page.locator('[data-testid="dsh-editor-api-key"]');
+    const placeholder = (await keyInput.getAttribute('placeholder')) ?? '';
+    assert.notEqual(placeholder, '留空保持原密钥不变', 'cross-origin key placeholder must change');
+    assert.equal(placeholder.includes('留空'), false, `cross-origin placeholder must not hint keep-on-blank: ${placeholder}`);
+    const toast = await toastWith('修改服务器地址后请重新填写 API Key，或选择清除后再保存');
+    assert.ok(toast && toast.height > 0, `API Key re-entry prompt must be rendered with real pixels: ${JSON.stringify(toast)}`);
+    assert.ok(toast.text.includes('X-Api-Key'), `combined rejection keeps naming the header: ${toast.text}`);
+    assert.equal(store.getDocument().suppliers.find((s) => s.id === 'tokenplan-alpha').baseURL, BASE_URL, 'cross-origin key-blank save persisted nothing');
+    assert.equal(store.getSecret('tokenplan-alpha'), REAL_API_KEY, 'stored key remains bound to the old origin');
+    const providersRaw = await readFile(join(tempDir, 'providers.json'), 'utf8');
+    assert.equal(providersRaw.includes(CROSS_ORIGIN_URL), false, 'providers.json untouched by rejected save');
+    const secretsRaw = await readFile(join(tempDir, 'secrets.json'), 'utf8');
+    assert.ok(secretsRaw.includes(REAL_API_KEY), 'secrets.json untouched by rejected save');
+  });
+
   await test('同 origin 恢复保存成功：占位敏感头由真实存储回填', async () => {
     await fillEditor({ baseURL: BASE_URL });
     await saveEditor();

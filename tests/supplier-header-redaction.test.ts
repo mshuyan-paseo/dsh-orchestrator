@@ -279,7 +279,7 @@ test("P4-10: same-origin save with a path change still backfills placeholders", 
   assert.equal(stored.headers["x-api-key"], "sk-stored-secret-123", "same-origin path edit keeps the stored value");
 });
 
-test("P4-10: cross-origin save without placeholders still saves; API Key keep-on-blank semantics unchanged", async (t) => {
+test("240-O R106 D1: cross-origin save without placeholders still requires a new API Key or explicit clear (old keep-on-blank assertion updated)", async (t) => {
   const { store } = await makeStore(t, "dsh-p4-cross-origin-clean-");
   await store.upsertSupplier({
     supplier: makeSupplier("tp1", {
@@ -288,19 +288,34 @@ test("P4-10: cross-origin save without placeholders still saves; API Key keep-on
     }),
     apiKey: "sk-main-secret-456",
   });
-  // No placeholders in the request: the save proceeds with the explicitly typed header value.
+  // No placeholders in the request, but the stored API Key would otherwise be carried to the new
+  // origin while the key input is blank: D1 rejects the save and persists nothing.
+  await assert.rejects(
+    () =>
+      store.upsertSupplier({
+        previousId: "tp1",
+        supplier: makeSupplier("tp1", {
+          baseURL: "https://evil.example.net/v1",
+          headers: { "x-api-key": "sk-typed-for-new-origin" },
+        }),
+      }),
+    /修改服务器地址后请重新填写 API Key，或选择清除后再保存/,
+  );
+  assert.equal(store.getDocument().suppliers[0]!.baseURL, "https://a.example.com/v1");
+  assert.equal(store.getSecret("tp1"), "sk-main-secret-456");
+  // An explicitly typed new key lets the cross-origin save proceed with the new header value.
   await store.upsertSupplier({
     previousId: "tp1",
     supplier: makeSupplier("tp1", {
       baseURL: "https://evil.example.net/v1",
       headers: { "x-api-key": "sk-typed-for-new-origin" },
     }),
+    apiKey: "sk-new-origin-secret-789",
   });
   const stored = store.getDocument().suppliers[0]!;
   assert.equal(stored.baseURL, "https://evil.example.net/v1");
   assert.equal(stored.headers["x-api-key"], "sk-typed-for-new-origin");
-  // API Key「留空则沿用」follows the supplier id exactly as before (explicitly unchanged by P4-10).
-  assert.equal(store.getSecret("tp1"), "sk-main-secret-456");
+  assert.equal(store.getSecret("tp1"), "sk-new-origin-secret-789");
 });
 
 test("P4-10: import uses the same origin decision — same-origin path change backfills, cross-origin drops and counts", async (t) => {
