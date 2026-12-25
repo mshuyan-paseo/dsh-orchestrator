@@ -84,16 +84,33 @@ export function sanitizeTruncatedErrorBody(
   // 240-O-r2 可选-01: a COMPLETE known secret may legitimately contain delimiters (`:` or a
   // space, e.g. `part1:part2secret` / `Basic dXNlcjpwYXNz`) and end exactly at the read limit.
   // Replace full known secrets first so trailing-token trimming can never cut them into a prefix
-  // fragment. Use an internal sentinel during replacement so overlapping secrets cannot corrupt
-  // each other, then render the normal placeholder.
+  // fragment. 240-O-r3 修复引入-01: deterministic single forward scan with no intermediate
+  // sentinel — at each source cursor match the longest complete known secret and append the
+  // literal placeholder directly, advancing past the matched source only. Already-emitted
+  // placeholders are never rescanned, so keys such as `REDACTED`, `[REDACTED]`, `DACT` or `[RED`
+  // always terminate in linear time instead of probing for a non-colliding sentinel forever.
   const fullSecrets = knownSecrets.map((rawSecret) => rawSecret?.trim() ?? "").filter((secret) => secret.length >= 4);
   if (fullSecrets.length > 0) {
-    let sentinel = "\u0000[REDACTED]\u0000";
-    while (fullSecrets.some((secret) => sentinel.includes(secret))) sentinel += "\u0000";
-    for (const secret of [...fullSecrets].sort((left, right) => right.length - left.length)) {
-      if (text.includes(secret)) text = text.split(secret).join(sentinel);
+    const orderedSecrets = [...new Set(fullSecrets)].sort((left, right) => right.length - left.length);
+    const output: string[] = [];
+    let cursor = 0;
+    while (cursor < text.length) {
+      let matched: string | undefined;
+      for (const secret of orderedSecrets) {
+        if (text.startsWith(secret, cursor)) {
+          matched = secret;
+          break;
+        }
+      }
+      if (matched !== undefined) {
+        output.push("[REDACTED]");
+        cursor += matched.length;
+      } else {
+        output.push(text[cursor]!);
+        cursor += 1;
+      }
     }
-    text = text.split(sentinel).join("[REDACTED]");
+    text = output.join("");
   }
   // Strip a trailing suffix that could be the beginning of a known dynamic secret. Repeat because
   // removing one partial secret can expose another one directly before it.

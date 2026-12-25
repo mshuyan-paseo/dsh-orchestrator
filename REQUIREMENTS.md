@@ -385,6 +385,7 @@
   9. **r2 建议-01 API Key 头值校验与历史坏 key 配置错误隔离**：保存供应商（新增/编辑）与导入（`importSuppliers`、JSON/本机导入）校验 API Key 为共享层合法 HTTP 头值字符（拒绝 CR/LF/控制字符/非 Latin-1），错误点名 API Key/供应商且不回显密钥、零落盘；历史持久化的非法 key 仍可容错加载，但上游代理在调用传输前校验包含注入 `Authorization: Bearer ...` 在内的最终出站头，返回 400 `invalid_upstream_config`、`failureKind:"none"`、不访问上游、不记 502 `supplier_unavailable`、不误熔断；模型目录/测试入口同样在传输前隔离。
   10. **r2 建议-02 YAML `doc.toJS()` 异常安全映射**：`parseYamlSilently` 以 `try/catch` 包裹 `doc.toJS()`；前向/未解析别名映射为固定 `YAML_ALIAS_UNRESOLVED`，别名预算超限、递归/循环别名转换及其他转换异常映射为固定 `YAML_TOJS_ERROR`，仅含固定错误码与可得行列，绝不透出原始别名文本、英文异常消息或 cause；正常文档与脱敏警告语义不变。
   11. **r2 可选-01 截断边界完整已知密钥先精确替换**：`sanitizeTruncatedErrorBody` 在剥离尾部 token 前先对完整已知密钥做精确替换（含 `:`、空格等分隔符的 `part1:part2secret`、`Basic dXNlcjpwYXNz` 恰落读取上限时也不残留前缀），再执行部分已知密钥后缀与尾 token 清理；未截断正文保持原样交由正常脱敏。
+  12. **r3 修复引入-01 零哨兵确定性单遍扫描**：`sanitizeTruncatedErrorBody` 彻底移除中间哨兵与 `while` 试探循环；对去重并按长度降序排列的完整已知密钥，在原文游标处匹配最长完整密钥后直接向输出追加字面量 `[REDACTED]` 并前进 `secret.length`，永不重扫已输出占位符，必然有限步终止；已知密钥为 `REDACTED`、`[REDACTED]`、`DACT`、`[RED` 等占位符子串或含 `:`/空格分隔符且恰落读取上限时均毫秒级返回并保持尾 token 剥离行为；真实 `fetchUpstreamModels` 对回环上游 >16KB HTTP 413 正文在 `apiKey` 为 `REDACTED` / `[REDACTED]` 时短超时内正常拒绝不挂起。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/review-106-d1.test.ts` :: `240-O R106 D1: cross-origin save with a blank API key is rejected with the exact prompt and persists nothing`
@@ -423,6 +424,8 @@
   - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: forward/unresolved aliases throw SanitizedYamlParseError with fixed YAML_ALIAS_UNRESOLVED and never leak the alias text`
   - `tests/review-106-r2-d4alias.test.ts` :: `240-O-r2 建议-02: alias-budget and recursive alias conversion failures map to fixed YAML_TOJS_ERROR without raw English/alias leakage`
   - `tests/review-106-r2-d2.test.ts` :: `240-O-r2 可选-01: complete delimiter-bearing known secrets ending exactly at the read limit are replaced before trailing-token trimming`
+  - `tests/review-106-r2-d2.test.ts` :: `240-O-r3 修复引入-01: direct sanitizeTruncatedErrorBody terminates for REDACTED/[REDACTED]/DACT/[RED and delimiter-bearing secrets`
+  - `tests/review-106-r2-d2.test.ts` :: `240-O-r3 修复引入-01: real fetchUpstreamModels against a >16KB HTTP 413 terminates quickly with apiKey REDACTED and [REDACTED]`
 
 ## 非目标与显式取舍
 
