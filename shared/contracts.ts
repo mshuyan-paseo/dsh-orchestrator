@@ -77,6 +77,8 @@ export const JobSummarySchema = z.object({
   requestedThinkingOptionId: z.enum(THINKING_LEVELS).optional(),
   /** 派单 166（R65）：升级任务的来源、换模型原因；结局见 status / followupCount / rounds。 */
   escalation: JobEscalationSchema.optional(),
+  /** 240-O R106 D6: newer task that replaced a never-run escalation attempt. */
+  replacedBy: z.string().optional(),
   /** 派单 166（R65）：逐轮实际推理等级与结局；旧记录无此字段。 */
   rounds: z.array(JobRoundRecordSchema).optional(),
   triedSuppliers: z.array(z.string()),

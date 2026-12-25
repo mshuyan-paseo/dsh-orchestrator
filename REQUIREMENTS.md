@@ -404,6 +404,8 @@
   - `tests/review-106-d5.test.ts` :: `240-O R106 D5: per-attempt actual thinking level is persisted and restored by reconcile after restart, so two max rounds still allow escalation`
   - `tests/review-106-d5.test.ts` :: `240-O R106 D5: an early turn binding a persisted spawning attempt restores the actual max level instead of recording null`
   - `tests/review-106-d5.test.ts` :: `240-O R106 D5: legacy attempts without a persisted level are recorded as unknown and never counted as the highest tier`
+  - `tests/review-106-d6.test.ts` :: `240-O R106 D6: a never-run escalation attempt replaced by a successful retry is persistently marked replacedBy and followup is rejected naming the new task even after restart`
+  - `tests/review-106-d6.test.ts` :: `240-O R106 D6: a definite retry failure that is removed rolls back the replacedBy marker so the old audit record is not left pointing at a missing task`
 
 ## 非目标与显式取舍
 

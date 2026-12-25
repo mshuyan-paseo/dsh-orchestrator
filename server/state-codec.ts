@@ -135,6 +135,12 @@ export interface ManagedJob {
   targetModel?: string;
   /** 派单 166（R65）：难题升级后的钉定型号与来源记录；旧的无此标记 qwen/glm 任务仍迁移 DeepSeek。 */
   escalation?: JobEscalation;
+  /**
+   * 240-O R106 D6: set on a never-run escalation attempt that was superseded by a successful retry
+   * of the same source job. Persisted so followup can never revive the replaced attempt, even
+   * after restart; the message points at this new task id.
+   */
+  replacedBy?: string;
   /** 派单 166（R65）：逐轮实际推理等级与结局；旧记录缺字段表示无法证明，不伪造。 */
   rounds?: JobRoundRecord[];
   /**
@@ -252,7 +258,7 @@ function asRounds(raw: unknown): JobRoundRecord[] | undefined {
 const KNOWN_JOB_KEYS = new Set([
   "jobId", "title", "prompt", "originalPrompt", "initialPrompt", "followupHistory", "followupCount",
   "parentAgentId", "workspaceId", "cwd", "targetModel", "requestedThinkingOptionId", "attempts",
-  "triedModelIds", "triedSuppliers", "lastError", "createdAt", "updatedAt", "phase", "rounds", "escalation", "firstPromptDelivered",
+  "triedModelIds", "triedSuppliers", "lastError", "createdAt", "updatedAt", "phase", "rounds", "escalation", "firstPromptDelivered", "replacedBy",
   // Legacy flat fields consumed/migrated by legacyPhase/sanitizeJob.
   "currentModelId", "currentSupplier", "providerId", "currentAttemptBreakerTripCount", "currentAttemptIsProbe",
   "childAgentId", "runtimeModelId", "runtimeSupplier", "status", "pendingCancelArchive", "pendingArchiveChildIds",
@@ -486,6 +492,7 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
       ? (requestedThinkingRaw as ThinkingLevel)
       : undefined;
   const escalation = asEscalation(record.escalation);
+  const replacedBy = asOptionalString(record.replacedBy);
   const rounds = asRounds(record.rounds);
   const extras = unknownFields(record, KNOWN_JOB_KEYS);
   return {
@@ -498,6 +505,7 @@ export function sanitizeJob(raw: unknown, nowMs = Date.now()): ManagedJob | null
     targetModel,
     ...(requestedThinkingOptionId ? { requestedThinkingOptionId } : {}),
     ...(escalation ? { escalation } : {}),
+    ...(replacedBy ? { replacedBy } : {}),
     ...(rounds !== undefined ? { rounds } : {}),
     ...(record.firstPromptDelivered === true ? { firstPromptDelivered: true } : {}),
     attempts: Math.max(1, Math.floor(asNumber(record.attempts, 1))),

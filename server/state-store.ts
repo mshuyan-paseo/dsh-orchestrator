@@ -775,6 +775,7 @@ export class StateStore {
               at: job.escalation.at,
             },
           } : {}),
+          ...(job.replacedBy ? { replacedBy: job.replacedBy } : {}),
           ...(job.rounds ? {
             rounds: job.rounds.map((round) => ({
               round: round.round,

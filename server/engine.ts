@@ -153,6 +153,13 @@ export type FollowupResult =
   | { status: "persistence_degraded"; error: string; message: string }
   | { status: "followup_limit_reached"; jobId: string; limit: number; message: string }
   | {
+      /** 240-O R106 D6：该升级尝试从未运行且已被重试成功的新任务替换，不能返工复活。 */
+      status: "job_replaced";
+      jobId: string;
+      replacedBy: string;
+      message: string;
+    }
+  | {
       /** 派单 143-A DSH02：既有 DeepSeek 任务钉定的原型号已不在实时目录，明确失败且不换型号。 */
       status: "pinned_model_unavailable";
       jobId: string;
@@ -1253,6 +1260,18 @@ export class DshOrchestrator {
     for (;;) {
       if (context.signal?.aborted) return { status: "canceled", message: "任务在分配供应商时已被取消。" };
       const jobId = this.#randomId();
+      // 240-O R106 D6: prior never-run escalation attempts of the same source that this new task
+      // replaces. Remembered so a definite failure/removal of the new task can roll the marks back.
+      let supersededMarks: Array<{ job: ManagedJob; previousReplacedBy: string | undefined; previousUpdatedAt: number }> = [];
+      const rollbackSupersededMarks = () => {
+        for (const mark of supersededMarks) {
+          if (mark.previousReplacedBy === undefined) delete mark.job.replacedBy;
+          else mark.job.replacedBy = mark.previousReplacedBy;
+          mark.job.updatedAt = mark.previousUpdatedAt;
+          this.#store.upsertJob(mark.job);
+        }
+        supersededMarks = [];
+      };
       const admitOnce = () => this.#admit({
           parentAgentId: context.agent.id,
           jobId,
@@ -1290,6 +1309,20 @@ export class DshOrchestrator {
               triedSuppliers: [picked.candidate.supplier], lastError: null, createdAt: picked.now, updatedAt: picked.now,
               phase: { kind: "spawning", attempt, reason: "initial", recheckAt: null },
             };
+            if (escalation) {
+              // 240-O R106 D6: this retry supersedes every older terminal attempt for the same
+              // source job that never actually ran. Persist replacedBy in the same save as the
+              // new task so a later followup can never revive the old attempt (also after restart).
+              for (const prior of this.#store.listJobs()) {
+                if (prior.jobId === created.jobId) continue;
+                if (prior.escalation?.fromJobId !== escalation.fromJobId) continue;
+                if (this.#escalationAttemptOccupies(prior)) continue;
+                supersededMarks.push({ job: prior, previousReplacedBy: prior.replacedBy, previousUpdatedAt: prior.updatedAt });
+                prior.replacedBy = created.jobId;
+                prior.updatedAt = picked.now;
+                this.#store.upsertJob(prior);
+              }
+            }
             this.#store.upsertJob(created);
             this.#spawning.add(created.jobId);
             return created;
@@ -1368,6 +1401,7 @@ export class DshOrchestrator {
           return { status: "canceled", message: "任务在派发落盘期间因状态重置已取消。" };
         }
         this.#store.removeJob(job.jobId);
+        rollbackSupersededMarks();
         this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
         throw error;
       }
@@ -1438,6 +1472,7 @@ export class DshOrchestrator {
           throw error;
         }
         this.#store.removeJob(job.jobId);
+        rollbackSupersededMarks();
         this.#earlyTurnJobs.delete(job.jobId);
         this.#store.releaseProbe(picked.candidate.modelId, job.jobId);
         const kind = classifySupplierFailure({ message: errorMessage(error) });
@@ -2363,6 +2398,17 @@ export class DshOrchestrator {
       if (context.signal?.aborted) return { status: "canceled", message: "返工任务在锁定状态后已被取消。" };
       const job = this.#store.getJob(jobId);
       if (!job || job.parentAgentId !== context.agent.id) return { status: "invalid_job", jobId, message: `未找到属于当前会话的 DSH 任务（jobId: ${jobId}），请确认参数或通过 dsh_dispatch 新建任务。` };
+      // 240-O R106 D6: a never-run escalation attempt superseded by a successful retry is
+      // permanently replaced. Refuse to revive it (even across restarts) and point at the new task.
+      if (job.replacedBy) {
+        const replacementId = job.replacedBy;
+        return {
+          status: "job_replaced",
+          jobId,
+          replacedBy: replacementId,
+          message: `任务 ${jobId} 已被新任务 ${replacementId} 替换（旧的升级尝试从未运行，已作废），不能继续返工或复活；请改用新任务 ${replacementId} 发起 dsh_followup。`,
+        };
+      }
       if (job.phase.kind === "canceling") return { status: "invalid_job", jobId, message: `任务 ${jobId} 正在取消归档中，无法继续返工，请按需使用 dsh_dispatch 发起新任务。` };
       if (job.phase.kind !== "terminal") {
         return { status: "job_running", jobId, agentId: job.phase.kind === "running" ? job.phase.runtime.childAgentId : "", message: `任务 ${jobId} 当前仍在运行中，请等待其完成回调后再发起返工。` };
