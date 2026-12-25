@@ -463,7 +463,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
-### Unreleased
+### v0.9.15（2026-12-25）
 
 - **R98 终审共享私有文本脱敏母版同步（派单 240-H-r4 / R116，2026-12-25，随 v0.9.15 发布）**：R116 获家-pc 240-F3 r5 终核正式放行并以 ff-only 合入 `dev` 后，经母仓 `node scripts/sync-gates.mjs --apply --repos dsh-orchestrator` 仅同步本仓，`shared/private-text-redaction.ts` 对齐经 240-H2 独立终审与 R90 原子晋升的 R98 终审权威母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B）；`tests/fixtures/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。`sync-gates --check --repos dsh-orchestrator` PASS：1 repo aligned。当前现时态共享母版即上述 R98 字节版（取代历史 R76 `8d87cd82…` / 140,098 B）；本仓实际仅共享运行时模块变更（+1140/-127），业务生产代码与既有测试零改动，隐私默认零放宽。R116 的 F-01/F-02 修复、r2/r3/r4 补修、23 例专项回归与成功交付摘要原样语义全部保持。同步适配一条旧SDK logger字面期望：`tests/fix-215b-sdk-logger-email.test.ts:421` 纯消息模式尾部 `{}` 按 R98 新契约并入合法路径占位符，期望由 `[sdk:error] diagnostic probe ${expected} {}` 更新为 `[sdk:error] diagnostic probe ${expected}`；对象参数模式断言、全部隐私零泄露断言与 R116 成功交付摘要原样语义均未改动。
 
