@@ -389,6 +389,9 @@
   - `tests/review-106-d1.test.ts` :: `240-O R106 D1: local and external imports never carry a stored key or env binding to a new origin`
   - `tests/supplier-header-redaction.test.ts` :: `240-O R106 D1: cross-origin save without placeholders still requires a new API Key or explicit clear (old keep-on-blank assertion updated)`
   - `tests/ui-e2e/verify-ui.mjs` :: `240-O R106 D1：跨源改地址后密钥留空被拒，界面不再显示留空沿用，拒绝保存且磁盘不变`
+  - `tests/review-106-d2.test.ts` :: `240-O R106 D2: summarizeHttpErrorBody redacts the complete body before the 240-char cap (plain and extra-secret boundaries)`
+  - `tests/review-106-d2.test.ts` :: `240-O R106 D2: oversized HTTP error bodies are read only up to the explicit error cap and still summarized`
+  - `tests/review-106-d2.test.ts` :: `240-O R106 D2: truncated error-body boundary never keeps a partial known secret or cut token fragment`
 
 ## 非目标与显式取舍
 

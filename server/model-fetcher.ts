@@ -7,6 +7,11 @@ const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 400;
 const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504]);
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+/**
+ * 240-O R106 D2: explicit bounded read for HTTP error bodies. Only the first bytes are needed for
+ * the 240-char diagnostic summary; success payloads keep the separate 8MB limit above.
+ */
+export const MAX_ERROR_BODY_BYTES = 16 * 1024;
 const BLOCKED_FETCH_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding"]);
 
 export interface FetchUpstreamModelsOptions {
@@ -61,6 +66,50 @@ export function redactSecretFromError(
     credentialPlaceholder: "[REDACTED]",
     ...(cap === undefined ? {} : { maxLength: cap.maxLength, truncationMarker: cap.truncationMarker ?? "…" }),
   });
+}
+
+/**
+ * 240-O R106 D2: when an HTTP error body was cut at MAX_ERROR_BODY_BYTES, the final bytes may be
+ * a partial secret or half of an unknown token. Drop any suffix that is a proper prefix of a known
+ * secret (API Key / extra secrets), then drop the trailing token that was cut mid-way, so the
+ * bounded text handed to redaction/truncation can never contribute a secret fragment.
+ */
+export function sanitizeTruncatedErrorBody(
+  bodyText: string,
+  truncated: boolean,
+  knownSecrets: readonly string[] = [],
+): string {
+  if (!truncated) return bodyText;
+  let text = bodyText;
+  // Strip a trailing suffix that could be the beginning of a known dynamic secret. Repeat because
+  // removing one partial secret can expose another one directly before it.
+  let stripped = true;
+  while (stripped && text.length > 0) {
+    stripped = false;
+    let cutAt = text.length;
+    for (const rawSecret of knownSecrets) {
+      const secret = rawSecret?.trim() ?? "";
+      if (secret.length < 4) continue;
+      const maxPrefix = Math.min(secret.length - 1, text.length);
+      for (let prefixLength = maxPrefix; prefixLength > 0; prefixLength -= 1) {
+        if (text.endsWith(secret.slice(0, prefixLength))) {
+          cutAt = Math.min(cutAt, text.length - prefixLength);
+          break;
+        }
+      }
+    }
+    if (cutAt < text.length) {
+      text = text.slice(0, cutAt);
+      stripped = true;
+    }
+  }
+  // The last whitespace/structural delimiter bounds the token that was possibly cut by the read
+  // limit. Everything after it is incomplete and discarded; complete text before it is preserved.
+  let safeEnd = text.length;
+  while (safeEnd > 0 && !/[\s,;:"'{}[\]()<>]/.test(text[safeEnd - 1]!)) {
+    safeEnd -= 1;
+  }
+  return text.slice(0, safeEnd);
 }
 
 export function parseUpstreamModelsPayload(rawText: string): DiscoveredModel[] {
@@ -119,7 +168,9 @@ export function summarizeHttpErrorBody(
   // 扫描器把 </title> 等闭合标签误当绝对路径吞掉导致结构识别失败）；提取出的 detail 在出口
   // 统一经 redactSecretFromError 脱敏后才返回，原文/密钥不会离开本函数。
   const raw = bodyText.trim();
-  let detail = raw.slice(0, 240);
+  // 240-O R106 D2: never pre-truncate the raw detail. Redaction must see the complete (bounded)
+  // body so a secret straddling the final 240-char cap is replaced as a whole before truncation.
+  let detail = raw;
   let extractedJson = false;
 
   try {
@@ -152,7 +203,7 @@ export function summarizeHttpErrorBody(
   // Redact BEFORE any length cap is returned to callers; raw detail never leaves this function.
   // 229-1: let the shared master apply the final 240-char cap (marker counted inside, never
   // cuts a P2 coordinate or rendered placeholder). redactSecretFromError still receives the
-  // raw first-240 detail so exact known-secret replacement happens before masking/capping.
+  // complete raw detail so exact known-secret replacement happens before masking/capping.
   const cleanDetail = redactSecretFromError(detail, apiKey, extraSecrets, { maxLength: 240, truncationMarker: "…" });
   const base = cleanDetail ? `上游返回 HTTP ${statusCode}：${cleanDetail}` : `上游返回 HTTP ${statusCode}`;
   if (TRANSIENT_GATEWAY_STATUSES.has(statusCode)) {
@@ -173,12 +224,13 @@ async function executeSingleModelsFetch(params: {
   extraSecrets?: readonly string[];
   signal?: AbortSignal;
   isDisposed?: () => boolean;
-}): Promise<{ statusCode: number; bodyText: string }> {
+}): Promise<{ statusCode: number; bodyText: string; errorBodyTruncated?: boolean }> {
   const { targetUrl, requestHeaders, timeoutMs, apiKey, env, extraSecrets, signal, isDisposed } = params;
-  return new Promise<{ statusCode: number; bodyText: string }>((resolve, reject) => {
+  return new Promise<{ statusCode: number; bodyText: string; errorBodyTruncated?: boolean }>((resolve, reject) => {
     let settled = false;
     let cancelOutbound: () => void = () => {};
     let disposeWatch: ReturnType<typeof setInterval> | undefined;
+    let errorBodyTruncated = false;
 
     const cancellationError = (): Error | null => {
       if (signal?.aborted) return new Error("模型列表请求已取消");
@@ -214,12 +266,12 @@ async function executeSingleModelsFetch(params: {
       reject(new Error(redactSecretFromError(rawMsg, apiKey, extraSecrets)));
     };
 
-    const finishOk = (statusCode: number, bodyText: string) => {
+    const finishOk = (statusCode: number, bodyText: string, truncated = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(overallTimer);
       stopWatch();
-      resolve({ statusCode, bodyText });
+      resolve({ statusCode, bodyText, ...(truncated ? { errorBodyTruncated: true } : {}) });
     };
 
     // G2-5 (dispatch 51-B): in-flight cancellation. An abort (or a dispose observed by the watch)
@@ -249,8 +301,30 @@ async function executeSingleModelsFetch(params: {
         const stream: NodeJS.ReadableStream = decompressor ? res.pipe(decompressor) : res;
         const chunks: Buffer[] = [];
         let totalBytes = 0;
+        const isErrorStatus = statusCode >= 400;
 
         stream.on("data", (chunk: Buffer) => {
+          if (isErrorStatus) {
+            // 240-O R106 D2: error diagnostics read at most MAX_ERROR_BODY_BYTES. Once the cap is
+            // reached the response is destroyed promptly; the boundary flag lets the caller strip
+            // any partial secret at the cut before redaction/truncation.
+            if (errorBodyTruncated) return;
+            const remaining = MAX_ERROR_BODY_BYTES - totalBytes;
+            if (chunk.length > remaining) {
+              if (remaining > 0) {
+                chunks.push(chunk.subarray(0, remaining));
+                totalBytes += remaining;
+              }
+              errorBodyTruncated = true;
+              finishOk(statusCode, Buffer.concat(chunks).toString("utf8"), true);
+              if (decompressor && !decompressor.destroyed) decompressor.destroy();
+              if (!res.destroyed) res.destroy();
+              return;
+            }
+            chunks.push(chunk);
+            totalBytes += chunk.length;
+            return;
+          }
           totalBytes += chunk.length;
           if (totalBytes > MAX_RESPONSE_BYTES) {
             res.destroy();
@@ -379,7 +453,7 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
     }
   }
 
-  let rawBody: { statusCode: number; bodyText: string };
+  let rawBody: { statusCode: number; bodyText: string; errorBodyTruncated?: boolean };
   try {
     rawBody = await executeSingleModelsFetch({
       targetUrl,
@@ -446,7 +520,12 @@ export async function fetchUpstreamModels(options: FetchUpstreamModelsOptions): 
   if (lateCancellation) throw lateCancellation;
 
   if (rawBody.statusCode < 200 || rawBody.statusCode >= 300) {
-    throw new Error(summarizeHttpErrorBody(rawBody.statusCode, rawBody.bodyText, apiKey, extraSecrets));
+    const safeBody = sanitizeTruncatedErrorBody(
+      rawBody.bodyText,
+      rawBody.errorBodyTruncated === true,
+      [...(apiKey ? [apiKey] : []), ...extraSecrets],
+    );
+    throw new Error(summarizeHttpErrorBody(rawBody.statusCode, safeBody, apiKey, extraSecrets));
   }
 
   return {
