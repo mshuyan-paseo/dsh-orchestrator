@@ -20,7 +20,7 @@ import type {
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
-import { preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
+import { createFailureThrottle, preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
   buildManagedSessionPatchOverlay,
@@ -155,6 +155,12 @@ interface OpenStartupTrace {
   prevCloseDonePerf: number | null;
   loadDonePerf: number | null;
   probeDonePerf: number | null;
+  /**
+   * R96-B: probe connection wait actually paid synchronously by THIS open. 0 when the first open
+   * hits an already-prewarmed activeInner; remaining wait when it joins an in-flight prewarm;
+   * full probe duration for a cold start or a retry after prewarm failure. null = not reached.
+   */
+  probeConnectMs: number | null;
   proxyDonePerf: number | null;
   configDonePerf: number | null;
   dispatchDonePerf: number | null;
@@ -710,6 +716,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
     options.startupSummaryThresholdMs > 0
       ? options.startupSummaryThresholdMs
       : DSH_SLOW_STARTUP_THRESHOLD_MS;
+  // R96-B: background prewarm failures are throttled across connections of this provider instance
+  // (first + every 10th consecutive failure); any successful base connect resets the streak.
+  // Interactive (first-open) connect failures keep their existing always-logged behavior.
+  const prewarmFailureLogThrottle = createFailureThrottle();
 
   const dshAcpTransformer: AcpTransformer = {
     discover(catalog) {
@@ -976,6 +986,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           : deferredCapabilitiesBase;
       let advertisedCapabilitiesSet: ReadonlySet<string> | null = null;
       let deferredMode = false;
+      // R96-B: a managed deferred connection may already have a prewarmed activeInner before the
+      // host sends its first session.open. Preserve the pre-B first-open send() contract: that
+      // first deferred dispatch is queued without awaiting the setup slot (the host awaits the
+      // session.ready event, and a hung pre-dispatch stage must not deadlock send()/budget tests).
+      let hasManagedSessionOpen = false;
       let connectionQueueTail: Promise<void> = Promise.resolve();
       let attemptStartedAt = connectStartedAt;
       // R96 observability: filled when the single-flight base (probe) connection settles. The
@@ -1152,7 +1167,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           `prevCloseMs=${startupDuration(trace.setupEnteredPerf, trace.prevCloseDonePerf)}`,
           `loadMs=${startupDuration(trace.prevCloseDonePerf, trace.loadDonePerf)}`,
           `probeMs=${startupDuration(trace.loadDonePerf, trace.probeDonePerf)}`,
-          `probeConnectMs=${startupTraceMs(baseConnectTraceMs)}`,
+          // R96-B: probeConnectMs is the probe wait paid by THIS open (0 on a prewarmed hit);
+          // probeWarmMs preserves the actual baseProvider.connect() duration (background or cold).
+          `probeConnectMs=${startupTraceMs(trace.probeConnectMs)}`,
+          `probeWarmMs=${startupTraceMs(baseConnectTraceMs)}`,
           `proxyMs=${startupDuration(trace.probeDonePerf, trace.proxyDonePerf)}`,
           `configMs=${startupDuration(trace.proxyDonePerf, trace.configDonePerf)}`,
           `dispatchMs=${startupDuration(trace.configDonePerf, trace.dispatchDonePerf)}`,
@@ -1542,24 +1560,32 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // end-to-end budget must NOT shorten it (fix-r4 rework, C2): a caller's budget only settles
       // that caller's own wait via settleOpen, while the shared connect keeps running so a late
       // success is reused by later opens and a late failure resets innerPromise via the path below.
-      const ensureInner = (): Promise<ProviderConnection> => {
+      const ensureInner = (origin: "interactive" | "prewarm" = "interactive"): Promise<ProviderConnection> => {
         if (activeInner) return Promise.resolve(activeInner);
         if (!innerPromise) {
           const startedAt = Date.now();
           const startedPerf = performance.now();
+          const fromPrewarm = origin === "prewarm";
           attemptStartedAt = startedAt;
-          innerPromise = baseProvider
-            .connect({
+          let connectPromise: Promise<ProviderConnection>;
+          try {
+            // Convert a synchronous throw from an injected/legacy provider into a handled
+            // rejection too: background prewarm must never throw out of connect().
+            connectPromise = Promise.resolve(baseProvider.connect({
               ...request,
               ...(deferredMode ? { capabilities: deferredCapabilities } : {}),
               launch: wrappedLaunch,
-            })
-            .then(
+            }));
+          } catch (err) {
+            connectPromise = Promise.reject(err);
+          }
+          innerPromise = connectPromise.then(
               (inner) => {
                 const elapsedMs = Date.now() - startedAt;
                 baseConnectTraceMs = Math.max(0, Math.round(performance.now() - startedPerf));
                 probeLauncherTrace = readLauncherStartupTrace(probeStartupTracePath);
                 removeStartupTraceFile(probeStartupTracePath);
+                prewarmFailureLogThrottle.reset();
                 if (deferredMode || elapsedMs > 5_000) {
                   console.info(
                     `[dsh-orchestrator] dsh-managed base connect completed in ${elapsedMs}ms (deferred=${deferredMode}, cmd=${redactHomePath(baseCmd)})`,
@@ -1574,7 +1600,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 probeLauncherTrace = readLauncherStartupTrace(probeStartupTracePath);
                 removeStartupTraceFile(probeStartupTracePath);
                 // M1（派单 137-A）：dsh 启动/连接错误可含 home 内 cmd/.dsh 路径，整段归一 ~。
-                console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`);
+                // R96-B：后台预热失败沿用既有脱敏/限长 warn 与状态重置，但按 provider 实例节流
+                //（首次 + 每第10次连续失败；成功后 reset），首开交互式重试仍保持原每次都记录。
+                if (!fromPrewarm || prewarmFailureLogThrottle.next()) {
+                  console.warn(`[dsh-orchestrator] dsh-managed base connect failed after ${elapsedMs}ms: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`);
+                }
                 if (!closed) {
                   innerPromise = null;
                   attemptStartedAt = Date.now();
@@ -2499,10 +2529,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           trace.loadDonePerf = performance.now();
 
           let innerConn: ProviderConnection;
+          // R96-B: distinguish a prewarmed activeInner hit (≈0 wait for this open) from joining an
+          // in-flight prewarm / cold-starting a probe (remaining or full synchronous wait).
+          const innerWasPrewarmed = activeInner !== null;
+          const probeWaitStartedPerf = performance.now();
           try {
             innerConn = await ensureInner();
           } catch (err) {
-            trace.probeDonePerf = performance.now();
+            const probeWaitDonePerf = performance.now();
+            trace.probeDonePerf = probeWaitDonePerf;
+            trace.probeConnectMs = innerWasPrewarmed ? 0 : Math.max(0, Math.round(probeWaitDonePerf - probeWaitStartedPerf));
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -2511,6 +2547,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             return;
           }
           trace.probeDonePerf = performance.now();
+          trace.probeConnectMs = innerWasPrewarmed ? 0 : Math.max(0, Math.round(trace.probeDonePerf - probeWaitStartedPerf));
           if (closed || record.phase !== "opening") {
             await abortClosedOpen(record);
             return;
@@ -2761,6 +2798,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             // event to the live generation.
             throw new Error(`拒绝重复打开会话 ${input.sessionId}：该会话已存在或正在打开`);
           }
+          const firstDeferredOpen = deferredMode && !hasManagedSessionOpen;
+          hasManagedSessionOpen = true;
           const generation = (generationCounterBySession.get(input.sessionId) ?? 0) + 1;
           generationCounterBySession.set(input.sessionId, generation);
           // Layer A ephemerality decision (single authoritative point): a throwaway session is
@@ -2799,6 +2838,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               prevCloseDonePerf: null,
               loadDonePerf: null,
               probeDonePerf: null,
+              probeConnectMs: null,
               proxyDonePerf: null,
               configDonePerf: null,
               dispatchDonePerf: null,
@@ -2844,7 +2884,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           // event (plugin-provider.js openSession awaits `ready`, not send()), so send() returns once
           // the open is queued and the dispatch proceeds asynchronously when the previous gen closes.
           const mustWaitPrevClose = awaitingCloseById.has(input.sessionId);
-          if (activeInner && !mustWaitPrevClose) await slot;
+          if (activeInner && !mustWaitPrevClose && !firstDeferredOpen) await slot;
           return;
         }
 
@@ -3046,11 +3086,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         await finishCleanup();
       };
 
-      // When suppliers are managed by the plugin store, skip eager `dsh.cmd` spawning during
-      // connect() so catalog discovery is instant and child processes only boot on `session.open`.
+      // When suppliers are managed by the plugin store, return static deferred capabilities
+      // immediately so connect()/catalog discovery never wait for DSH. R96-B: the real capability
+      // probe is still started non-blockingly in the background right here (the host calls
+      // connect() during its plugin-provider registration/catalog warm-up), so it can complete
+      // while the plugin is idle instead of inside the user's first session.open.
       if (options.supplierStore?.hasActiveManagedSuppliers()) {
         deferredMode = true;
         advertisedCapabilitiesSet = new Set(deferredCapabilities);
+        // Single-flight with the first open (ensureInner shares innerPromise). The rejection is
+        // already logged (redacted/capped/throttled) and innerPromise is reset by ensureInner's
+        // rejection handler; this catch only consumes it so it can never be unhandledRejection.
+        void ensureInner("prewarm").catch(() => undefined);
         return {
           version: 1,
           capabilities: deferredCapabilities,

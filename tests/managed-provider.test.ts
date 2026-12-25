@@ -1408,7 +1408,7 @@ test("createManagedDshProvider falls back to direct connection when proxy fails 
   }
 });
 
-test("createManagedDshProvider serves instant catalog from SupplierStore without spawning baseProvider and updates cache key cleanly", async () => {
+test("createManagedDshProvider serves instant catalog from SupplierStore without awaiting the background prewarm probe and updates cache key cleanly", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-store-"));
   const proxy = new LocalUpstreamProxy();
   try {
@@ -1448,6 +1448,17 @@ test("createManagedDshProvider serves instant catalog from SupplierStore without
       secretsFilePath: store.secretsFilePath,
     });
     let baseConnectCalls = 0;
+    let resolveWarmProbe!: (connection: ProviderConnection) => void;
+    let warmClosed = 0;
+    const warmProbeConnection: ProviderConnection = {
+      version: 1,
+      capabilities: ["prompt.message", "session.configure", "permission"],
+      send: async () => undefined,
+      onEvent: () => () => undefined,
+      close: async () => {
+        warmClosed += 1;
+      },
+    };
     const provider = createManagedDshProvider({
       proxy,
       supplierStore: coldStore,
@@ -1456,9 +1467,12 @@ test("createManagedDshProvider serves instant catalog from SupplierStore without
         id: "dsh-managed",
         label: "DSH",
         getCatalogCacheKey: async () => "legacy-cache-key",
-        connect: async () => {
+        connect: () => {
           baseConnectCalls += 1;
-          throw new Error("baseProvider.connect() must not be called for catalog discovery");
+          // R96-B: prewarm starts non-blockingly at connect(); catalog must stay instant even while it is pending.
+          return new Promise<ProviderConnection>((resolve) => {
+            resolveWarmProbe = resolve;
+          });
         },
       }),
     });
@@ -1478,11 +1492,16 @@ test("createManagedDshProvider serves instant catalog from SupplierStore without
     await conn.send({ type: "catalog", requestId: "cat-1" });
     await waitFor(() => events.some((e) => e.type === "catalog" && e.requestId === "cat-1"), 1000, 5);
     assert.ok(Date.now() - startedAt < 1000);
-    assert.equal(baseConnectCalls, 0);
+    assert.equal(baseConnectCalls, 1, "background prewarm starts exactly one probe without blocking connect()/catalog");
 
     const catEvent = events.find((e) => e.type === "catalog") as Extract<ProviderEvent, { type: "catalog" }>;
     assert.equal(catEvent.catalog.defaultModel, JSON.stringify(["tp-managed", "qwen4-max"]));
+    // Late prewarm success is adopted by the still-open connection; close then tears it down once.
+    resolveWarmProbe(warmProbeConnection);
+    await new Promise((r) => setTimeout(r, 20));
     await conn.close();
+    assert.equal(baseConnectCalls, 1);
+    assert.equal(warmClosed, 1);
 
     // Mutate catalog -> cache key changes; remove suppliers -> falls back to legacy key
     await coldStore.toggleSupplier("tp-managed", false);
@@ -4153,7 +4172,7 @@ test("Layer A: an unsafe native id in session.opened persistence disables cleanu
   }
 });
 
-test("managed open remaps a stale supplier id to the same model and fails fast for a model no supplier offers", async () => {
+test("managed open remaps a stale supplier id to the same model and fails fast for a model no supplier offers without extra inner connects beyond the prewarm probe", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-stale-model-"));
   const proxy = new LocalUpstreamProxy();
   try {
@@ -4182,8 +4201,11 @@ test("managed open remaps a stale supplier id to the same model and fails fast f
     });
     const received: ProviderEvent[] = [];
     conn.onEvent((event) => received.push(event));
+    // R96-B: the single background prewarm probe is already in flight/completed; invalid opens
+    // must neither dispatch session.open nor start another base connect.
+    assert.equal(connects, 1, "exactly one background prewarm probe started at connect()");
 
-    // A model nobody offers: fails with an actionable reason before any inner connect/open.
+    // A model nobody offers: fails with an actionable reason without any session.open/extra inner connect.
     const gone = managedOpenInput("open-gone", "sess-gone", dir);
     await conn.send({ ...gone, config: { ...(gone as Extract<ProviderInput, { type: "session.open" }>).config, model: '["ali1","no-such-model"]' } } as ProviderInput);
     await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-gone"));
@@ -4191,7 +4213,7 @@ test("managed open remaps a stale supplier id to the same model and fails fast f
     assert.ok(failed && failed.type === "request.failed");
     assert.match(failed.error.message, /已不在任何启用的托管供应商中/);
     assert.equal(fake.sent.filter((input) => input.type === "session.open").length, 0);
-    assert.equal(connects, 0);
+    assert.equal(connects, 1);
 
     // A renamed supplier: the open reaches dsh with the same model under the enabled supplier.
     const stale = managedOpenInput("open-stale", "sess-stale", dir);
@@ -4200,6 +4222,7 @@ test("managed open remaps a stale supplier id to the same model and fails fast f
     const opened = fake.sent.find((input) => input.type === "session.open");
     assert.ok(opened && opened.type === "session.open");
     assert.equal(opened.config.model, '["tp-ff","deepseek-v4.1-flash-1017"]');
+    assert.equal(connects, 1, "valid open reuses the prewarmed single-flight base connection");
     await conn.close();
   } finally {
     await proxy.close();
@@ -4213,7 +4236,7 @@ test("managed open remaps a stale supplier id to the same model and fails fast f
  * 报错含收到的畸形串与正确格式指引 ["供应商","模型"]；合法元组与普通模型 ID 行为 100% 不变。
  * 修复前：畸形串按普通 ID 放行 → 内层连接启动后才被上游晚拒（~6s）→ 本用例红。
  */
-test("DSH-1: a malformed model tuple fails open and configure fast with an actionable format hint, zero inner connects", async () => {
+test("DSH-1: a malformed model tuple fails open and configure fast with an actionable format hint, zero additional inner connects beyond the prewarm probe", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-managed-malformed-"));
   const proxy = new LocalUpstreamProxy();
   try {
@@ -4242,8 +4265,11 @@ test("DSH-1: a malformed model tuple fails open and configure fast with an actio
     });
     const received: ProviderEvent[] = [];
     conn.onEvent((event) => received.push(event));
+    // R96-B: the background prewarm probe starts at connect(); malformed opens/configure must not
+    // trigger any additional base connect and must never reach inner session.open/configure.
+    assert.equal(connects, 1, "exactly one background prewarm probe started at connect()");
 
-    // 畸形串打开：0 次内层连接即失败，报错列出收到串与格式指引。
+    // 畸形串打开：除已预热的单个 probe 外不增加内层连接即失败，报错列出收到串与格式指引。
     const bad = managedOpenInput("open-malformed", "sess-malformed", dir);
     await conn.send({ ...bad, config: { ...(bad as Extract<ProviderInput, { type: "session.open" }>).config, model: "[tokenplan,qwen4-max]" } } as ProviderInput);
     await waitFor(() => received.some((e) => e.type === "request.failed" && e.requestId === "open-malformed"));
@@ -4252,11 +4278,12 @@ test("DSH-1: a malformed model tuple fails open and configure fast with an actio
     assert.match(failed.error.message, /\[tokenplan,qwen4-max\]/);
     assert.match(failed.error.message, /\["供应商","模型"\]/);
     assert.equal(fake.sent.filter((input) => input.type === "session.open").length, 0);
-    assert.equal(connects, 0);
+    assert.equal(connects, 1);
 
     // 合法元组行为 100% 不变：正常打开到达内层并就绪。
     await conn.send(managedOpenInput("open-valid", "sess-valid", dir));
     await waitFor(() => fake.sent.some((input) => input.type === "session.open" && input.requestId === "open-valid"));
+    assert.equal(connects, 1, "valid open reuses the prewarmed base connection");
     const opened = fake.sent.find((input) => input.type === "session.open" && input.requestId === "open-valid");
     assert.ok(opened && opened.type === "session.open");
     assert.equal(opened.config.model, '["tp-ff","deepseek-v4.1-flash-1017"]');
@@ -4279,6 +4306,7 @@ test("DSH-1: a malformed model tuple fails open and configure fast with an actio
     assert.equal(received.some((e) => e.type === "request.failed" && e.requestId === "cfg-valid"), false);
 
     await conn.close();
+    assert.equal(connects, 1);
   } finally {
     await proxy.close();
     await rm(dir, { recursive: true, force: true });
