@@ -418,7 +418,8 @@ test("228-M DSH: default shared SDK logger hides non-home absolute paths while k
     assert.deepEqual(objectLines, [`[sdk:error] diagnostic probe {"probe":${JSON.stringify(expected)}}`], `228-M ${label}: object value path hidden by default`);
     const messageLines: string[] = [];
     createSanitizedSdkLogger({ ...options, sink: (line: string) => messageLines.push(line) }).error({}, `diagnostic probe ${rawPath} tail-marker`);
-    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected} {}`], `228-M ${label}: message raw path hidden by default`);
+    // R98 新契约：{} 纳入合法路径字符集，纯消息模式尾部 `{}` 被并入路径占位符（实际显示 `~`）；对象参数模式与隐私零泄露断言保持不变。
+    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected}`], `228-M ${label}: message raw path hidden by default`);
     for (const line of [...objectLines, ...messageLines]) {
       for (const marker of forbidden) {
         assert.ok(!line.toLowerCase().includes(marker.toLowerCase()), `228-M ${label}: must not leak ${marker}: ${line}`);
