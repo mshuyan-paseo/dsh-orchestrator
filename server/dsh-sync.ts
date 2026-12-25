@@ -32,6 +32,13 @@ import {
 export interface LocalDshImportResult {
   suppliers: ManagedSupplierConfig[];
   secrets: Record<string, string>;
+  /**
+   * 240-O-r2 必修-01: supplier ids whose entry in `secrets` was auto-resolved from the supplier's
+   * `apiKeyEnv` binding (credentials refs / process env), not explicitly supplied as a plaintext
+   * key. The store uses this provenance so a cross-origin import that strips the old env binding
+   * also drops the secret resolved from that binding instead of persisting it as a new master key.
+   */
+  envDerivedSecretIds: string[];
   missingKeySuppliers: string[];
   sourceProfile: string | null;
 }
@@ -230,12 +237,13 @@ export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }
   }
 
   if (!providersRecord) {
-    return { suppliers: [], secrets: {}, missingKeySuppliers: [], sourceProfile: null };
+    return { suppliers: [], secrets: {}, envDerivedSecretIds: [], missingKeySuppliers: [], sourceProfile: null };
   }
 
   const credentialRefs = await readCredentialsRefs(dshHome).catch(() => ({} as Record<string, string>));
   const suppliers: ManagedSupplierConfig[] = [];
   const secrets: Record<string, string> = {};
+  const envDerivedSecretIds: string[] = [];
   const missingKeySuppliers: string[] = [];
   const usedIds = new Set<string>();
 
@@ -318,12 +326,13 @@ export async function importSuppliersFromLocalDsh(options?: { dshHome?: string }
     );
     if (resolvedKey) {
       secrets[supplier.id] = resolvedKey;
+      envDerivedSecretIds.push(supplier.id);
     } else if (!hasSecretHeader) {
       missingKeySuppliers.push(supplier.displayName);
     }
   }
 
-  return { suppliers, secrets, missingKeySuppliers, sourceProfile };
+  return { suppliers, secrets, envDerivedSecretIds, missingKeySuppliers, sourceProfile };
 }
 
 function buildManagedRowsSliceText(rows: readonly ProviderRow[]): string {

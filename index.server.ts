@@ -668,6 +668,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
         const res = await supplierStore.importSuppliers({
           suppliers: imported.suppliers,
           secrets: imported.secrets,
+          envDerivedSecretIds: imported.envDerivedSecretIds,
           mode: input.mode,
         });
         importedCount = res.importedCount;

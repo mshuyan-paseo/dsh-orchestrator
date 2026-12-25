@@ -8,6 +8,7 @@ import {
   clampMaxTokensForContextWindow,
   emptySupplierRegistryDocument,
   isDeepSeekModelName,
+  isValidHttpHeaderValue,
   ManagedSupplierConfigSchema,
   maskApiKey,
   modelThinkingOptions,
@@ -98,6 +99,18 @@ function normalizeSupplierForStore(raw: ManagedSupplierConfig): ManagedSupplierC
 
 function modelKey(supplierId: string, modelId: string): string {
   return JSON.stringify([supplierId, modelId]);
+}
+
+/**
+ * 240-O-r2 必修-01: environment variable names are case-insensitive on Windows. The same
+ * comparison governs whether a local/other import's apiKeyEnv is the stored binding that must be
+ * stripped on a cross-origin import.
+ */
+function sameApiKeyEnvName(left: string | undefined, right: string | undefined): boolean {
+  const a = left?.trim() ?? "";
+  const b = right?.trim() ?? "";
+  if (!a || !b) return false;
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function normalizeSecretsMap(raw: unknown): Record<string, string> {
@@ -756,6 +769,11 @@ export class SupplierStore {
   async importSuppliers(params: {
     suppliers: readonly ManagedSupplierConfig[];
     secrets?: Readonly<Record<string, string>>;
+    /**
+     * 240-O-r2 必修-01: ids whose `secrets` value was auto-resolved from `apiKeyEnv` (local ~/.dsh
+     * import), as opposed to an explicit plaintext key supplied by the caller / bundle.
+     */
+    envDerivedSecretIds?: readonly string[];
     routingRoles?: Partial<RoutingRoles>;
     mode: "merge" | "replace";
     stripExternalApiKeyEnv?: boolean;
@@ -764,6 +782,7 @@ export class SupplierStore {
       const validated = params.suppliers.map((item) => normalizeSupplierForStore(item));
       const nextDoc = params.mode === "replace" ? emptySupplierRegistryDocument() : this.getDocument();
       const nextSecrets = params.mode === "replace" ? {} : this.getSecretsSnapshot();
+      const envDerivedSecretIds = new Set(params.envDerivedSecretIds ?? []);
       let strippedRedactedHeaderCount = 0;
       let strippedApiKeyEnvCount = 0;
 
@@ -775,9 +794,11 @@ export class SupplierStore {
         // never inherit the stored secret or the previous environment-variable binding.
         const sameOrigin = existing !== null && sameUrlOrigin(existing.baseURL, supplier.baseURL);
         const incomingSecret = params.secrets?.[supplier.id]?.trim();
+        const sameOldEnvBinding = existing !== null && !sameOrigin
+          && sameApiKeyEnvName(existing.apiKeyEnv, supplier.apiKeyEnv);
 
         if (params.stripExternalApiKeyEnv && supplier.apiKeyEnv) {
-          if (existing && sameOrigin && existing.apiKeyEnv === supplier.apiKeyEnv) {
+          if (existing && sameOrigin && sameApiKeyEnvName(existing.apiKeyEnv, supplier.apiKeyEnv)) {
             // 本机既有供应商在相同 origin 下已配置完全相同的环境变量名：保留。
           } else {
             strippedApiKeyEnvCount += 1;
@@ -794,12 +815,17 @@ export class SupplierStore {
           if (existing && sameOrigin && existing.apiKeyEnv && !incomingSecret) {
             supplier.apiKeyEnv = existing.apiKeyEnv;
           }
-        } else if (existing && !sameOrigin && existing.apiKeyEnv && supplier.apiKeyEnv === existing.apiKeyEnv) {
+        } else if (sameOldEnvBinding) {
           // 本机 ~/.dsh 导入（无 strip 标记）也不能把既有环境变量绑定原样带到新 origin：
           // 与外部导入一致地剥离并计数，需在新地址下重新选择/确认环境变量名。
           strippedApiKeyEnvCount += 1;
           delete supplier.apiKeyEnv;
         }
+        // 240-O-r2 必修-01: when the old same-name env binding was stripped cross-origin, a
+        // secret auto-resolved from that binding is NOT an explicit new plaintext key. Drop it
+        // together with the binding so it can never be persisted for the new origin.
+        const strippedOldEnvBinding = sameOldEnvBinding && !supplier.apiKeyEnv;
+        const discardEnvDerivedSecret = envDerivedSecretIds.has(supplier.id) && strippedOldEnvBinding && existing !== null && !sameOrigin;
 
         // P4-10: the SAME single origin-based decision as save/fetch/test. Import keeps its
         // batch-friendly user-visible semantics: unresolvable placeholders are dropped and
@@ -812,7 +838,7 @@ export class SupplierStore {
         } else {
           nextDoc.suppliers.push(supplier);
         }
-        if (incomingSecret) {
+        if (incomingSecret && !discardEnvDerivedSecret) {
           nextSecrets[supplier.id] = incomingSecret;
         } else if (existing && !sameOrigin) {
           // 跨 origin 且未随导入提供新密钥：无论导入入口都绝不把本机旧密钥绑定给新 baseURL。
