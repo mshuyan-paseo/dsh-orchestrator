@@ -581,6 +581,7 @@ const LAUNCHER_BODY = String.raw`// dsh-launcher: zero-dependency launcher for d
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { writeFileSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
@@ -990,6 +991,18 @@ const allowProbeImage = process.env.DSH_ORCH_ALLOW_PROBE_IMAGE === "1";
 // R96 startup timing side-channel: managed-provider assigns a per-launch file; the launcher writes
 // only numeric PIDs/timings when the first DSH protocol bytes arrive. Empty means disabled.
 const startupTraceFile = process.env.DSH_ORCH_STARTUP_TRACE_FILE?.trim() ?? "";
+// R96 hardening (R2): a first packet that arrives late (after an earlier plugin-side unlink) must
+// still not leave a permanent orphan. The launcher removes its own trace on every normal/error
+// process exit; the plugin's retained generation/connection sets retry idempotently as well.
+const removeStartupTraceOnExit = () => {
+  if (startupTraceFile === "") return;
+  try {
+    unlinkSync(startupTraceFile);
+  } catch {
+    // Missing/already removed/locked: best-effort observability cleanup only.
+  }
+};
+process.on("exit", removeStartupTraceOnExit);
 const probeLaunch = !patchFile;
 // Layer B: connection-level probe launches (DSH_ORCH_EPHEMERAL_PROBE="1") and ephemeral
 // business sessions (DSH_ORCH_EPHEMERAL_SESSION="1") self-clean their header-only native session
