@@ -8,8 +8,10 @@
  * 3. 预热失败：无 unhandledRejection，既有脱敏/限长 warn，仅节流窗口内单次；innerPromise 重置，首开重试成功。
  * 4. 预热途中 close()/dispose：close 有界返回；晚到成功立刻关闭底层 runtime（真实子进程被终止，close 恰好一次）；
  *    晚到失败不产生 unhandledRejection。
- * 5. 预热成功且超过 SDK 5 秒 warmProbe 空闲回收窗口：首开仍命已预热连接并成功，probeConnectMs≈0。
- * 6. 预热成功后底层探针报告异常断开事件：首开仍按既有 ensureInner 契约成功，不退回冷启动第二次 probe。
+ * 5. 预热成功且超过 SDK 5 秒 warmProbe 空闲回收窗口：SDK 只回收 probe 子 runtime，外层逻辑连接保持可用；
+ *    首开仍命中已预热逻辑连接并成功，probeConnectMs≈0，绝不发起第二次 base probe。
+ * 6. 预热成功后底层探针异常断开：真实 SDK 的 probe emit 为 noop（绝不向外层连接投递事件）；
+ *    首开丢弃不可用 warmProbe 后仍按既有 ensureInner 契约成功，不退回冷启动第二次 base probe。
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -133,6 +135,96 @@ const makeFakeInner = (closeImpl?: () => Promise<void>): FakeInner => {
       for (const listener of Array.from(listeners)) listener(event);
     },
     closeCount: () => closes,
+  };
+};
+
+// R138 D5: faithful model of @getpaseo/plugin@0.22.4 `createAcpProviderConnection`
+// (node_modules/@getpaseo/plugin/dist/server/acp-internal/connection.js):
+// - lines 20, 79-110: after connect the initialized capability probe is kept as `warmProbe` with an
+//   unref'd 5000ms timer; the timer / discardWarmProbe closes ONLY the probe runtime (errors swallowed)
+//   and clears the slot; the returned outer ProviderConnection stays alive;
+// - lines 43-50: the probe is started with `emit: () => undefined`, so probe runtime events/loss are
+//   never delivered to outer connection listeners and the probe is never registered in `sessions`;
+// - lines 376-380: every real `session.open` first calls `discardWarmProbe()` and then starts a fresh
+//   AcpRuntime for the session; warmProbe is never reused for session.open (only catalog/sessions may
+//   claim it); if the probe already died, discard closes the unusable runtime without touching outer;
+// - lines 180-200: outer `close()` disposes any still-warm probe and closes active session runtimes.
+// The fake exposes the separate probe lifecycle so B7/B8 assert the real contract instead of treating
+// the probe and the outer logical connection as the same object.
+const SDK_WARM_PROBE_IDLE_MS = 5000;
+type WarmProbeState = "absent" | "warm" | "lost" | "closed";
+interface FaithfulWarmProbeFake extends FakeInner {
+  startWarmProbe: () => void;
+  loseWarmProbeAbnormally: () => void;
+  probeCloseCount: () => number;
+  probeState: () => WarmProbeState;
+  warmProbeWasDiscardedOnOpen: () => boolean;
+}
+
+const makeFaithfulWarmProbeInner = (): FaithfulWarmProbeFake => {
+  const sent: ProviderInput[] = [];
+  const listeners = new Set<(event: ProviderEvent) => void>();
+  let outerCloses = 0;
+  let probeState: WarmProbeState = "absent";
+  let probeCloses = 0;
+  let probeTimer: ReturnType<typeof setTimeout> | null = null;
+  let discardedOnOpen = false;
+  const disposeWarmProbe = () => {
+    if (probeTimer) {
+      clearTimeout(probeTimer);
+      probeTimer = null;
+    }
+    if (probeState === "warm" || probeState === "lost") {
+      // Real disposeWarmProbe(): warmProbe = null; runtime.close().catch(() => undefined).
+      probeState = "closed";
+      probeCloses += 1;
+    }
+  };
+  const inner: ProviderConnection = {
+    version: 1,
+    capabilities: ["prompt.message", "session.configure", "permission"],
+    send: async (input: ProviderInput) => {
+      if (input.type === "session.open") {
+        // openSession() line 379: discardWarmProbe() before starting the fresh session runtime.
+        if (probeState === "warm" || probeState === "lost") discardedOnOpen = true;
+        disposeWarmProbe();
+      }
+      sent.push(input);
+    },
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close: async () => {
+      outerCloses += 1;
+      disposeWarmProbe();
+    },
+  };
+  return {
+    inner,
+    sent,
+    emit: (event) => {
+      for (const listener of Array.from(listeners)) listener(event);
+    },
+    closeCount: () => outerCloses,
+    startWarmProbe: () => {
+      if (probeState !== "absent") throw new Error("warmProbe already started");
+      probeState = "warm";
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        disposeWarmProbe();
+      }, SDK_WARM_PROBE_IDLE_MS);
+      probeTimer.unref?.();
+    },
+    loseWarmProbeAbnormally: () => {
+      if (probeState !== "warm") throw new Error("warmProbe is not warm");
+      // The real probe runtime was created with emit: () => undefined: its death is visible only
+      // as runtime.isUsable() === false inside claim/discard, never as an outer ProviderEvent.
+      probeState = "lost";
+    },
+    probeCloseCount: () => probeCloses,
+    probeState: () => probeState,
+    warmProbeWasDiscardedOnOpen: () => discardedOnOpen,
   };
 };
 
@@ -575,7 +667,7 @@ test(
 );
 
 test(
-  "R96-B7: after prewarm success and more than the SDK 5s warmProbe idle window, first open still uses the warmed connection and reports probeMs/probeConnectMs≈0",
+  "R96-B7: after the SDK warmProbe idle window closes only the probe runtime, the warmed logical connection remains usable; first open reports probeMs/probeConnectMs≈0 without a second base probe",
   { timeout: 25_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-r96b-idle-"));
@@ -586,7 +678,7 @@ test(
     t.mock.method(console, "warn", (...args: unknown[]) => { warnLines.push(args.map(String).join(" ")); });
     try {
       const store = await makeManagedStore(dir);
-      const fake = makeFakeInner();
+      const fake = makeFaithfulWarmProbeInner();
       let resolveWarm!: (c: ProviderConnection) => void;
       const warmDeferred = new Promise<ProviderConnection>((resolve) => { resolveWarm = resolve; });
       let connectCalls = 0;
@@ -612,15 +704,20 @@ test(
       const received: ProviderEvent[] = [];
       conn.onEvent((event) => received.push(event));
       await sleep(40);
+      // SDK connect() returns the outer logical connection after starting the warmProbe timer.
+      fake.startWarmProbe();
       resolveWarm(fake.inner);
       await waitFor(() => infoLines.some((l) => l.includes("dsh-managed base connect completed")));
       assert.equal(fake.closeCount(), 0);
+      assert.equal(fake.probeState(), "warm");
 
-      // Real 5s window from SDK WARM_PROBE_IDLE_MS: probe runtime reclamation must not invalidate the
-      // managed ProviderConnection or make the first open spawn another probe.
+      // Real 5s window from SDK WARM_PROBE_IDLE_MS: the SDK closes only the warm probe runtime.
+      // The outer logical connection stays open and usable, and no second base connect is spawned.
       await sleep(5200);
       assert.equal(connectCalls, 1);
       assert.equal(fake.closeCount(), 0);
+      assert.equal(fake.probeState(), "closed");
+      assert.equal(fake.probeCloseCount(), 1, "SDK warmProbe idle timer must reclaim the probe runtime exactly once");
 
       await openAndReady(conn, fake, "open-idle", "sess-idle", dir, received, 30);
       await waitFor(() => infoLines.some((l) => l.includes(SUMMARY_MARKER)));
@@ -630,8 +727,11 @@ test(
       assert.ok(numericField(fields, "probeConnectMs") <= 2, `idle-expired warm hit must report probeConnectMs≈0; got ${fields.get("probeConnectMs")}`);
       assert.ok(numericField(fields, "openedMs") >= 20);
       assert.equal(connectCalls, 1, "first open after idle window reuses prewarmed base connection");
+      assert.equal(fake.warmProbeWasDiscardedOnOpen(), false, "probe was already reclaimed by the idle timer before open");
+      assert.equal(fake.probeCloseCount(), 1, "outer session.open must not double-close the already reclaimed probe");
       await conn.close();
       assert.equal(fake.closeCount(), 1);
+      assert.equal(fake.probeCloseCount(), 1, "outer close must not double-close the already reclaimed probe");
     } finally {
       await proxy.close().catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
@@ -640,7 +740,7 @@ test(
 );
 
 test(
-  "R96-B8: an abnormal probe runtime-loss event after prewarm success does not poison the warmed connection; first open still succeeds without a second probe",
+  "R96-B8: abnormal warmProbe loss is invisible to the outer connection (probe emit is a no-op); first open discards the unusable probe and still succeeds without a second base probe",
   { timeout: 20_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-r96b-abnormal-"));
@@ -651,7 +751,7 @@ test(
     t.mock.method(console, "warn", (...args: unknown[]) => { warnLines.push(args.map(String).join(" ")); });
     try {
       const store = await makeManagedStore(dir);
-      const fake = makeFakeInner();
+      const fake = makeFaithfulWarmProbeInner();
       let resolveWarm!: (c: ProviderConnection) => void;
       const warmDeferred = new Promise<ProviderConnection>((resolve) => { resolveWarm = resolve; });
       let connectCalls = 0;
@@ -676,16 +776,30 @@ test(
       assert.equal(connectCalls, 1);
       const received: ProviderEvent[] = [];
       conn.onEvent((event) => received.push(event));
+      fake.startWarmProbe();
       resolveWarm(fake.inner);
       await waitFor(() => infoLines.some((l) => l.includes("dsh-managed base connect completed")));
+      assert.equal(fake.probeState(), "warm");
+      assert.equal(fake.probeCloseCount(), 0);
 
-      // The SDK-side probe runtime can die/disconnect after the capability probe already returned
-      // (its probe events are dropped by the SDK and the outer logical connection remains usable).
-      fake.emit({ type: "session.runtime_failed", sessionId: "capability-probe", error: { message: "probe runtime disconnected abnormally" } });
+      // The SDK-side probe runtime can die/disconnect after the capability probe already returned.
+      // Real SDK contract: the probe was started with emit: () => undefined and is not registered in
+      // `sessions`, so no ProviderEvent reaches the outer connection or the managed wrapper.
+      fake.loseWarmProbeAbnormally();
       await sleep(25);
       assert.equal(connectCalls, 1);
+      assert.equal(fake.probeState(), "lost");
+      assert.equal(fake.probeCloseCount(), 0, "raw probe loss alone does not call the SDK discard path");
+      assert.equal(
+        received.some((event) => event.type === "session.runtime_failed" || (event.type === "session.closed" && event.sessionId === "capability-probe")),
+        false,
+        "SDK must never forward probe-runtime loss through the outer connection",
+      );
 
       await openAndReady(conn, fake, "open-abnormal", "sess-abnormal", dir, received, 30);
+      assert.equal(fake.warmProbeWasDiscardedOnOpen(), true, "real session.open always discards the warmProbe slot first");
+      assert.equal(fake.probeState(), "closed");
+      assert.equal(fake.probeCloseCount(), 1, "unusable warm probe runtime is closed exactly once by discardWarmProbe");
       await waitFor(() => infoLines.some((l) => l.includes(SUMMARY_MARKER)));
       const fields = parseSummary([...infoLines, ...warnLines].find((l) => l.includes(SUMMARY_MARKER))!);
       assert.equal(fields.get("outcome"), "ready");
@@ -694,6 +808,7 @@ test(
       assert.equal(connectCalls, 1, "outer connection remains valid; no second probe is spawned");
       await conn.close();
       assert.equal(fake.closeCount(), 1);
+      assert.equal(fake.probeCloseCount(), 1);
     } finally {
       await proxy.close().catch(() => undefined);
       await rm(dir, { recursive: true, force: true });

@@ -1160,7 +1160,12 @@ export class LocalUpstreamProxy {
     this.#onServerError =
       options?.onServerError ??
       ((error) => {
-        console.warn(`[dsh-orchestrator] LocalUpstreamProxy server error: ${sanitizeLogText(error instanceof Error ? error.message : String(error))}`);
+        const message = error instanceof Error ? error.message : String(error);
+        // R138 D4: include every secret pinned by currently registered routes (an old key rotated
+        // out of the supplier store is still in memory on those routes until they unregister).
+        const pinned = this.getActivePinnedSecrets();
+        const safeMessage = pinned.length > 0 ? redactSecretFromError(message, pinned[0], pinned.slice(1)) : message;
+        console.warn(`[dsh-orchestrator] LocalUpstreamProxy server error: ${sanitizeLogText(safeMessage)}`);
       });
     this.#createServer = options?.createServer ?? createServer;
   }
@@ -1287,6 +1292,24 @@ export class LocalUpstreamProxy {
     if (table) {
       this.clearSessionFailures(table.sessionId);
     }
+  }
+
+  /**
+   * R138 D4: aggregate every literal credential currently pinned by a live route table: each
+   * resolved route's API key plus the trimmed values of its secret-bearing custom headers. The set
+   * is derived from active routes only, so a value disappears as soon as the last route that held
+   * it is unregistered (or close() clears all routes) — rotated/cleared keys never accumulate.
+   */
+  getActivePinnedSecrets(): string[] {
+    const secrets = new Set<string>();
+    for (const table of this.#routeTables.values()) {
+      for (const routeEntry of table.routes.values()) {
+        const apiKey = routeEntry.apiKey?.trim();
+        if (apiKey) secrets.add(apiKey);
+        for (const value of collectRouteExtraSecrets(routeEntry)) secrets.add(value);
+      }
+    }
+    return [...secrets];
   }
 
   clearSessionFailures(sessionId: string): void {

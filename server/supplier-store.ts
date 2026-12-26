@@ -170,6 +170,10 @@ export class SupplierStore {
   readonly #now: () => number;
   #document: SupplierRegistryDocument = emptySupplierRegistryDocument();
   #secrets: Record<string, string> = {};
+  // R138 D4: secrets pinned by live managed routes (refcount per trimmed value). Rotation/clear
+  // only changes `#secrets`; values retained here stay in the redaction set until every route
+  // that was created with them has been truly finalized and released its reference.
+  readonly #pinnedSecrets = new Map<string, number>();
   #writeQueue: Promise<void> = Promise.resolve();
   #loaded = false;
   #loadPromise: Promise<void> | null = null;
@@ -323,6 +327,53 @@ export class SupplierStore {
 
   getSecretsSnapshot(): Record<string, string> {
     return { ...this.#secrets };
+  }
+
+  /**
+   * R138 D4: retain the literal secrets a live route was pinned with at creation time. Returns an
+   * idempotent release callback; the value is counted once per call (duplicates inside one call
+   * collapse) so two routes sharing the same key keep it pinned until both release.
+   */
+  retainPinnedSecrets(values: Iterable<string>): () => void {
+    const keys = new Set<string>();
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) keys.add(trimmed);
+    }
+    for (const key of keys) {
+      this.#pinnedSecrets.set(key, (this.#pinnedSecrets.get(key) ?? 0) + 1);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const key of keys) {
+        const next = (this.#pinnedSecrets.get(key) ?? 0) - 1;
+        if (next > 0) this.#pinnedSecrets.set(key, next);
+        else this.#pinnedSecrets.delete(key);
+      }
+    };
+  }
+
+  /** Values currently held by active-route references (diagnostic/tests; no secret text is logged). */
+  getPinnedSecretsSnapshot(): string[] {
+    return [...this.#pinnedSecrets.keys()];
+  }
+
+  /**
+   * The authoritative redaction secret set: current persisted keys PLUS still-pinned retired keys.
+   * Uses trimmed unique values. Once the last route referencing an old value releases, it vanishes
+   * from this snapshot (and from memory) even though the store keeps serving newer secrets.
+   */
+  getRedactionSecretsSnapshot(): string[] {
+    const values = new Set<string>();
+    for (const raw of Object.values(this.#secrets)) {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (trimmed.length > 0) values.add(trimmed);
+    }
+    for (const pinned of this.#pinnedSecrets.keys()) values.add(pinned);
+    return [...values];
   }
 
   hasConfiguredSuppliers(): boolean {

@@ -40,6 +40,56 @@ export function buildModelsEndpointUrl(baseURL: string): URL {
   return parsed;
 }
 
+/**
+ * R138 D3 (242-DO, security hardening): THE single known-secret replacement primitive used by
+ * every funnel that replaces literal configured credentials (API keys, extra secrets, route header
+ * values, truncated error bodies). The legacy sequential `replaceAll` loop was order-dependent: a
+ * short key that prefixes a longer key replaced the prefix first, leaving the longer key's suffix
+ * in the output; partially overlapping keys could likewise leave fragments of either key behind.
+ *
+ * Deterministic algorithm: locate every occurrence of every candidate in the ORIGINAL text, merge
+ * intersecting occurrence intervals into a covered span (the union always contains the complete
+ * longer/overlapping secret), then emit one `[REDACTED]` per merged span while copying untouched
+ * source between spans. Matching is against immutable source offsets, so:
+ * - candidate order and duplicates never change the result;
+ * - a shorter prefix/overlap can never consume a longer key or its suffix;
+ * - already-emitted placeholders are never rescanned (termination is linear in text + matches).
+ * Adjacent, non-overlapping occurrences remain separate placeholders, matching the old contract.
+ */
+export function replaceKnownSecrets(text: string, knownSecrets: readonly string[]): string {
+  if (!text || knownSecrets.length === 0) return text;
+  const candidates = [...new Set(knownSecrets.filter((value): value is string => typeof value === "string" && value.length > 0))];
+  if (candidates.length === 0) return text;
+  const intervals: Array<[number, number]> = [];
+  for (const candidate of candidates) {
+    if (candidate.length > text.length) continue;
+    let from = 0;
+    for (;;) {
+      const at = text.indexOf(candidate, from);
+      if (at < 0) break;
+      intervals.push([at, at + candidate.length]);
+      from = at + 1; // also discovers self-overlapping occurrences of the same key
+    }
+  }
+  if (intervals.length === 0) return text;
+  intervals.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+  const parts: string[] = [];
+  let copiedUpTo = 0;
+  let index = 0;
+  while (index < intervals.length) {
+    const [start, initialEnd] = intervals[index++]!;
+    let end = initialEnd;
+    while (index < intervals.length && intervals[index]![0] < end) {
+      end = Math.max(end, intervals[index]![1]);
+      index += 1;
+    }
+    parts.push(text.slice(copiedUpTo, start), "[REDACTED]");
+    copiedUpTo = end;
+  }
+  parts.push(text.slice(copiedUpTo));
+  return parts.join("");
+}
+
 export function redactSecretFromError(
   message: string,
   secret?: string,
@@ -48,18 +98,19 @@ export function redactSecretFromError(
 ): string {
   // 派单 144-A（DSH01/05）：已知动态密钥先按原值精确替换（任意形态的供应商 key 都不是正则），
   // 随后统一委托 shared/private-text-redaction.ts：绝对路径、凭据/URL/key=value 与邮箱全部隐藏。
-  let clean = String(message ?? "");
-  if (secret && secret.trim().length >= 4) {
-    clean = clean.replaceAll(secret.trim(), "[REDACTED]");
+  // R138 D3: replacement goes through the deterministic overlap/longest-safe primitive above.
+  const knownSecrets: string[] = [];
+  if (secret) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 4) knownSecrets.push(trimmed);
   }
   if (extraSecrets) {
     for (const extra of extraSecrets) {
       const trimmed = extra?.trim();
-      if (trimmed && trimmed.length >= 6) {
-        clean = clean.replaceAll(trimmed, "[REDACTED]");
-      }
+      if (trimmed && trimmed.length >= 6) knownSecrets.push(trimmed);
     }
   }
+  const clean = replaceKnownSecrets(String(message ?? ""), knownSecrets);
   return redactPrivateText(clean, {
     mode: "all",
     redactEmails: true,
@@ -84,33 +135,13 @@ export function sanitizeTruncatedErrorBody(
   // 240-O-r2 可选-01: a COMPLETE known secret may legitimately contain delimiters (`:` or a
   // space, e.g. `part1:part2secret` / `Basic dXNlcjpwYXNz`) and end exactly at the read limit.
   // Replace full known secrets first so trailing-token trimming can never cut them into a prefix
-  // fragment. 240-O-r3 修复引入-01: deterministic single forward scan with no intermediate
-  // sentinel — at each source cursor match the longest complete known secret and append the
-  // literal placeholder directly, advancing past the matched source only. Already-emitted
-  // placeholders are never rescanned, so keys such as `REDACTED`, `[REDACTED]`, `DACT` or `[RED`
-  // always terminate in linear time instead of probing for a non-colliding sentinel forever.
+  // fragment. R138 D3: the replacement is the same deterministic interval-union primitive as
+  // redactSecretFromError, so prefix/overlapping keys cannot leave a longer key's suffix behind and
+  // already-emitted placeholders are never rescanned (keys such as `REDACTED`, `[REDACTED]`,
+  // `DACT` or `[RED` terminate immediately with no sentinel probing).
   const fullSecrets = knownSecrets.map((rawSecret) => rawSecret?.trim() ?? "").filter((secret) => secret.length >= 4);
   if (fullSecrets.length > 0) {
-    const orderedSecrets = [...new Set(fullSecrets)].sort((left, right) => right.length - left.length);
-    const output: string[] = [];
-    let cursor = 0;
-    while (cursor < text.length) {
-      let matched: string | undefined;
-      for (const secret of orderedSecrets) {
-        if (text.startsWith(secret, cursor)) {
-          matched = secret;
-          break;
-        }
-      }
-      if (matched !== undefined) {
-        output.push("[REDACTED]");
-        cursor += matched.length;
-      } else {
-        output.push(text[cursor]!);
-        cursor += 1;
-      }
-    }
-    text = output.join("");
+    text = replaceKnownSecrets(text, fullSecrets);
   }
   // Strip a trailing suffix that could be the beginning of a known dynamic secret. Repeat because
   // removing one partial secret can expose another one directly before it.

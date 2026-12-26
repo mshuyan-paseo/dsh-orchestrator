@@ -55,6 +55,91 @@ export const DSH_SLOW_STARTUP_THRESHOLD_MS = 5_000;
 /** Internal env var carrying the per-launch startup-trace side-channel path to our launcher. */
 export const DSH_STARTUP_TRACE_ENV = "DSH_ORCH_STARTUP_TRACE_FILE";
 
+/**
+ * R138 D2 (242-DO): decide whether an inner `session.close` failure is ONLY the benign race where
+ * the target process already exited before Windows `taskkill.exe /PID <pid> /T /F` ran.
+ *
+ * Why this lives in the plugin: @getpaseo/plugin@0.22.4 `terminateWindowsTree`
+ * (node_modules/@getpaseo/plugin/dist/server/process.js:313-333) retries bare exit code 1 and
+ * treats code 128 as already-gone, but propagates a taskkill "process not found" failure reported
+ * with exit code 255. The SDK surfaces it as `request.failed` for the host close request while the
+ * already-exited child can never emit `session.closed`, so the wrapper must normalize exactly this
+ * case for `owner.kind === "close"` only.
+ *
+ * This predicate is deliberately narrow and fail-closed:
+ * - positive evidence is REQUIRED: explicit exit code 255 from taskkill, or a taskkill/Windows
+ *   "process not found" / "no running instance of the task" message (English or localized zh-CN);
+ * - ANY permission/denial signal (Access is denied, ERROR_ACCESS_DENIED, EPERM/EACCES, permission
+ *   denied, operation not permitted, Chinese denial texts) rejects;
+ * - ANY timeout/kill signal (ETIMEDOUT, timed out, timeout, killed, SIGTERM/SIGKILL, aborted)
+ *   rejects;
+ * - ANY still-alive signal (still running/alive, did not terminate, failed to terminate, not
+ *   terminated, Chinese still-running text) rejects;
+ * - generic failures, other exit codes, non-taskkill errors and malformed inputs reject.
+ * Callers must only use this for a host `session.close` request; every other request kind keeps
+ * raw failure reporting unchanged.
+ */
+export function isBenignTaskkillAlreadyExitedError(error: unknown): boolean {
+  let text = "";
+  let structuredCode: unknown;
+  try {
+    if (typeof error === "string") {
+      text = error;
+    } else if (error && typeof error === "object") {
+      const candidate = error as { message?: unknown; diagnostic?: unknown; code?: unknown; stderr?: unknown };
+      const pieces: string[] = [];
+      if (typeof candidate.message === "string") pieces.push(candidate.message);
+      if (typeof candidate.diagnostic === "string") pieces.push(candidate.diagnostic);
+      if (typeof candidate.stderr === "string") pieces.push(candidate.stderr);
+      text = pieces.join("\n");
+      structuredCode = candidate.code;
+    } else {
+      return false;
+    }
+  } catch {
+    // Hostile getters/proxies fail closed: never normalized as benign.
+    return false;
+  }
+  if (!text.trim()) return false;
+
+  const mentionsTaskkill = /\btaskkill(?:\.exe)?\b/i.test(text) || /\/PID\s+\d+/i.test(text);
+  // Positive evidence vocabulary (checked before the ambiguous-termination gate below).
+  const windowsNoRunningInstance =
+    /\bthe\s+process(?:\s+"[^"]*")?(?:\s+with\s+PID\s+\d+)?\s+(?:was\s+|is\s+)?not\s+found\b/i.test(text) ||
+    /\bprocess(?:\s+"[^"]*")?\s+(?:was\s+|is\s+)?not\s+found\b/i.test(text) ||
+    /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\b/i.test(text) ||
+    /没有找到(?:该)?进程|找不到(?:该)?进程|进程(?:"[^"]*"|\s*\d+)?\s*(?:不存在|未找到)|没有正在运行的实例|没有运行中的实例/.test(text);
+  const genericNoProcess = /\bno\s+such\s+process\b|\bno\s+running\s+instance\b/i.test(text) && mentionsTaskkill;
+  const processNotFound = windowsNoRunningInstance || genericNoProcess;
+
+  // Negative gates first: permission denial, timeout/kill, or process-still-alive always win.
+  const DENIAL_RE =
+    /\b(?:access\s+(?:is\s+)?denied|access_denied|error_access_denied|eperm|eacces)\b|permission\s+denied|operation\s+not\s+permitted|not\s+permitted|elevation\s+(?:is\s+)?required|requires?\s+elevation|拒绝访问|访问被拒绝|权限不足|没有权限|需要管理员/i;
+  const TIMEOUT_KILL_RE = /\b(?:etimedout|timed?\s*out|timeout|killed|sigterm|sigkill|aborted|abort)\b|超时/i;
+  const STILL_ALIVE_RE =
+    /\b(?:still\s+(?:running|alive|active|exists?|present)|remains?\s+(?:running|alive|active)|did\s+not\s+(?:terminate|exit)|has\s+not\s+(?:terminated|exited)|failed\s+to\s+(?:terminate|kill)|could\s+not\s+(?:terminate|kill)|unable\s+to\s+(?:terminate|kill)|not\s+terminated)\b|仍在运行|仍然存活|仍存活|未(?:能)?终止|没有终止/i;
+  // "could not be terminated" is the exact Windows text for BOTH an access-denied failure and a
+  // benign no-running-instance race; it is only acceptable when paired with an explicit
+  // no-running-instance/not-found reason (and no denial/timeout/alive signal).
+  const ambiguousTerminated = /\bcould\s+not\s+be\s+terminated\b|\bwas\s+not\s+terminated\b/i.test(text);
+  if (
+    DENIAL_RE.test(text) ||
+    TIMEOUT_KILL_RE.test(text) ||
+    STILL_ALIVE_RE.test(text) ||
+    (ambiguousTerminated && !windowsNoRunningInstance)
+  ) {
+    return false;
+  }
+
+  const explicit255 =
+    structuredCode === 255 ||
+    structuredCode === "255" ||
+    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:code\s+|status\s+)?255|code\s*[=:]?\s*255|status\s*[=:]?\s*255)\b/i.test(text);
+
+  if (explicit255 && (mentionsTaskkill || processNotFound)) return true;
+  return processNotFound;
+}
+
 export interface ManagedDshProviderOptions {
   proxy: LocalUpstreamProxy;
   supplierStore?: SupplierStore;
@@ -352,6 +437,13 @@ interface SessionRecord {
   queueTail: Promise<void>;
   /** Patch/route resources already released (idempotent cleanup across auto-close/closed/close()). */
   resourcesReleased: boolean;
+  /**
+   * R138 D4: idempotent release callback for the literal secrets this generation pinned on the
+   * SupplierStore when its managed routes were registered. Kept until the generation's last
+   * error/log exit has run (confirm/cleanup/abort/retire/connection close), then released so a
+   * rotated or cleared key stays protected for the route lifetime without accumulating forever.
+   */
+  pinnedSecretsRelease: (() => void) | null;
 
   // Ephemeral native-session self-cleanup (Layer A). `ephemeral` is decided ONCE at the
   // session.open entry: `config.persist === false` AND no incoming `persistence` handle.
@@ -1026,10 +1118,36 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // 140-A（DSH-F2）：session 错误文本统一漏斗——供应商密钥 + sk- 形状 + 主目录归一，
       // 覆盖日志、宿主 session 错误（failRequest/failPrompt）、lastError 三条去向；此处不截断，
       // 由各去向自行限长（shortFailureReason oneLine 200 / 日志 sanitizeLogText 200）。
+      // R138 D4: the redaction set is the CURRENT store keys unioned with every secret still pinned
+      // by the store for live generations and by the proxy's active route tables. Rotation/clear
+      // of a supplier therefore cannot strip protection from an already-pinned route before it is
+      // truly released; after the last route is gone the retired values disappear from both sets.
+      const releaseRecordPinnedSecrets = (record: SessionRecord): void => {
+        const release = record.pinnedSecretsRelease;
+        if (!release) return;
+        record.pinnedSecretsRelease = null;
+        try {
+          release();
+        } catch {
+          // Bookkeeping release must never break terminal cleanup.
+        }
+      };
+      const retainRecordPinnedSecrets = (record: SessionRecord, values: readonly string[]): void => {
+        if (!options.supplierStore || typeof options.supplierStore.retainPinnedSecrets !== "function") return;
+        const secrets = values.filter((value) => typeof value === "string" && value.trim().length > 0);
+        if (secrets.length === 0) return;
+        releaseRecordPinnedSecrets(record);
+        record.pinnedSecretsRelease = options.supplierStore.retainPinnedSecrets(secrets);
+      };
       const redactSessionErrorText = (message: string): string => {
-        const secrets = options.supplierStore ? Object.values(options.supplierStore.getSecretsSnapshot()) : [];
+        const storeSecrets = options.supplierStore
+          ? typeof options.supplierStore.getRedactionSecretsSnapshot === "function"
+            ? options.supplierStore.getRedactionSecretsSnapshot()
+            : Object.values(options.supplierStore.getSecretsSnapshot())
+          : [];
+        const proxyPinned = typeof options.proxy.getActivePinnedSecrets === "function" ? options.proxy.getActivePinnedSecrets() : [];
         // 派单 144-A：动态供应商密钥原值精确替换 + 共享模块统一脱敏（路径/凭据/邮箱）；不再保留本地 sk- 正则。
-        return preserveDiagnosticCodes(message, redactSecretFromError(message, undefined, secrets));
+        return preserveDiagnosticCodes(message, redactSecretFromError(message, undefined, [...storeSecrets, ...proxyPinned]));
       };
       const errorMessage = (err: unknown): string => redactSessionErrorText(err instanceof Error ? err.message : String(err));
 
@@ -1756,6 +1874,34 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               : "closed";
         logSessionClosed(record, cause);
         if (forwardEvent) emitToAll(forwardEvent);
+        releaseRecordPinnedSecrets(record);
+      };
+
+      /**
+       * R138 D2: the inner SDK confirmed that the child was already gone when it tried to close
+       * the process tree (owner.kind === "close" only). Normalize that one benign failure to the
+       * same host-visible outcome as a successful close: confirm the generation closed (emit a
+       * synthetic session.closed, wake reopen waiters, unregister proxy routes, remove the patch
+       * file, schedule ephemeral cleanup, release pinned secrets) and complete the host request.
+       * Never called for permission/timeout/still-alive/non-255 failures.
+       */
+      const settleBenignTaskkillClose = (record: SessionRecord | null, requestId: string, rawError: unknown): void => {
+        const reason = oneLine(
+          sanitizeLogText(
+            redactSessionErrorText(rawError instanceof Error ? rawError.message : typeof rawError === "string" ? rawError : String(rawError ?? "")),
+            500,
+          ),
+          240,
+        );
+        console.info(
+          `[dsh-orchestrator] Inner session.close target already exited (taskkill already-gone) for session ${record?.sessionId ?? "unknown"}; normalizing to closed: ${reason}`,
+        );
+        if (record) {
+          confirmGenerationClosed(record, { type: "session.closed", sessionId: record.sessionId });
+        }
+        requestRegistry.delete(requestId);
+        record?.pendingCloseRequestIds.delete(requestId);
+        completeRequest(requestId);
       };
 
       /** Open failed before/at dispatch: settle parked + pending, release, remove. */
@@ -1780,6 +1926,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, message);
         logSessionOpenFailed(record, message);
+        releaseRecordPinnedSecrets(record);
       };
 
       /**
@@ -1847,6 +1994,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         deleteRegistryForToken(record.routeToken, false);
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, "连接已关闭");
+        releaseRecordPinnedSecrets(record);
       };
 
       // ---- internal auto-close of a canceled opening (bounded retry, owned by the record) ----
@@ -1881,6 +2029,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (record.ephemeral && !record.ephemeralCleaned) pendingTerminalCleanups.add(record);
         releaseRecordResources(record, false);
         wakeCloseWaiters(record, false, reason);
+        releaseRecordPinnedSecrets(record);
       };
 
       const attemptAutoClose = (record: SessionRecord, attempt: number) => {
@@ -2336,8 +2485,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             return;
           }
           if (owner.kind === "close") {
+            if (isBenignTaskkillAlreadyExitedError(event.error)) {
+              // R138 D2: only host close failures that are explicitly an already-exited taskkill
+              // race converge to closed here; every other error keeps the explicit failure path.
+              settleBenignTaskkillClose(record, event.requestId, event.error);
+              return;
+            }
             requestRegistry.delete(event.requestId);
             record?.pendingCloseRequestIds.delete(event.requestId);
+            if (record) {
+              console.warn(
+                `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${oneLine(sanitizeLogText(redactSessionErrorText(event.error?.message ?? ""), 500), 500)}`,
+              );
+            }
             emitToAll(event);
             return;
           }
@@ -2761,10 +2921,20 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           try {
             await inner.send(input);
           } catch (err) {
+            if (isBenignTaskkillAlreadyExitedError(err)) {
+              // R138 D2: a direct send rejection from the same already-exited taskkill race is
+              // also only normalized on the owner.kind === "close" path.
+              settleBenignTaskkillClose(record, input.requestId, err);
+              return;
+            }
             // Keep the record awaiting a late session.closed; settle the host close once as failed.
             record.pendingCloseRequestIds.delete(input.requestId);
             requestRegistry.delete(input.requestId);
-            failRequest(input.requestId, errorMessage(err));
+            const msg = errorMessage(err);
+            console.warn(
+              `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${oneLine(sanitizeLogText(msg, 500), 500)}`,
+            );
+            failRequest(input.requestId, msg);
           }
           return;
         }
@@ -3054,6 +3224,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   record.launchImageCapable = overlay.acpDefaultImageCapable;
                   record.registeredSuppliers = new Set(overlay.routes.keys());
                   options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
+                  retainRecordPinnedSecrets(record, overlay.pinnedSecrets);
                   nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
                   Object.assign(nextEnv, overlay.extraEnv);
                 } else {
@@ -3282,6 +3453,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             activeTurnStartedAt: null,
             registeredSuppliers: null,
             resourcesReleased: false,
+            pinnedSecretsRelease: null,
             queueTail: Promise.resolve(),
             ephemeral,
             ephemeralNativeSessionId: null,
@@ -3474,6 +3646,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           for (const record of allRecords) {
             removeRecordMaps(record);
+            releaseRecordPinnedSecrets(record);
           }
           sessionsById.clear();
           awaitingCloseById.clear();

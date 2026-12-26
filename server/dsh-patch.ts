@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
 import { formatSanitizedYamlIssue, parseYamlSilently } from "./safe-yaml.ts";
+import { isSecretBearingHeaderName } from "../shared/suppliers.ts";
 import type {
   ManagedModelConfig,
   ManagedSupplierConfig,
@@ -51,6 +52,14 @@ export interface ManagedSessionPatchOverlayResult {
    * truth to preflight images honestly. Always `false` on skipped return paths.
    */
   acpDefaultImageCapable: boolean;
+  /**
+   * R138 D4: literal secrets pinned into this generation's routes (the trimmed API keys and
+   * secret-bearing header values copied into `routes` above). The managed provider retains these
+   * on the store for the route/record lifetime so rotating or clearing the supplier later cannot
+   * strip redaction protection from the still-live route; headers stay in memory only and are
+   * never written to the patch file on disk.
+   */
+  pinnedSecrets: string[];
   skippedReason?: string;
 }
 
@@ -349,7 +358,7 @@ export async function buildManagedSessionPatchOverlay(
   try {
     new URL(options.proxyBaseUrl);
   } catch {
-    return { patchFilePath: null, routes, extraEnv, acpDefaultImageCapable: false, skippedReason: "invalid_proxy_url" };
+    return { patchFilePath: null, routes, extraEnv, acpDefaultImageCapable: false, pinnedSecrets: [], skippedReason: "invalid_proxy_url" };
   }
 
   const acpDefaultMatch = resolveEffectiveManagedModel(options.document, options.selectedModelId);
@@ -359,6 +368,7 @@ export async function buildManagedSessionPatchOverlay(
       routes,
       extraEnv,
       acpDefaultImageCapable: false,
+      pinnedSecrets: [],
       skippedReason: "no_active_managed_suppliers",
     };
   }
@@ -366,9 +376,15 @@ export async function buildManagedSessionPatchOverlay(
   const acpDefaultImageCapable = acpDefaultMatch.model.input.includes("image");
 
   let usesProxyPlaceholderKey = false;
+  const pinnedSecrets = new Set<string>();
   for (const supplier of options.document.suppliers) {
     if (!supplier.enabled || supplier.models.length === 0) continue;
     const secret = options.secrets[supplier.id]?.trim();
+    if (secret) pinnedSecrets.add(secret);
+    for (const [headerName, headerValue] of Object.entries(supplier.headers)) {
+      const trimmedValue = headerValue.trim();
+      if (trimmedValue && isSecretBearingHeaderName(headerName)) pinnedSecrets.add(trimmedValue);
+    }
     if (secret || !supplier.apiKeyEnv) {
       usesProxyPlaceholderKey = true;
     }
@@ -404,7 +420,7 @@ export async function buildManagedSessionPatchOverlay(
   await mkdir(patchDir, { recursive: true, mode: 0o700 });
   await writeFile(patchFilePath, JSON.stringify(patchEntries, null, 2), { encoding: "utf8", mode: 0o600 });
 
-  return { patchFilePath, routes, extraEnv, acpDefaultImageCapable };
+  return { patchFilePath, routes, extraEnv, acpDefaultImageCapable, pinnedSecrets: [...pinnedSecrets] };
 }
 
 export async function cleanupPatchFile(patchFilePath: string | null | undefined): Promise<void> {
