@@ -145,18 +145,80 @@ export const STANDARD_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
 
 const DIAGNOSTIC_TOKEN_RE = /\b[A-Z][A-Z0-9_]{2,}\b/g;
 
+// R138 r2 D1: a whitelisted code may only be restored when it appears as a standalone diagnostic
+// token in a diagnostic/error-code context. It must never be recovered from inside a credential
+// assignment value: `x-api-key: ERR_INVALID_ARG_TYPE`, `password=EACCES`, `token="ERR_INVALID_URL"`
+// (or a credential beginning with a whitelisted constant followed by a delimiter/suffix such as
+// `ERR_INVALID_ARG_TYPE:live_secret`) all belong to credentials, not to diagnostics. Restoring the
+// public constant there would re-expose a prefix of the credential the redactor just masked.
+const CREDENTIAL_ASSIGNMENT_KEY_RE =
+  /(?:api[-_.]?key|apikey|access[-_.]?key|secret|password|passwd|pwd|passphrase|token|authorization|cookie|credential|private[-_.]?key|signing[-_.]?key|encryption[-_.]?key|signature|bearer|密钥|密码|口令|令牌|凭据|授权)/i;
+const CREDENTIAL_VALUE_SKIP_RE = /[\s"'`\\]/;
+const CREDENTIAL_KEY_CHAR_RE = /[A-Za-z0-9_.\-@\u4e00-\u9fff]/;
+const AUTH_SCHEME_AT_END_RE = /\b(?:bearer|basic|digest|token|negotiate|apikey|api-key)\s*$/i;
+const DIAGNOSTIC_LEFT_DELIMITER_RE = /[\s[({<'"`\\,;:=：＝]/;
+const DIAGNOSTIC_RIGHT_DELIMITER_RE = /[\s\])}>'"`\\,;!?。；，、]/;
+
+function isDiagnosticBoundary(raw: string, start: number, end: number): boolean {
+  if (start > 0 && !DIAGNOSTIC_LEFT_DELIMITER_RE.test(raw[start - 1]!)) return false;
+  if (end >= raw.length) return true;
+  const next = raw[end]!;
+  if (DIAGNOSTIC_RIGHT_DELIMITER_RE.test(next)) return true;
+  // Sentence punctuation `.` / `:` is allowed only as a delimiter (end/whitespace/other delimiter),
+  // never when a credential-like suffix continues immediately (`ERR_X:secret`, `ERR_X.part2`).
+  if (next === "." || next === ":" || next === "：" || next === "。") {
+    const after = raw[end + 1];
+    return after === undefined || /[\s\])}>'"`,;]/.test(after);
+  }
+  return false;
+}
+
+function isCredentialAssignmentValue(raw: string, tokenStart: number): boolean {
+  let i = tokenStart - 1;
+  while (i >= 0 && CREDENTIAL_VALUE_SKIP_RE.test(raw[i]!)) i -= 1;
+  let authScheme = false;
+  const schemeMatch = AUTH_SCHEME_AT_END_RE.exec(raw.slice(0, i + 1));
+  if (schemeMatch) {
+    authScheme = true;
+    i = schemeMatch.index - 1;
+    while (i >= 0 && CREDENTIAL_VALUE_SKIP_RE.test(raw[i]!)) i -= 1;
+  }
+  if (i < 0) return authScheme;
+  const separator = raw[i]!;
+  if (separator !== "=" && separator !== ":" && separator !== "：" && separator !== "＝") return authScheme;
+  i -= 1;
+  while (i >= 0 && CREDENTIAL_VALUE_SKIP_RE.test(raw[i]!)) i -= 1;
+  const keyEnd = i;
+  while (i >= 0 && CREDENTIAL_KEY_CHAR_RE.test(raw[i]!)) i -= 1;
+  const key = raw.slice(i + 1, keyEnd + 1);
+  if (key.length > 0 && CREDENTIAL_ASSIGNMENT_KEY_RE.test(key)) return true;
+  // Nested credential containers: e.g. `Cookie: session=ERR_INVALID_ARG_TYPE` — the immediate
+  // key (`session`) is not sensitive by itself, but its value is still inside the outer `Cookie:`
+  // credential assignment. Recurse strictly backwards (tokenStart strictly decreases) to check.
+  if (key.length > 0 && isCredentialAssignmentValue(raw, i + 1)) return true;
+  return authScheme;
+}
+
 /**
  * 派单 144-A；R138 D1 根治：共享路径扫描器对无引号绝对路径后的普通词宁多遮不漏，可能一并吞掉
  * 尾部的 Node/errno 失败原因（如 spawn ~）。脱敏后仅从 raw 文本中识别“整词精确命中白名单”的
  * 标准诊断码并补回；绝不按 `ERR_*` 形状回捞任意原文，更不恢复任何路径、密钥或邮箱。
- * 结构化 Error 的 `.code` 同样只接受白名单精确值。读取原始对象字段时失败关闭（不补回）。
+ * R138 r2：raw 自由文本还必须是独立诊断 token（严格边界）且不处于凭据赋值值段（api-key /
+ * password / token / secret / authorization / cookie 等 =/: 后的值，含 Bearer/Basic 等 scheme），
+ * 防止凭据借白名单回填前缀。结构化 Error 的 `.code` 同样只接受白名单精确值。读取原始对象字段
+ * 时失败关闭（不补回）。
  */
 export function preserveDiagnosticCodes(original: unknown, redacted: string): string {
   let clean = redacted;
   const raw = original instanceof Error ? original.message : typeof original === "string" ? original : String(original ?? "");
   const candidates = new Set<string>();
-  for (const token of raw.match(DIAGNOSTIC_TOKEN_RE) ?? []) {
-    if (STANDARD_DIAGNOSTIC_CODES.has(token)) candidates.add(token);
+  for (const match of raw.matchAll(DIAGNOSTIC_TOKEN_RE)) {
+    const token = match[0];
+    const start = match.index;
+    if (!STANDARD_DIAGNOSTIC_CODES.has(token)) continue;
+    if (!isDiagnosticBoundary(raw, start, start + token.length)) continue;
+    if (isCredentialAssignmentValue(raw, start)) continue;
+    candidates.add(token);
   }
   if (original !== null && typeof original === "object") {
     try {

@@ -123,6 +123,101 @@ export const makeFakeInner = (options: FakeInnerOptions = {}): FakeInner => {
   return fake;
 };
 
+export interface FaithfulSdkInnerOptions {
+  /**
+   * Scripted outcomes for consecutive `session.close` operations: each entry is a ProviderError
+   * message emitted as `request.failed` while keeping the session registered (real SDK dispatch
+   * only calls state.retireSession after runtime.closeSession() resolves). Once exhausted, later
+   * close operations succeed: remove the session from the registry, emit session.closed, then
+   * request.completed.
+   */
+  closeFailures?: string[];
+  /** Every close operation fails with this message (negative close scenarios). */
+  persistentCloseFailure?: string;
+  /** Number of initial session.close send() calls rejected directly (pre-operation send failure). */
+  rejectCloseSends?: number;
+  rejectCloseMessage?: string;
+}
+
+export interface FaithfulSdkInner extends FakeInner {
+  /** Live inner SDK `state.sessions` registry snapshot (same ids whose Session already exists). */
+  sessionsSnapshot: () => string[];
+  /** Number of session.close operations actually dispatched into the SDK state machine. */
+  closeAttempts: () => number;
+}
+
+/**
+ * R138 r2 D2: faithful model of @getpaseo/plugin@0.22.4 connection.js session registry contract:
+ * - `send(session.open)` rejects synchronously (`Session already exists: <id>`) while the id is in
+ *   the inner `state.sessions` map; a successful open registers it;
+ * - `send(session.close)` requires a registered session (`Unknown session: <id>` otherwise); the
+ *   dispatched operation either throws before `state.retireSession` (request.failed emitted and the
+ *   session REMAINS registered) or resolves, deletes the registration, emits session.closed and then
+ *   request.completed. Only a real successful SDK retire removes the registry entry.
+ */
+export const makeFaithfulSdkInner = (options: FaithfulSdkInnerOptions = {}): FaithfulSdkInner => {
+  const sent: ProviderInput[] = [];
+  const listeners = new Set<(event: ProviderEvent) => void>();
+  const sessions = new Set<string>();
+  const closeFailures = [...(options.closeFailures ?? [])];
+  let rejectsRemaining = options.rejectCloseSends ?? 0;
+  let closes = 0;
+  let closeAttempts = 0;
+  const emit = (event: ProviderEvent): void => {
+    for (const listener of Array.from(listeners)) listener(event);
+  };
+  const inner: ProviderConnection = {
+    version: 1,
+    capabilities: ["prompt.message", "session.configure", "permission"],
+    send: async (input: ProviderInput) => {
+      if (input.type === "session.open") {
+        if (sessions.has(input.sessionId)) throw new Error(`Session already exists: ${input.sessionId}`);
+        sessions.add(input.sessionId);
+        sent.push(input);
+        return;
+      }
+      if (input.type === "session.close") {
+        if (!sessions.has(input.sessionId)) throw new Error(`Unknown session: ${input.sessionId}`);
+        if (rejectsRemaining > 0) {
+          rejectsRemaining -= 1;
+          throw new Error(options.rejectCloseMessage ?? 'Command failed: taskkill.exe /PID 4321 /T /F\nERROR: The process "4321" not found.');
+        }
+        sent.push(input);
+        closeAttempts += 1;
+        queueMicrotask(() => {
+          const failure = options.persistentCloseFailure ?? closeFailures.shift() ?? null;
+          if (failure !== null) {
+            // Mirrors dispatch(): throw escapes before state.retireSession; registry entry stays.
+            emit({ type: "request.failed", requestId: input.requestId, error: { message: failure } });
+            return;
+          }
+          sessions.delete(input.sessionId);
+          emit({ type: "session.closed", sessionId: input.sessionId });
+          emit({ type: "request.completed", requestId: input.requestId });
+        });
+        return;
+      }
+      sent.push(input);
+    },
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close: async () => {
+      closes += 1;
+      sessions.clear();
+    },
+  };
+  return {
+    inner,
+    sent,
+    emit,
+    closeCount: () => closes,
+    sessionsSnapshot: () => [...sessions],
+    closeAttempts: () => closeAttempts,
+  };
+};
+
 export const connectR138Managed = (provider: ProviderRegistration): Promise<ProviderConnection> =>
   provider.connect({
     launch: { command: "dsh", args: ["--profile", "acp"], env: {} },

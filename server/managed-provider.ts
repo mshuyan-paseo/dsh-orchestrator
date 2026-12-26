@@ -56,28 +56,29 @@ export const DSH_SLOW_STARTUP_THRESHOLD_MS = 5_000;
 export const DSH_STARTUP_TRACE_ENV = "DSH_ORCH_STARTUP_TRACE_FILE";
 
 /**
- * R138 D2 (242-DO): decide whether an inner `session.close` failure is ONLY the benign race where
- * the target process already exited before Windows `taskkill.exe /PID <pid> /T /F` ran.
+ * R138 D2 + r2 (242-DO): decide whether an inner `session.close` failure is ONLY the benign race
+ * where the target PID no longer exists when Windows `taskkill.exe /PID <pid> /T /F` runs.
  *
- * Why this lives in the plugin: @getpaseo/plugin@0.22.4 `terminateWindowsTree`
- * (node_modules/@getpaseo/plugin/dist/server/process.js:313-333) retries bare exit code 1 and
- * treats code 128 as already-gone, but propagates a taskkill "process not found" failure reported
- * with exit code 255. The SDK surfaces it as `request.failed` for the host close request while the
- * already-exited child can never emit `session.closed`, so the wrapper must normalize exactly this
- * case for `owner.kind === "close"` only.
+ * The real @getpaseo/plugin@0.22.4 `terminateWindowsTree` (dist/server/process.js:313-333) lets a
+ * taskkill exit failure escape; connection.js:269-275 then emits `request.failed` WITHOUT calling
+ * `state.retireSession`. The wrapper uses this predicate only for `owner.kind === "close"`, and on
+ * a true result drives an internal SDK `session.close` retry so the real SDK removes its registry
+ * entry before the host close is completed (never merely faking the host-visible outcome).
  *
- * This predicate is deliberately narrow and fail-closed:
- * - positive evidence is REQUIRED: explicit exit code 255 from taskkill, or a taskkill/Windows
- *   "process not found" / "no running instance of the task" message (English or localized zh-CN);
- * - ANY permission/denial signal (Access is denied, ERROR_ACCESS_DENIED, EPERM/EACCES, permission
- *   denied, operation not permitted, Chinese denial texts) rejects;
- * - ANY timeout/kill signal (ETIMEDOUT, timed out, timeout, killed, SIGTERM/SIGKILL, aborted)
- *   rejects;
- * - ANY still-alive signal (still running/alive, did not terminate, failed to terminate, not
- *   terminated, Chinese still-running text) rejects;
- * - generic failures, other exit codes, non-taskkill errors and malformed inputs reject.
- * Callers must only use this for a host `session.close` request; every other request kind keeps
- * raw failure reporting unchanged.
+ * r2 fail-closed contract (after independent review proved the r1 heuristic over-accepted):
+ * - `taskkill(.exe)` command context is mandatory; a standalone "not found" / "process not found"
+ *   wording, `/PID` alone, or any non-taskkill error is NEVER benign;
+ * - the message must positively state PID nonexistence in EXACT known taskkill semantics:
+ *   `ERROR: The process "<pid>" not found.` / `The process with PID <n> ... was not found`, or the
+ *   documented `Reason: There is no running instance of the task.`, or the exact zh-CN localized
+ *   `错误: 没有找到进程 "<pid>"。`, or a structured/text known taskkill not-found exit code 128;
+ * - a bare exit code 255 (text or structured `.code`) is NOT proof of a gone PID and never enough;
+ * - any structured `.code` outside the known gone codes {128, 255, "ESRCH"} rejects (e.g. code "1"
+ *   or "EPERM" contradicting the phrasing);
+ * - localized or English permission denial (Accès refusé / Zugriff verweigert / アクセスが拒否されました
+ *   / 拒绝访问 / Access is denied / ERROR_ACCESS_DENIED / EPERM / EACCES ...), invalid argument or
+ *   option, timeout/kill and still-alive signals all reject regardless of a 255 nearby;
+ * - generic/empty/malformed/hostile-getter inputs fail closed.
  */
 export function isBenignTaskkillAlreadyExitedError(error: unknown): boolean {
   let text = "";
@@ -97,47 +98,91 @@ export function isBenignTaskkillAlreadyExitedError(error: unknown): boolean {
       return false;
     }
   } catch {
-    // Hostile getters/proxies fail closed: never normalized as benign.
     return false;
   }
   if (!text.trim()) return false;
 
-  const mentionsTaskkill = /\btaskkill(?:\.exe)?\b/i.test(text) || /\/PID\s+\d+/i.test(text);
-  // Positive evidence vocabulary (checked before the ambiguous-termination gate below).
-  const windowsNoRunningInstance =
-    /\bthe\s+process(?:\s+"[^"]*")?(?:\s+with\s+PID\s+\d+)?\s+(?:was\s+|is\s+)?not\s+found\b/i.test(text) ||
-    /\bprocess(?:\s+"[^"]*")?\s+(?:was\s+|is\s+)?not\s+found\b/i.test(text) ||
-    /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\b/i.test(text) ||
-    /没有找到(?:该)?进程|找不到(?:该)?进程|进程(?:"[^"]*"|\s*\d+)?\s*(?:不存在|未找到)|没有正在运行的实例|没有运行中的实例/.test(text);
-  const genericNoProcess = /\bno\s+such\s+process\b|\bno\s+running\s+instance\b/i.test(text) && mentionsTaskkill;
-  const processNotFound = windowsNoRunningInstance || genericNoProcess;
+  // The failure must come from the taskkill command itself (not a generic process/session error).
+  const mentionsTaskkill = /\btaskkill(?:\.exe)?\b/i.test(text);
+  if (!mentionsTaskkill) return false;
 
-  // Negative gates first: permission denial, timeout/kill, or process-still-alive always win.
+  const rawCode = structuredCode === undefined || structuredCode === null ? "" : String(structuredCode).trim().toUpperCase();
+  const hasStructuredCode = rawCode.length > 0;
+  const KNOWN_GONE_CODES = new Set(["128", "255", "ESRCH"]);
+  if (hasStructuredCode && !KNOWN_GONE_CODES.has(rawCode)) return false;
+
+  // Exact positive taskkill PID-not-found semantics only.
+  const exactPidNotFound =
+    /\bthe\s+process\s+(?:"[^"]+"|\d+|with\s+PID\s+\d+)\s+(?:was\s+|is\s+)?not\s+found\.?/i.test(text) ||
+    /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\.?/i.test(text) ||
+    /(?:错误|錯誤)\s*[:：]\s*没有找到进程\s*"[^"]+"\s*[。.]?/.test(text);
+  const exactNoRunningInstance = /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\.?/i.test(text);
+  const known128 =
+    rawCode === "128" ||
+    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:code\s+|status\s+)?128|code\s*[=:]?\s*128|status\s*[=:]?\s*128)\b/i.test(text);
+
   const DENIAL_RE =
-    /\b(?:access\s+(?:is\s+)?denied|access_denied|error_access_denied|eperm|eacces)\b|permission\s+denied|operation\s+not\s+permitted|not\s+permitted|elevation\s+(?:is\s+)?required|requires?\s+elevation|拒绝访问|访问被拒绝|权限不足|没有权限|需要管理员/i;
-  const TIMEOUT_KILL_RE = /\b(?:etimedout|timed?\s*out|timeout|killed|sigterm|sigkill|aborted|abort)\b|超时/i;
+    /\b(?:access\s+(?:is\s+)?denied|access_denied|error_access_denied|eperm|eacces)\b|permission\s+denied|operation\s+not\s+permitted|not\s+permitted|elevation\s+(?:is\s+)?required|requires?\s+elevation|acc[eè]s\s+(?:est\s+)?refus[eé]|autorisation\s+refus[eé]e|zugriff\s+(?:wurde\s+)?verweigert|zugriff\s+nicht\s+m[oö]glich|アクセスが拒否|アクセスは拒否|アクセス権がありません|acceso\s+denegado|accesso\s+negato|acesso\s+negado|доступ\s+запрещ[её]н|拒绝访问|访问被拒绝|权限不足|没有权限|需要管理员|拒絕訪問|權限不足|沒有權限/i;
+  const TIMEOUT_KILL_RE = /\b(?:etimedout|timed?\s*out|timeout|killed|sigterm|sigkill|aborted|abort)\b|超时|超時|タイムアウト|zeitüberschreitung|d[eé]lai\s+d[eé]pass[eé]/i;
+  const INVALID_OPTION_RE =
+    /\binvalid\s+(?:argument|option)|unknown\s+option|not\s+recognized|无效参数|無效參數|无效选项|ung[uü]ltig(?:es|er|e)?\s+(?:argument|option)|argument\s+non\s+valide|option\s+non\s+valide|引数が無効|不正な引数|オプションが無効/i;
   const STILL_ALIVE_RE =
-    /\b(?:still\s+(?:running|alive|active|exists?|present)|remains?\s+(?:running|alive|active)|did\s+not\s+(?:terminate|exit)|has\s+not\s+(?:terminated|exited)|failed\s+to\s+(?:terminate|kill)|could\s+not\s+(?:terminate|kill)|unable\s+to\s+(?:terminate|kill)|not\s+terminated)\b|仍在运行|仍然存活|仍存活|未(?:能)?终止|没有终止/i;
-  // "could not be terminated" is the exact Windows text for BOTH an access-denied failure and a
-  // benign no-running-instance race; it is only acceptable when paired with an explicit
-  // no-running-instance/not-found reason (and no denial/timeout/alive signal).
+    /\b(?:still\s+(?:running|alive|active|exists?|present)|remains?\s+(?:running|alive|active)|did\s+not\s+(?:terminate|exit)|has\s+not\s+(?:terminated|exited)|failed\s+to\s+(?:terminate|kill)|could\s+not\s+(?:terminate|kill)|unable\s+to\s+(?:terminate|kill)|not\s+terminated)\b|仍在运行|仍然存活|仍存活|未(?:能)?终止|没有终止|実行中のまま|まだ実行中|noch\s+ausgeführt|toujours\s+en\s+cours/i;
   const ambiguousTerminated = /\bcould\s+not\s+be\s+terminated\b|\bwas\s+not\s+terminated\b/i.test(text);
   if (
     DENIAL_RE.test(text) ||
     TIMEOUT_KILL_RE.test(text) ||
+    INVALID_OPTION_RE.test(text) ||
     STILL_ALIVE_RE.test(text) ||
-    (ambiguousTerminated && !windowsNoRunningInstance)
+    (ambiguousTerminated && !exactNoRunningInstance)
   ) {
     return false;
   }
 
-  const explicit255 =
-    structuredCode === 255 ||
-    structuredCode === "255" ||
-    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:code\s+|status\s+)?255|code\s*[=:]?\s*255|status\s*[=:]?\s*255)\b/i.test(text);
+  if (exactPidNotFound || exactNoRunningInstance) return true;
+  // A known taskkill not-found exit code 128 is acceptable only in taskkill context with no
+  // negative signal above; bare/generic 255 never qualifies without positive PID-not-found text.
+  if (!known128) return false;
+  // Exit code 128 alone is only trusted when the message does not carry a separate error body
+  // (localized denial/invalid-option bodies in unknown locales fail closed).
+  return !/\b(?:error|erreur|fehler)\b|错误|錯誤|エラー/i.test(text);
+}
 
-  if (explicit255 && (mentionsTaskkill || processNotFound)) return true;
-  return processNotFound;
+/**
+ * R138 r2 D2: turn any thrown value / structured ProviderError (`{message, code?, diagnostic?}`)
+ * into a readable reason string. Never returns `[object Object]` for plain structured errors; the
+ * caller still runs the result through redaction/log sanitizers before logging or showing it.
+ */
+export function providerErrorReasonText(error: unknown): string {
+  try {
+    if (typeof error === "string") return error;
+    if (error instanceof Error) return error.message;
+    if (error && typeof error === "object") {
+      const candidate = error as { message?: unknown; code?: unknown; diagnostic?: unknown; stderr?: unknown };
+      const message = typeof candidate.message === "string" ? candidate.message.trim() : "";
+      const code =
+        typeof candidate.code === "string" || typeof candidate.code === "number" ? String(candidate.code).trim() : "";
+      const diagnostic = typeof candidate.diagnostic === "string" ? candidate.diagnostic.trim() : "";
+      const stderr = typeof candidate.stderr === "string" ? candidate.stderr.trim() : "";
+      const parts: string[] = [];
+      if (message) parts.push(message);
+      else if (diagnostic) parts.push(diagnostic);
+      else if (stderr) parts.push(stderr);
+      if (code && !parts.some((part) => part.includes(code))) parts.push(`code=${code}`);
+      if (diagnostic && diagnostic !== message && !parts.includes(diagnostic)) parts.push(diagnostic);
+      if (parts.length > 0) return parts.join(" | ");
+      try {
+        const serialized = JSON.stringify(error);
+        if (serialized && serialized !== "{}") return serialized;
+      } catch {
+        // Fall through to fixed text below.
+      }
+      return "unknown structured error";
+    }
+    return error === undefined || error === null ? "unknown error" : String(error);
+  } catch {
+    return "unreadable error";
+  }
 }
 
 export interface ManagedDshProviderOptions {
@@ -462,14 +507,32 @@ interface SessionRecord {
 interface RequestOwner {
   sessionId: string;
   routeToken: string;
-  kind: "open" | "configure" | "close" | "interrupt" | "auto-close" | "transient";
+  kind: "open" | "configure" | "close" | "interrupt" | "auto-close" | "transient" | "close-retire";
   /** Already settled locally (e.g. failed on session.closed); a late inner terminal must be swallowed. */
   settled?: boolean;
+}
+
+/**
+ * R138 r2 D2: bookkeeping for driving a real inner SDK `session.close` retry after the first close
+ * operation failed with a benign taskkill already-exited error. The host close request stays
+ * pending (owner kind "close") until the SDK actually retires the session; the internal retry id is
+ * owned as kind "close-retire" and is never forwarded to the host.
+ */
+interface CloseRetireState {
+  readonly record: SessionRecord;
+  readonly originalRequestId: string;
+  retryRequestId: string | null;
+  attempts: number;
+  timer: TimerHandle | null;
 }
 
 // Bounded backoff for the auto-close send: right after opened/ready the inner SDK may briefly
 // still reject session.close with "Unknown session" while it finishes registering the session.
 const AUTO_CLOSE_RETRY_DELAYS_MS: readonly number[] = [100, 150, 200, 300, 400];
+// R138 r2 D2: bounded retries that drive the real SDK `state.sessions` retire after the first close
+// operation failed with an already-exited taskkill race (child exit status may settle one tick
+// later). Delays are per next attempt; giving up surfaces an explicit failure, never fake success.
+const SDK_CLOSE_RETIRE_RETRY_DELAYS_MS: readonly number[] = [0, 15, 30, 60, 120, 250];
 
 const AUTO_ACCEPT_KEY = "auto_accept";
 
@@ -1059,6 +1122,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const awaitingCloseById = new Map<string, SessionRecord>();
       const requestRegistry = new Map<string, RequestOwner>();
       const promptRegistry = new Map<string, { sessionId: string; routeToken: string }>();
+      // R138 r2 D2: internal SDK-retire attempts keyed by their swallowed requestId.
+      const closeRetireByRequestId = new Map<string, CloseRetireState>();
+      const closeRetireByRecord = new Map<SessionRecord, CloseRetireState>();
       const transientRequests = new Set<string>();
       const generationCounterBySession = new Map<string, number>();
       const pendingCleanups = new Set<Promise<void>>();
@@ -1068,6 +1134,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // reopen is not blocked) and swept by close()'s finishCleanup after the bounded inner-close
       // race. Without this set the deferred Layer A trigger was lost and residue leaked forever.
       const pendingTerminalCleanups = new Set<SessionRecord>();
+      // R138 r2 D4: records whose inner runtime terminated could NOT yet be confirmed (open budget
+      // timeout with auto-close still pending / generic auto-close retirement). Their pinned
+      // secrets must stay retained so a late inner event is still redacted; they are released when
+      // the confirming session.closed arrives or, at the latest, when the outer connection closes.
+      const pendingSecretReleaseRecords = new Set<SessionRecord>();
       const ephemeralCleaner = createEphemeralDshCleaner();
       const listeners = new Set<(event: ProviderEvent) => void>();
       let closed = false;
@@ -1123,6 +1194,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       // of a supplier therefore cannot strip protection from an already-pinned route before it is
       // truly released; after the last route is gone the retired values disappear from both sets.
       const releaseRecordPinnedSecrets = (record: SessionRecord): void => {
+        pendingSecretReleaseRecords.delete(record);
         const release = record.pinnedSecretsRelease;
         if (!release) return;
         record.pinnedSecretsRelease = null;
@@ -1726,7 +1798,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         for (const [reqId, owner] of requestRegistry) {
           if (owner.routeToken !== routeToken) continue;
           if (owner.settled) continue;
-          if (keepClose && (owner.kind === "close" || owner.kind === "auto-close")) continue;
+          if (keepClose && (owner.kind === "close" || owner.kind === "close-retire" || owner.kind === "auto-close")) continue;
           requestRegistry.delete(reqId);
         }
         for (const [cmid, owner] of promptRegistry) {
@@ -1857,6 +1929,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         // R96 hardening (R1/R2/R3): terminal startup accounting + trace retry happen for every
         // confirmed close (including opens aborted by session.closed / session.runtime_failed).
         const finishedPerf = performance.now();
+        const retireState = closeRetireByRecord.get(record);
+        if (retireState) clearCloseRetireTimer(retireState);
         record.releaseOpenSendGate();
         finalizeGenerationStartup(record, terminalStartupOutcome(record), finishedPerf);
         clearRecordTimers(record);
@@ -1877,31 +1951,108 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         releaseRecordPinnedSecrets(record);
       };
 
-      /**
-       * R138 D2: the inner SDK confirmed that the child was already gone when it tried to close
-       * the process tree (owner.kind === "close" only). Normalize that one benign failure to the
-       * same host-visible outcome as a successful close: confirm the generation closed (emit a
-       * synthetic session.closed, wake reopen waiters, unregister proxy routes, remove the patch
-       * file, schedule ephemeral cleanup, release pinned secrets) and complete the host request.
-       * Never called for permission/timeout/still-alive/non-255 failures.
-       */
-      const settleBenignTaskkillClose = (record: SessionRecord | null, requestId: string, rawError: unknown): void => {
-        const reason = oneLine(
-          sanitizeLogText(
-            redactSessionErrorText(rawError instanceof Error ? rawError.message : typeof rawError === "string" ? rawError : String(rawError ?? "")),
-            500,
-          ),
-          240,
-        );
-        console.info(
-          `[dsh-orchestrator] Inner session.close target already exited (taskkill already-gone) for session ${record?.sessionId ?? "unknown"}; normalizing to closed: ${reason}`,
-        );
-        if (record) {
-          confirmGenerationClosed(record, { type: "session.closed", sessionId: record.sessionId });
+      // ---- R138 r2 D2: real SDK session retirement after a benign taskkill already-exited race ----
+      const sanitizedErrorReason = (rawError: unknown, cap = 500): string =>
+        oneLine(sanitizeLogText(redactSessionErrorText(providerErrorReasonText(rawError)), cap), cap);
+      const clearCloseRetireTimer = (state: CloseRetireState): void => {
+        if (!state.timer) return;
+        clearTimeout(state.timer);
+        state.timer = null;
+      };
+      const forgetCloseRetireState = (state: CloseRetireState): void => {
+        clearCloseRetireTimer(state);
+        if (state.retryRequestId) {
+          closeRetireByRequestId.delete(state.retryRequestId);
+          requestRegistry.delete(state.retryRequestId);
+          state.retryRequestId = null;
         }
-        requestRegistry.delete(requestId);
-        record?.pendingCloseRequestIds.delete(requestId);
-        completeRequest(requestId);
+        if (closeRetireByRecord.get(state.record) === state) closeRetireByRecord.delete(state.record);
+      };
+      const failSdkCloseRetire = (state: CloseRetireState, rawError: unknown): void => {
+        forgetCloseRetireState(state);
+        const record = state.record;
+        const originalRequestId = state.originalRequestId;
+        const reason = sanitizedErrorReason(rawError, 500);
+        console.warn(`[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${reason}`);
+        requestRegistry.delete(originalRequestId);
+        record.pendingCloseRequestIds.delete(originalRequestId);
+        failRequest(originalRequestId, redactSessionErrorText(providerErrorReasonText(rawError)));
+      };
+      const scheduleCloseRetireAttempt = (state: CloseRetireState, delayIndex: number): void => {
+        clearCloseRetireTimer(state);
+        const delayMs = SDK_CLOSE_RETIRE_RETRY_DELAYS_MS[Math.min(delayIndex, SDK_CLOSE_RETIRE_RETRY_DELAYS_MS.length - 1)] ?? 0;
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          if (closed) {
+            forgetCloseRetireState(state);
+            return;
+          }
+          if (state.record.phase === "closed" || awaitingCloseById.get(state.record.sessionId) !== state.record) {
+            // Out-of-band confirmation already retired this generation; finish the host close
+            // request once and never send a stale internal close to a removed SDK session.
+            forgetCloseRetireState(state);
+            const original = state.originalRequestId;
+            if (requestRegistry.has(original)) {
+              requestRegistry.delete(original);
+              state.record.pendingCloseRequestIds.delete(original);
+              completeRequest(original);
+            }
+            return;
+          }
+          const inner = activeInner;
+          if (!inner) {
+            failSdkCloseRetire(state, new Error("inner connection unavailable while retiring the closed session"));
+            return;
+          }
+          state.attempts = delayIndex + 1;
+          const retryRequestId = `dsh-orch-retire-close-${randomUUID()}`;
+          state.retryRequestId = retryRequestId;
+          closeRetireByRequestId.set(retryRequestId, state);
+          requestRegistry.set(retryRequestId, {
+            sessionId: state.record.sessionId,
+            routeToken: state.record.routeToken,
+            kind: "close-retire",
+          });
+          Promise.resolve()
+            .then(() => inner.send({ type: "session.close", requestId: retryRequestId, sessionId: state.record.sessionId }))
+            .catch((err) => onCloseRetireFailure(state, retryRequestId, err));
+        }, Math.max(0, delayMs));
+        state.timer.unref?.();
+      };
+      const onCloseRetireFailure = (state: CloseRetireState, retryRequestId: string, rawError: unknown): void => {
+        if (state.retryRequestId !== retryRequestId) return;
+        state.retryRequestId = null;
+        closeRetireByRequestId.delete(retryRequestId);
+        requestRegistry.delete(retryRequestId);
+        if (isBenignTaskkillAlreadyExitedError(rawError) && state.attempts < SDK_CLOSE_RETIRE_RETRY_DELAYS_MS.length) {
+          scheduleCloseRetireAttempt(state, state.attempts);
+          return;
+        }
+        failSdkCloseRetire(state, rawError);
+      };
+      const beginSdkCloseRetire = (record: SessionRecord | null, originalRequestId: string, rawError: unknown): void => {
+        // Only the host close request path (owner.kind === "close") reaches here. The wrapper does
+        // NOT confirm yet: a real SDK session that failed before state.retireSession is still in
+        // inner state.sessions, so a same-id reopen would collide with "Session already exists".
+        if (!record) {
+          requestRegistry.delete(originalRequestId);
+          completeRequest(originalRequestId);
+          return;
+        }
+        if (closeRetireByRecord.has(record)) return; // already driving the SDK retry
+        const state: CloseRetireState = {
+          record,
+          originalRequestId,
+          retryRequestId: null,
+          attempts: 0,
+          timer: null,
+        };
+        closeRetireByRecord.set(record, state);
+        const reason = sanitizedErrorReason(rawError, 260);
+        console.info(
+          `[dsh-orchestrator] Inner session.close target already exited (taskkill already-gone) for session ${record.sessionId}; driving SDK session retirement before completing close: ${reason}`,
+        );
+        scheduleCloseRetireAttempt(state, 0);
       };
 
       /** Open failed before/at dispatch: settle parked + pending, release, remove. */
@@ -1926,7 +2077,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, message);
         logSessionOpenFailed(record, message);
-        releaseRecordPinnedSecrets(record);
+        // R138 r2 D4: only a failure that never dispatched a live inner session may release pins
+        // here (pre-dispatch / synchronous send rejection). When `deferEphemeralCleanup` is set the
+        // budget timer has already started auto-close for a dispatched generation whose inner exit
+        // is still unconfirmed: keep the old secrets pinned until confirmGenerationClosed/close().
+        if (!deferEphemeralCleanup) releaseRecordPinnedSecrets(record);
       };
 
       /**
@@ -1994,7 +2149,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         deleteRegistryForToken(record.routeToken, false);
         removeRecordMaps(record);
         wakeCloseWaiters(record, false, "连接已关闭");
-        releaseRecordPinnedSecrets(record);
+        // Connection close releases through finishCleanup; a budget-timeout auto-close record that
+        // resumes here is still unconfirmed, so retain its pins for late events/close cleanup.
+        if (record.pinnedSecretsRelease) pendingSecretReleaseRecords.add(record);
       };
 
       // ---- internal auto-close of a canceled opening (bounded retry, owned by the record) ----
@@ -2029,7 +2186,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (record.ephemeral && !record.ephemeralCleaned) pendingTerminalCleanups.add(record);
         releaseRecordResources(record, false);
         wakeCloseWaiters(record, false, reason);
-        releaseRecordPinnedSecrets(record);
+        // Unconfirmed child exit: never drop the old-key protection until the SDK confirms the
+        // session closed (late session.closed path) or the outer connection closes.
+        if (record.pinnedSecretsRelease) pendingSecretReleaseRecords.add(record);
       };
 
       const attemptAutoClose = (record: SessionRecord, attempt: number) => {
@@ -2303,6 +2462,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           // 待关闭代次或当前代次；确认后即移除并唤醒重开。无法归属的 closed 一律吞掉并记日志。
           const record = awaitingCloseById.get(event.sessionId) ?? sessionsById.get(event.sessionId);
           if (!record) {
+            // R138 r2 D4: an unconfirmed retired record may have had its child die later; this
+            // real session.closed is the confirmation that lets its pinned secrets be released.
+            const retired = [...pendingSecretReleaseRecords].find((candidate) => candidate.sessionId === event.sessionId);
+            if (retired) releaseRecordPinnedSecrets(retired);
             console.warn(`[dsh-orchestrator] swallowed unattributable session.closed for ${event.sessionId}`);
             return;
           }
@@ -2333,6 +2496,28 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           if (owner.settled) {
             requestRegistry.delete(event.requestId);
             return; // already settled locally; swallow late inner terminal (I3)
+          }
+          if (owner.kind === "close-retire") {
+            // R138 r2 D2: the real SDK completed the internal retry close: state.retireSession ran,
+            // session.closed was already delivered (handleInnerEvent above), and the host close is
+            // completed here exactly once with the ORIGINAL requestId. Internal id never leaks.
+            requestRegistry.delete(event.requestId);
+            const state = closeRetireByRequestId.get(event.requestId);
+            if (state) {
+              clearCloseRetireTimer(state);
+              closeRetireByRequestId.delete(event.requestId);
+              if (state.retryRequestId === event.requestId) state.retryRequestId = null;
+              if (closeRetireByRecord.get(state.record) === state) closeRetireByRecord.delete(state.record);
+              const record = state.record;
+              if (awaitingCloseById.get(record.sessionId) === record) {
+                confirmGenerationClosed(record, { type: "session.closed", sessionId: record.sessionId });
+              }
+              const originalRequestId = state.originalRequestId;
+              requestRegistry.delete(originalRequestId);
+              record.pendingCloseRequestIds.delete(originalRequestId);
+              completeRequest(originalRequestId);
+            }
+            return;
           }
           if (owner.kind === "auto-close") {
             requestRegistry.delete(event.requestId);
@@ -2442,6 +2627,14 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             }
             return; // already settled locally; swallow late inner terminal (I3)
           }
+          if (owner.kind === "close-retire") {
+            // R138 r2 D2: the internal SDK retire retry itself failed. Retry only on the same
+            // strict benign already-exited evidence; anything else surfaces explicit failure.
+            const state = closeRetireByRequestId.get(event.requestId);
+            if (state) onCloseRetireFailure(state, event.requestId, event.error);
+            else requestRegistry.delete(event.requestId);
+            return;
+          }
           if (owner.kind === "auto-close") {
             requestRegistry.delete(event.requestId);
             const record = recordForToken(owner.sessionId, owner.routeToken);
@@ -2486,16 +2679,16 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           }
           if (owner.kind === "close") {
             if (isBenignTaskkillAlreadyExitedError(event.error)) {
-              // R138 D2: only host close failures that are explicitly an already-exited taskkill
-              // race converge to closed here; every other error keeps the explicit failure path.
-              settleBenignTaskkillClose(record, event.requestId, event.error);
+              // R138 D2 + r2: only host close failures with certain taskkill PID-not-found
+              // semantics enter the real SDK retire retry; every other error stays explicit.
+              beginSdkCloseRetire(record, event.requestId, event.error);
               return;
             }
             requestRegistry.delete(event.requestId);
             record?.pendingCloseRequestIds.delete(event.requestId);
             if (record) {
               console.warn(
-                `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${oneLine(sanitizeLogText(redactSessionErrorText(event.error?.message ?? ""), 500), 500)}`,
+                `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${sanitizedErrorReason(event.error, 500)}`,
               );
             }
             emitToAll(event);
@@ -2922,15 +3115,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             await inner.send(input);
           } catch (err) {
             if (isBenignTaskkillAlreadyExitedError(err)) {
-              // R138 D2: a direct send rejection from the same already-exited taskkill race is
-              // also only normalized on the owner.kind === "close" path.
-              settleBenignTaskkillClose(record, input.requestId, err);
+              // R138 D2 + r2: a direct send rejection from the same already-exited taskkill race
+              // also drives the real SDK retire before the host close completes.
+              beginSdkCloseRetire(record, input.requestId, err);
               return;
             }
             // Keep the record awaiting a late session.closed; settle the host close once as failed.
             record.pendingCloseRequestIds.delete(input.requestId);
             requestRegistry.delete(input.requestId);
-            const msg = errorMessage(err);
+            const msg = redactSessionErrorText(providerErrorReasonText(err));
             console.warn(
               `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${oneLine(sanitizeLogText(msg, 500), 500)}`,
             );
@@ -3571,6 +3764,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
       const close = async (): Promise<void> => {
         if (closed) return;
         closed = true;
+        // R138 r2 D2: stop any in-flight internal SDK-retire timers/registry entries; the original
+        // host close request is settled by the connection-close sweep below.
+        for (const state of [...closeRetireByRecord.values()]) forgetCloseRetireState(state);
+        closeRetireByRecord.clear();
+        closeRetireByRequestId.clear();
         // R96 hardening (R1/R2): delete every known session/probe trace path immediately, even
         // while a prewarm probe or an opening child is still pending. Paths stay in the connection
         // set so finishCleanup and a late probe settle retry idempotently for late launcher writes.
@@ -3648,6 +3846,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             removeRecordMaps(record);
             releaseRecordPinnedSecrets(record);
           }
+          for (const record of [...pendingSecretReleaseRecords]) {
+            releaseRecordPinnedSecrets(record);
+          }
+          pendingSecretReleaseRecords.clear();
           sessionsById.clear();
           awaitingCloseById.clear();
           pendingTerminalCleanups.clear();
