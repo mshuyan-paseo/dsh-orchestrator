@@ -524,6 +524,8 @@ interface CloseRetireState {
   retryRequestId: string | null;
   attempts: number;
   timer: TimerHandle | null;
+  /** R138 r3 F1: original host close already answered once (completed/failed); never duplicate it. */
+  hostCompleted: boolean;
 }
 
 // Bounded backoff for the auto-close send: right after opened/ready the inner SDK may briefly
@@ -1221,7 +1223,9 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         // 派单 144-A：动态供应商密钥原值精确替换 + 共享模块统一脱敏（路径/凭据/邮箱）；不再保留本地 sk- 正则。
         return preserveDiagnosticCodes(message, redactSecretFromError(message, undefined, [...storeSecrets, ...proxyPinned]));
       };
-      const errorMessage = (err: unknown): string => redactSessionErrorText(err instanceof Error ? err.message : String(err));
+        // R138 r3: structured ProviderError objects must produce a readable redacted reason, never
+        // `[object Object]`, across every legacy errorMessage() log/error call site (incl. auto-close).
+        const errorMessage = (err: unknown): string => redactSessionErrorText(providerErrorReasonText(err));
 
       const closeInnerOnce = (inner: ProviderConnection): Promise<void> => {
         if (!innerClosePromise) {
@@ -1949,6 +1953,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         logSessionClosed(record, cause);
         if (forwardEvent) emitToAll(forwardEvent);
         releaseRecordPinnedSecrets(record);
+        if (retireState) {
+          // R138 r3 F1: an out-of-band session.runtime_failed/session.closed (or the SDK retry's own
+          // session.closed) is the terminal confirmation. If the internal retry had not been sent
+          // yet (0ms timer window) the timer is now cancelled and no internal request will ever
+          // complete; answer the original host close exactly once here. Never emit an extra
+          // session.closed: the forwarded terminal above is the only one.
+          completeRetireHostCloseOnce(retireState);
+          if (retireState.retryRequestId === null) forgetCloseRetireState(retireState);
+        }
       };
 
       // ---- R138 r2 D2: real SDK session retirement after a benign taskkill already-exited race ----
@@ -1958,6 +1971,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (!state.timer) return;
         clearTimeout(state.timer);
         state.timer = null;
+      };
+      const completeRetireHostCloseOnce = (state: CloseRetireState): void => {
+        if (state.hostCompleted) return;
+        state.hostCompleted = true;
+        const record = state.record;
+        const originalRequestId = state.originalRequestId;
+        requestRegistry.delete(originalRequestId);
+        record.pendingCloseRequestIds.delete(originalRequestId);
+        completeRequest(originalRequestId);
       };
       const forgetCloseRetireState = (state: CloseRetireState): void => {
         clearCloseRetireTimer(state);
@@ -1969,6 +1991,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         if (closeRetireByRecord.get(state.record) === state) closeRetireByRecord.delete(state.record);
       };
       const failSdkCloseRetire = (state: CloseRetireState, rawError: unknown): void => {
+        if (state.hostCompleted) {
+          // Confirmed out-of-band while a retry was in flight; a late internal failure is swallowed.
+          forgetCloseRetireState(state);
+          return;
+        }
         forgetCloseRetireState(state);
         const record = state.record;
         const originalRequestId = state.originalRequestId;
@@ -1990,13 +2017,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           if (state.record.phase === "closed" || awaitingCloseById.get(state.record.sessionId) !== state.record) {
             // Out-of-band confirmation already retired this generation; finish the host close
             // request once and never send a stale internal close to a removed SDK session.
+            completeRetireHostCloseOnce(state);
             forgetCloseRetireState(state);
-            const original = state.originalRequestId;
-            if (requestRegistry.has(original)) {
-              requestRegistry.delete(original);
-              state.record.pendingCloseRequestIds.delete(original);
-              completeRequest(original);
-            }
             return;
           }
           const inner = activeInner;
@@ -2024,6 +2046,11 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         state.retryRequestId = null;
         closeRetireByRequestId.delete(retryRequestId);
         requestRegistry.delete(retryRequestId);
+        if (state.hostCompleted) {
+          // The generation was already confirmed out-of-band; swallow this late internal failure.
+          forgetCloseRetireState(state);
+          return;
+        }
         if (isBenignTaskkillAlreadyExitedError(rawError) && state.attempts < SDK_CLOSE_RETIRE_RETRY_DELAYS_MS.length) {
           scheduleCloseRetireAttempt(state, state.attempts);
           return;
@@ -2046,6 +2073,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           retryRequestId: null,
           attempts: 0,
           timer: null,
+          hostCompleted: false,
         };
         closeRetireByRecord.set(record, state);
         const reason = sanitizedErrorReason(rawError, 260);
@@ -2224,8 +2252,10 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               return;
             }
             // G2-6 (dispatch 51-B): redacted + capped single-line reason, no raw error-object dump.
+            // R138 r3: msg is structured via providerErrorReasonText + redactSessionErrorText, so
+            // plain ProviderError objects never surface as `[object Object]` on this legacy path.
             console.warn(
-              `[dsh-orchestrator] Failed to auto-close canceled opening session ${record.sessionId}: ${sanitizeLogText(errorMessage(err))}`,
+              `[dsh-orchestrator] Failed to auto-close canceled opening session ${record.sessionId}: ${oneLine(sanitizeLogText(msg, 500), 500)}`,
             );
             retireUnconfirmedAutoClose(record, "上一代次自动关闭失败");
           });
@@ -2505,17 +2535,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             const state = closeRetireByRequestId.get(event.requestId);
             if (state) {
               clearCloseRetireTimer(state);
-              closeRetireByRequestId.delete(event.requestId);
-              if (state.retryRequestId === event.requestId) state.retryRequestId = null;
-              if (closeRetireByRecord.get(state.record) === state) closeRetireByRecord.delete(state.record);
               const record = state.record;
               if (awaitingCloseById.get(record.sessionId) === record) {
                 confirmGenerationClosed(record, { type: "session.closed", sessionId: record.sessionId });
               }
-              const originalRequestId = state.originalRequestId;
-              requestRegistry.delete(originalRequestId);
-              record.pendingCloseRequestIds.delete(originalRequestId);
-              completeRequest(originalRequestId);
+              // confirmGenerationClosed normally already completed the original host close (and
+              // skipped cleanup while retryRequestId was in flight); complete is idempotent here
+              // and forget removes the internal owner/maps so the id can never leak.
+              completeRetireHostCloseOnce(state);
+              forgetCloseRetireState(state);
             }
             return;
           }

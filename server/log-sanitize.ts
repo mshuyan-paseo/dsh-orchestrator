@@ -153,9 +153,17 @@ const DIAGNOSTIC_TOKEN_RE = /\b[A-Z][A-Z0-9_]{2,}\b/g;
 // public constant there would re-expose a prefix of the credential the redactor just masked.
 const CREDENTIAL_ASSIGNMENT_KEY_RE =
   /(?:api[-_.]?key|apikey|access[-_.]?key|secret|password|passwd|pwd|passphrase|token|authorization|cookie|credential|private[-_.]?key|signing[-_.]?key|encryption[-_.]?key|signature|bearer|密钥|密码|口令|令牌|凭据|授权)/i;
-const CREDENTIAL_VALUE_SKIP_RE = /[\s"'`\\]/;
+// R138 r3: wrappers (quotes + (), [], {}, <>) around a credential value do not end its value context.
+const CREDENTIAL_VALUE_SKIP_RE = /[\s"'`\\()[\]{}<>]/;
 const CREDENTIAL_KEY_CHAR_RE = /[A-Za-z0-9_.\-@\u4e00-\u9fff]/;
 const AUTH_SCHEME_AT_END_RE = /\b(?:bearer|basic|digest|token|negotiate|apikey|api-key)\s*$/i;
+// R138 r3: Cookie continuation pairs after `;` remain inside the Cookie credential value.
+const COOKIE_HEADER_CONTINUATION_RE = /(?:^|[^A-Za-z0-9_-])(?:cookie|set[-_.]?cookie)\s*[:=][^\r\n]*;[ \t]*[^;\r\n]*$/i;
+// R138 r3: any element of a JSON array assigned to a credential key (e.g. {"password":["ERR_..."]}).
+const CREDENTIAL_JSON_ARRAY_PREFIX_RE = new RegExp(
+  `["']?${CREDENTIAL_ASSIGNMENT_KEY_RE.source}["']?\\s*:\\s*\\[[^\\]]*$`,
+  "i",
+);
 const DIAGNOSTIC_LEFT_DELIMITER_RE = /[\s[({<'"`\\,;:=：＝]/;
 const DIAGNOSTIC_RIGHT_DELIMITER_RE = /[\s\])}>'"`\\,;!?。；，、]/;
 
@@ -174,6 +182,8 @@ function isDiagnosticBoundary(raw: string, start: number, end: number): boolean 
 }
 
 function isCredentialAssignmentValue(raw: string, tokenStart: number): boolean {
+  const prefix = raw.slice(0, tokenStart);
+  if (COOKIE_HEADER_CONTINUATION_RE.test(prefix) || CREDENTIAL_JSON_ARRAY_PREFIX_RE.test(prefix)) return true;
   let i = tokenStart - 1;
   while (i >= 0 && CREDENTIAL_VALUE_SKIP_RE.test(raw[i]!)) i -= 1;
   let authScheme = false;
@@ -205,8 +215,9 @@ function isCredentialAssignmentValue(raw: string, tokenStart: number): boolean {
  * 标准诊断码并补回；绝不按 `ERR_*` 形状回捞任意原文，更不恢复任何路径、密钥或邮箱。
  * R138 r2：raw 自由文本还必须是独立诊断 token（严格边界）且不处于凭据赋值值段（api-key /
  * password / token / secret / authorization / cookie 等 =/: 后的值，含 Bearer/Basic 等 scheme），
- * 防止凭据借白名单回填前缀。结构化 Error 的 `.code` 同样只接受白名单精确值。读取原始对象字段
- * 时失败关闭（不补回）。
+ * 防止凭据借白名单回填前缀。r3：括号/方括号/花括号包裹的凭据值、Cookie `;` 续项及 JSON 数组
+ * 凭据元素仍归入凭据值上下文排除。结构化 Error 的 `.code` 同样只接受白名单精确值。读取原始
+ * 对象字段时失败关闭（不补回）。
  */
 export function preserveDiagnosticCodes(original: unknown, redacted: string): string {
   let clean = redacted;

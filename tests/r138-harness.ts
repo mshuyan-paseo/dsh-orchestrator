@@ -137,6 +137,12 @@ export interface FaithfulSdkInnerOptions {
   /** Number of initial session.close send() calls rejected directly (pre-operation send failure). */
   rejectCloseSends?: number;
   rejectCloseMessage?: string;
+  /**
+   * R138 r3 F1: invoked synchronously right after a failed close operation emitted request.failed
+   * (so wrapper state for the failed close already exists), allowing an out-of-band terminal event
+   * to be injected before a 0ms internal retire timer fires.
+   */
+  afterCloseFailure?: (fake: FaithfulSdkInner) => void;
 }
 
 export interface FaithfulSdkInner extends FakeInner {
@@ -163,6 +169,7 @@ export const makeFaithfulSdkInner = (options: FaithfulSdkInnerOptions = {}): Fai
   let rejectsRemaining = options.rejectCloseSends ?? 0;
   let closes = 0;
   let closeAttempts = 0;
+  let fake!: FaithfulSdkInner;
   const emit = (event: ProviderEvent): void => {
     for (const listener of Array.from(listeners)) listener(event);
   };
@@ -189,6 +196,7 @@ export const makeFaithfulSdkInner = (options: FaithfulSdkInnerOptions = {}): Fai
           if (failure !== null) {
             // Mirrors dispatch(): throw escapes before state.retireSession; registry entry stays.
             emit({ type: "request.failed", requestId: input.requestId, error: { message: failure } });
+            options.afterCloseFailure?.(fake);
             return;
           }
           sessions.delete(input.sessionId);
@@ -208,7 +216,7 @@ export const makeFaithfulSdkInner = (options: FaithfulSdkInnerOptions = {}): Fai
       sessions.clear();
     },
   };
-  return {
+  fake = {
     inner,
     sent,
     emit,
@@ -216,6 +224,7 @@ export const makeFaithfulSdkInner = (options: FaithfulSdkInnerOptions = {}): Fai
     sessionsSnapshot: () => [...sessions],
     closeAttempts: () => closeAttempts,
   };
+  return fake;
 };
 
 export const connectR138Managed = (provider: ProviderRegistration): Promise<ProviderConnection> =>
