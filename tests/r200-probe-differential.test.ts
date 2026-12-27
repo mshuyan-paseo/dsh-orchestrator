@@ -434,3 +434,166 @@ test("R200 probe suggestion-6: non-managed non-openai-completions local route re
   assert.equal(result.testedModel, null);
   assert.equal(upstream.requests.length, 0, "unsupported local protocol must never be hit by an OpenAI-shaped probe");
 });
+
+test("R200 regression: non-OpenAI local routes keep baseline passthrough — no proxy-injected Bearer, native x-api-key untouched", async (t) => {
+  await withDifferentialFixture(t, async ({ dir, upstream, proxy, proxyBaseUrl }) => {
+    const dshHome = join(dir, "dsh-home");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    const envBaseUrl = `${upstream.origin}/native-env/v1`;
+    const literalBaseUrl = `${upstream.origin}/native-literal/v1`;
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      [
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+        "      AnthropicEnv:",
+        "        api: anthropic-messages",
+        `        baseURL: ${envBaseUrl}`,
+        "        apiKeyEnv: R200_NATIVE_ANTHROPIC_KEY",
+        "        headers:",
+        '          anthropic-version: "2023-06-01"',
+        "        models:",
+        "          - id: claude-native-env",
+        "      AnthropicLiteral:",
+        "        api: anthropic-messages",
+        `        baseURL: ${literalBaseUrl}`,
+        "        apiKey: sk-native-literal-secret",
+        "        models:",
+        "          - id: claude-native-literal",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      join(dshHome, ".credentials.yaml"),
+      ["refs:", "  R200_NATIVE_ANTHROPIC_KEY: sk-native-env-secret", ""].join("\n"),
+      "utf8",
+    );
+    const overlay = await buildSessionPatchOverlay({
+      routeToken: "real-native",
+      proxyBaseUrl,
+      dshHome,
+      env: {},
+      patchDir: join(dir, "patches"),
+    });
+    const envRoute = overlay.routes.get("AnthropicEnv");
+    const literalRoute = overlay.routes.get("AnthropicLiteral");
+    assert.ok(envRoute, "env-authenticated non-OpenAI route exists in the real overlay");
+    assert.ok(literalRoute, "literal-key non-OpenAI route exists in the real overlay");
+    proxy.registerSessionRoutes("real-native", "real-native-session", overlay.routes);
+    assert.equal(
+      await sendDshReference({
+        proxyBaseUrl,
+        routeToken: "real-native",
+        supplierId: "AnthropicEnv",
+        model: "claude-native-env",
+        extraHeaders: { "x-api-key": "sk-native-env-secret", "anthropic-version": "2023-06-01" },
+      }),
+      200,
+    );
+    assert.equal(
+      await sendDshReference({
+        proxyBaseUrl,
+        routeToken: "real-native",
+        supplierId: "AnthropicLiteral",
+        model: "claude-native-literal",
+        extraHeaders: { "x-api-key": "sk-native-literal-secret", "anthropic-version": "2023-06-01" },
+      }),
+      200,
+    );
+    assert.equal(upstream.requests.length, 2);
+    const [envReq, literalReq] = upstream.requests;
+    assert.equal(envReq!.url, "/native-env/v1/chat/completions");
+    assert.equal(literalReq!.url, "/native-literal/v1/chat/completions");
+    for (const [label, req, nativeKey] of [
+      ["apiKeyEnv", envReq!, "sk-native-env-secret"],
+      ["literal apiKey", literalReq!, "sk-native-literal-secret"],
+    ] as const) {
+      assert.equal(req.headers.authorization, undefined, `${label}: proxy must not inject Authorization for anthropic-messages`);
+      assert.equal(req.headers["x-api-key"], nativeKey, `${label}: DSH native x-api-key must arrive unchanged`);
+      assert.equal(req.headers["anthropic-version"], "2023-06-01", `${label}: native protocol header must be forwarded unchanged`);
+    }
+    // Baseline b56f65ae registered these routes as baseURL only; non-OpenAI protocols must keep that shape.
+    assert.deepEqual(envRoute, { baseUrl: envBaseUrl });
+    assert.deepEqual(literalRoute, { baseUrl: literalBaseUrl });
+  });
+});
+
+test("R200 regression guard: openai-completions local and managed routes still inject proxy Bearer Authorization", async (t) => {
+  await withDifferentialFixture(t, async ({ dir, upstream, proxy, proxyBaseUrl, store }) => {
+    await store.upsertSupplier({
+      supplier: supplierConfig("reg-managed", `${upstream.origin}/managed-regression/v1/`, [MODEL]),
+      apiKey: "sk-reg-managed-secret",
+    });
+    const managedOverlay = await buildManagedSessionPatchOverlay({
+      routeToken: "reg-managed-real",
+      proxyBaseUrl,
+      document: store.getDocument(),
+      secrets: store.getSecretsSnapshot(),
+      dshHome: join(dir, "managed-home"),
+      env: {},
+      patchDir: join(dir, "patches"),
+    });
+    assert.equal(managedOverlay.routes.get("reg-managed")?.apiKey, "sk-reg-managed-secret");
+    proxy.registerSessionRoutes("reg-managed-real", "reg-managed-real-session", managedOverlay.routes);
+    assert.equal(
+      await sendDshReference({
+        proxyBaseUrl,
+        routeToken: "reg-managed-real",
+        supplierId: "reg-managed",
+        model: MODEL,
+        authorization: "Bearer proxy-managed",
+      }),
+      200,
+    );
+
+    const dshHome = join(dir, "dsh-home");
+    await mkdir(join(dshHome, "profiles", "acp"), { recursive: true });
+    await writeFile(
+      join(dshHome, "profiles", "acp", "cordis.patch.yml"),
+      [
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+        "      OpenAICompatLocal:",
+        "        api: openai-completions",
+        `        baseURL: ${upstream.origin}/local-openai-regression/v1/`,
+        "        apiKeyEnv: R200_REGRESSION_OPENAI_KEY",
+        "        models:",
+        `          - id: ${MODEL}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      join(dshHome, ".credentials.yaml"),
+      ["refs:", "  R200_REGRESSION_OPENAI_KEY: sk-reg-local-secret", ""].join("\n"),
+      "utf8",
+    );
+    const localOverlay = await buildSessionPatchOverlay({
+      routeToken: "reg-local-real",
+      proxyBaseUrl,
+      dshHome,
+      env: {},
+      patchDir: join(dir, "patches"),
+    });
+    assert.equal(localOverlay.routes.get("OpenAICompatLocal")?.apiKey, "sk-reg-local-secret");
+    proxy.registerSessionRoutes("reg-local-real", "reg-local-real-session", localOverlay.routes);
+    assert.equal(
+      await sendDshReference({
+        proxyBaseUrl,
+        routeToken: "reg-local-real",
+        supplierId: "OpenAICompatLocal",
+        model: MODEL,
+        authorization: "Bearer client-placeholder-must-be-replaced",
+      }),
+      200,
+    );
+    assert.equal(upstream.requests.length, 2);
+    assert.equal(upstream.requests[0]!.url, "/managed-regression/v1/chat/completions");
+    assert.equal(upstream.requests[0]!.headers.authorization, "Bearer sk-reg-managed-secret");
+    assert.equal(upstream.requests[1]!.url, "/local-openai-regression/v1/chat/completions");
+    assert.equal(upstream.requests[1]!.headers.authorization, "Bearer sk-reg-local-secret");
+  });
+});

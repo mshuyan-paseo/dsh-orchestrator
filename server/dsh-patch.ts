@@ -209,7 +209,10 @@ export interface LocalRouteBuildOptions { dshHome?: string; env?: Readonly<Recor
 export interface LocalRouteBuildResult { ok: boolean; routes: Map<string, UpstreamRouteConfig>; profiles: Map<string, Record<string, unknown>>; skippedReason?: string; }
 /**
  * Single read-only interpreter for non-managed `~/.dsh` routes shared by the real local overlay and
- * probe. Custom Authorization wins over apiKeyEnv; env/apiKey alone is proxy-injected Bearer.
+ * probe. Only the OpenAI-compatible protocol (api empty/default or `openai-completions`) parses
+ * route credentials/headers: custom Authorization wins over apiKeyEnv, env/apiKey alone is
+ * proxy-injected Bearer. Other protocols keep baseline b56f65ae passthrough (baseUrl only): the
+ * proxy must not inject Bearer or replace their native auth headers from the DSH subprocess.
  */
 export async function resolveLocalSessionRoutes(options: LocalRouteBuildOptions = {}): Promise<LocalRouteBuildResult> {
   const routes = new Map<string, UpstreamRouteConfig>();
@@ -229,6 +232,12 @@ export async function resolveLocalSessionRoutes(options: LocalRouteBuildOptions 
     let parsedTarget: URL;
     try { parsedTarget = new URL(rawBaseUrl); } catch { continue; }
     if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") continue;
+    const api = typeof profile.api === "string" ? profile.api.trim().toLowerCase() : "";
+    if (api && api !== "openai-completions") {
+      routes.set(supplierId, { baseUrl: rawBaseUrl });
+      profiles.set(supplierId, profile);
+      continue;
+    }
     const headers: Record<string, string> = {};
     if (isPlainRecord(profile.headers)) {
       for (const [name, value] of Object.entries(profile.headers)) if (typeof value === "string") headers[name] = value;
