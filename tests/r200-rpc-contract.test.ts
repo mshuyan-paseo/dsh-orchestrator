@@ -160,8 +160,15 @@ test("R200 RPC wiring: both new handlers are registered through handleSanitized 
         body = null;
       }
       requests.push({ path: req.url ?? "", authorization: req.headers.authorization, body });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ id: "rpc-ok", choices: [{ message: { role: "assistant", content: "OK" } }] }));
+      if ((body as { stream?: unknown } | null)?.stream === true) {
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
+        res.write('data: {"id":"rpc-ok","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":null}]}\n\n');
+        res.write('data: {"id":"rpc-ok","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":2}}\n\n');
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "invalid_request_error", message: "stream must be true" } }));
     });
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
@@ -244,6 +251,7 @@ test("R200 RPC wiring: both new handlers are registered through handleSanitized 
   assert.equal(requests[0]!.path, "/v1/chat/completions");
   assert.equal(requests[0]!.authorization, "Bearer sk-rpc-secret-999");
   assert.equal((requests[0]!.body as { model: string }).model, "deepseek-v4.1-flash-1214");
+  assert.equal((requests[0]!.body as { stream: boolean }).stream, true);
   assert.ok(!JSON.stringify(probe).includes("sk-rpc-secret-999"));
 
   const after = await factsHandler({}, context);

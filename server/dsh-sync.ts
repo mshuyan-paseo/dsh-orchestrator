@@ -20,7 +20,8 @@ import {
   type SupplierRegistryDocument,
 } from "../shared/suppliers.ts";
 import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
-import { defaultDshHome } from "./dsh-patch.ts";
+import { defaultDshHome, readCredentialsRefs } from "./dsh-patch.ts";
+export { readCredentialsRefs } from "./dsh-patch.ts";
 import {
   buildManagedProviderRows,
   isProviderRow,
@@ -144,21 +145,6 @@ async function readOptionalFile(filePath: string): Promise<string | null> {
 
 async function atomicWriteFile(filePath: string, content: string, mode = 0o600): Promise<void> {
   await atomicWriteFileWithRetry(filePath, content, { mode, dirMode: 0o700 });
-}
-
-/** Read-only parse of `~/.dsh/.credentials.yaml` refs; returns trimmed values keyed by ref name. */
-export async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
-  const raw = await readOptionalFile(join(dshHome, ".credentials.yaml"));
-  if (!raw || !raw.trim()) return {};
-  const parsed = parseYamlSilently(raw, (issue) => warnSanitizedYaml("credentials", issue)) as unknown;
-  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.refs)) return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed.refs)) {
-    if (typeof v === "string" && v.trim()) {
-      out[k] = v.trim();
-    }
-  }
-  return out;
 }
 
 function normalizeImportedModels(rawModels: unknown): ManagedModelConfig[] {

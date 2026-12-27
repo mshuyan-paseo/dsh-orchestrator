@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promi
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
-import { formatSanitizedYamlIssue, parseYamlSilently } from "./safe-yaml.ts";
+import { formatSanitizedYamlIssue, parseYamlSilently, type SanitizedYamlIssue } from "./safe-yaml.ts";
 import { isSecretBearingHeaderName } from "../shared/suppliers.ts";
 import type {
   ManagedModelConfig,
@@ -16,7 +16,6 @@ import {
   resolveEffectiveRoutes,
   toProviderRow,
   type ProviderRow,
-  type RouteProfile,
 } from "./dsh-provider-rows.ts";
 import type { UpstreamRouteConfig } from "./upstream-proxy.ts";
 
@@ -25,11 +24,13 @@ export interface SessionPatchOverlayOptions {
   proxyBaseUrl: string;
   dshHome?: string;
   patchDir?: string;
+  /** Effective launch env used only for read-only native apiKeyEnv resolution (refs win over env). */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface SessionPatchOverlayResult {
   patchFilePath: string | null;
-  routes: Map<string, string>;
+  routes: Map<string, UpstreamRouteConfig>;
   skippedReason?: string;
 }
 
@@ -40,6 +41,8 @@ export interface ManagedSessionPatchOverlayOptions {
   secrets: Readonly<Record<string, string>>;
   selectedModelId?: string;
   patchDir?: string;
+  dshHome?: string;
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface ManagedSessionPatchOverlayResult {
@@ -72,17 +75,31 @@ export function defaultPatchDir(stateFilePath?: string): string {
   return join(dirname(stateFilePath ?? defaultStateFilePath()), "runtime-patches");
 }
 
-/**
- * Read-only effective routes for the dsh-patch.ts `acp` overlay view: profile `acp` patch first,
- * then the home patch, dictionary entries first and provider rows on top. Never writes any file.
- */
-export async function readEffectiveLocalDshRoutes(dshHome?: string): Promise<Map<string, RouteProfile>> {
-  const home = dshHome?.trim() || defaultDshHome();
-  const profile = await readOptionalYamlPatchFile(join(home, "profiles", "acp", "cordis.patch.yml"));
-  if (!profile.ok) return new Map();
-  const homePatch = await readOptionalYamlPatchFile(join(home, "cordis.patch.yml"));
-  if (!homePatch.ok) return new Map();
-  return resolveEffectiveRoutes([profile.entries, homePatch.entries]).routes;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function warnSanitizedYaml(context: string, issue: SanitizedYamlIssue): void {
+  console.warn(`[dsh-orchestrator] YAML warning (${context}): ${formatSanitizedYamlIssue(issue)}`);
+}
+
+/** Read-only parse of `~/.dsh/.credentials.yaml` refs; returns trimmed values keyed by ref name. */
+export async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
+  let raw: string | null;
+  try {
+    raw = await readFile(join(dshHome, ".credentials.yaml"), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+    throw err;
+  }
+  if (!raw || !raw.trim()) return {};
+  const parsed = parseYamlSilently(raw, (issue) => warnSanitizedYaml("credentials", issue)) as unknown;
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.refs)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed.refs)) {
+    if (typeof value === "string" && value.trim()) out[key] = value.trim();
+  }
+  return out;
 }
 
 export function resolveSessionPatchFilePath(patchDir: string, routeToken: string): string {
@@ -136,6 +153,96 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
   }
 }
 
+function hasAuthorizationHeader(headers: Readonly<Record<string, string>>): boolean {
+  return Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
+}
+async function createEnvKeyResolver(dshHome: string, env: Readonly<Record<string, string | undefined>>) {
+  let refs: Record<string, string> | null = null;
+  return async (apiKeyEnv: string): Promise<string | undefined> => {
+    const name = apiKeyEnv.trim();
+    if (!name) return undefined;
+    if (refs === null) refs = await readCredentialsRefs(dshHome).catch(() => ({} as Record<string, string>));
+    const fromRefs = typeof refs[name] === "string" ? refs[name]!.trim() : "";
+    if (fromRefs) return fromRefs;
+    const fromEnv = env[name];
+    return typeof fromEnv === "string" && fromEnv.trim() ? fromEnv.trim() : undefined;
+  };
+}
+export interface ManagedRouteBuildOptions { document: SupplierRegistryDocument; secrets: Readonly<Record<string, string>>; dshHome?: string; env?: Readonly<Record<string, string | undefined>>; onlySupplierId?: string; }
+export interface ManagedRouteBuildResult { routes: Map<string, UpstreamRouteConfig>; pinnedSecrets: string[]; usesProxyPlaceholderKey: boolean; }
+/**
+ * Single native-route interpreter shared by the real managed overlay and the health probe.
+ * Stored key wins over custom Authorization, which wins over apiKeyEnv; apiKeyEnv/apiKey alone is
+ * proxy-injected Bearer. Missing env leaves the route unauthenticated for the DSH client to supply.
+ */
+export async function resolveManagedSessionRoutes(options: ManagedRouteBuildOptions): Promise<ManagedRouteBuildResult> {
+  const document = options.document;
+  const routes = new Map<string, UpstreamRouteConfig>();
+  const pinnedSecrets = new Set<string>();
+  let usesProxyPlaceholderKey = false;
+  const resolveEnvKey = await createEnvKeyResolver(options.dshHome?.trim() || defaultDshHome(), options.env ?? process.env);
+  for (const supplier of document.suppliers) {
+    if (options.onlySupplierId && supplier.id !== options.onlySupplierId) continue;
+    if (!supplier.enabled || supplier.models.length === 0) continue;
+    const secret = options.secrets[supplier.id]?.trim();
+    if (secret) pinnedSecrets.add(secret);
+    for (const [headerName, headerValue] of Object.entries(supplier.headers)) {
+      const trimmedValue = headerValue.trim();
+      if (trimmedValue && isSecretBearingHeaderName(headerName)) pinnedSecrets.add(trimmedValue);
+    }
+    if (secret || !supplier.apiKeyEnv) usesProxyPlaceholderKey = true;
+    const headers = { ...supplier.headers };
+    let apiKey = secret || undefined;
+    if (!apiKey && supplier.apiKeyEnv && !hasAuthorizationHeader(headers)) {
+      apiKey = await resolveEnvKey(supplier.apiKeyEnv);
+      if (apiKey) pinnedSecrets.add(apiKey);
+    }
+    routes.set(supplier.id, {
+      baseUrl: supplier.baseURL,
+      ...(apiKey ? { apiKey } : !supplier.apiKeyEnv ? { stripAuthorization: true } : {}),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    });
+  }
+  return { routes, pinnedSecrets: [...pinnedSecrets], usesProxyPlaceholderKey };
+}
+export interface LocalRouteBuildOptions { dshHome?: string; env?: Readonly<Record<string, string | undefined>>; }
+export interface LocalRouteBuildResult { ok: boolean; routes: Map<string, UpstreamRouteConfig>; profiles: Map<string, Record<string, unknown>>; skippedReason?: string; }
+/**
+ * Single read-only interpreter for non-managed `~/.dsh` routes shared by the real local overlay and
+ * probe. Custom Authorization wins over apiKeyEnv; env/apiKey alone is proxy-injected Bearer.
+ */
+export async function resolveLocalSessionRoutes(options: LocalRouteBuildOptions = {}): Promise<LocalRouteBuildResult> {
+  const routes = new Map<string, UpstreamRouteConfig>();
+  const profiles = new Map<string, Record<string, unknown>>();
+  const dshHome = options.dshHome?.trim() || defaultDshHome();
+  const profileParsed = await readOptionalYamlPatchFile(join(dshHome, "profiles", "acp", "cordis.patch.yml"));
+  if (!profileParsed.ok) return { ok: false, routes, profiles, skippedReason: "profile_patch_unreadable" };
+  const homeParsed = await readOptionalYamlPatchFile(join(dshHome, "cordis.patch.yml"));
+  if (!homeParsed.ok) return { ok: false, routes, profiles, skippedReason: "home_patch_unreadable" };
+  const effective = resolveEffectiveRoutes([profileParsed.entries, homeParsed.entries]);
+  if (effective.routes.size === 0) return { ok: false, routes, profiles, skippedReason: "no_llm_pi_ai_providers" };
+  const resolveEnvKey = await createEnvKeyResolver(dshHome, options.env ?? process.env);
+  for (const [supplierId, profile] of effective.routes) {
+    if (typeof profile.baseURL !== "string") continue;
+    const rawBaseUrl = profile.baseURL.trim();
+    if (!rawBaseUrl) continue;
+    let parsedTarget: URL;
+    try { parsedTarget = new URL(rawBaseUrl); } catch { continue; }
+    if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") continue;
+    const headers: Record<string, string> = {};
+    if (isPlainRecord(profile.headers)) {
+      for (const [name, value] of Object.entries(profile.headers)) if (typeof value === "string") headers[name] = value;
+    }
+    let apiKey: string | undefined;
+    if (typeof profile.apiKeyEnv === "string" && profile.apiKeyEnv.trim()) apiKey = await resolveEnvKey(profile.apiKeyEnv);
+    if (!apiKey && typeof profile.apiKey === "string" && profile.apiKey.trim()) apiKey = profile.apiKey.trim();
+    if (apiKey && hasAuthorizationHeader(headers)) apiKey = undefined;
+    routes.set(supplierId, { baseUrl: rawBaseUrl, ...(apiKey ? { apiKey } : {}), ...(Object.keys(headers).length > 0 ? { headers } : {}) });
+    profiles.set(supplierId, profile);
+  }
+  return { ok: true, routes, profiles };
+}
+
 /**
  * Builds an isolated per-session `--patch` overlay for `dsh --profile acp` when no managed
  * supplier is active (the user's own `~/.dsh` routes, proxied for error classification).
@@ -146,7 +253,7 @@ async function readOptionalYamlPatchFile(filePath: string): Promise<{ ok: true; 
 export async function buildSessionPatchOverlay(
   options: SessionPatchOverlayOptions,
 ): Promise<SessionPatchOverlayResult> {
-  const routes = new Map<string, string>();
+  const routes = new Map<string, UpstreamRouteConfig>();
   let proxyUrl: URL;
   try {
     proxyUrl = new URL(options.proxyBaseUrl);
@@ -154,38 +261,18 @@ export async function buildSessionPatchOverlay(
     return { patchFilePath: null, routes, skippedReason: "invalid_proxy_url" };
   }
 
-  const dshHome = options.dshHome?.trim() || defaultDshHome();
-  const profilePatchPath = join(dshHome, "profiles", "acp", "cordis.patch.yml");
-  const homePatchPath = join(dshHome, "cordis.patch.yml");
-
-  const profileParsed = await readOptionalYamlPatchFile(profilePatchPath);
-  if (!profileParsed.ok) {
-    return { patchFilePath: null, routes, skippedReason: "profile_patch_unreadable" };
-  }
-  const homeParsed = await readOptionalYamlPatchFile(homePatchPath);
-  if (!homeParsed.ok) {
-    return { patchFilePath: null, routes, skippedReason: "home_patch_unreadable" };
-  }
-
-  const effective = resolveEffectiveRoutes([profileParsed.entries, homeParsed.entries]);
-  if (effective.routes.size === 0) {
-    return { patchFilePath: null, routes, skippedReason: "no_llm_pi_ai_providers" };
-  }
+  const resolved = await resolveLocalSessionRoutes({ dshHome: options.dshHome, env: options.env });
+  if (!resolved.ok) return { patchFilePath: null, routes, skippedReason: resolved.skippedReason };
 
   const baseNormalized = options.proxyBaseUrl.replace(/\/+$/, "");
   const rows: ProviderRow[] = [];
-  for (const [supplierId, profile] of effective.routes) {
-    if (typeof profile.baseURL !== "string") continue;
-    const rawBaseUrl = profile.baseURL.trim();
-    if (!rawBaseUrl) continue;
-
+  for (const [supplierId, route] of resolved.routes) {
+    const profile = resolved.profiles.get(supplierId);
+    if (!profile) continue;
     let parsedTarget: URL;
     try {
-      parsedTarget = new URL(rawBaseUrl);
+      parsedTarget = new URL(route.baseUrl);
     } catch {
-      continue;
-    }
-    if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") {
       continue;
     }
     if (
@@ -195,7 +282,7 @@ export async function buildSessionPatchOverlay(
       continue;
     }
 
-    routes.set(supplierId, rawBaseUrl);
+    routes.set(supplierId, route);
     rows.push(
       toProviderRow(PROXIED_PROVIDER_ROW_PREFIX, supplierId, {
         ...profile,
@@ -365,7 +452,7 @@ export function resolveEffectiveManagedModel(
 export async function buildManagedSessionPatchOverlay(
   options: ManagedSessionPatchOverlayOptions,
 ): Promise<ManagedSessionPatchOverlayResult> {
-  const routes = new Map<string, UpstreamRouteConfig>();
+  let routes = new Map<string, UpstreamRouteConfig>();
   const extraEnv: Record<string, string> = {};
   const baseNormalized = options.proxyBaseUrl.replace(/\/+$/, "");
 
@@ -389,27 +476,14 @@ export async function buildManagedSessionPatchOverlay(
   const acpDefault = { provider: acpDefaultMatch.supplier.id, model: acpDefaultMatch.model.id };
   const acpDefaultImageCapable = acpDefaultMatch.model.input.includes("image");
 
-  let usesProxyPlaceholderKey = false;
-  const pinnedSecrets = new Set<string>();
-  for (const supplier of options.document.suppliers) {
-    if (!supplier.enabled || supplier.models.length === 0) continue;
-    const secret = options.secrets[supplier.id]?.trim();
-    if (secret) pinnedSecrets.add(secret);
-    for (const [headerName, headerValue] of Object.entries(supplier.headers)) {
-      const trimmedValue = headerValue.trim();
-      if (trimmedValue && isSecretBearingHeaderName(headerName)) pinnedSecrets.add(trimmedValue);
-    }
-    if (secret || !supplier.apiKeyEnv) {
-      usesProxyPlaceholderKey = true;
-    }
-    routes.set(supplier.id, {
-      baseUrl: supplier.baseURL,
-      ...(secret ? { apiKey: secret } : !supplier.apiKeyEnv ? { stripAuthorization: true } : {}),
-      ...(Object.keys(supplier.headers).length > 0 ? { headers: { ...supplier.headers } } : {}),
-    });
-  }
-
-  if (usesProxyPlaceholderKey) {
+  const built = await resolveManagedSessionRoutes({
+    document: options.document,
+    secrets: options.secrets,
+    dshHome: options.dshHome,
+    env: options.env,
+  });
+  routes = built.routes;
+  if (built.usesProxyPlaceholderKey) {
     extraEnv.DSH_ORCH_PROXY_KEY = "proxy-managed";
   }
 
@@ -434,7 +508,7 @@ export async function buildManagedSessionPatchOverlay(
   await mkdir(patchDir, { recursive: true, mode: 0o700 });
   await writeFile(patchFilePath, JSON.stringify(patchEntries, null, 2), { encoding: "utf8", mode: 0o600 });
 
-  return { patchFilePath, routes, extraEnv, acpDefaultImageCapable, pinnedSecrets: [...pinnedSecrets] };
+  return { patchFilePath, routes, extraEnv, acpDefaultImageCapable, pinnedSecrets: built.pinnedSecrets };
 }
 
 export async function cleanupPatchFile(patchFilePath: string | null | undefined): Promise<void> {

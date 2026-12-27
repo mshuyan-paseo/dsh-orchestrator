@@ -120,7 +120,7 @@ test("buildSessionPatchOverlay inserts proxied provider rows, respects home prec
     });
 
     assert.ok(res.patchFilePath);
-    assert.equal(res.routes.get("supplier-a"), "https://example.invalid/v1");
+    assert.equal(res.routes.get("supplier-a")?.baseUrl, "https://example.invalid/v1");
     assert.equal(res.routes.has("looping"), false);
 
     const written = parseYaml(await readFile(res.patchFilePath!, "utf8")) as Array<Record<string, unknown>>;
@@ -146,7 +146,7 @@ test("buildSessionPatchOverlay inserts proxied provider rows, respects home prec
       dshHome,
       patchDir,
     });
-    assert.equal(resOverride.routes.get("homepool"), "https://home-override.invalid/v2");
+    assert.equal(resOverride.routes.get("homepool")?.baseUrl, "https://home-override.invalid/v2");
     assert.equal(resOverride.routes.has("supplier-a"), false);
 
     await cleanupPatchFile(res.patchFilePath);
@@ -314,7 +314,7 @@ test("buildSessionPatchOverlay proxies routes the user declared as dsh 0.3.0 pro
       dshHome,
       patchDir: join(dir, "patches"),
     });
-    assert.equal(res.routes.get("teamgw"), "https://row.invalid/v1");
+    assert.equal(res.routes.get("teamgw")?.baseUrl, "https://row.invalid/v1");
     const written = JSON.parse(await readFile(res.patchFilePath!, "utf8")) as Array<Record<string, unknown>>;
     assert.equal(written.some((e) => e.id === "llm-pi-ai"), false, "the adapter row config (retryPolicy) is never replaced");
     const proxied = patchRouteProfile(written, "teamgw")!;

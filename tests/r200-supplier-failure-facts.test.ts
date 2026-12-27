@@ -298,3 +298,187 @@ test("R200 helpers: canonicalSupplierId, isErrorEnvelope authority and sanitize 
   assert.ok(safe.length <= 300);
   assert.ok(!safe.includes("sk-test-secret"));
 });
+
+test("R200 proxy facts v2: SSE success requires a clean terminal marker ([DONE] or finish_reason); EOF without terminal is not success", async (t) => {
+  let mode: "429" | "done" | "finish" | "no-terminal" = "429";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (mode === "429") {
+      res.writeHead(429, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
+    res.write('data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"O"},"finish_reason":null}]}\n\n');
+    if (mode === "done") {
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (mode === "finish") {
+      res.end('data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":2}}\n\n');
+      return;
+    }
+    // Clean socket EOF, but neither [DONE] nor a finish_reason: positive completion is unproven.
+    res.end();
+  });
+  let now = 1_700_400_100_000;
+  const proxy = new LocalUpstreamProxy({ now: () => now, env: {} });
+  t.after(async () => {
+    await proxy.close();
+    await upstream.close();
+  });
+  const { baseUrl } = await proxy.ensureStarted();
+  proxy.registerSessionRoutes("tok-sse-terminal", "sess-sse-terminal", new Map([["stream-terminal", upstream.baseUrl]]));
+
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 429);
+  assert.equal(supplierFacts(proxy.getSupplierFailureFacts(), "stream-terminal")?.activeFailure?.kind, "rate_limit_burst");
+
+  now += 1_000;
+  mode = "done";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 200);
+  let fact = supplierFacts(proxy.getSupplierFailureFacts(), "stream-terminal");
+  assert.equal(fact?.lastSuccessAt, now, "[DONE] with no error frame proves a clean terminal stream");
+  assert.equal(fact?.activeFailure, null);
+
+  now += 1_000;
+  mode = "429";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 429);
+  now += 1_000;
+  mode = "finish";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "stream-terminal");
+  assert.equal(fact?.lastSuccessAt, now, "normal finish_reason proves a clean terminal stream even without [DONE]");
+  assert.equal(fact?.activeFailure, null);
+
+  const successBeforeTruncated = now;
+  now += 1_000;
+  mode = "429";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 429);
+  now += 1_000;
+  mode = "no-terminal";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-terminal", "stream-terminal"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "stream-terminal");
+  assert.equal(fact?.lastSuccessAt, successBeforeTruncated, "SSE EOF without terminal evidence must not update lastSuccessAt");
+  assert.ok(fact?.activeFailure, "the prior active failure must remain active after an unproven stream");
+  assert.equal(fact.activeFailure.kind, "rate_limit_burst");
+});
+
+test("R200 proxy facts v2: non-JSON/primitive SSE event:error and error frames never record success and are classified conservatively", async (t) => {
+  let mode: "generic" | "quota" | "primitive" | "malformed" = "generic";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
+    res.write('data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+    if (mode === "generic") {
+      res.end("event: error\ndata: upstream exploded without json\n\n");
+    } else if (mode === "quota") {
+      res.end("event: error\ndata: insufficient_quota: streaming quota exhausted\n\ndata: [DONE]\n\n");
+    } else if (mode === "primitive") {
+      res.end('event: error\ndata: "plain stream failure"\n\ndata: [DONE]\n\n');
+    } else {
+      // A malformed data frame without event:error is not positive completion evidence either.
+      res.end("data: upstream exploded without json\n\ndata: [DONE]\n\n");
+    }
+  });
+  let now = 1_700_400_200_000;
+  const proxy = new LocalUpstreamProxy({ now: () => now, env: {} });
+  t.after(async () => {
+    await proxy.close();
+    await upstream.close();
+  });
+  const { baseUrl } = await proxy.ensureStarted();
+  proxy.registerSessionRoutes("tok-sse-error", "sess-sse-error", new Map([["sse-error", upstream.baseUrl]]));
+
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-error", "sse-error"), 200);
+  let fact = supplierFacts(proxy.getSupplierFailureFacts(), "sse-error");
+  assert.equal(fact?.lastSuccessAt, null, "non-JSON event:error must never update lastSuccessAt");
+  assert.equal(fact?.activeFailure?.kind, "supplier_unavailable");
+  assert.equal(fact?.activeFailure?.httpStatus, 200);
+  assert.ok(fact?.activeFailure?.sanitizedError.includes("upstream exploded"));
+
+  now += 1_000;
+  mode = "quota";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-error", "sse-error"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "sse-error");
+  assert.equal(fact?.lastSuccessAt, null);
+  assert.equal(fact?.activeFailure?.kind, "quota_exhausted");
+  assert.equal(fact?.activeFailure?.httpStatus, 200);
+
+  now += 1_000;
+  mode = "primitive";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-error", "sse-error"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "sse-error");
+  assert.equal(fact?.lastSuccessAt, null);
+  assert.equal(fact?.activeFailure?.kind, "supplier_unavailable");
+  assert.ok(fact?.activeFailure?.sanitizedError.includes("plain stream failure"));
+
+  proxy.registerSessionRoutes("tok-sse-malformed", "sess-sse-malformed", new Map([["sse-malformed", upstream.baseUrl]]));
+  now += 1_000;
+  mode = "malformed";
+  assert.equal(await sendViaProxy(baseUrl, "tok-sse-malformed", "sse-malformed"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "sse-malformed");
+  // No error event was emitted: do not invent a supplier fault, but never claim success either.
+  assert.equal(fact?.lastSuccessAt ?? null, null);
+  assert.equal(fact?.activeFailure ?? null, null);
+});
+
+test("R200 proxy facts v2: non-JSON media 2xx is sniffed for error envelopes regardless of content-type; plain non-JSON 200 is never success", async (t) => {
+  let mode: "textplain-quota" | "html-burst" | "plain-ok" = "textplain-quota";
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    if (mode === "textplain-quota") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          error: { code: "insufficient_quota", message: "disguised quota for sk-test-secret Bearer sk-test-secret" },
+        }),
+      );
+      return;
+    }
+    if (mode === "html-burst") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end('{"code":429,"message":"disguised burst in html"}');
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("OK but not JSON");
+  });
+  let now = 1_700_400_300_000;
+  const proxy = new LocalUpstreamProxy({ now: () => now, env: {} });
+  t.after(async () => {
+    await proxy.close();
+    await upstream.close();
+  });
+  const { baseUrl } = await proxy.ensureStarted();
+  proxy.registerSessionRoutes(
+    "tok-media",
+    "sess-media",
+    new Map([["media-sup", { baseUrl: upstream.baseUrl, apiKey: "sk-test-secret" }]]),
+  );
+  proxy.registerSessionRoutes("tok-plain", "sess-plain", new Map([["plain-sup", upstream.baseUrl]]));
+
+  assert.equal(await sendViaProxy(baseUrl, "tok-media", "media-sup"), 200);
+  let fact = supplierFacts(proxy.getSupplierFailureFacts(), "media-sup");
+  assert.equal(fact?.lastSuccessAt, null, "text/plain 200 carrying a quota error envelope is not success");
+  assert.equal(fact?.activeFailure?.kind, "quota_exhausted");
+  assert.equal(fact?.activeFailure?.httpStatus, 200);
+  assert.equal(fact?.activeFailure?.code, "insufficient_quota");
+  assert.ok(fact?.activeFailure?.sanitizedError.length <= 300);
+  assert.ok(!fact?.activeFailure?.sanitizedError.includes("sk-test-secret"));
+
+  now += 1_000;
+  mode = "html-burst";
+  assert.equal(await sendViaProxy(baseUrl, "tok-media", "media-sup"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "media-sup");
+  assert.equal(fact?.lastSuccessAt, null);
+  assert.equal(fact?.activeFailure?.kind, "rate_limit_burst");
+  assert.equal(fact?.activeFailure?.httpStatus, 200);
+  assert.equal(fact?.activeFailure?.code, "429");
+
+  now += 1_000;
+  mode = "plain-ok";
+  assert.equal(await sendViaProxy(baseUrl, "tok-plain", "plain-sup"), 200);
+  fact = supplierFacts(proxy.getSupplierFailureFacts(), "plain-sup");
+  assert.equal(fact?.lastSuccessAt ?? null, null, "plain non-JSON 200 must not be recorded as success");
+  assert.equal(fact?.activeFailure ?? null, null);
+});

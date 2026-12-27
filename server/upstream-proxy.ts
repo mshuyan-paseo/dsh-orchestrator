@@ -89,11 +89,20 @@ export interface SupplierFailureFactsSnapshot {
   }>;
 }
 
+export interface SupplierFactObservation {
+  revision: number;
+  lastOutcome: "success" | "failure" | null;
+  lastSuccessAt: number | null;
+  lastFailure: SupplierFailureFact | null;
+}
+
 interface SupplierFactState {
   canonicalSupplierId: string;
   supplierId: string;
   lastSuccessAt: number | null;
   lastFailure: SupplierFailureFact | null;
+  revision: number;
+  lastOutcome: "success" | "failure" | null;
 }
 
 function capSupplierErrorText(text: string): string {
@@ -1146,16 +1155,38 @@ function collectRouteExtraSecrets(routeEntry: ResolvedRouteEntry | undefined): s
   return extraSecrets;
 }
 
-function buildFailureFromHttpResponse(
-  sessionId: string,
-  supplier: string,
+type UpstreamFailureAnalysis = Omit<StructuredUpstreamFailure, "sessionId" | "supplier" | "observedAt">;
+
+export type UpstreamResponseOutcomeKind = "success" | "failure" | "ignored";
+
+export interface UpstreamResponseOutcomeInput {
+  statusCode: number;
+  headers: Readonly<Record<string, string | string[] | undefined>>;
+  bodyText: string;
+  /** False when the stream/socket aborted or the decompressor failed before normal completion. */
+  complete?: boolean;
+  /** True when the bounded non-SSE inspection buffer could not hold the whole body. */
+  bodyTruncated?: boolean;
+  /** Present for text/event-stream responses. */
+  sse?: { sawError: boolean; sawTerminal: boolean };
+  apiKey?: string;
+  extraSecrets?: readonly string[];
+  nowMs: number;
+}
+
+export interface UpstreamResponseOutcome {
+  outcome: UpstreamResponseOutcomeKind;
+  failure: UpstreamFailureAnalysis | null;
+}
+
+function buildFailureAnalysisFromHttpResponse(
   httpStatus: number,
   headers: Readonly<Record<string, string | string[] | undefined>>,
   bodyText: string,
   nowMs: number,
   apiKey?: string,
   extraSecrets?: readonly string[],
-): StructuredUpstreamFailure {
+): UpstreamFailureAnalysis {
   // Redact BEFORE truncation/parsing so a key straddling the 500-char boundary cannot leak a
   // partial token, and no raw echoed key can ever reach rawMessage.
   const trimmed = redactSecretFromError(bodyText, apiKey, extraSecrets).trim();
@@ -1165,11 +1196,8 @@ function buildFailureFromHttpResponse(
     const extracted = extractStructuredFieldsFromJson(parsed, httpStatus, headers, fallbackMessage, nowMs);
     if (extracted) {
       return {
-        sessionId,
-        supplier,
         ...extracted,
         fromStream: false,
-        observedAt: nowMs,
       };
     }
   } catch {
@@ -1184,8 +1212,6 @@ function buildFailureFromHttpResponse(
     retryAfterMs,
   });
   return {
-    sessionId,
-    supplier,
     httpStatus,
     rawCode: null,
     rawType: null,
@@ -1194,8 +1220,78 @@ function buildFailureFromHttpResponse(
     requestId,
     fromStream: false,
     failureKind,
+  };
+}
+
+function buildFailureFromHttpResponse(
+  sessionId: string,
+  supplier: string,
+  httpStatus: number,
+  headers: Readonly<Record<string, string | string[] | undefined>>,
+  bodyText: string,
+  nowMs: number,
+  apiKey?: string,
+  extraSecrets?: readonly string[],
+): StructuredUpstreamFailure {
+  return {
+    sessionId,
+    supplier,
+    ...buildFailureAnalysisFromHttpResponse(httpStatus, headers, bodyText, nowMs, apiKey, extraSecrets),
     observedAt: nowMs,
   };
+}
+
+/**
+ * The single success/failure authority for upstream responses. HTTP errors and 2xx error envelopes
+ * use the existing structured classifier; successful 2xx requires positive completion evidence:
+ * - SSE: normal completion plus `[DONE]` or a normal finish_reason, with no error/malformed frame.
+ * - non-SSE: a complete, bounded, valid JSON object/array that is not an error envelope. Media type
+ *   is irrelevant: text/plain or HTML carrying a JSON error envelope is still a failure, while a
+ *   plain-text/empty/truncated 200 is never treated as success.
+ */
+export function classifyUpstreamResponseOutcome(input: UpstreamResponseOutcomeInput): UpstreamResponseOutcome {
+  const complete = input.complete !== false;
+  if (input.statusCode >= 400) {
+    const failure = buildFailureAnalysisFromHttpResponse(
+      input.statusCode,
+      input.headers,
+      input.bodyText,
+      input.nowMs,
+      input.apiKey,
+      input.extraSecrets,
+    );
+    return { outcome: failure.failureKind === "none" ? "ignored" : "failure", failure };
+  }
+  if (input.statusCode >= 200 && input.statusCode < 300) {
+    if (input.sse) {
+      return complete && !input.sse.sawError && input.sse.sawTerminal
+        ? { outcome: "success", failure: null }
+        : { outcome: "ignored", failure: null };
+    }
+    if (!complete || input.bodyTruncated) return { outcome: "ignored", failure: null };
+    const redacted = redactSecretFromError(input.bodyText, input.apiKey, input.extraSecrets).trim();
+    if (!redacted) return { outcome: "ignored", failure: null };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(redacted);
+    } catch {
+      return { outcome: "ignored", failure: null };
+    }
+    if (parsed === null || typeof parsed !== "object") return { outcome: "ignored", failure: null };
+    if (isErrorEnvelope(parsed)) {
+      const failure = buildFailureAnalysisFromHttpResponse(
+        input.statusCode,
+        input.headers,
+        input.bodyText,
+        input.nowMs,
+        input.apiKey,
+        input.extraSecrets,
+      );
+      return { outcome: failure.failureKind === "none" ? "ignored" : "failure", failure };
+    }
+    return { outcome: "success", failure: null };
+  }
+  return { outcome: "ignored", failure: null };
 }
 
 /**
@@ -1395,6 +1491,8 @@ export class LocalUpstreamProxy {
         supplierId: supplierId.trim() || supplierId,
         lastSuccessAt: null,
         lastFailure: null,
+        revision: 0,
+        lastOutcome: null,
       };
       this.#supplierFacts.set(canonical, state);
     }
@@ -1404,7 +1502,11 @@ export class LocalUpstreamProxy {
   /** Marks a real successful upstream completion (proxy response or active probe) for this supplier. */
   recordSupplierSuccess(supplierId: string, atMs: number = this.#now()): void {
     const state = this.#ensureSupplierFact(supplierId);
-    if (state) state.lastSuccessAt = atMs;
+    if (state) {
+      state.lastSuccessAt = atMs;
+      state.revision += 1;
+      state.lastOutcome = "success";
+    }
   }
 
   /**
@@ -1427,6 +1529,20 @@ export class LocalUpstreamProxy {
       httpStatus: failure.httpStatus,
       code,
       sanitizedError,
+    };
+    state.revision += 1;
+    state.lastOutcome = "failure";
+  }
+
+  /** Read-only raw observation used by the health probe to attribute only facts recorded after it started. */
+  getSupplierObservation(supplierId: string): SupplierFactObservation | null {
+    const state = this.#supplierFacts.get(canonicalSupplierId(supplierId));
+    if (!state) return null;
+    return {
+      revision: state.revision,
+      lastOutcome: state.lastOutcome,
+      lastSuccessAt: state.lastSuccessAt,
+      lastFailure: state.lastFailure ? { ...state.lastFailure } : null,
     };
   }
 
@@ -1684,17 +1800,10 @@ export class LocalUpstreamProxy {
       if (!clientClosed) {
         // Transport failures have no HTTP response: the authority is always supplier_unavailable,
         // never quota_exhausted, even if a lower layer echoed misleading quota words.
-        const classified = classifyStructuredUpstreamFailure({
-          httpStatus: 502,
-          rawCode: "upstream_proxy_error",
-          rawMessage: safeMessage,
-        });
-        const kind: SupplierFailureFactKind =
-          classified === "supplier_unavailable" ? classified : "supplier_unavailable";
         const rawErrno = (err as NodeJS.ErrnoException).code;
         const errnoCode = typeof rawErrno === "string" && rawErrno.trim() ? rawErrno.trim() : null;
         this.recordSupplierFailure(parsed.supplier, {
-          kind,
+          kind: "supplier_unavailable",
           occurredAt: observedAt,
           httpStatus: null,
           code: errnoCode,
@@ -1749,15 +1858,15 @@ export class LocalUpstreamProxy {
       const isErrorHttpStatus = statusCode >= 400;
       const contentType = (headerFirstValue(upstreamRes.headers, "content-type") ?? "").toLowerCase();
       const isSseStream = !isErrorHttpStatus && statusCode >= 200 && contentType.includes("text/event-stream");
-      // Bounded side-channel check for small non-SSE 2xx JSON bodies that disguise errors as success.
-      const isJsonBypassCheck =
+      // Every non-SSE 2xx gets bounded side-channel inspection. Media type is not an authority:
+      // text/plain or HTML can carry a disguised JSON error, and plain non-JSON is not positive proof.
+      const isSuccessBodyInspection =
         !isErrorHttpStatus &&
         statusCode >= 200 &&
         statusCode < 300 &&
-        !isSseStream &&
-        contentType.includes("application/json");
+        !isSseStream;
       const decompressor =
-        isErrorHttpStatus || isSseStream || isJsonBypassCheck
+        isErrorHttpStatus || isSseStream || isSuccessBodyInspection
           ? createResponseDecompressor(upstreamRes.headers)
           : null;
 
@@ -1783,7 +1892,8 @@ export class LocalUpstreamProxy {
       let sseCurrentEvent = "";
       let sseLineOversized = false;
       let sseFailureObserved = false;
-      let jsonFailureObserved = false;
+      let sseTerminalObserved = false;
+      let bodyTruncated = false;
       let finalized = false;
       // Incremental UTF-8 decoding keeps multi-byte characters (e.g. Chinese) intact across TCP chunks.
       const sseDecoder = new StringDecoder("utf8");
@@ -1794,25 +1904,79 @@ export class LocalUpstreamProxy {
       let sseEventBytes = 0;
       let sseEventOverLimit = false;
 
+      const recordSseFallbackFailure = (rawMessage: string) => {
+        const nowMs = this.#now();
+        const redacted = redactSecretFromError(rawMessage, routeEntry.apiKey, routeExtraSecrets).trim() || "Upstream SSE error event.";
+        const classified = classifyStructuredUpstreamFailure({ httpStatus: statusCode, rawMessage: redacted });
+        const failureKind: FailureKind = classified === "none" ? "supplier_unavailable" : classified;
+        sseFailureObserved = true;
+        const failure: StructuredUpstreamFailure = {
+          sessionId: table.sessionId,
+          supplier: parsed.supplier,
+          httpStatus: statusCode,
+          rawCode: null,
+          rawType: null,
+          rawMessage: redacted.slice(0, 500),
+          retryAfterMs: null,
+          requestId: null,
+          fromStream: true,
+          failureKind,
+          observedAt: nowMs,
+        };
+        this.#setSessionFailure(failure);
+        this.#recordStructuredSupplierFailure(parsed.supplier, failure);
+      };
+
       const inspectSseFrame = (dataText: string, eventType: string) => {
         // Redact the whole event before truncation/parsing: partial keys at the 500-char boundary
         // must never survive into rawMessage.
         const trimmed = redactSecretFromError(dataText, routeEntry.apiKey, routeExtraSecrets).trim();
-        if (!trimmed || trimmed === "[DONE]") {
+        const explicitError = eventType === "error";
+        if (!trimmed) {
+          if (explicitError) recordSseFallbackFailure("Upstream SSE error event had an empty payload.");
+          return;
+        }
+        if (trimmed === "[DONE]") {
+          if (explicitError) recordSseFallbackFailure("[DONE]");
+          else sseTerminalObserved = true;
           return;
         }
         let parsedFrame: unknown;
         try {
           parsedFrame = JSON.parse(trimmed);
         } catch {
+          if (explicitError) recordSseFallbackFailure(trimmed);
+          else sseFailureObserved = true; // malformed data frame: never positive completion
           return;
         }
         if (!parsedFrame || typeof parsedFrame !== "object" || Array.isArray(parsedFrame)) {
+          if (explicitError) {
+            recordSseFallbackFailure(typeof parsedFrame === "string" && parsedFrame.trim() ? parsedFrame.trim() : trimmed);
+          } else {
+            sseFailureObserved = true; // primitive data frame without event:error is protocol-invalid
+          }
           return;
         }
         const frameObj = parsedFrame as Record<string, unknown>;
-        const hasErrorField = eventType === "error" || isErrorEnvelope(frameObj);
+        const nonEmptyErrorField =
+          Object.prototype.hasOwnProperty.call(frameObj, "error") &&
+          frameObj.error !== null &&
+          frameObj.error !== undefined &&
+          frameObj.error !== false &&
+          frameObj.error !== "";
+        const hasErrorField = explicitError || isErrorEnvelope(frameObj) || nonEmptyErrorField;
         if (!hasErrorField) {
+          const choices = frameObj.choices;
+          if (
+            Array.isArray(choices) &&
+            choices.some((choice) => {
+              if (!choice || typeof choice !== "object" || Array.isArray(choice)) return false;
+              const finish = (choice as Record<string, unknown>).finish_reason;
+              return typeof finish === "string" && finish.trim().length > 0;
+            })
+          ) {
+            sseTerminalObserved = true;
+          }
           return;
         }
         const nowMs = this.#now();
@@ -1824,18 +1988,24 @@ export class LocalUpstreamProxy {
           nowMs,
         );
         if (extracted) {
+          const effective = {
+            ...extracted,
+            failureKind: (extracted.failureKind === "none" ? "supplier_unavailable" : extracted.failureKind) as FailureKind,
+          };
           sseFailureObserved = true;
           this.#setSessionFailure({
             sessionId: table.sessionId,
             supplier: parsed.supplier,
-            ...extracted,
+            ...effective,
             fromStream: true,
             observedAt: nowMs,
           });
           this.#recordStructuredSupplierFailure(parsed.supplier, {
-            ...extracted,
+            ...effective,
             observedAt: nowMs,
           });
+        } else if (explicitError) {
+          recordSseFallbackFailure(trimmed);
         }
       };
 
@@ -1850,7 +2020,15 @@ export class LocalUpstreamProxy {
         sseDataLines.length = 0;
         sseEventBytes = 0;
         sseEventOverLimit = false;
-        if (overLimit || !hadLines) return;
+        if (overLimit) {
+          if (eventType === "error") recordSseFallbackFailure("Upstream SSE error event exceeded the inspection bound.");
+          else if (hadLines) sseFailureObserved = true;
+          return;
+        }
+        if (!hadLines) {
+          if (eventType === "error") recordSseFallbackFailure("Upstream SSE error event had no data.");
+          return;
+        }
         inspectSseFrame(dataText, eventType);
       };
 
@@ -1873,7 +2051,9 @@ export class LocalUpstreamProxy {
         let value = line.slice("data:".length);
         if (value.startsWith(" ")) value = value.slice(1);
         if (value.trim() === "[DONE]") {
-          flushSseEvent();
+          const wasErrorEvent = sseCurrentEvent === "error";
+          if (wasErrorEvent || sseDataLines.length > 0) flushSseEvent();
+          if (!wasErrorEvent) sseTerminalObserved = true;
           return;
         }
         // Drop further lines of an event already flagged over-limit; the blank line resets it.
@@ -1888,12 +2068,7 @@ export class LocalUpstreamProxy {
       };
 
       const onInspectChunk = (chunk: Buffer) => {
-        if ((isErrorHttpStatus || isJsonBypassCheck) && errorBytes < MAX_ERROR_BODY_BYTES) {
-          const remaining = MAX_ERROR_BODY_BYTES - errorBytes;
-          const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
-          errorChunks.push(slice);
-          errorBytes += slice.length;
-        } else if (isSseStream) {
+        if (isSseStream) {
           const text = sseDecoder.write(chunk);
           if (sseLineOversized) {
             const nlIdx = text.indexOf("\n");
@@ -1916,6 +2091,19 @@ export class LocalUpstreamProxy {
             sseBuffer = sseBuffer.slice(nlIdx + 1);
             processSseLine(line);
           }
+        } else if (isErrorHttpStatus || isSuccessBodyInspection) {
+          if (chunk.length === 0) return;
+          if (errorBytes >= MAX_ERROR_BODY_BYTES) {
+            bodyTruncated = true;
+            return;
+          }
+          const remaining = MAX_ERROR_BODY_BYTES - errorBytes;
+          if (chunk.length > remaining) bodyTruncated = true;
+          const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+          if (slice.length > 0) {
+            errorChunks.push(slice);
+            errorBytes += slice.length;
+          }
         }
       };
 
@@ -1926,77 +2114,70 @@ export class LocalUpstreamProxy {
           let authoritativeFailure: StructuredUpstreamFailure = baselineFailure;
           if (errorChunks.length > 0) {
             const bodyText = Buffer.concat(errorChunks).toString("utf8");
-            const refined = buildFailureFromHttpResponse(
-              table.sessionId,
-              parsed.supplier,
+            const result = classifyUpstreamResponseOutcome({
               statusCode,
-              upstreamRes.headers,
+              headers: upstreamRes.headers,
               bodyText,
-              baselineFailure.observedAt,
-              routeEntry.apiKey,
-              routeExtraSecrets,
-            );
-            this.#updateSessionFailureIfCurrent(baselineFailure.seq, refined);
-            authoritativeFailure = refined;
+              complete: true,
+              apiKey: routeEntry.apiKey,
+              extraSecrets: routeExtraSecrets,
+              nowMs: baselineFailure.observedAt,
+            });
+            if (result.failure) {
+              const refined: StructuredUpstreamFailure = {
+                sessionId: table.sessionId,
+                supplier: parsed.supplier,
+                ...result.failure,
+                observedAt: baselineFailure.observedAt,
+              };
+              this.#updateSessionFailureIfCurrent(baselineFailure.seq, refined);
+              authoritativeFailure = refined;
+            }
           }
           this.#recordStructuredSupplierFailure(parsed.supplier, authoritativeFailure);
           return;
         }
-        if (!fromAbortOrError && statusCode >= 200 && statusCode < 300) {
+        if (statusCode >= 200 && statusCode < 300) {
           if (isSseStream) {
-            const tail = sseDecoder.end();
-            if (tail) sseBuffer += tail;
-            if (sseBuffer.length > 0 && !sseLineOversized) {
-              processSseLine(sseBuffer);
-              sseBuffer = "";
-            }
-            flushSseEvent();
-          }
-          if (isJsonBypassCheck && errorChunks.length > 0) {
-            const bodyText = redactSecretFromError(
-              Buffer.concat(errorChunks).toString("utf8"),
-              routeEntry.apiKey,
-              routeExtraSecrets,
-            ).trim();
-            let parsedBody: unknown = null;
-            try {
-              parsedBody = bodyText ? JSON.parse(bodyText) : null;
-            } catch {
-              // Truncated (bounded) or non-JSON bodies cannot be inspected; forwarding is unaffected.
-              parsedBody = null;
-            }
-            if (isErrorEnvelope(parsedBody)) {
-              const nowMs = this.#now();
-              const extracted = extractStructuredFieldsFromJson(
-                parsedBody,
-                statusCode,
-                upstreamRes.headers,
-                bodyText.slice(0, 500),
-                nowMs,
-              );
-              if (extracted) {
-                jsonFailureObserved = true;
-                this.#setSessionFailure({
-                  sessionId: table.sessionId,
-                  supplier: parsed.supplier,
-                  ...extracted,
-                  fromStream: false,
-                  observedAt: nowMs,
-                });
-                this.#recordStructuredSupplierFailure(parsed.supplier, {
-                  ...extracted,
-                  observedAt: nowMs,
-                });
+            if (!fromAbortOrError) {
+              const tail = sseDecoder.end();
+              if (tail) sseBuffer += tail;
+              if (sseBuffer.length > 0 && !sseLineOversized) {
+                processSseLine(sseBuffer);
+                sseBuffer = "";
               }
+              flushSseEvent();
             }
           }
-          if (!sseFailureObserved && !jsonFailureObserved) {
-            this.#clearSupplierFailureIfNotNewer(
-              table.sessionId,
-              parsed.supplier,
-              requestStartSeq,
-            );
-            this.recordSupplierSuccess(parsed.supplier, this.#now());
+          const nowMs = this.#now();
+          const bodyText = !isSseStream && errorChunks.length > 0 ? Buffer.concat(errorChunks).toString("utf8") : "";
+          const result = classifyUpstreamResponseOutcome({
+            statusCode,
+            headers: upstreamRes.headers,
+            bodyText,
+            complete: !fromAbortOrError,
+            bodyTruncated,
+            ...(isSseStream ? { sse: { sawError: sseFailureObserved, sawTerminal: sseTerminalObserved } } : {}),
+            apiKey: routeEntry.apiKey,
+            extraSecrets: routeExtraSecrets,
+            nowMs,
+          });
+          if (result.failure) {
+            const failure: StructuredUpstreamFailure = {
+              sessionId: table.sessionId,
+              supplier: parsed.supplier,
+              ...result.failure,
+              observedAt: nowMs,
+            };
+            this.#setSessionFailure(failure);
+            this.#recordStructuredSupplierFailure(parsed.supplier, failure);
+          } else if (!fromAbortOrError && !sseFailureObserved) {
+            // Keep the legacy session-level clear semantics for any 2xx without an observed error;
+            // only a proven completion updates supplier success facts.
+            this.#clearSupplierFailureIfNotNewer(table.sessionId, parsed.supplier, requestStartSeq);
+          }
+          if (result.outcome === "success") {
+            this.recordSupplierSuccess(parsed.supplier, nowMs);
           }
         }
       };

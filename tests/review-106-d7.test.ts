@@ -45,8 +45,13 @@ test("240-O R106 D7: REQUIREMENTS header reflects v0.9.14 while historical recor
   const lines = text.split(/\r?\n/);
   const top = lines.slice(0, 12).join("\n");
   assert.match(top, /240-O R106 v0\.9\.14/);
-  // R200 stage 1 (2026-12-28) refreshed the header date while keeping the v0.9.14/R106 history intact.
-  assert.match(top, /- 最后更新：`2026-12-28`/);
+  // R200 review suggestion-2: validate the header date shape/calendar validity without pinning a mutable literal.
+  const updated = /^- 最后更新：`(\d{4}-\d{2}-\d{2})`$/m.exec(text);
+  assert.ok(updated, "REQUIREMENTS must keep an explicit YYYY-MM-DD 最后更新 marker");
+  assert.match(top, /- 最后更新：`\d{4}-\d{2}-\d{2}`/);
+  const updatedAt = new Date(`${updated[1]}T00:00:00Z`);
+  assert.equal(Number.isNaN(updatedAt.getTime()), false, "最后更新 must be a real calendar date");
+  assert.equal(updatedAt.toISOString().slice(0, 10), updated[1], "最后更新 must not normalize an impossible date");
   assert.match(top, /派单 240-O|R106/);
   assert.match(top, /v0\.9\.14/);
   assert.equal(lines.some((line) => line.startsWith("- 229-1 接入记录（2026-12-24，派单 229-1 第一批）")), true, "historical 229-1 record stays intact");

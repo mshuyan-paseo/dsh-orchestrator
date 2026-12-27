@@ -3434,6 +3434,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   document: options.supplierStore.getDocument(),
                   secrets: options.supplierStore.getSecretsSnapshot(),
                   selectedModelId: typeof input.config.model === "string" ? input.config.model : undefined,
+                  dshHome: effectiveDshHome,
+                  env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
                 });
                 if (closed || record.phase !== "opening") {
@@ -3461,6 +3463,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   routeToken: record.routeToken,
                   proxyBaseUrl,
                   dshHome: effectiveDshHome,
+                  env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
                 });
                 if (closed || record.phase !== "opening") {
