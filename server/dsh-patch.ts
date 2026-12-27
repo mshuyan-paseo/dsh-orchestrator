@@ -16,6 +16,7 @@ import {
   resolveEffectiveRoutes,
   toProviderRow,
   type ProviderRow,
+  type RouteProfile,
 } from "./dsh-provider-rows.ts";
 import type { UpstreamRouteConfig } from "./upstream-proxy.ts";
 
@@ -69,6 +70,19 @@ export function defaultDshHome(): string {
 
 export function defaultPatchDir(stateFilePath?: string): string {
   return join(dirname(stateFilePath ?? defaultStateFilePath()), "runtime-patches");
+}
+
+/**
+ * Read-only effective routes for the dsh-patch.ts `acp` overlay view: profile `acp` patch first,
+ * then the home patch, dictionary entries first and provider rows on top. Never writes any file.
+ */
+export async function readEffectiveLocalDshRoutes(dshHome?: string): Promise<Map<string, RouteProfile>> {
+  const home = dshHome?.trim() || defaultDshHome();
+  const profile = await readOptionalYamlPatchFile(join(home, "profiles", "acp", "cordis.patch.yml"));
+  if (!profile.ok) return new Map();
+  const homePatch = await readOptionalYamlPatchFile(join(home, "cordis.patch.yml"));
+  if (!homePatch.ok) return new Map();
+  return resolveEffectiveRoutes([profile.entries, homePatch.entries]).routes;
 }
 
 export function resolveSessionPatchFilePath(patchDir: string, routeToken: string): string {

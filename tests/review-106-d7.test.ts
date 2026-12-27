@@ -45,7 +45,8 @@ test("240-O R106 D7: REQUIREMENTS header reflects v0.9.14 while historical recor
   const lines = text.split(/\r?\n/);
   const top = lines.slice(0, 12).join("\n");
   assert.match(top, /240-O R106 v0\.9\.14/);
-  assert.match(top, /- 最后更新：`2026-12-25`/);
+  // R200 stage 1 (2026-12-28) refreshed the header date while keeping the v0.9.14/R106 history intact.
+  assert.match(top, /- 最后更新：`2026-12-28`/);
   assert.match(top, /派单 240-O|R106/);
   assert.match(top, /v0\.9\.14/);
   assert.equal(lines.some((line) => line.startsWith("- 229-1 接入记录（2026-12-24，派单 229-1 第一批）")), true, "historical 229-1 record stays intact");

@@ -7,6 +7,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { randomUUID } from "node:crypto";
 import { isIP, type AddressInfo, type Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { PassThrough, Transform } from "node:stream";
@@ -21,10 +22,12 @@ import {
 import {
   classifyStructuredUpstreamFailure,
   parseRetryAfterMs,
+  type FailureKind,
   type StructuredUpstreamFailure,
 } from "./errors.ts";
 import { redactSecretFromError } from "./model-fetcher.ts";
 import { sanitizeLogText } from "./log-sanitize.ts";
+import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import { describeInvalidHttpHeaders, findInvalidHttpHeaders, isSecretBearingHeaderName } from "../shared/suppliers.ts";
 
 export interface SessionUpstreamFailure extends StructuredUpstreamFailure {
@@ -45,6 +48,61 @@ export interface LocalUpstreamProxyOptions {
   env?: Readonly<Record<string, string | undefined>>;
   onServerError?: (error: Error) => void;
   createServer?: (requestListener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
+}
+
+/** Unified supplier primary key: trimmed, case-folded id only — never a display name. */
+export function canonicalSupplierId(supplierId: string): string {
+  return supplierId.trim().toLowerCase();
+}
+
+export type SupplierFailureFactKind = Exclude<FailureKind, "none">;
+export const MAX_SUPPLIER_FAILURE_ERROR_CHARS = 300;
+
+export interface SupplierFailureFactInput {
+  kind: SupplierFailureFactKind;
+  occurredAt: number;
+  httpStatus: number | null;
+  code: string | null;
+  sanitizedError: string;
+}
+
+export interface SupplierFailureFact extends SupplierFailureFactInput {
+  eventId: string;
+  canonicalSupplierId: string;
+  supplierId: string;
+}
+
+export interface SupplierFailureFactsSnapshot {
+  generatedAt: number;
+  suppliers: Array<{
+    canonicalSupplierId: string;
+    supplierId: string;
+    lastSuccessAt: number | null;
+    activeFailure: {
+      eventId: string;
+      kind: SupplierFailureFactKind;
+      occurredAt: number;
+      httpStatus: number | null;
+      code: string | null;
+      sanitizedError: string;
+    } | null;
+  }>;
+}
+
+interface SupplierFactState {
+  canonicalSupplierId: string;
+  supplierId: string;
+  lastSuccessAt: number | null;
+  lastFailure: SupplierFailureFact | null;
+}
+
+function capSupplierErrorText(text: string): string {
+  return text.length <= MAX_SUPPLIER_FAILURE_ERROR_CHARS ? text : text.slice(0, MAX_SUPPLIER_FAILURE_ERROR_CHARS);
+}
+
+/** Redact known route secrets first, then pass through the display funnel and cap at 300 chars. */
+export function sanitizeSupplierFailureError(text: string, secret?: string, extraSecrets?: readonly string[]): string {
+  return capSupplierErrorText(sanitizeDisplayText(redactSecretFromError(String(text ?? ""), secret, extraSecrets)));
 }
 
 interface ResolvedRouteEntry {
@@ -1008,7 +1066,19 @@ function hasTopLevelErrorShape(root: Record<string, unknown>): boolean {
   return false;
 }
 
-function extractStructuredFieldsFromJson(
+/**
+ * Single error-envelope authority shared by the proxy's 2xx/SSE bypass checks, the live probe,
+ * and the existing session-failure pipeline. A JSON object is an error envelope when it carries a
+ * nested `error` object or a top-level HTTP-range numeric code / explicit `status:"error"`.
+ */
+export function isErrorEnvelope(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const root = payload as Record<string, unknown>;
+  const hasNestedError = Boolean(root.error) && typeof root.error === "object" && !Array.isArray(root.error);
+  return hasNestedError || hasTopLevelErrorShape(root);
+}
+
+export function extractStructuredFieldsFromJson(
   payload: unknown,
   httpStatus: number,
   headers: Readonly<Record<string, string | string[] | undefined>>,
@@ -1068,6 +1138,8 @@ function collectRouteExtraSecrets(routeEntry: ResolvedRouteEntry | undefined): s
       const trimmed = value.trim();
       if (trimmed && isSecretBearingHeaderName(key)) {
         extraSecrets.push(trimmed);
+        const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
+        if (bearer?.[1] && bearer[1].length >= 6) extraSecrets.push(bearer[1]);
       }
     }
   }
@@ -1143,6 +1215,7 @@ export class LocalUpstreamProxy {
   ) => Server;
   readonly #routeTables = new Map<string, SessionRouteTable>();
   readonly #sessionFailures = new Map<string, SessionUpstreamFailure>();
+  readonly #supplierFacts = new Map<string, SupplierFactState>();
   readonly #sockets = new Set<Socket>();
 
   #failureSeq = 0;
@@ -1310,6 +1383,114 @@ export class LocalUpstreamProxy {
       }
     }
     return [...secrets];
+  }
+
+  #ensureSupplierFact(supplierId: string): SupplierFactState | null {
+    const canonical = canonicalSupplierId(supplierId);
+    if (!canonical) return null;
+    let state = this.#supplierFacts.get(canonical);
+    if (!state) {
+      state = {
+        canonicalSupplierId: canonical,
+        supplierId: supplierId.trim() || supplierId,
+        lastSuccessAt: null,
+        lastFailure: null,
+      };
+      this.#supplierFacts.set(canonical, state);
+    }
+    return state;
+  }
+
+  /** Marks a real successful upstream completion (proxy response or active probe) for this supplier. */
+  recordSupplierSuccess(supplierId: string, atMs: number = this.#now()): void {
+    const state = this.#ensureSupplierFact(supplierId);
+    if (state) state.lastSuccessAt = atMs;
+  }
+
+  /**
+   * Stores the latest authoritative fault for a supplier (one per canonical id). Callers pass
+   * already-classified and redacted failures; the record method re-applies the display sanitizer
+   * and 300-char cap defensively. `none`-class faults are never accepted.
+   */
+  recordSupplierFailure(supplierId: string, failure: SupplierFailureFactInput): void {
+    const state = this.#ensureSupplierFact(supplierId);
+    if (!state) return;
+    if (failure.kind !== "quota_exhausted" && failure.kind !== "supplier_unavailable" && failure.kind !== "rate_limit_burst") return;
+    const sanitizedError = capSupplierErrorText(sanitizeDisplayText(String(failure.sanitizedError ?? "").trim())) || "Upstream supplier failure.";
+    const code = failure.code === null ? null : capSupplierErrorText(sanitizeDisplayText(String(failure.code)));
+    state.lastFailure = {
+      eventId: `supplier-failure-${randomUUID()}`,
+      canonicalSupplierId: state.canonicalSupplierId,
+      supplierId: state.supplierId,
+      kind: failure.kind,
+      occurredAt: failure.occurredAt,
+      httpStatus: failure.httpStatus,
+      code,
+      sanitizedError,
+    };
+  }
+
+  #recordStructuredSupplierFailure(
+    supplierId: string,
+    failure: Pick<StructuredUpstreamFailure, "failureKind" | "observedAt" | "httpStatus" | "rawCode" | "rawType" | "rawMessage">,
+  ): void {
+    if (failure.failureKind === "none") return;
+    this.recordSupplierFailure(supplierId, {
+      kind: failure.failureKind,
+      occurredAt: failure.observedAt,
+      httpStatus: failure.httpStatus,
+      code: failure.rawCode ?? failure.rawType ?? null,
+      sanitizedError: failure.rawMessage || `HTTP ${failure.httpStatus}`,
+    });
+  }
+
+  /**
+   * Read-only point-in-time facts for the control plane. `knownSupplierIds` (for example the
+   * managed registry) are projected as never-observed entries without mutating internal state.
+   * activeFailure is exposed only while the latest fault is strictly newer than the last success.
+   */
+  getSupplierFailureFacts(knownSupplierIds: readonly string[] = []): SupplierFailureFactsSnapshot {
+    const knownDisplay = new Map<string, string>();
+    for (const raw of knownSupplierIds) {
+      const trimmed = raw.trim();
+      const canonical = canonicalSupplierId(raw);
+      if (canonical && !knownDisplay.has(canonical)) knownDisplay.set(canonical, trimmed || raw);
+    }
+    const suppliers = new Map<string, SupplierFailureFactsSnapshot["suppliers"][number]>();
+    for (const state of this.#supplierFacts.values()) {
+      const failure = state.lastFailure;
+      const active =
+        failure !== null && (state.lastSuccessAt === null || failure.occurredAt > state.lastSuccessAt)
+          ? {
+              eventId: failure.eventId,
+              kind: failure.kind,
+              occurredAt: failure.occurredAt,
+              httpStatus: failure.httpStatus,
+              code: failure.code,
+              sanitizedError: failure.sanitizedError,
+            }
+          : null;
+      suppliers.set(state.canonicalSupplierId, {
+        canonicalSupplierId: state.canonicalSupplierId,
+        supplierId: knownDisplay.get(state.canonicalSupplierId) ?? state.supplierId,
+        lastSuccessAt: state.lastSuccessAt,
+        activeFailure: active,
+      });
+    }
+    for (const [canonical, display] of knownDisplay) {
+      if (!suppliers.has(canonical)) {
+        suppliers.set(canonical, {
+          canonicalSupplierId: canonical,
+          supplierId: display,
+          lastSuccessAt: null,
+          activeFailure: null,
+        });
+      }
+    }
+    return {
+      generatedAt: this.#now(),
+      suppliers: [...suppliers.values()].sort((left, right) => left.canonicalSupplierId.localeCompare(right.canonicalSupplierId)),
+    };
   }
 
   clearSessionFailures(sessionId: string): void {
@@ -1493,11 +1674,33 @@ export class LocalUpstreamProxy {
 
     const failProxyRequest = (err: Error) => {
       cleanupTransport();
+      const rawMessage = err.message || "Upstream connection failed.";
       const safeMessage = redactSecretFromError(
-        err.message || "Upstream connection failed.",
+        rawMessage,
         routeEntry.apiKey,
         routeExtraSecrets,
       );
+      const observedAt = this.#now();
+      if (!clientClosed) {
+        // Transport failures have no HTTP response: the authority is always supplier_unavailable,
+        // never quota_exhausted, even if a lower layer echoed misleading quota words.
+        const classified = classifyStructuredUpstreamFailure({
+          httpStatus: 502,
+          rawCode: "upstream_proxy_error",
+          rawMessage: safeMessage,
+        });
+        const kind: SupplierFailureFactKind =
+          classified === "supplier_unavailable" ? classified : "supplier_unavailable";
+        const rawErrno = (err as NodeJS.ErrnoException).code;
+        const errnoCode = typeof rawErrno === "string" && rawErrno.trim() ? rawErrno.trim() : null;
+        this.recordSupplierFailure(parsed.supplier, {
+          kind,
+          occurredAt: observedAt,
+          httpStatus: null,
+          code: errnoCode,
+          sanitizedError: sanitizeSupplierFailureError(rawMessage, routeEntry.apiKey, routeExtraSecrets),
+        });
+      }
       // Record pure transport failures (no upstream response headers received yet) as canonical
       // 502 upstream_proxy_error / supplier_unavailable so multi-source pools trip a short
       // cooldown and fail over instead of permanently emitting invalid [HTTP 0] non-quota errors.
@@ -1516,7 +1719,7 @@ export class LocalUpstreamProxy {
             requestId: null,
             fromStream: false,
             failureKind: "supplier_unavailable",
-            observedAt: this.#now(),
+            observedAt,
           });
         }
       }
@@ -1608,10 +1811,7 @@ export class LocalUpstreamProxy {
           return;
         }
         const frameObj = parsedFrame as Record<string, unknown>;
-        const hasErrorField =
-          (frameObj.error && typeof frameObj.error === "object" && !Array.isArray(frameObj.error)) ||
-          eventType === "error" ||
-          hasTopLevelErrorShape(frameObj);
+        const hasErrorField = eventType === "error" || isErrorEnvelope(frameObj);
         if (!hasErrorField) {
           return;
         }
@@ -1630,6 +1830,10 @@ export class LocalUpstreamProxy {
             supplier: parsed.supplier,
             ...extracted,
             fromStream: true,
+            observedAt: nowMs,
+          });
+          this.#recordStructuredSupplierFailure(parsed.supplier, {
+            ...extracted,
             observedAt: nowMs,
           });
         }
@@ -1719,6 +1923,7 @@ export class LocalUpstreamProxy {
         if (finalized) return;
         finalized = true;
         if (isErrorHttpStatus && baselineFailure) {
+          let authoritativeFailure: StructuredUpstreamFailure = baselineFailure;
           if (errorChunks.length > 0) {
             const bodyText = Buffer.concat(errorChunks).toString("utf8");
             const refined = buildFailureFromHttpResponse(
@@ -1732,7 +1937,9 @@ export class LocalUpstreamProxy {
               routeExtraSecrets,
             );
             this.#updateSessionFailureIfCurrent(baselineFailure.seq, refined);
+            authoritativeFailure = refined;
           }
+          this.#recordStructuredSupplierFailure(parsed.supplier, authoritativeFailure);
           return;
         }
         if (!fromAbortOrError && statusCode >= 200 && statusCode < 300) {
@@ -1758,29 +1965,28 @@ export class LocalUpstreamProxy {
               // Truncated (bounded) or non-JSON bodies cannot be inspected; forwarding is unaffected.
               parsedBody = null;
             }
-            if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
-              const root = parsedBody as Record<string, unknown>;
-              const hasNestedError =
-                root.error && typeof root.error === "object" && !Array.isArray(root.error);
-              if (hasNestedError || hasTopLevelErrorShape(root)) {
-                const nowMs = this.#now();
-                const extracted = extractStructuredFieldsFromJson(
-                  parsedBody,
-                  statusCode,
-                  upstreamRes.headers,
-                  bodyText.slice(0, 500),
-                  nowMs,
-                );
-                if (extracted) {
-                  jsonFailureObserved = true;
-                  this.#setSessionFailure({
-                    sessionId: table.sessionId,
-                    supplier: parsed.supplier,
-                    ...extracted,
-                    fromStream: false,
-                    observedAt: nowMs,
-                  });
-                }
+            if (isErrorEnvelope(parsedBody)) {
+              const nowMs = this.#now();
+              const extracted = extractStructuredFieldsFromJson(
+                parsedBody,
+                statusCode,
+                upstreamRes.headers,
+                bodyText.slice(0, 500),
+                nowMs,
+              );
+              if (extracted) {
+                jsonFailureObserved = true;
+                this.#setSessionFailure({
+                  sessionId: table.sessionId,
+                  supplier: parsed.supplier,
+                  ...extracted,
+                  fromStream: false,
+                  observedAt: nowMs,
+                });
+                this.#recordStructuredSupplierFailure(parsed.supplier, {
+                  ...extracted,
+                  observedAt: nowMs,
+                });
               }
             }
           }
@@ -1790,6 +1996,7 @@ export class LocalUpstreamProxy {
               parsed.supplier,
               requestStartSeq,
             );
+            this.recordSupplierSuccess(parsed.supplier, this.#now());
           }
         }
       };
@@ -1953,6 +2160,7 @@ export class LocalUpstreamProxy {
     this.#closed = true;
     this.#routeTables.clear();
     this.#sessionFailures.clear();
+    this.#supplierFacts.clear();
 
     const startPending = this.#startPromise;
     if (startPending) {

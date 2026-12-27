@@ -343,3 +343,83 @@ export const importSuppliersJson = defineRpc({
     strippedApiKeyEnvCount: z.number().int().nonnegative().optional(),
   }),
 });
+
+/** R200 stage 1: authoritative, sanitized supplier fault/success facts for the control plane. */
+export const SupplierFailureKindSchema = z.enum(["quota_exhausted", "supplier_unavailable", "rate_limit_burst"]);
+export type SupplierFailureKind = z.infer<typeof SupplierFailureKindSchema>;
+
+export const SupplierFailureFactSchema = z
+  .object({
+    eventId: z.string().min(1),
+    kind: SupplierFailureKindSchema,
+    occurredAt: z.number(),
+    httpStatus: z.number().int().nullable(),
+    code: z.string().nullable(),
+    sanitizedError: z.string().max(300),
+  })
+  .strict();
+
+export const SupplierFailureFactsSchema = z
+  .object({
+    generatedAt: z.number(),
+    suppliers: z.array(
+      z
+        .object({
+          canonicalSupplierId: z.string().min(1),
+          supplierId: z.string().min(1),
+          lastSuccessAt: z.number().nullable(),
+          activeFailure: SupplierFailureFactSchema.nullable(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type SupplierFailureFacts = z.infer<typeof SupplierFailureFactsSchema>;
+
+export const getSupplierFailureFacts = defineRpc({
+  name: "dsh-orchestrator.get-supplier-failure-facts",
+  input: z.object({}).strict(),
+  output: SupplierFailureFactsSchema,
+});
+
+export const ProbeSupplierHealthInputSchema = z
+  .object({
+    supplierId: z.string().min(1).max(128),
+    modelName: z.string().max(128).optional(),
+    timeoutMs: z.number().int().min(1000).max(15000).default(12000),
+    force: z.boolean().default(false),
+  })
+  .strict();
+export type ProbeSupplierHealthInput = z.infer<typeof ProbeSupplierHealthInputSchema>;
+
+export const SupplierHealthProbeClassificationSchema = z.enum([
+  "available",
+  "non_quota",
+  "quota_exhausted",
+  "config_error",
+  "probe_protocol_error",
+]);
+export type SupplierHealthProbeClassification = z.infer<typeof SupplierHealthProbeClassificationSchema>;
+
+export const SupplierHealthProbeResultSchema = z
+  .object({
+    ok: z.boolean(),
+    canonicalSupplierId: z.string(),
+    supplierId: z.string(),
+    testedModel: z.string().nullable(),
+    classification: SupplierHealthProbeClassificationSchema,
+    httpStatus: z.number().int().nullable(),
+    code: z.string().nullable(),
+    sanitizedReason: z.string().max(300).nullable(),
+    latencyMs: z.number().nonnegative(),
+    probedAt: z.number(),
+    throttled: z.boolean().optional(),
+  })
+  .strict();
+export type SupplierHealthProbeResult = z.infer<typeof SupplierHealthProbeResultSchema>;
+
+export const probeSupplierHealth = defineRpc({
+  name: "dsh-orchestrator.probe-supplier-health",
+  input: ProbeSupplierHealthInputSchema,
+  output: SupplierHealthProbeResultSchema,
+});

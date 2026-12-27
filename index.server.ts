@@ -13,6 +13,7 @@ import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrches
 import { SettingsGate } from "./server/settings-gate.ts";
 import { StateStore } from "./server/state-store.ts";
 import { SupplierStore } from "./server/supplier-store.ts";
+import { SupplierHealthProbe } from "./server/supplier-health-probe.ts";
 import { LocalUpstreamProxy } from "./server/upstream-proxy.ts";
 import { createFailureThrottle, redactHomePath, sanitizeLogText } from "./server/log-sanitize.ts";
 import { sanitizeDisplayText, sanitizeRpcError, wrapPluginHandler } from "./server/rpc-boundary.ts";
@@ -23,10 +24,12 @@ import {
   exportSuppliersJson,
   exportToLocalDsh,
   fetchSupplierModels,
+  getSupplierFailureFacts,
   getSnapshot,
   getSupplierRegistry,
   importFromLocalDsh,
   importSuppliersJson,
+  probeSupplierHealth,
   reorderSupplier,
   resetState,
   statusUpdates,
@@ -94,6 +97,12 @@ export function createServerContribution(options?: ServerContributionOptions) {
     });
     const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
     const proxy = new LocalUpstreamProxy();
+    const healthProbe = new SupplierHealthProbe({
+      supplierStore,
+      proxy,
+      dshHome: options?.dshHome,
+      isDisposed: () => disposed,
+    });
     const patchDir = defaultPatchDir(store.filePath);
     const recoveryDelays = options?.recoveryDelaysMs ?? RECOVERY_DELAYS;
     const closeDelayMs = options?.closeDelayMs ?? 5_000;
@@ -558,6 +567,19 @@ export function createServerContribution(options?: ServerContributionOptions) {
       return supplierStore.getRegistryState();
     });
 
+    handleSanitized(getSupplierFailureFacts, async (_input, _context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      // Pure read: project configured ids as never-observed entries without touching disk/upstream.
+      return proxy.getSupplierFailureFacts(supplierStore.getDocument().suppliers.map((supplier) => supplier.id));
+    });
+
+    handleSanitized(probeSupplierHealth, async (input, context) => {
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return healthProbe.probe(input, (context as { signal?: AbortSignal } | undefined)?.signal);
+    });
+
     handleSanitized(upsertSupplier, async (input, context) => {
       await readyPromise;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
@@ -775,6 +797,7 @@ export function createServerContribution(options?: ServerContributionOptions) {
 
     return async () => {
       disposed = true;
+      healthProbe.dispose();
       aclCleanup.dispose();
       clearRecoveryTimer();
       if (notifyTimer) {

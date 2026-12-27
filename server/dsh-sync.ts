@@ -146,7 +146,8 @@ async function atomicWriteFile(filePath: string, content: string, mode = 0o600):
   await atomicWriteFileWithRetry(filePath, content, { mode, dirMode: 0o700 });
 }
 
-async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
+/** Read-only parse of `~/.dsh/.credentials.yaml` refs; returns trimmed values keyed by ref name. */
+export async function readCredentialsRefs(dshHome: string): Promise<Record<string, string>> {
   const raw = await readOptionalFile(join(dshHome, ".credentials.yaml"));
   if (!raw || !raw.trim()) return {};
   const parsed = parseYamlSilently(raw, (issue) => warnSanitizedYaml("credentials", issue)) as unknown;
