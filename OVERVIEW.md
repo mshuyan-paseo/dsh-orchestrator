@@ -463,7 +463,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
-### Unreleased
+### v0.9.18（2026-12-28）
 
 - **R200 最后必修 — 非 OpenAI 本地真实路由不得被代理注入 Bearer（2026-12-28，追加于 `ae7fa3f` 后，仅推 `feat/r200-dsh-health-probe`，不改版本、不发版）**：复审发现共享 `resolveLocalSessionRoutes` 对所有本地 profile 解析 `apiKeyEnv`/字面 `apiKey` 并写入 rich `UpstreamRouteConfig.apiKey`，真实 overlay 将其交给 `LocalUpstreamProxy` 后，代理对 `api: anthropic-messages` 等非 OpenAI 路由额外强制 `Authorization: Bearer`，改变基线 `b56f65ae` 的下游请求（旧行为只把 baseUrl 交给代理，DSH 子进程自带的 `x-api-key` 原样透传、无 Authorization）。根因修复在共享解释器：只有 `api` 为空/默认或 `openai-completions` 才解析凭据、头并允许无自定义 Authorization 时由代理注入 Bearer；其他协议路由仅保留 `{baseUrl}`，不解析、不 pin、不注入 Bearer，也不在代理注入处按协议打特判；受管供应商行为不变。新增两条差分回归：非 OpenAI 本地 env/literal 真实路由上游 `authorization` 仍为 `undefined`、native `x-api-key`/`anthropic-version` 原样保留且 route 仅 baseUrl（修复前红：实际收到 `Bearer <合成 env key>`）；openai-completions 本地与受管路由仍强制注入对应存储/env Bearer（不回退）。修复后 7/7 差分绿，R200 39 例与全量门禁见最终报告。
 
