@@ -108,6 +108,41 @@
  *     default is "all". See impl report for the per-repo inventory.
  *   - `NON_EMAIL_ASSET_TLDS` and `PRERELEASE_VERSION_WORDS` remain exported as empty frozen
  *     compatibility sets; the tables are deleted and never consulted.
+ *
+ * Disruptive URL credential recovery lexical contract (R141 r8 authoritative convergence):
+ *   - Contract A (strict valid outer JSON shell, Rule 1): a JSON string shell is armed ONLY when
+ *     the URL lies inside a JSON string belonging to a complete, balanced, syntactically valid
+ *     RFC 8259 JSON object/array (validated by memoized iterative `parseBlock`) or a standalone
+ *     root JSON string reaching EOF. Inside a valid outer JSON shell, the URL scan ALWAYS ends at
+ *     that string's closing `"` (even when `candidates.length === 0`), so adjacent JSON fields
+ *     are never swallowed. Unclosed or malformed pseudo-JSON fragments never arm Rule 1 and fail
+ *     closed across the full credential span.
+ *   - Contract B (strict valid single-line logfmt shell, Rule 2): armed ONLY when `scheme://` sits
+ *     directly adjacent to `<ident>="` and the remainder of that physical line parses strictly as
+ *     a valid single-line logfmt sequence (`[ \t]+` separated `<ident>="<escaped>"` or
+ *     `<ident>=<non-empty-no-raw-dquote>` tokens, zero stray quotes and zero keyless bare tokens;
+ *     memoized O(n)), optionally terminated by a statement-ending `;` (followed by whitespace/EOF
+ *     with no same-line bare `@host` password continuation). When armed, non-credential URLs
+ *     carrying a `/` path or dotted host never cross into neighbor fields even at
+ *     `candidates.length === 0`; only a bare single-label incomplete credential prefix
+ *     (`user:CANARY` with no `/` and no dotted host) continues fail-closed. Any line with stray
+ *     quotes or keyless bare tokens never arms Rule 2 and fails closed.
+ *   - Contract C (explicit physical-newline boundary after complete JSON blocks / bare container
+ *     closes, Rules 3 & 4): for a bare URL outside quoted shells, after a complete valid non-empty
+ *     RFC 8259 JSON block (`[1,2,3]`, `{"a":1}`, pretty JSON) or a bare non-JSON container close
+ *     (`{url: https://... }`, `[https://... ]`, including after ordinary log prefixes or before a
+ *     `;` statement terminator), any bare `@host` password continuation on the SAME physical line
+ *     (across spaces/TABs) still merges and is redacted whole; a PHYSICAL NEWLINE (LF/CRLF)
+ *     immediately ends the post-block / post-container recovery window (the scanner deliberately
+ *     does NOT cross a newline after a closed JSON block or container close to guess whether the
+ *     next independent log line is a password continuation).
+ *   - Multi-`@` weak single-label host rule (R141 r9): a single-label weak previous `@host` splits
+ *     from a following independent e-mail ONLY when that label is a canonical lowercase RFC 1123
+ *     internal hostname (`/^[a-z](?:[a-z0-9-]{1,61}[a-z0-9])$/`, e.g. `intranet`, `gitlab`, `db-01`)
+ *     or already carries URL structure; non-hostname password fragments (`@SS`, `@ss`, `@P4ss`,
+ *     `@a_b`, `@123`) keep merging fail-closed even when downstream single-line display funnels
+ *     fold TAB/LF into ASCII space, across HTTP/WS/FTP/SSH/Git and DB/MQ schemes (`postgres`,
+ *     `postgresql`, `mysql`, `redis`, `rediss`, `mongodb`, `mongodb+srv`, `amqp`, `amqps`).
  */
 export type RedactPathsMode = "all" | "home";
 
@@ -2182,7 +2217,15 @@ function parseCredentialValue(text: string, pos: number): { end: number; prefix:
  * `token usage: 1200 tokens` and `--token-limit 4096` stay intact). Preserves key spelling,
  * separators and quote style; only the value is replaced. Idempotent ([REDACTED] stays).
  */
+// R141-r11 O(n) fast path: every key accepted by isSensitiveKeyName contains at least one of these
+// stems (all `*key` names / phrases contain "key"; the remaining sensitive words are listed).
+// Texts without any stem (e.g. thousands of already-masked short credential URLs) cannot contain a
+// sensitive assignment, so the token-by-token semantic classifier is skipped entirely. This is a
+// pure prefilter: a hit falls through to the unchanged authoritative scan below.
+const SENSITIVE_KEY_HINT_RE = /key|token|secret|pass(?:word|wd|phrase)?|pwd|authorization|cookie|credential/i;
+
 function redactKeyValuePairs(text: string, credentialPlaceholder: string): string {
+  if (!SENSITIVE_KEY_HINT_RE.test(text)) return text;
   const keyRe = /[A-Za-z0-9_.-]+/g;
   const n = text.length;
   let out = "";
@@ -2372,12 +2415,138 @@ function isOpaqueNetworkPlaceholder(placeholder: string): boolean {
 }
 
 /**
- * URL userinfo + query redaction WITHOUT a backtracking regex: a bounded scheme
+ * URL userinfo redaction WITHOUT a backtracking regex: a bounded scheme
  * (`[a-z][a-z0-9+.-]{0,15}://`) cannot scan an unbounded token run when no `://` follows, and
- * the authority/query tails are simple character classes. Linear on adversarial input.
+ * the authority tail is a simple character class. Linear on adversarial input.
+ *
+ * R141-r11: the former URL query regex (scheme prefix, greedy `[^\s?]+`, `\?`, then `[^\s#]*`,
+ * global /i) was quadratic on minified JSON arrays of short credential URLs: for every scheme in a whitespace-free
+ * token its greedy `[^\s?]+` scanned to the end of the whole array looking for a `?`, so 3,000
+ * URLs (117 KB, no query at all) took ~2.6 s per structured pass. `redactUrlQueriesLinear` is the
+ * exact replacement with one monotonic forward scan: a scheme candidate that finds no `?` before
+ * whitespace proves the rest of that token has none and jumps straight to the token end; a match
+ * consumes its whole query (`[^\s#]*`) before continuing. Every character is visited O(1) times.
  */
-const URL_USERINFO_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/?#@]+@/gi;
-const URL_QUERY_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/[^\s?]+)\?[^\s#]*/gi;
+function isUrlQueryWhitespaceAt(text: string, pos: number): boolean {
+  const code = text.charCodeAt(pos);
+  if (code <= 0x20) return code === 32 || (code >= 9 && code <= 13);
+  if (code < 0x7f) return false;
+  return /\s/u.test(text[pos]!);
+}
+
+/** True iff some suffix of text[colon-16, colon) matches `[a-z][a-z0-9+.-]{0,15}` (ASCII, /i). */
+function hasUrlSchemeBeforeColon(text: string, colon: number): boolean {
+  let start = colon;
+  let steps = 0;
+  let hasLetter = false;
+  while (start > 0 && steps < 16) {
+    const code = text.charCodeAt(start - 1);
+    const isLetter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    const isSchemeChar = isLetter || (code >= 48 && code <= 57) || code === 43 || code === 45 || code === 46;
+    if (!isSchemeChar) break;
+    if (isLetter) hasLetter = true;
+    start -= 1;
+    steps += 1;
+  }
+  return hasLetter;
+}
+
+/**
+ * Linear equivalent of replacing the former global /i regex (scheme prefix, greedy `[^\s?]+`,
+ * `\?`, then `[^\s#]*`) with
+ * `$1?<credentialPlaceholder>`: the scheme prefix and the first `?` stay verbatim, the query run up
+ * to the next whitespace / `#` (or EOF) becomes the placeholder. A zero-length query is still a
+ * match (`https://h/p?` -> `https://h/p?[REDACTED]`); `scheme://?q` has no base character and is
+ * not a match at that scheme.
+ */
+function redactUrlQueriesLinear(text: string, credentialPlaceholder: string): string {
+  if (text.indexOf("://") < 0 || text.indexOf("?") < 0) return text;
+  const n = text.length;
+  let out = "";
+  let last = 0;
+  let search = 0;
+  while (search < n) {
+    const colon = text.indexOf("://", search);
+    if (colon < 0) break;
+    if (!hasUrlSchemeBeforeColon(text, colon)) {
+      search = colon + 1;
+      continue;
+    }
+    // First `?` of the non-whitespace run after `scheme://` (base cannot contain `?`).
+    let j = colon + 3;
+    while (j < n) {
+      const code = text.charCodeAt(j);
+      if (code === 63 || isUrlQueryWhitespaceAt(text, j)) break;
+      j += 1;
+    }
+    if (j >= n || text.charCodeAt(j) !== 63) {
+      // No `?` anywhere in the remainder of this whitespace-delimited token: no later scheme
+      // occurrence inside it can match either, so skip the whole token in one step.
+      search = j;
+      continue;
+    }
+    if (j === colon + 3) {
+      // `scheme://?...`: `[^\s?]+` requires at least one base character.
+      search = colon + 1;
+      continue;
+    }
+    let e = j + 1;
+    while (e < n) {
+      const code = text.charCodeAt(e);
+      if (code === 35 || isUrlQueryWhitespaceAt(text, e)) break;
+      e += 1;
+    }
+    out += text.slice(last, j + 1) + credentialPlaceholder;
+    last = e;
+    search = e;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+/** Character class of the literal `scheme://userinfo@` rule: not `\s / ? # @ " ' < > { } ` , ;`. */
+function isLiteralUrlUserinfoCharAt(text: string, pos: number): boolean {
+  const code = text.charCodeAt(pos);
+  if (code <= 0x20) return !(code === 32 || (code >= 9 && code <= 13));
+  if (code >= 0x7f) return code === 0x7f || !/\s/u.test(text[pos]!);
+  if (code === 47 || code === 63 || code === 35 || code === 64 || code === 34 || code === 39) return false;
+  if (code === 60 || code === 62 || code === 123 || code === 125 || code === 96 || code === 44 || code === 59) return false;
+  return true;
+}
+
+/**
+ * R141-r11: linear equivalent of the former global /i regex
+ * `/([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s\/?#@"'<>{}`,;]+@/` replaced by `$1<cred><atSeparator>`.
+ * That regex was already linear but ran a generic backtracking engine over every byte of large
+ * already-masked JSON arrays twice (credentials placeholders contain no literal `@` in the full
+ * funnel). This scanner touches each byte O(1) times: at a valid scheme `://`, consume the allowed
+ * userinfo run; if it ends in `@` after at least one character, emit the canonical mask, otherwise
+ * resume at the next `://` (exactly like the regex engine advancing its start).
+ */
+function redactLiteralUrlUserinfo(text: string, credentialPlaceholder: string, atSeparator: string): string {
+  if (text.indexOf("://") < 0 || text.indexOf("@") < 0) return text;
+  const n = text.length;
+  let out = "";
+  let last = 0;
+  let search = 0;
+  while (search < n) {
+    const colon = text.indexOf("://", search);
+    if (colon < 0) break;
+    if (!hasUrlSchemeBeforeColon(text, colon)) {
+      search = colon + 1;
+      continue;
+    }
+    let p = colon + 3;
+    while (p < n && isLiteralUrlUserinfoCharAt(text, p)) p += 1;
+    if (p > colon + 3 && p < n && text.charCodeAt(p) === 64) {
+      out += text.slice(last, colon + 3) + credentialPlaceholder + atSeparator;
+      last = p + 1;
+      search = p + 1;
+    } else {
+      search = colon + 1;
+    }
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
 
 /**
  * R98-r2 D3 (240-G2): WHATWG URL preprocessing for special schemes. The URL parser removes all
@@ -2490,6 +2659,1679 @@ function bracketedHostAfterAt(text: string, lastAt: number): BracketedHostShape 
   return { bracketed: true, validIpv6: closed && isValidIpv6LiteralBody(body), hasIgnored };
 }
 
+/* ------------------------------------------------------------------ */
+/* R141 (SH-242A4-01): disruptive URL userinfo recovery               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * R141 linear recovery for credential URLs whose password contains characters that the strict
+ * WHATWG authority scan must stop at: raw spaces, `?`, `#`, `/`, `\`, quotes, `<`, etc., plus
+ * the transport schemes (`ssh`, `git`, `git+ssh`, `ssh+git`) the legacy literal-`://` rule never
+ * covered. The reference implementation is the fleet-root R100 scanner
+ * (`agent-evolver/src/utils/secret-patterns.ts`): inside the password (after the first
+ * userinfo `:`) a delimiter only continues the authority when a controlled same-line lookahead
+ * proves a later valid `@host` exists; ordinary `host:port` prefixes are never reclassified as
+ * credentials. The complete `scheme://user:password@` span is then replaced by the canonical
+ * masked shape `scheme://<credentialPlaceholder><atSeparator>` (the same shape the existing
+ * strict scanner emits), so the prefix can never survive into a later e-mail/query stage.
+ *
+ * Performance: every lookahead is cached per enclosing-container mode (<= 4n character visits),
+ * the scheme walk is strictly monotonic, and host-token validation is bounded O(1). No regex
+ * backtracking is involved; 100 KB adversarial floods stay linear.
+ */
+const RECOVERY_SPECIAL_URL_SCHEMES: ReadonlySet<string> = new Set(["http", "https", "ws", "wss", "ftp"]);
+const RECOVERY_TRANSPORT_URL_SCHEMES: ReadonlySet<string> = new Set([
+  "ssh", "git", "git+ssh", "ssh+git",
+  "postgres", "postgresql", "mysql", "redis", "rediss",
+  "mongodb", "mongodb+srv", "amqp", "amqps",
+]);
+const RECOVERY_URL_CONTROL_CHARS = /[\t\r\n]/g;
+const RECOVERY_URL_TEXT_TERMINATOR = /[\s"<>\u2026]/;
+const RECOVERY_HOSTLIKE_PREFIX_RE = /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?\.)+[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
+const RECOVERY_HOSTLIKE_PORT_PREFIX_RE = /^(?:[^@\s]+@)?(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?\.)+[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
+const RECOVERY_HOSTLIKE_IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const RECOVERY_HOSTLIKE_LABEL_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
+const RECOVERY_MAX_HOST_TOKEN_LENGTH = 1024;
+const RECOVERY_MAX_LINE_CONTINUATION = 1024;
+
+function isRecoveryHostLikeToken(host: string): boolean {
+  const stripped = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (!stripped) return false;
+  if (stripped.startsWith("[") && stripped.endsWith("]")) {
+    return isValidIpv6LiteralBody(stripped.slice(1, -1));
+  }
+  if (stripped.toLowerCase() === "localhost") return true;
+  if (RECOVERY_HOSTLIKE_IPV4_RE.test(stripped)) {
+    return stripped.split(".").every((octet) => Number(octet) <= 255);
+  }
+  if (RECOVERY_HOSTLIKE_PREFIX_RE.test(stripped)) return true;
+  return RECOVERY_HOSTLIKE_LABEL_RE.test(stripped) && /[A-Za-z]/.test(stripped);
+}
+
+function isRecoveryValidWhatwgPort(portStr: string): boolean {
+  if (!/^\d+$/.test(portStr)) return false;
+  const trimmed = portStr.replace(/^0+/, "");
+  if (trimmed.length === 0) return true;
+  if (trimmed.length > 5) return false;
+  return Number(trimmed) <= 65535;
+}
+
+function isRecoveryHostPortAuthorityPrefix(compact: string): boolean {
+  if (compact.startsWith("[")) {
+    const close = compact.indexOf("]");
+    if (close < 0) return false;
+    const rest = compact.slice(close + 1);
+    if (!rest.startsWith(":")) return false;
+    const portStr = rest.slice(1);
+    if (portStr.includes(":") || !isRecoveryValidWhatwgPort(portStr)) return false;
+    return isRecoveryHostLikeToken(compact.slice(0, close + 1));
+  }
+  const colon = compact.indexOf(":");
+  if (colon <= 0) return false;
+  if (compact.indexOf(":", colon + 1) >= 0) return false;
+  const portStr = compact.slice(colon + 1);
+  if (!isRecoveryValidWhatwgPort(portStr)) return false;
+  const hostPart = compact.slice(0, colon);
+  const at = hostPart.indexOf("@");
+  if (at >= 0) {
+    if (hostPart.indexOf("@", at + 1) >= 0) return false;
+    return isRecoveryHostLikeToken(hostPart.slice(at + 1));
+  }
+  return isRecoveryHostLikeToken(hostPart);
+}
+
+function isRecoveryHostPortProseFalsePositive(userinfoRaw: string, hostToken: string | null, afterHost: string): boolean {
+  const tail = afterHost.replace(/^[\t\r\n]+/, "");
+  const firstColon = userinfoRaw.indexOf(":");
+  if (firstColon < 0) return false;
+  const rawPrefix = userinfoRaw.slice(0, firstColon);
+  const prefix = rawPrefix.replace(RECOVERY_URL_CONTROL_CHARS, "");
+  if (!RECOVERY_HOSTLIKE_PREFIX_RE.test(prefix) && !RECOVERY_HOSTLIKE_PORT_PREFIX_RE.test(prefix)) return false;
+  const postColon = userinfoRaw.slice(firstColon + 1);
+  if (postColon.includes("@")) return false;
+  const portMatch = /^(\d+)([\s\S]*)$/.exec(postColon);
+  if (!portMatch) return false;
+  if (!isRecoveryValidWhatwgPort(portMatch[1]!)) return false;
+  let rest = portMatch[2]!;
+  if (rest.length === 0) return false;
+  // A host:port prefix followed by URL path/query/fragment/backslash (even when afterHost also
+  // starts with '/') is an ordinary host:port URL, never a credential. This closes the r1
+  // `afterHost` slash early-allow hole.
+  if (/^[/?#\\"]/.test(rest)) return true;
+  if (/^[,;.:]/.test(rest)) {
+    const afterPunctuation = rest.slice(1);
+    if (!/^[\t\r\n ]/.test(afterPunctuation)) return false;
+    rest = afterPunctuation;
+  }
+  if (!/^[\t\r\n ]/.test(rest)) return false;
+  const trimmed = rest.replace(/^[\t\r\n ]+/, "");
+  if (trimmed.length === 0) return hostToken !== null;
+  if (/[\t\r\n ]/.test(trimmed)) return true;
+  const singleLabelAfterNewline = /[\r\n]/.test(rest) && hostToken !== null && !/[.:[\]]/.test(hostToken) && hostToken.toLowerCase() !== "localhost";
+  if (singleLabelAfterNewline) return true;
+  if (!/[\r\n]/.test(rest) && hostToken !== null) {
+    const localOrIpHost = hostToken.toLowerCase() === "localhost" || hostToken.startsWith("[") || /^[0-9.]+$/.test(hostToken);
+    if (!localOrIpHost) return true;
+  }
+  return false;
+}
+
+/**
+ * Read + validate the raw host candidate after an `@`. Mirrors root R100's acceptance (IDN,
+ * percent-encoded hosts, underscore hosts, bracketed IPv6 with optional RFC 6874 zone id) without
+ * the WHATWG URL constructor, so the module remains dependency-free in every plugin runtime.
+ */
+function readRecoveryCredentialHostToken(text: string, start: number): string | null {
+  const n = text.length;
+  if (start >= n) return null;
+  let token: string;
+  if (text[start] === "[") {
+    const close = text.indexOf("]", start + 1);
+    if (close < 0) return null;
+    token = text.slice(start, close + 1);
+  } else {
+    let i = start;
+    while (i < n && !/[:/?#@\\\s"'<>()\[\]{},;\u2026]/.test(text[i]!)) i += 1;
+    token = text.slice(start, i);
+  }
+  if (!token || token.length > RECOVERY_MAX_HOST_TOKEN_LENGTH) return null;
+  if (token.startsWith("[")) {
+    const body = token.slice(1, -1).replace(/(?:%25|%)[A-Za-z0-9._-]+$/, "");
+    return isValidIpv6LiteralBody(body) ? token : null;
+  }
+  const maskedPercent = token.replace(/%[0-9A-Fa-f]{2}/g, "A");
+  if (!/[A-Za-z0-9]|[^\x00-\x7F]/.test(maskedPercent)) return null;
+  return token;
+}
+
+function canStartRecoveryCredentialHostCode(code: number): boolean {
+  if (code <= 0x20 || code === 0x7f) return false;
+  if (
+    code === 58 || code === 47 || code === 63 || code === 35 || code === 64 || code === 92 ||
+    code === 34 || code === 39 || code === 60 || code === 62 || code === 40 || code === 41 ||
+    code === 93 || code === 123 || code === 125 || code === 44 || code === 59 || code === 0x2026
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isRecoveryFreshUrlSchemeAt(text: string, pos: number): boolean {
+  const n = text.length;
+  if (pos >= n || !isAsciiAlphaCode(text.charCodeAt(pos))) return false;
+  const limit = Math.min(n, pos + 32);
+  let i = pos + 1;
+  while (i < limit && isUrlSchemeCode(text.charCodeAt(i), false)) i += 1;
+  return i + 2 < n && text.charCodeAt(i) === 58 && text.charCodeAt(i + 1) === 47 && text.charCodeAt(i + 2) === 47;
+}
+
+/**
+ * R141-r3: a fresh independent URL scheme is a hard boundary for the credential region. Recognizes
+ * BOTH any `scheme://` and a KNOWN scheme followed by a colon with any WHATWG separator spelling
+ * (`ftp:\\…`, `https:/…`, zero-separator `https:…`), so a second malformed URL in the same text is
+ * never merged into the first credential. Whitespace before the scheme is skipped.
+ */
+function recoveryFreshSchemeBoundaryAt(text: string, pos: number): boolean {
+  const n = text.length;
+  let i = pos;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) { i += 1; continue; }
+    break;
+  }
+  if (i >= n || !isAsciiAlphaCode(text.charCodeAt(i))) return false;
+  if (isRecoveryFreshUrlSchemeAt(text, i)) return true;
+  return lineStartsFreshKnownScheme(text, i);
+}
+
+function isRecoveryStructuralCloseAt(text: string, i: number): boolean {
+  if (i + 1 >= text.length) return true;
+  return /[\s,;}\]"']/.test(text[i + 1]!);
+}
+
+function isRecoveryJsonWhitespaceCode(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13;
+}
+
+function isRecoveryHexCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+function isRecoveryLogfmtIdentStartCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isRecoveryLogfmtIdentContCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 46 || c === 45;
+}
+
+function isRecoveryLogfmtIdentLeftBoundary(c: number): boolean {
+  return c < 0 || c <= 0x20 || c === 44 || c === 59 || c === 40 || c === 91 || c === 123 || c === 124 || c === 58;
+}
+
+function isRecoveryJsonBlockFollower(text: string, idx: number): boolean {
+  if (idx >= text.length) return true;
+  const c = text.charCodeAt(idx);
+  if (c <= 0x20 || c === 0x7f) return true;
+  if (
+    c === 44 || c === 59 || c === 58 || c === 46 || c === 41 || c === 93 || c === 125 ||
+    c === 34 || c === 39 || c === 62 || c === 124 || c === 33 || c === 63
+  ) {
+    return true;
+  }
+  return c > 0x7f && (isFullwidthPunctuation(text[idx]) || /\s/u.test(text[idx]!));
+}
+
+interface RecoveryJsonBlockResult {
+  end: number;
+  nonEmpty: boolean;
+}
+
+interface RecoveryJsonStringSpan {
+  openQuote: number;
+  closeQuote: number;
+  blockEnd: number;
+}
+
+interface RecoveryJsonParser {
+  parseStringEnd(start: number): number;
+  parseNumberEnd(start: number): number;
+  parseBlock(start: number): RecoveryJsonBlockResult | null;
+  isNonEmptyBlockAt(start: number): boolean;
+  findValidJsonStringSpan(pos: number): RecoveryJsonStringSpan | null;
+}
+
+/**
+ * R141-r6: strict RFC 8259 iterative + memoized JSON value/block validator (strict O(n), no recursion).
+ * Replaces the r5 2-char lookahead heuristic (`isRecoveryRealJsonOpenAt`):
+ *   - Supports full JSON whitespace `[ \t\r\n]` (pretty-printed objects/arrays: NEW-2).
+ *   - Rejects unclosed / malformed fragments (`{" CANARYTAIL`, `["`, `[{`, `[[`: RES-2).
+ *   - Distinguishes non-empty vs empty `{}` / `[]` (NEW-3: bare empty `{}` / `[]` never severs a
+ *     password continuation).
+ *   - Memoizes every parsed/failed `{` and `[` frame (including all remaining stack frames on failure)
+ *     and every string literal end, guaranteeing linear O(n) worst-case time on adversarial inputs.
+ */
+function createRecoveryJsonParser(text: string): RecoveryJsonParser {
+  const n = text.length;
+  const stringEndMemo = new Map<number, number>();
+  // Encoded value in blockMemo: -1 = invalid/unclosed; >0 = end * 2 + (nonEmpty ? 1 : 0).
+  const blockMemo = new Map<number, number>();
+
+  const skipWs = (i: number): number => {
+    while (i < n && isRecoveryJsonWhitespaceCode(text.charCodeAt(i))) i += 1;
+    return i;
+  };
+
+  const parseStringEnd = (start: number): number => {
+    const cached = stringEndMemo.get(start);
+    if (cached !== undefined) return cached;
+    if (start >= n || text.charCodeAt(start) !== 34) {
+      stringEndMemo.set(start, -1);
+      return -1;
+    }
+    let i = start + 1;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 34) {
+        stringEndMemo.set(start, i + 1);
+        return i + 1;
+      }
+      // R141-r11: a raw TAB inside a hand-written JSON-ish log record is invalid RFC 8259, but
+      // TAB is WHATWG-ignorable inside URL userinfo. Recognizing the surrounding quoted field as
+      // a string shell lets a credential URL whose password is a literal TAB be masked ONLY up
+      // to its own closing quote (instead of leaking across `","note":"@alice"`), after which the
+      // removed TAB leaves a strictly valid JSON document. Other raw controls stay rejected.
+      if (c < 0x20 && c !== 9) {
+        stringEndMemo.set(start, -1);
+        return -1;
+      }
+      if (c === 92) {
+        i += 1;
+        if (i >= n) {
+          stringEndMemo.set(start, -1);
+          return -1;
+        }
+        const esc = text.charCodeAt(i);
+        if (
+          esc === 34 || esc === 92 || esc === 47 || esc === 98 ||
+          esc === 102 || esc === 110 || esc === 114 || esc === 116
+        ) {
+          i += 1;
+          continue;
+        }
+        if (esc === 117) {
+          if (
+            i + 4 >= n ||
+            !isRecoveryHexCode(text.charCodeAt(i + 1)) ||
+            !isRecoveryHexCode(text.charCodeAt(i + 2)) ||
+            !isRecoveryHexCode(text.charCodeAt(i + 3)) ||
+            !isRecoveryHexCode(text.charCodeAt(i + 4))
+          ) {
+            stringEndMemo.set(start, -1);
+            return -1;
+          }
+          i += 5;
+          continue;
+        }
+        stringEndMemo.set(start, -1);
+        return -1;
+      }
+      i += 1;
+    }
+    stringEndMemo.set(start, -1);
+    return -1;
+  };
+
+  const parseNumberEnd = (start: number): number => {
+    let i = start;
+    if (i < n && text.charCodeAt(i) === 45) i += 1;
+    if (i >= n) return -1;
+    const firstDigit = text.charCodeAt(i);
+    if (firstDigit === 48) {
+      i += 1;
+    } else if (firstDigit >= 49 && firstDigit <= 57) {
+      i += 1;
+      while (i < n && isAsciiDigitCode(text.charCodeAt(i))) i += 1;
+    } else {
+      return -1;
+    }
+    if (i < n && text.charCodeAt(i) === 46) {
+      i += 1;
+      if (i >= n || !isAsciiDigitCode(text.charCodeAt(i))) return -1;
+      while (i < n && isAsciiDigitCode(text.charCodeAt(i))) i += 1;
+    }
+    if (i < n && (text.charCodeAt(i) === 101 || text.charCodeAt(i) === 69)) {
+      i += 1;
+      if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i += 1;
+      if (i >= n || !isAsciiDigitCode(text.charCodeAt(i))) return -1;
+      while (i < n && isAsciiDigitCode(text.charCodeAt(i))) i += 1;
+    }
+    return i;
+  };
+
+  const parseBlock = (start: number): RecoveryJsonBlockResult | null => {
+    const cached = blockMemo.get(start);
+    if (cached !== undefined) {
+      if (cached < 0) return null;
+      return { end: Math.floor(cached / 2), nonEmpty: (cached & 1) === 1 };
+    }
+    if (start >= n) return null;
+    const openCode = text.charCodeAt(start);
+    if (openCode !== 123 && openCode !== 91) return null;
+
+    // Explicit iterative stack: kind 0 = object, 1 = array; state: 0 = after open, 1 = expect value, 2 = after value.
+    const stackKind: number[] = [openCode === 123 ? 0 : 1];
+    const stackStart: number[] = [start];
+    const stackNonEmpty: number[] = [0];
+    const stackState: number[] = [0];
+    let i = start + 1;
+
+    const failAll = (): null => {
+      for (let s = 0; s < stackStart.length; s += 1) {
+        blockMemo.set(stackStart[s]!, -1);
+      }
+      return null;
+    };
+
+    while (stackKind.length > 0) {
+      const top = stackKind.length - 1;
+      const kind = stackKind[top]!;
+      const state = stackState[top]!;
+      i = skipWs(i);
+      if (i >= n) return failAll();
+
+      if (kind === 0) {
+        if (state === 0) {
+          if (text.charCodeAt(i) === 125) {
+            const frameStart = stackStart.pop()!;
+            stackKind.pop();
+            stackNonEmpty.pop();
+            stackState.pop();
+            i += 1;
+            blockMemo.set(frameStart, i * 2);
+            continue;
+          }
+          const keyEnd = parseStringEnd(i);
+          if (keyEnd < 0) return failAll();
+          i = skipWs(keyEnd);
+          if (i >= n || text.charCodeAt(i) !== 58) return failAll();
+          i += 1;
+          stackNonEmpty[top] = 1;
+          stackState[top] = 1;
+          continue;
+        }
+        if (state === 2) {
+          const ch = text.charCodeAt(i);
+          if (ch === 125) {
+            const frameStart = stackStart.pop()!;
+            const nonEmpty = stackNonEmpty.pop()!;
+            stackKind.pop();
+            stackState.pop();
+            i += 1;
+            blockMemo.set(frameStart, i * 2 + nonEmpty);
+            continue;
+          }
+          if (ch !== 44) return failAll();
+          i = skipWs(i + 1);
+          const keyEnd = parseStringEnd(i);
+          if (keyEnd < 0) return failAll();
+          i = skipWs(keyEnd);
+          if (i >= n || text.charCodeAt(i) !== 58) return failAll();
+          i += 1;
+          stackState[top] = 1;
+          continue;
+        }
+      } else {
+        if (state === 0) {
+          if (text.charCodeAt(i) === 93) {
+            const frameStart = stackStart.pop()!;
+            stackKind.pop();
+            stackNonEmpty.pop();
+            stackState.pop();
+            i += 1;
+            blockMemo.set(frameStart, i * 2);
+            continue;
+          }
+          stackNonEmpty[top] = 1;
+          stackState[top] = 1;
+          // fall through to parse element value at current `i`
+        } else if (state === 2) {
+          const ch = text.charCodeAt(i);
+          if (ch === 93) {
+            const frameStart = stackStart.pop()!;
+            const nonEmpty = stackNonEmpty.pop()!;
+            stackKind.pop();
+            stackState.pop();
+            i += 1;
+            blockMemo.set(frameStart, i * 2 + nonEmpty);
+            continue;
+          }
+          if (ch !== 44) return failAll();
+          i = skipWs(i + 1);
+          if (i >= n) return failAll();
+          stackState[top] = 1;
+          // fall through to parse next element value at current `i`
+        }
+      }
+
+      // state === 1: parse one RFC 8259 JSON value at `i`
+      const vc = text.charCodeAt(i);
+      if (vc === 123 || vc === 91) {
+        const subCached = blockMemo.get(i);
+        if (subCached !== undefined) {
+          if (subCached < 0) return failAll();
+          i = Math.floor(subCached / 2);
+          stackState[top] = 2;
+          continue;
+        }
+        stackState[top] = 2;
+        stackKind.push(vc === 123 ? 0 : 1);
+        stackStart.push(i);
+        stackNonEmpty.push(0);
+        stackState.push(0);
+        i += 1;
+        continue;
+      }
+      if (vc === 34) {
+        const strEnd = parseStringEnd(i);
+        if (strEnd < 0) return failAll();
+        i = strEnd;
+        stackState[top] = 2;
+        continue;
+      }
+      if (vc === 45 || (vc >= 48 && vc <= 57)) {
+        const numEnd = parseNumberEnd(i);
+        if (numEnd < 0) return failAll();
+        i = numEnd;
+        stackState[top] = 2;
+        continue;
+      }
+      if (vc === 116 && text.startsWith("true", i)) {
+        i += 4;
+        stackState[top] = 2;
+        continue;
+      }
+      if (vc === 102 && text.startsWith("false", i)) {
+        i += 5;
+        stackState[top] = 2;
+        continue;
+      }
+      if (vc === 110 && text.startsWith("null", i)) {
+        i += 4;
+        stackState[top] = 2;
+        continue;
+      }
+      return failAll();
+    }
+
+    const encoded = blockMemo.get(start);
+    if (encoded === undefined || encoded < 0) return null;
+    return { end: Math.floor(encoded / 2), nonEmpty: (encoded & 1) === 1 };
+  };
+
+  const isNonEmptyBlockAt = (start: number): boolean => {
+    const blk = parseBlock(start);
+    return blk !== null && blk.nonEmpty && isRecoveryJsonBlockFollower(text, blk.end);
+  };
+
+  // R141-r8 Contract A: lazy O(n) extraction of every JSON string span `[start, closeQuote]`
+  // belonging to a complete, balanced, syntactically valid RFC 8259 JSON object/array (or a
+  // standalone root JSON string reaching EOF). Queried in O(log n) without any quote-parity scan.
+  let validStringsInit = false;
+  const validStrStarts: number[] = [];
+  const validStrCloses: number[] = [];
+  const validStrBlockEnds: number[] = [];
+
+  const ensureValidStrings = (): void => {
+    if (validStringsInit) return;
+    validStringsInit = true;
+    if (text.indexOf('"') < 0) return;
+    const rootStart = skipWs(0);
+    if (rootStart < n && text.charCodeAt(rootStart) === 34) {
+      const rootEnd = parseStringEnd(rootStart);
+      if (rootEnd > rootStart + 1 && skipWs(rootEnd) >= n) {
+        validStrStarts.push(rootStart);
+        validStrCloses.push(rootEnd - 1);
+        validStrBlockEnds.push(rootEnd);
+        return;
+      }
+    }
+    let i = 0;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 123 || c === 91) {
+        const blk = parseBlock(i);
+        if (blk !== null) {
+          let p = i;
+          while (p < blk.end) {
+            if (text.charCodeAt(p) === 34) {
+              const se = parseStringEnd(p);
+              if (se > p + 1) {
+                validStrStarts.push(p);
+                validStrCloses.push(se - 1);
+                validStrBlockEnds.push(blk.end);
+                p = se;
+                continue;
+              }
+            }
+            p += 1;
+          }
+          i = blk.end;
+          continue;
+        }
+      }
+      i += 1;
+    }
+  };
+
+  const findValidJsonStringSpan = (pos: number): RecoveryJsonStringSpan | null => {
+    ensureValidStrings();
+    if (validStrStarts.length === 0) return null;
+    // Last string whose opening quote index `< pos`.
+    let lo = 0;
+    let hi = validStrStarts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (validStrStarts[mid]! < pos) lo = mid + 1;
+      else hi = mid;
+    }
+    const idx = lo - 1;
+    if (idx < 0) return null;
+    const closeQuote = validStrCloses[idx]!;
+    return pos < closeQuote ? { openQuote: validStrStarts[idx]!, closeQuote, blockEnd: validStrBlockEnds[idx]! } : null;
+  };
+
+  return { parseStringEnd, parseNumberEnd, parseBlock, isNonEmptyBlockAt, findValidJsonStringSpan };
+}
+
+/**
+ * R141-r2 R2: a line break is an absolute start boundary for a fresh URL scheme on the next line.
+ * `ERROR\nhttps://...` / `line1\nssh://...` must never concatenate the previous log word into the
+ * next line's scheme. The only compatibility continuation is the pre-existing WHATWG split-scheme
+ * legacy shape (`h\ntt\rps://...`) where the next line is NOT itself a complete known scheme.
+ */
+const RECOVERY_FRESH_SCHEME_SET: ReadonlySet<string> = new Set([
+  "http", "https", "ws", "wss", "ftp", "file",
+  "ssh", "git", "git+ssh", "ssh+git",
+  "postgres", "postgresql", "mysql", "redis", "rediss",
+  "mongodb", "mongodb+srv", "amqp", "amqps",
+]);
+
+function lineStartsFreshKnownScheme(text: string, breakPos: number): boolean {
+  const n = text.length;
+  let i = breakPos;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 10 || c === 13 || c === 9 || c === 32) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (i >= n || !isAsciiAlphaCode(text.charCodeAt(i))) return false;
+  let token = "";
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 9) {
+      i += 1;
+      continue;
+    }
+    if (!isUrlSchemeCode(c, token.length === 0)) break;
+    token += text[i]!;
+    i += 1;
+  }
+  let colon = i;
+  while (colon < n && text.charCodeAt(colon) === 9) colon += 1;
+  return text.charCodeAt(colon) === 58 && RECOVERY_FRESH_SCHEME_SET.has(token.toLowerCase());
+}
+
+/**
+ * R141-r4 W1: true when the whitespace at `k` merely splits a KNOWN compound transport scheme
+ * (`git+ssh` / `ssh+git`) whose first half is already accumulated in `rawScheme` (ending in `+`).
+ * In that case the TAB/CR/LF is an ignorable byte inside ONE scheme, not a fresh-scheme boundary,
+ * so `git+\tssh://` / `git+\nssh://` re-normalize to `git+ssh://` instead of being cut into
+ * `git+` + a separate `ssh://`. Any other fresh scheme after the whitespace still breaks.
+ */
+function compoundTransportContinuesAt(text: string, k: number, rawScheme: string): boolean {
+  if (!rawScheme.endsWith("+")) return false;
+  const n = text.length;
+  let i = k;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) i += 1;
+    else break;
+  }
+  if (i >= n || !isAsciiAlphaCode(text.charCodeAt(i))) return false;
+  let token = "";
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 9) { i += 1; continue; }
+    if (!isUrlSchemeCode(c, token.length === 0)) break;
+    token += text[i]!;
+    i += 1;
+  }
+  while (i < n && text.charCodeAt(i) === 9) i += 1;
+  if (i >= n || text.charCodeAt(i) !== 58) return false;
+  return RECOVERY_TRANSPORT_URL_SCHEMES.has((rawScheme + token).toLowerCase());
+}
+
+interface RecoverySchemeCandidate {
+  rawScheme: string;
+  k: number;
+  colon: number;
+}
+
+/**
+ * Read one scheme candidate at `pos`. TAB stays a WHATWG-ignorable byte inside a scheme token;
+ * CR/LF terminate the token whenever the following line begins a fresh known scheme. On ordinary
+ * multi-line logs this means the preceding word is abandoned and the next line's scheme is read
+ * independently on the next scanner step.
+ *
+ * R141-r3 R2b: a TAB (or any ASCII whitespace) that immediately precedes a COMPLETE fresh known
+ * scheme is a scheme start boundary, not an ignorable byte. `ERROR\thttps://…` must never glue the
+ * previous log word into `ERRORhttps`; the real `https://` is re-read independently. A TAB inside
+ * a split scheme spelling (`ht\ttps://`) still stays ignorable because `tps` is not a fresh scheme.
+ */
+function readRecoverySchemeCandidate(text: string, pos: number): RecoverySchemeCandidate {
+  const n = text.length;
+  let k = pos;
+  let rawScheme = "";
+  let first = true;
+  while (k < n) {
+    const c = text.charCodeAt(k);
+    if (c === 32) {
+      // R141-r9: downstream single-line display funnels (MFO/RWS) fold TAB/LF/CRLF inside a
+      // compound transport scheme (`git+\tssh://`, `git+\nssh://`) to an ASCII space (`git+ ssh://`).
+      // Re-join ONLY when `rawScheme` already ends in `+` and the space run completes a known
+      // compound transport (`git+ssh` / `ssh+git` / `mongodb+srv`) immediately before `:`.
+      if (!compoundTransportContinuesAt(text, k, rawScheme)) break;
+      k += 1;
+      while (k < n) {
+        const rc = text.charCodeAt(k);
+        if (rc === 32 || rc === 9 || rc === 10 || rc === 13) k += 1;
+        else break;
+      }
+      continue;
+    }
+    if (c === 9 || c === 10 || c === 13) {
+      // R141-r4 W1: a TAB/CR/LF completing a known compound transport (git+ssh / ssh+git) stays an
+      // ignorable byte inside ONE scheme; otherwise a fresh known scheme is a hard start boundary
+      // (R2b). R141-r4 P1: skip the whole contiguous ignorable run once (the fresh-scheme test
+      // already inspected the first non-whitespace byte after the run) so the walk stays linear.
+      if (lineStartsFreshKnownScheme(text, k) && !compoundTransportContinuesAt(text, k, rawScheme)) break;
+      k += 1;
+      while (k < n) {
+        const rc = text.charCodeAt(k);
+        if (rc === 9 || rc === 10 || rc === 13) k += 1;
+        else break;
+      }
+      continue;
+    }
+    if (!isUrlSchemeCode(c, first)) break;
+    rawScheme += text[k]!;
+    first = false;
+    k += 1;
+  }
+  let colon = k;
+  while (colon < n && text.charCodeAt(colon) === 9) colon += 1;
+  return { rawScheme, k, colon };
+}
+
+function isRecoveryStrongHost(hostToken: string): boolean {
+  if (hostToken.startsWith("[")) return true;
+  if (hostToken.includes(".")) return true;
+  return hostToken.toLowerCase() === "localhost";
+}
+
+/**
+ * R141-r3: true when a host token is immediately followed by URL structure (path `/`, port `:`,
+ * query `?`, fragment `#`, or special-scheme backslash `\`), skipping WHATWG ignored bytes. A
+ * standalone e-mail domain has none of these after it.
+ */
+function recoveryHostHasUrlStructureAfter(text: string, hostEnd: number): boolean {
+  const n = text.length;
+  let i = hostEnd;
+  while (i < n && isWhatwgIgnoredByteCode(text.charCodeAt(i))) i += 1;
+  if (i >= n) return false;
+  const c = text.charCodeAt(i);
+  return c === 47 || c === 58 || c === 63 || c === 35 || c === 92;
+}
+
+interface RecoveryAtCandidate {
+  at: number;
+  hostToken: string;
+  hostEnd: number;
+}
+
+/**
+ * R141-r5 (R-4) + R141-r6 (ADV-2): true ONLY when the continuation target after `hostEnd` is a VCS
+ * repository remote path — a `/` or `\` path (strictly before any `?` query or `#` fragment) whose
+ * last non-empty segment ends in the `.git` repo suffix (`/repo.git`, `/org/repo.git`). Query
+ * parameters (`/api?file=x.git`) and fragments (`/api#x.git`) are excluded so non-repo URLs split
+ * cleanly as independent mentions, while real repo remotes with query/fragment (`/repo.git?ref=main`)
+ * still merge. Ordinary document extensions (`.pdf`/`.xlsx`/`.pem`/`.kdbx`/`.env`/`.sqlite`/`.docx`)
+ * are NOT repo assets and always split. Bounded read keeps the decision O(1).
+ */
+function recoveryTargetHasAssetPath(text: string, hostEnd: number): boolean {
+  const n = text.length;
+  let i = hostEnd;
+  while (i < n && isWhatwgIgnoredByteCode(text.charCodeAt(i))) i += 1;
+  if (i >= n) return false;
+  const first = text.charCodeAt(i);
+  if (first !== 47 && first !== 92) return false; // only a '/' or '\' path, not :port/?query/#frag
+  const limit = Math.min(n, i + RECOVERY_MAX_HOST_TOKEN_LENGTH);
+  let end = i;
+  while (end < limit) {
+    const c = text.charCodeAt(end);
+    if (
+      c <= 0x20 || c === 0x7f || c === 63 || c === 35 ||
+      c === 34 || c === 39 || c === 60 || c === 62 || c === 123 || c === 125 || c === 44 || c === 59 || c === 64
+    ) {
+      break;
+    }
+    end += 1;
+  }
+  const segs = text.slice(i, end).split(/[\\/]/);
+  for (let s = segs.length - 1; s >= 0; s -= 1) {
+    const seg = segs[s]!;
+    if (seg.length === 0) continue;
+    if (seg.length < 5) return false;
+    const windowStart = Math.max(0, seg.length - 10);
+    return /[^.\s\\]\.git$/i.test(seg.slice(windowStart));
+  }
+  return false;
+}
+
+/**
+ * R141-r4 unified R3/I2 credential-boundary model (one syntax rule, no per-case/sample heuristics).
+ *
+ * While walking the legal `@host` candidates of one credential URL left→right, decide whether the
+ * NEXT candidate is a STANDALONE INDEPENDENT MENTION (the credential URL already ended at the
+ * previous `@`, so this one is left to the e-mail redactor) or a password continuation that keeps
+ * merging to the farthest `@`. Let `seg` be the raw text between the previous host's end and the
+ * next `@`, and classify it:
+ *   - singleWsToken   = one horizontal-whitespace run + ONE clean local-part (`^[ \t]+…$`);
+ *   - singleSpaceToken= the same but SPACE-only (`^ +…$`);
+ *   - tailEmailLike   = ends in whitespace + a clean local-part (multi-word / path-prefix allowed).
+ *
+ * STRONG previous host (dotted / localhost / IP / bracketed IPv6):
+ *   - singleWsToken  → independent mention, whether the target is bare (I2) or carries an
+ *     extensionless path (I2r-2). ONLY an extension-bearing asset/repo path keeps merging
+ *     (frozen R3 dotted-first-host contract, see recoveryTargetHasAssetPath).
+ *   - otherwise (multi-word / newline / special continuation) → merge to the farthest `@` (R3b),
+ *     EXCEPT natural prose after a previous host that already carries a URL path, which is an
+ *     independent e-mail (`…@api.example.invalid/v1?… and mail local@host.`).
+ *
+ * WEAK previous host (single label):
+ *   - target carries a path/port → merge (frozen password shape `…@ss word@github.com/org/repo.git`);
+ *   - singleSpaceToken + bare strong target → independent prose e-mail (I2r-1);
+ *   - single TAB/newline token + bare strong target → merge (frozen `…@SS\tword@github.com` /
+ *     `…@SS\nword@github.com` password continuations);
+ *   - multi-word prose tail → independent e-mail (frozen `…@intranet mail bob@example.com`).
+ * A weak NEXT host is never an independent e-mail (it is a password fragment / repo host).
+ */
+/**
+ * R141-r9: canonical lowercase RFC 1123 single-label internal hostname (`intranet`, `gitlab`,
+ * `db-01`, `redis`, ...). Must be lowercase ASCII `[a-z0-9-]`, start with a letter, end with a
+ * letter/digit, and have length >= 3. Short 1–2 char fragments (`ss`, `SS`, `a`), uppercase/mixed-
+ * case fragments (`SS`, `P4ss`, `PASS`), digit-leading tokens (`1234`), and non-hostname chars
+ * (`a_b`, `p$`) are password fragments rather than standalone hostnames.
+ */
+const RECOVERY_PLAUSIBLE_SINGLE_LABEL_HOST_RE = /^[a-z](?:[a-z0-9-]{1,61}[a-z0-9])$/;
+
+function isRecoveryIndependentEmailBoundary(prev: RecoveryAtCandidate, next: RecoveryAtCandidate, text: string): boolean {
+  if (!isRecoveryStrongHost(next.hostToken)) return false;
+  const seg = text.slice(prev.hostEnd, next.at);
+  const nextBare = !recoveryHostHasUrlStructureAfter(text, next.hostEnd);
+  const singleWsToken = /^[ \t]+[A-Za-z0-9._%+-]+$/.test(seg);
+  const singleSpaceToken = /^ +[A-Za-z0-9._%+-]+$/.test(seg);
+  const singleAnyWsToken = /^[ \t\r\n]+[A-Za-z0-9._%+-]+$/.test(seg);
+  const tailEmailLike = /[ \t\r\n]+[A-Za-z0-9._%+-]+$/.test(seg);
+  if (isRecoveryStrongHost(prev.hostToken)) {
+    if (singleWsToken) {
+      if (nextBare) return true;
+      return !recoveryTargetHasAssetPath(text, next.hostEnd);
+    }
+    if (!nextBare) return false;
+    if (!tailEmailLike) return false;
+    return recoveryHostHasUrlStructureAfter(text, prev.hostEnd);
+  }
+  if (!nextBare) return false;
+  const prevPlausibleHost = RECOVERY_PLAUSIBLE_SINGLE_LABEL_HOST_RE.test(prev.hostToken);
+  if (singleSpaceToken) return prevPlausibleHost;
+  if (singleAnyWsToken) return false;
+  if (!tailEmailLike) return false;
+  return prevPlausibleHost || recoveryHostHasUrlStructureAfter(text, prev.hostEnd);
+}
+
+interface RecoveryEnclosingState {
+  mode: number;
+  braceHasKey: boolean;
+}
+
+function createRecoveryEnclosingLookup(text: string): (index: number) => RecoveryEnclosingState {
+  let cursor = 0;
+  const braceHasColon: boolean[] = [];
+  let bracketDepth = 0;
+  let quoteBsParity = -1;
+  let bsRun = 0;
+  return (index: number): RecoveryEnclosingState => {
+    while (cursor < index) {
+      const c = text.charCodeAt(cursor);
+      if (c === 10 || c === 13) {
+        braceHasColon.length = 0;
+        bracketDepth = 0;
+        quoteBsParity = -1;
+        bsRun = 0;
+        cursor += 1;
+        continue;
+      }
+      if (c === 92) {
+        bsRun += 1;
+        cursor += 1;
+        continue;
+      }
+      if (c === 34) {
+        const parity = bsRun & 1;
+        if (quoteBsParity < 0) quoteBsParity = parity;
+        else if (quoteBsParity === parity) quoteBsParity = -1;
+        bsRun = 0;
+        cursor += 1;
+        continue;
+      }
+      bsRun = 0;
+      if (quoteBsParity < 0) {
+        // R141-r9: a `{`/`[` at line start, after whitespace (e.g. log prefix `pad {url: ...}` or
+        // `wx [https://...]`), or after a structural separator (`:`, `[`, `,`, `(`, `=`, `;`) arms
+        // the container stack. Safety against prose leaks is enforced downstream by
+        // `candidates.length > 0` (r5 R-2), `braceHasKey`, and `hasBarePasswordAtAfterOnLine`
+        // (r6 RES-3 / r8 Contract C).
+        const prevC = cursor > 0 ? text.charCodeAt(cursor - 1) : -1;
+        const containerBoundary =
+          prevC < 0 || prevC === 32 || prevC === 9 || prevC === 10 || prevC === 13 ||
+          prevC === 58 || prevC === 91 || prevC === 44 || prevC === 40 || prevC === 61 || prevC === 59;
+        if (c === 123) {
+          if (containerBoundary) braceHasColon.push(false);
+        } else if (c === 125 && braceHasColon.length > 0) {
+          braceHasColon.pop();
+        } else if (c === 91) {
+          if (containerBoundary) bracketDepth += 1;
+        } else if (c === 93 && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (c === 58 && braceHasColon.length > 0) {
+          braceHasColon[braceHasColon.length - 1] = true;
+        }
+      }
+      cursor += 1;
+    }
+    if (quoteBsParity >= 0) return { mode: 0, braceHasKey: false };
+    const hasBrace = braceHasColon.length > 0;
+    return {
+      mode: (hasBrace ? 1 : 0) | (bracketDepth > 0 ? 2 : 0),
+      braceHasKey: hasBrace && braceHasColon[braceHasColon.length - 1] === true,
+    };
+  };
+}
+
+function isRecoveryBareDanglingAtPrevCode(c: number): boolean {
+  return (
+    c <= 0x20 || c === 0x7f || c === 44 || c === 59 || c === 58 ||
+    c === 123 || c === 125 || c === 91 || c === 93 || c === 40 || c === 41 || c === 34 || c === 39
+  );
+}
+
+interface RecoveryAtIndex {
+  nextAtOnSameLine(from: number): RecoveryAtCandidate | null;
+  firstBareDanglingAtOnSameLine(from: number): number;
+  hasBarePasswordAtAfterOnLine(from: number, jsonParser: RecoveryJsonParser): boolean;
+  hasMultipleAtOnSameLine(from: number): boolean;
+  hasQuoteOnSameLine(from: number): boolean;
+  rawLineEnd(from: number): number;
+}
+
+/**
+ * R141-r8 lazy O(n) + O(log n) same-line `@host` / dangling-bare-`@host` / fresh-scheme lookup.
+ * Uses NO global quote-parity tracking: whether a dangling `@host` lies inside a genuine JSON
+ * string is checked directly via `jsonParser.findValidJsonStringClose(i) >= 0` (RFC 8259
+ * validated), preventing any stray password quote from flipping parity.
+ */
+function createRecoveryAtIndex(text: string, jsonParser: RecoveryJsonParser): RecoveryAtIndex {
+  let initialized = false;
+  const lineBreaks: number[] = [];
+  const allAt: RecoveryAtCandidate[] = [];
+  const danglingAt: number[] = [];
+  const freshSchemes: number[] = [];
+  const allQuotes: number[] = [];
+
+  const lowerBoundNum = (arr: readonly number[], target: number): number => {
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid]! < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  const ensureInit = (): void => {
+    if (initialized) return;
+    initialized = true;
+    const n = text.length;
+    let prevIsWs = true;
+    for (let i = 0; i < n; i += 1) {
+      const c = text.charCodeAt(i);
+      if (c === 10 || c === 13) {
+        lineBreaks.push(i);
+        prevIsWs = true;
+        continue;
+      }
+      if (c === 32 || c === 9) {
+        prevIsWs = true;
+        continue;
+      }
+      if (c === 34) allQuotes.push(i);
+      if (prevIsWs && isAsciiAlphaCode(c)) {
+        if (isRecoveryFreshUrlSchemeAt(text, i) || lineStartsFreshKnownScheme(text, i)) {
+          freshSchemes.push(i);
+        }
+      }
+      if (c === 64 && i + 1 < n && canStartRecoveryCredentialHostCode(text.charCodeAt(i + 1))) {
+        const hostToken = readRecoveryCredentialHostToken(text, i + 1);
+        if (hostToken !== null) {
+          allAt.push({ at: i, hostToken, hostEnd: i + 1 + hostToken.length });
+          if (
+            (i === 0 || isRecoveryBareDanglingAtPrevCode(text.charCodeAt(i - 1))) &&
+            jsonParser.findValidJsonStringSpan(i) === null
+          ) {
+            danglingAt.push(i);
+          }
+        }
+      }
+      prevIsWs = false;
+    }
+  };
+
+  const rawLineEndFrom = (from: number): number => {
+    const blo = lowerBoundNum(lineBreaks, from);
+    return blo < lineBreaks.length ? lineBreaks[blo]! : text.length;
+  };
+
+  const lineLimitFrom = (from: number): number => {
+    const lineEnd = rawLineEndFrom(from);
+    const slo = lowerBoundNum(freshSchemes, from);
+    const nextScheme = slo < freshSchemes.length ? freshSchemes[slo]! : text.length;
+    return Math.min(lineEnd, nextScheme);
+  };
+
+  const nextAtOnSameLine = (from: number): RecoveryAtCandidate | null => {
+    ensureInit();
+    if (allAt.length === 0) return null;
+    let lo = 0;
+    let hi = allAt.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (allAt[mid]!.at < from) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= allAt.length) return null;
+    const cand = allAt[lo]!;
+    return cand.at < lineLimitFrom(from) ? cand : null;
+  };
+
+  const hasMultipleAtOnSameLine = (from: number): boolean => {
+    ensureInit();
+    if (allAt.length < 2) return false;
+    let lo = 0;
+    let hi = allAt.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (allAt[mid]!.at < from) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo + 1 >= allAt.length) return false;
+    return allAt[lo + 1]!.at < lineLimitFrom(from);
+  };
+
+  const hasQuoteOnSameLine = (from: number): boolean => {
+    ensureInit();
+    if (allQuotes.length === 0) return false;
+    const lo = lowerBoundNum(allQuotes, from);
+    return lo < allQuotes.length && allQuotes[lo]! < rawLineEndFrom(from);
+  };
+
+  const rawLineEnd = (from: number): number => {
+    ensureInit();
+    return rawLineEndFrom(from);
+  };
+
+  const firstBareDanglingAtOnSameLine = (from: number): number => {
+    ensureInit();
+    if (danglingAt.length === 0) return -1;
+    const lo = lowerBoundNum(danglingAt, from);
+    if (lo >= danglingAt.length) return -1;
+    const pos = danglingAt[lo]!;
+    return pos < lineLimitFrom(from) ? pos : -1;
+  };
+
+  // R141-r8 Contract C: checks ONLY the SAME physical line after `from` (stops immediately at
+  // LF/CRLF/EOF or before the next fresh URL scheme).
+  const hasBarePasswordAtAfterOnLine = (from: number, parser: RecoveryJsonParser): boolean => {
+    const n = text.length;
+    let j = from;
+    while (j < n && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) j += 1;
+    if (j >= n) return false;
+    const c = text.charCodeAt(j);
+    if (c === 10 || c === 13) return false;
+    if (firstBareDanglingAtOnSameLine(j) >= 0) return true;
+    if ((c === 123 || c === 91) && parser.isNonEmptyBlockAt(j)) return false;
+    if (recoveryFreshSchemeBoundaryAt(text, j)) return false;
+    const nextAt = nextAtOnSameLine(j);
+    if (nextAt === null) return false;
+    const prefix = text.slice(j, nextAt.at);
+    if (!/^(?:[,;][ \t]*)?[A-Za-z0-9._%+-]+$/.test(prefix)) return true;
+    if (!isRecoveryStrongHost(nextAt.hostToken)) return true;
+    return recoveryTargetHasAssetPath(text, nextAt.hostEnd);
+  };
+
+  return {
+    nextAtOnSameLine,
+    firstBareDanglingAtOnSameLine,
+    hasBarePasswordAtAfterOnLine,
+    hasMultipleAtOnSameLine,
+    hasQuoteOnSameLine,
+    rawLineEnd,
+  };
+}
+
+/**
+ * R141-r6 Rule 4 (RES-3) + R141-r8 Contract C: in bare text (outside JSON/logfmt quoted shells),
+ * a closing `}`/`]` after a completed candidate truncates when it closes a valid container with
+ * no bare password continuation on the SAME physical line (a physical newline ends the window).
+ */
+function canBreakAtRecoveryContainerClose(
+  text: string,
+  end: number,
+  closeCode: number,
+  braceHasKey: boolean,
+  jsonParser: RecoveryJsonParser,
+  atIndex: RecoveryAtIndex,
+): boolean {
+  if (!isRecoveryStructuralCloseAt(text, end)) return false;
+  if (closeCode === 125 && !braceHasKey) return false;
+  return !atIndex.hasBarePasswordAtAfterOnLine(end + 1, jsonParser);
+}
+
+interface RecoveryLogfmtValidator {
+  findValidLogfmtClose(pos: number): number;
+}
+
+/**
+ * R141-r8 Contract B (RES-R7-1 + FIX-R7-1) + R141-r9 statement-ending `;`: strict single-line
+ * logfmt validator with O(n) path-compressed memoization. Completely replaces global quote-parity
+ * checks.
+ *   - Requires `scheme://` directly adjacent to `<ident>="`.
+ *   - Validates every remaining token on the physical line as strictly `<ident>="<escaped>"` or
+ *     `<ident>=<non-empty-no-raw-dquote>` separated by `[ \t]+`, with zero stray quotes and zero
+ *     keyless bare tokens.
+ *   - A `;` followed by whitespace/EOL/EOF may terminate the logfmt statement IFF no same-line
+ *     bare password `@host` continuation follows `;` (preserves real log suffixes such as `; zz`
+ *     while rejecting `; CANARYTAIL @github.com` / `; SECRET@host` / stray quotes before `;`).
+ *   - If the opening quote's first close fails strict tail validation because of an unescaped quote
+ *     inside the password before any `@`, checks at most one single-span continuation (no `=`
+ *     between first and second quote, `@` present, and strict valid logfmt tail after the second
+ *     quote) to preserve frozen `msg="https://user:CANARY" SECRET@host" next=bob@example.com`.
+ */
+function createRecoveryLogfmtValidator(
+  text: string,
+  jsonParser: RecoveryJsonParser,
+  atIndex: RecoveryAtIndex,
+): RecoveryLogfmtValidator {
+  const n = text.length;
+  const tailMemo = new Map<number, boolean>();
+  const singleLineMemo = new Map<number, boolean>();
+  const quoteCleanMemo = new Map<number, boolean>();
+
+  const isLogfmtQuoteStart = (pos: number): boolean => {
+    if (pos < 3 || text.charCodeAt(pos - 1) !== 34 || text.charCodeAt(pos - 2) !== 61) return false;
+    const identEnd = pos - 2;
+    let identStart = identEnd;
+    while (identStart > 0 && isRecoveryLogfmtIdentContCode(text.charCodeAt(identStart - 1))) identStart -= 1;
+    if (identStart >= identEnd) return false;
+    if (!isRecoveryLogfmtIdentStartCode(text.charCodeAt(identStart))) return false;
+    const beforeIdent = identStart > 0 ? text.charCodeAt(identStart - 1) : -1;
+    return isRecoveryLogfmtIdentLeftBoundary(beforeIdent);
+  };
+
+  const isQuoteOpenLeftDelim = (c: number): boolean =>
+    c < 0 || c === 32 || c === 9 || c === 61 || c === 58 || c === 44 || c === 59 || c === 40 || c === 91 || c === 123;
+
+  const isQuoteCloseRightDelim = (c: number): boolean =>
+    c < 0 || c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 59 || c === 41 || c === 93 || c === 125;
+
+  const isSafeEmailFollowerAfterSemi = (idx: number): boolean => {
+    if (idx >= n) return true;
+    const c = text.charCodeAt(idx);
+    if (c === 32 || c === 9 || c === 10 || c === 13) return true;
+    if (c === 44 || c === 59 || c === 46 || c === 41 || c === 93 || c === 125 || c === 62 || c === 33 || c === 63) {
+      return true;
+    }
+    return c > 0x7f && (isFullwidthPunctuation(text[idx]) || /\s/u.test(text[idx]!));
+  };
+
+  // R141-r10 FIX-R9-2: strict O(n) memoized double-quote integrity check on `[from, lineEnd)`.
+  // Rejects any stray (`a=b"`, `bob@example.com"`), glued (`a="x"y`), or unclosed (`a="unclosed`)
+  // quote before EOL/EOF. Uses an O(log n) fast path when the physical line has zero quotes.
+  const isQuoteCleanToLineEnd = (from: number): boolean => {
+    if (!atIndex.hasQuoteOnSameLine(from)) return true;
+    const cached = quoteCleanMemo.get(from);
+    if (cached !== undefined) return cached;
+    const lineEnd = atIndex.rawLineEnd(from);
+    const visited: number[] = [from];
+    let i = from;
+    let ok = true;
+    while (i < lineEnd) {
+      const c = text.charCodeAt(i);
+      if (c === 59) {
+        const afterSemi = i + 1 < lineEnd ? text.charCodeAt(i + 1) : -1;
+        if (afterSemi < 0 || afterSemi === 32 || afterSemi === 9) {
+          const nextStart = i + 1;
+          const hit = quoteCleanMemo.get(nextStart);
+          if (hit !== undefined) {
+            ok = hit;
+            break;
+          }
+          visited.push(nextStart);
+        }
+        i += 1;
+        continue;
+      }
+      if (c === 34) {
+        const prevC = i > from ? text.charCodeAt(i - 1) : -1;
+        if (!isQuoteOpenLeftDelim(prevC)) { ok = false; break; }
+        let q = i + 1;
+        let closed = false;
+        while (q < lineEnd) {
+          const qc = text.charCodeAt(q);
+          if (qc === 92) {
+            if (q + 1 >= lineEnd) break;
+            q += 2;
+            continue;
+          }
+          if (qc === 34) {
+            closed = true;
+            break;
+          }
+          q += 1;
+        }
+        if (!closed) { ok = false; break; }
+        const nextC = q + 1 < lineEnd ? text.charCodeAt(q + 1) : -1;
+        if (!isQuoteCloseRightDelim(nextC)) { ok = false; break; }
+        i = q + 1;
+        continue;
+      }
+      i += 1;
+    }
+    for (let v = 0; v < visited.length; v += 1) {
+      quoteCleanMemo.set(visited[v]!, ok);
+    }
+    return ok;
+  };
+
+  // R141-r10 FIX-R9-1: shared next-line guard after a physical newline (or `;\n` / `; \r\n`).
+  // Calls `validateFieldsFrom(ls, false)` so recursion depth is strictly bounded <= 2 (no stack
+  // overflow even on 64KB of `;\n` lines).
+  const isNextLineSafeAfterBreak = (breakPos: number): boolean => {
+    let nl = breakPos + 1;
+    if (text.charCodeAt(breakPos) === 13 && nl < n && text.charCodeAt(nl) === 10) nl += 1;
+    let ls = nl;
+    while (ls < n && (text.charCodeAt(ls) === 32 || text.charCodeAt(ls) === 9)) ls += 1;
+    if (ls >= n) return true;
+    const lc = text.charCodeAt(ls);
+    if (lc === 10 || lc === 13) return true;
+    if (validateFieldsFrom(ls, false)) return true;
+    return !atIndex.hasBarePasswordAtAfterOnLine(ls, jsonParser);
+  };
+
+  // R141-r9 + R141-r10 (FIX-R9-1 & FIX-R9-2): `;` followed by whitespace/EOL/EOF terminates a
+  // logfmt statement iff:
+  //   - if only horizontal whitespace precedes `\r`/`\n`, the next-line guard passes (FIX-R9-1);
+  //   - otherwise `[semiPos + 1, lineEnd)` has zero stray/unclosed quotes, no bare password `@host`,
+  //     at most one `@host` on the same physical line, and a safe post-email boundary (FIX-R9-2).
+  const isStmtTerminatorAt = (semiPos: number, checkNextLine: boolean): boolean => {
+    if (semiPos >= n || text.charCodeAt(semiPos) !== 59) return false;
+    const afterSemi = semiPos + 1 < n ? text.charCodeAt(semiPos + 1) : -1;
+    if (afterSemi >= 0 && afterSemi !== 32 && afterSemi !== 9 && afterSemi !== 10 && afterSemi !== 13) return false;
+    let j = semiPos + 1;
+    while (j < n && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) j += 1;
+    if (j >= n) return true;
+    const jc = text.charCodeAt(j);
+    if (jc === 10 || jc === 13) {
+      return checkNextLine ? isNextLineSafeAfterBreak(j) : true;
+    }
+    if (!isQuoteCleanToLineEnd(semiPos + 1)) return false;
+    if (atIndex.hasBarePasswordAtAfterOnLine(semiPos + 1, jsonParser)) return false;
+    if (atIndex.hasMultipleAtOnSameLine(j)) return false;
+    const firstAt = atIndex.nextAtOnSameLine(j);
+    if (firstAt !== null && !isSafeEmailFollowerAfterSemi(firstAt.hostEnd)) return false;
+    return true;
+  };
+
+  // Strictly validate a sequence of logfmt fields from `start` (first non-SP/TAB byte) to EOL/EOF
+  // or a safe statement-ending `;`.
+  const validateFieldsFrom = (start: number, checkNextLine: boolean): boolean => {
+    const memo = checkNextLine ? tailMemo : singleLineMemo;
+    const cached = memo.get(start);
+    if (cached !== undefined) return cached;
+    const visited: number[] = [];
+    let cur = start;
+    let ok = false;
+    while (true) {
+      const hit = memo.get(cur);
+      if (hit !== undefined) {
+        ok = hit;
+        break;
+      }
+      visited.push(cur);
+      if (cur >= n) { ok = true; break; }
+      const c = text.charCodeAt(cur);
+      if (c === 10 || c === 13) { ok = true; break; }
+      if (c === 59) { ok = isStmtTerminatorAt(cur, checkNextLine); break; }
+      if (!isRecoveryLogfmtIdentStartCode(c)) { ok = false; break; }
+      let eq = cur + 1;
+      while (eq < n && isRecoveryLogfmtIdentContCode(text.charCodeAt(eq))) eq += 1;
+      if (eq >= n || text.charCodeAt(eq) !== 61) { ok = false; break; }
+      if (eq + 1 < n && text.charCodeAt(eq + 1) === 61) { ok = false; break; }
+      const valStart = eq + 1;
+      if (valStart >= n) { ok = false; break; }
+      const vc = text.charCodeAt(valStart);
+      if (vc === 32 || vc === 9 || vc === 10 || vc === 13) { ok = false; break; }
+      let afterVal = valStart;
+      if (vc === 34) {
+        let q = valStart + 1;
+        let closed = false;
+        while (q < n) {
+          const qc = text.charCodeAt(q);
+          if (qc === 10 || qc === 13) break;
+          if (qc === 92) {
+            if (q + 1 >= n) break;
+            const esc = text.charCodeAt(q + 1);
+            if (esc === 10 || esc === 13) break;
+            q += 2;
+            continue;
+          }
+          if (qc === 34) {
+            closed = true;
+            afterVal = q + 1;
+            break;
+          }
+          q += 1;
+        }
+        if (!closed) { ok = false; break; }
+        if (afterVal < n) {
+          const ac = text.charCodeAt(afterVal);
+          if (ac === 59) { ok = isStmtTerminatorAt(afterVal, checkNextLine); break; }
+          if (ac !== 32 && ac !== 9 && ac !== 10 && ac !== 13) { ok = false; break; }
+        }
+      } else {
+        let u = valStart;
+        let badQuote = false;
+        let hitStmtSemi = false;
+        while (u < n) {
+          const uc = text.charCodeAt(u);
+          if (uc === 32 || uc === 9 || uc === 10 || uc === 13) break;
+          if (uc === 59) {
+            const nextC = u + 1 < n ? text.charCodeAt(u + 1) : -1;
+            if (nextC < 0 || nextC === 32 || nextC === 9 || nextC === 10 || nextC === 13) {
+              hitStmtSemi = true;
+              break;
+            }
+          }
+          if (uc === 34) { badQuote = true; break; }
+          u += 1;
+        }
+        if (badQuote || u === valStart) { ok = false; break; }
+        if (hitStmtSemi) { ok = isStmtTerminatorAt(u, checkNextLine); break; }
+        afterVal = u;
+      }
+      let next = afterVal;
+      while (next < n && (text.charCodeAt(next) === 32 || text.charCodeAt(next) === 9)) next += 1;
+      cur = next;
+    }
+    for (let v = 0; v < visited.length; v += 1) {
+      memo.set(visited[v]!, ok);
+    }
+    return ok;
+  };
+
+  const isTailValidAfterClose = (from: number): boolean => {
+    if (from >= n) return true;
+    if (text.charCodeAt(from) === 59) return isStmtTerminatorAt(from, true);
+    let i = from;
+    while (i < n && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
+    if (i >= n) return true;
+    const c = text.charCodeAt(i);
+    if (c === 59) return isStmtTerminatorAt(i, true);
+    if (c === 10 || c === 13) return isNextLineSafeAfterBreak(i);
+    if (i === from) return false; // requires `[ \t]+` before the next logfmt field
+    return validateFieldsFrom(i, true);
+  };
+
+  const findValidLogfmtClose = (pos: number): number => {
+    if (!isLogfmtQuoteStart(pos)) return -1;
+    let i = pos;
+    let q1 = -1;
+    let seenAtBeforeQ1 = false;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 10 || c === 13) return -1;
+      if (c === 92) {
+        if (i + 1 >= n) return -1;
+        const esc = text.charCodeAt(i + 1);
+        if (esc === 10 || esc === 13) return -1;
+        i += 2;
+        continue;
+      }
+      if (c === 64) seenAtBeforeQ1 = true;
+      if (c === 34) { q1 = i; break; }
+      i += 1;
+    }
+    if (q1 < 0) return -1;
+    if (isTailValidAfterClose(q1 + 1)) return q1;
+    // Frozen compatibility (`msg="https://user:CANARY" SECRET@host" next=bob@example.com`):
+    // if `q1` was a raw password quote before any `@`, permit a single quote-containing URL value
+    // ONLY when no `=` appears before the next unescaped `"` (no new field started), an `@`
+    // appears inside, and the remainder of the line after `q2` is strictly valid single-line logfmt.
+    if (!seenAtBeforeQ1) {
+      let j = q1 + 1;
+      let seenAt = false;
+      while (j < n) {
+        const c = text.charCodeAt(j);
+        if (c === 10 || c === 13 || c === 61) return -1;
+        if (c === 92) {
+          if (j + 1 >= n) return -1;
+          const esc = text.charCodeAt(j + 1);
+          if (esc === 10 || esc === 13) return -1;
+          j += 2;
+          continue;
+        }
+        if (c === 64) seenAt = true;
+        if (c === 34) {
+          if (seenAt && isTailValidAfterClose(j + 1)) return j;
+          return -1;
+        }
+        j += 1;
+      }
+    }
+    return -1;
+  };
+
+  return { findValidLogfmtClose };
+}
+
+function redactDisruptiveUrlUserinfo(text: string, credentialPlaceholder: string, atSeparator: string): string {
+  if (text.indexOf(":") < 0 || text.indexOf("@") < 0) return text;
+  const n = text.length;
+  const getEnclosingContainer = createRecoveryEnclosingLookup(text);
+  const jsonParser = createRecoveryJsonParser(text);
+  const atIndex = createRecoveryAtIndex(text, jsonParser);
+  const logfmtValidator = createRecoveryLogfmtValidator(text, jsonParser, atIndex);
+  let result = "";
+  let last = 0;
+  let pos = 0;
+  while (pos < n) {
+    const code = text.charCodeAt(pos);
+    if (!isAsciiAlphaCode(code)) {
+      pos += 1;
+      continue;
+    }
+    const prevCode = pos > 0 ? text.charCodeAt(pos - 1) : -1;
+    if (prevCode >= 0 && !isWhatwgIgnoredByteCode(prevCode) && isUrlSchemeCode(prevCode, false)) {
+      pos += 1;
+      continue;
+    }
+    const schemeRead = readRecoverySchemeCandidate(text, pos);
+    const rawScheme = schemeRead.rawScheme;
+    const k = schemeRead.k;
+    const colon = schemeRead.colon;
+    if (text.charCodeAt(colon) !== 58) {
+      pos = Math.max(k, pos + 1);
+      continue;
+    }
+    const lowerScheme = rawScheme.toLowerCase();
+    const isSpecial = RECOVERY_SPECIAL_URL_SCHEMES.has(lowerScheme);
+    const isTransport = RECOVERY_TRANSPORT_URL_SCHEMES.has(lowerScheme);
+    if (!isSpecial && !isTransport) {
+      pos = colon + 1;
+      continue;
+    }
+    let authorityStart = colon + 1;
+    if (isSpecial) {
+      while (authorityStart < n) {
+        const c = text.charCodeAt(authorityStart);
+        if (isWhatwgIgnoredByteCode(c) || c === 47 || c === 92) {
+          authorityStart += 1;
+          continue;
+        }
+        break;
+      }
+    } else {
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+      if (text.charCodeAt(authorityStart) !== 47) {
+        pos = colon + 1;
+        continue;
+      }
+      authorityStart += 1;
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+      if (text.charCodeAt(authorityStart) !== 47) {
+        pos = colon + 1;
+        continue;
+      }
+      authorityStart += 1;
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+    }
+    if (authorityStart >= n) {
+      pos = Math.max(authorityStart, colon + 1);
+      continue;
+    }
+    // Already-rendered canonical mask (e.g. legacy helper second pass): never re-consume a later
+    // literal `@` from surrounding prose as if it belonged to this URL.
+    if (text.startsWith(credentialPlaceholder + atSeparator, authorityStart)) {
+      pos = authorityStart + credentialPlaceholder.length + atSeparator.length;
+      continue;
+    }
+    // A bracketed IPv6 host literal at the authority start is a host, never `user:password`
+    // userinfo (normal `https://[fd00::1]:8080/path` must stay an ordinary host:port URL).
+    if (text.charCodeAt(authorityStart) === 91) {
+      const limit = Math.min(n, authorityStart + 1 + 256);
+      let close = authorityStart + 1;
+      let body = "";
+      let closed = false;
+      while (close < limit) {
+        const c = text.charCodeAt(close);
+        if (isWhatwgIgnoredByteCode(c)) {
+          close += 1;
+          continue;
+        }
+        if (c === 93) {
+          closed = true;
+          break;
+        }
+        body += text[close]!;
+        close += 1;
+      }
+      if (closed && isValidIpv6LiteralBody(body.replace(/(?:%25|%)[A-Za-z0-9._-]+$/, ""))) {
+        pos = colon + 1;
+        continue;
+      }
+    }
+    // Explicit username scan up to the first userinfo colon on the same line (TAB ignorable).
+    let usernameEnd = authorityStart;
+    let usernameFailed = false;
+    while (usernameEnd < n) {
+      const c = text.charCodeAt(usernameEnd);
+      if (c === 9) {
+        usernameEnd += 1;
+        continue;
+      }
+      if (c === 58) break;
+      if (
+        c === 64 || c === 47 || c === 63 || c === 35 || c === 92 || c === 34 || c === 39 || c === 60 || c === 62 ||
+        c <= 0x20 || c === 0x7f || (c > 0x7f && /\s/u.test(text[usernameEnd]!))
+      ) {
+        usernameFailed = true;
+        break;
+      }
+      usernameEnd += 1;
+    }
+    if (usernameFailed || usernameEnd >= n || text.charCodeAt(usernameEnd) !== 58) {
+      pos = Math.max(usernameEnd, colon + 1);
+      continue;
+    }
+    const usernameText = text.slice(authorityStart, usernameEnd).replace(/\t/g, "");
+    if (usernameText.length === 0) {
+      pos = Math.max(usernameEnd + 1, colon + 1);
+      continue;
+    }
+    const colonPos = usernameEnd;
+    // R141-r2 I1: a closed ordinary host:port URL is never reclassified as userinfo. A pure
+    // numeric port followed by a boundary (whitespace/end/path/query/fragment/quote/punctuation)
+    // wins; only digits directly attached to `@` (no boundary char between) can be a password.
+    const portStart = colonPos + 1;
+    let digitsEnd = portStart;
+    while (digitsEnd < n && isAsciiDigitCode(text.charCodeAt(digitsEnd))) digitsEnd += 1;
+    if (digitsEnd > portStart && isRecoveryHostLikeToken(usernameText) && isRecoveryValidWhatwgPort(text.slice(portStart, digitsEnd))) {
+      const afterPortCode = digitsEnd < n ? text.charCodeAt(digitsEnd) : -1;
+      let portBoundary = afterPortCode === 64 ? false : (
+        afterPortCode < 0 || afterPortCode <= 0x20 || afterPortCode === 0x7f || afterPortCode === 47 || afterPortCode === 63 || afterPortCode === 35 ||
+        afterPortCode === 92 || afterPortCode === 34 || afterPortCode === 39 || afterPortCode === 60 || afterPortCode === 62 ||
+        afterPortCode === 44 || afterPortCode === 59 || afterPortCode === 41 || afterPortCode === 93 || afterPortCode === 125 ||
+        afterPortCode === 0x2026
+      );
+      if (!portBoundary && afterPortCode > 0x7f && /\s/u.test(text[digitsEnd]!)) portBoundary = true;
+      if (portBoundary) {
+        pos = colon + 1;
+        continue;
+      }
+    }
+    const enclosing = getEnclosingContainer(pos);
+    const containerMode = enclosing.mode;
+    // R141-r8 authoritative lexical shell classification (Contracts A / B / C):
+    //   Contract A (Rule 1): `jsonStringClosePos >= 0` iff `pos` sits inside a JSON string belonging
+    //     to a complete, balanced, valid RFC 8259 outer JSON object/array or standalone root string.
+    //     Always terminates at `jsonStringClosePos` (even at `candidates.length === 0`).
+    //   Contract B (Rule 2): `logfmtClosePos >= 0` iff `scheme://` is adjacent to `<ident>="` and
+    //     the remainder of the physical line parses strictly as valid single-line logfmt. Terminates
+    //     at `logfmtClosePos` whenever `candidates.length > 0` OR the URL has a `/` path or dotted
+    //     host (non-credential URL never swallows neighbor fields; bare single-label `user:CANARY`
+    //     continues fail-closed).
+    //   Contract C (Rules 3 & 4): in bare text (neither Contract A nor B) with `candidates.length > 0`,
+    //     a complete valid non-empty RFC 8259 JSON block or bare container close breaks iff no bare
+    //     `@host` password continuation follows on the SAME physical line (LF/CRLF ends the window).
+    const jsonStringSpan = jsonParser.findValidJsonStringSpan(pos);
+    const jsonStringClosePos = jsonStringSpan !== null ? jsonStringSpan.closeQuote : -1;
+    const insideJsonString = jsonStringSpan !== null;
+    const logfmtClosePos = insideJsonString ? -1 : logfmtValidator.findValidLogfmtClose(pos);
+    const insideLogfmtQuote = logfmtClosePos >= 0;
+    const insideQuotedShell = insideJsonString || insideLogfmtQuote;
+    const usernameHasDot = usernameText.includes(".");
+    // R141-r3 unified linear region scan (root fix for R1 / R2b / I1). Every lookup is memoized
+    // or monotonic so adversarial floods stay strict O(n).
+    const regionStart = colonPos + 1;
+    const candidates: RecoveryAtCandidate[] = [];
+    let end = regionStart;
+    let seenSlashSinceColon = false;
+    while (end < n) {
+      if (insideJsonString && end === jsonStringClosePos) {
+        // Contract A: always end at the closing quote of a valid outer JSON string (even at
+        // candidates.length === 0 for FIX-R7-1), UNLESS candidates.length === 0 and the outer JSON
+        // block itself is immediately followed on the same line by a bare password `@host`
+        // continuation (preserving frozen `see ["https://user:CANARY"] SECRET@host`).
+        if (candidates.length > 0 || !atIndex.hasBarePasswordAtAfterOnLine(jsonStringSpan!.blockEnd, jsonParser)) {
+          break;
+        }
+      }
+      if (insideLogfmtQuote && end === logfmtClosePos) {
+        if (candidates.length > 0 || usernameHasDot || seenSlashSinceColon) break;
+      }
+      const c = text.charCodeAt(end);
+      if (c === 92) {
+        let runEnd = end + 1;
+        while (runEnd < n && text.charCodeAt(runEnd) === 92) runEnd += 1;
+        end = runEnd;
+        continue;
+      }
+      if (c === 47) seenSlashSinceColon = true;
+      if (c === 32 || c === 9 || c === 13 || c === 10) {
+        // R141-r4 P1: test the fresh-scheme boundary ONCE per contiguous whitespace run, then jump
+        // the whole run so every byte is visited a constant number of times -> strict O(n).
+        if (recoveryFreshSchemeBoundaryAt(text, end)) break;
+        end += 1;
+        while (end < n) {
+          const rc = text.charCodeAt(end);
+          if (rc === 32 || rc === 9 || rc === 13 || rc === 10) end += 1;
+          else break;
+        }
+        continue;
+      }
+      if (!insideQuotedShell && candidates.length > 0) {
+        // Rule 4 (RES-3 + Contract C): bare container close when no same-line bare password tail follows.
+        if (
+          (((containerMode & 1) !== 0 && c === 125) || ((containerMode & 2) !== 0 && c === 93)) &&
+          canBreakAtRecoveryContainerClose(text, end, c, enclosing.braceHasKey, jsonParser, atIndex)
+        ) {
+          break;
+        }
+        // Rule 3 (RES-2 + NEW-2 + NEW-3 + NEW-B + Contract C): complete valid non-empty RFC 8259
+        // JSON block when no same-line bare password `@host` continuation follows the block.
+        if (c === 123 || c === 91) {
+          const blk = jsonParser.parseBlock(end);
+          if (
+            blk !== null &&
+            blk.nonEmpty &&
+            isRecoveryJsonBlockFollower(text, blk.end) &&
+            !atIndex.hasBarePasswordAtAfterOnLine(blk.end, jsonParser)
+          ) {
+            break;
+          }
+        }
+      }
+      if (c === 64 && end + 1 < n && canStartRecoveryCredentialHostCode(text.charCodeAt(end + 1))) {
+        const hostToken = readRecoveryCredentialHostToken(text, end + 1);
+        if (hostToken !== null) candidates.push({ at: end, hostToken, hostEnd: end + 1 + hostToken.length });
+      }
+      end += 1;
+    }
+    let accepted = false;
+    if (candidates.length > 0) {
+      // R3/I2 unified merge: advance to the farthest legal `@host` unless the next candidate is a
+      // standalone independent e-mail, in which case the credential URL ended at the current one.
+      let chosen = candidates[0]!;
+      for (let ci = 1; ci < candidates.length; ci += 1) {
+        const next = candidates[ci]!;
+        if (isRecoveryIndependentEmailBoundary(chosen, next, text)) break;
+        chosen = next;
+      }
+      const passwordRaw = text.slice(colonPos + 1, chosen.at);
+      const userinfoRaw = text.slice(authorityStart, chosen.at);
+      if (
+        // R141-r11 (security): a PURE control-whitespace password (`user:\t@host`, `user:\r\n@host`)
+        // is still a credential-bearing userinfo. The special-scheme WHATWG scanner already drops
+        // TAB/LF/CR and masks `https://user:\t@host`; the recovery scanner must apply the same rule
+        // to every transport / DB / MQ scheme instead of stripping the password to nothing and
+        // leaving the username exposed. Empty passwords (`user:@host`) keep their existing path.
+        passwordRaw.length > 0 &&
+        !isRecoveryHostPortProseFalsePositive(userinfoRaw, chosen.hostToken, text.slice(chosen.hostEnd, chosen.hostEnd + 32))
+      ) {
+        result += text.slice(last, pos) + rawScheme + "://" + credentialPlaceholder + atSeparator;
+        last = chosen.at + 1;
+        accepted = true;
+      }
+    }
+    pos = accepted ? last : Math.max(end, colon + 1);
+  }
+  return last === 0 ? text : result + text.slice(last);
+}
 function redactSpecialUrlUserinfo(text: string, credentialPlaceholder: string, atSeparator: string, colonToken: string = ":", preserveLegacyBracket: boolean = true): string {
   const n = text.length;
   let result = "";
@@ -2507,23 +4349,12 @@ function redactSpecialUrlUserinfo(text: string, credentialPlaceholder: string, a
       pos += 1;
       continue;
     }
-    // Read the scheme with WHATWG ignored bytes removed; preserve visible spelling/case for output.
-    let k = pos;
-    let rawScheme = "";
-    let first = true;
-    while (k < n) {
-      const c = text.charCodeAt(k);
-      if (isWhatwgIgnoredByteCode(c)) {
-        k += 1;
-        continue;
-      }
-      if (!isUrlSchemeCode(c, first)) break;
-      rawScheme += text[k]!;
-      first = false;
-      k += 1;
-    }
-    let colon = k;
-    while (colon < n && isWhatwgIgnoredByteCode(text.charCodeAt(colon))) colon += 1;
+    // Read the scheme with TAB ignored inside the token and CR/LF handled by the R2 line-boundary
+    // helper: a fresh known scheme on the next line is never swallowed by a previous log word.
+    const schemeRead = readRecoverySchemeCandidate(text, pos);
+    const rawScheme = schemeRead.rawScheme;
+    const k = schemeRead.k;
+    const colon = schemeRead.colon;
     if (text.charCodeAt(colon) !== 58) {
       pos = Math.max(k, pos + 1);
       continue;
@@ -2563,6 +4394,10 @@ function redactSpecialUrlUserinfo(text: string, credentialPlaceholder: string, a
       }
       if (c === 47 || c === 92 || c === 63 || c === 35) break;
       if (c <= 0x20 || c === 0x7f) break;
+      // R141-r2 I1: raw quotes / brackets / structural separators are never valid URL authority
+      // bytes; stopping here keeps a closed ordinary URL inside JSON from swallowing the next
+      // field's `@host` as if it were a credential userinfo.
+      if (c === 34 || c === 39 || c === 60 || c === 62 || c === 123 || c === 125 || c === 44 || c === 59 || c === 96) break;
       if (c === 64) lastAt = scan;
       else if (c > 0x7f && /\s/u.test(text[scan]!)) break;
       scan += 1;
@@ -2876,6 +4711,153 @@ function isEmailRightBreak(ch: string): boolean {
   return EMAIL_WHITESPACE_RE.test(ch) || EMAIL_ASCII_RIGHT_STOPS.has(ch) || EMAIL_CJK_STOPS.has(ch);
 }
 
+/**
+ * R141-r13 FIX-R12-2 / R141-r14 FIX-1: opening-quote boundary dedicated to quoted "@..."
+ * mentions. Deliberately NOT `isEmailLeftBreak`: that e-mail boundary includes closing
+ * delimiters `) ] > "` which are unsafe here. Glued identifier characters (alice'"@...,
+ * alice{"@..., user(1)"@...) never qualify.
+ *
+ * R141-r14 root cause: `{` and `'` are CONTEXT WRAPPERS — ANY consecutive run of them is
+ * transparent (`x='{"@scope/pkg"}'`, `const s = '{"@alice"}'`, `{{"@alice"}}`, `{{{{{...`).
+ * The boundary is decided by the first non-wrapper character to the left, precomputed once
+ * in O(n) as `nonWrapperLeftPos` by redactEmailsByBoundary, so every query is strict O(1)
+ * and a wrapper flood can never cause quadratic backtracking. When the whole prefix back
+ * to the context start consists of wrappers only (j < minStart), the boundary is clean.
+ */
+const QUOTED_MENTION_ASCII_OPENERS: ReadonlySet<string> = new Set([",", ";", ":", "(", "[", "<", "="]);
+
+function isQuotedMentionLeftBoundary(
+  text: string,
+  qStart: number,
+  minStart: number,
+  nonWrapperLeftPos: Int32Array,
+): boolean {
+  if (qStart < minStart) return false;
+  if (qStart === minStart) return true;
+  // O(1): skip the whole wrapper run via the precomputed table. For a non-wrapper left
+  // neighbour j === qStart-1, so this is exactly the direct whitespace/opener/CJK check;
+  // for `{`/`'` runs it lands on the first non-wrapper (or -1 before the text start).
+  const j = nonWrapperLeftPos[qStart - 1]!;
+  if (j < minStart) return true;
+  const left = text[j]!;
+  return EMAIL_WHITESPACE_RE.test(left) || QUOTED_MENTION_ASCII_OPENERS.has(left) || EMAIL_CJK_STOPS.has(left);
+}
+
+/**
+ * R141-r14 REQ-1/REQ-2: strict fail-closed whitelist for the character immediately RIGHT
+ * of a closing quote (both non-JSON `"` and JSON escaped `\"`, fully symmetric). Allowed:
+ * physical line breaks / whitespace, structural closers/separators `,;:)]}>.?`, Chinese
+ * stop punctuation. EVERY other character — all RFC-5322 atext and glue symbols
+ * `! # $ % & * + - / = _ \ { | ~`, letters, digits, `"`, `\`, backtick, ... — taints the
+ * parity context. The JSON escaped side additionally allows the unescaped outer JSON
+ * string closing delimiter `"` directly after a clean escaped close.
+ *
+ * R141-r15 FIX-R14-1: `@` is NOT a blanket right edge. A closing quote glued to `@` is
+ * the quoted local part of an e-mail (`"alice smith"@example.com`) ONLY when that `@` is
+ * genuinely consumed as a valid right end by the main "@" scanner (real domain run,
+ * `[...]` domain literal, bare IPv6 — including the JSON-channel clamp and the
+ * odd-backslash pullback that can shrink the span to an EMPTY domain). A bare `@`
+ * (followed by whitespace/`,`/`:`/TAB/EOF/`[` at line end, or an escaped `\"` empty
+ * domain) is never consumed, so it must taint fail-closed; otherwise a later quoted
+ * local part on the same line leaks. The consumption test below mirrors the @-loop end
+ * computation exactly (isEmailRightEndConsumed). The `'` wrapper branch deliberately
+ * does NOT inherit any `@` allowance: `'"a"'@ alice "@example.com"` taints.
+ *
+ * Wrapper-closer symmetry (FIX-1 companion): `'` is the single-quote context WRAPPER.
+ * A closing quote followed by `'` stays clean only when that `'` actually closes the
+ * wrapper context cleanly — i.e. the character after the `'` is itself a clean right
+ * edge (or end of text, or the outer JSON delimiter on the escaped side). This keeps the
+ * frozen wrapped mentions `root='"@alice"'` / `'"@alice"'` / `{"note":"x='\"@alice\"'"}`
+ * intact while `"a"'alice "@example.com"` (apostrophe glued into a word) still taints.
+ * Strict O(1): at most two characters are inspected, never a backtracking scan.
+ */
+const QUOTE_CLOSE_RIGHT_STRUCTURAL: ReadonlySet<string> = new Set([",", ";", ":", ")", "]", "}", ">", ".", "?"]);
+
+function isCleanQuoteRightEdge(ch: string): boolean {
+  return EMAIL_WHITESPACE_RE.test(ch) || QUOTE_CLOSE_RIGHT_STRUCTURAL.has(ch) || EMAIL_CJK_STOPS.has(ch);
+}
+
+/**
+ * R141-r15 FIX-R14-1: whether the main "@" scanner genuinely consumes a right end at
+ * `at` (i.e. computes `end > at + 1`). Mirrors the @-loop end computation EXACTLY:
+ * ordinary domain right-run, `[...]` domain literal through the next UNESCAPED `]`
+ * (physical line end / JSON closing delimiter when unclosed), bare IPv6 via the bounded
+ * findBareIpv6End, and the JSON-channel clamp plus odd-backslash-run pullback that can
+ * shrink the span to an empty domain. The @-loop's placeholder-prefix sub-branch is
+ * provably irrelevant to this boolean: it only fires when a glued non-delimiter tail
+ * follows the placeholder, and then end >= afterPlaceholder > at+1 always — it can
+ * never flip consumed/unconsumed. Bounded O(1) per query (findBareIpv6End inspects at
+ * most 45 characters; the run/bracket/line arrays are precomputed in O(n)).
+ */
+function isEmailRightEndConsumed(
+  text: string,
+  at: number,
+  rightRunEnd: Int32Array,
+  nextCloseBracket: Int32Array,
+  lineEndAt: Int32Array,
+  jsonSpan: RecoveryJsonStringSpan | null,
+): boolean {
+  const n = text.length;
+  if (at + 1 >= n) return false;
+  const next = text[at + 1]!;
+  let end = -1;
+  if (next === "[") {
+    if (jsonSpan !== null) {
+      const jsonCloseLimit = jsonSpan.closeQuote;
+      const firstClose = nextCloseBracket[at + 1]!;
+      end = firstClose >= 0 && firstClose < jsonCloseLimit ? firstClose + 1 : jsonCloseLimit;
+    } else {
+      const firstClose = nextCloseBracket[at + 1]!;
+      end = firstClose >= 0 ? firstClose + 1 : lineEndAt[at + 1]!;
+    }
+  } else {
+    const bareIpv6End = findBareIpv6End(text, at + 1);
+    if (bareIpv6End > at + 1) {
+      end = bareIpv6End >= n ? n : Math.max(bareIpv6End, rightRunEnd[bareIpv6End]!);
+    } else if (!isEmailRightBreak(next)) {
+      end = rightRunEnd[at + 1]!;
+    }
+  }
+  if (jsonSpan !== null && end > at + 1) {
+    if (end > jsonSpan.closeQuote) end = jsonSpan.closeQuote;
+    if (end < jsonSpan.closeQuote && text.charCodeAt(end) === 34) {
+      let runStart = end - 1;
+      while (runStart >= at + 1 && text.charCodeAt(runStart) === 92) runStart -= 1;
+      if ((end - 1 - runStart) % 2 === 1) end = runStart + 1;
+    }
+  }
+  return end > at + 1;
+}
+
+function isCleanQuoteCloseRight(
+  text: string,
+  pos: number,
+  escaped: boolean,
+  rightRunEnd: Int32Array,
+  nextCloseBracket: Int32Array,
+  lineEndAt: Int32Array,
+  jsonParser: RecoveryJsonParser,
+): boolean {
+  const n = text.length;
+  if (pos + 1 >= n) return true;
+  const right = text[pos + 1]!;
+  if (isCleanQuoteRightEdge(right)) return true;
+  if (escaped && right === "\"") return true;
+  if (right === "@") {
+    // Clean ONLY when this @ is a real consumed e-mail right end; bare @ taints.
+    return isEmailRightEndConsumed(
+      text, pos + 1, rightRunEnd, nextCloseBracket, lineEndAt,
+      jsonParser.findValidJsonStringSpan(pos + 1),
+    );
+  }
+  if (right === "'") {
+    if (pos + 2 >= n) return true;
+    const after = text[pos + 2]!;
+    return isCleanQuoteRightEdge(after) || (escaped && after === "\"");
+  }
+  return false;
+}
+
 function isPhysicalLineBreakCode(code: number): boolean {
   return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
 }
@@ -3040,6 +5022,16 @@ function redactEmailsByBoundary(
     else backslashParity = 0;
   }
 
+  // R141-r14 FIX-1: first non-wrapper index at/left of each position, skipping any
+  // consecutive run of the context wrappers `{` and `'`. Single O(n) pass; every later
+  // quoted-mention left-boundary query is strict O(1) (nested-wrapper flood DoS immune).
+  const nonWrapperLeftPos = new Int32Array(n);
+  for (let pos = 0; pos < n; pos += 1) {
+    const ch = text[pos]!;
+    if (ch === "{" || ch === "'") nonWrapperLeftPos[pos] = pos > 0 ? nonWrapperLeftPos[pos - 1]! : -1;
+    else nonWrapperLeftPos[pos] = pos;
+  }
+
   // next UNESCAPED "]" at/after pos on the same physical line, or -1.
   const nextCloseBracket = new Int32Array(n);
   nextCloseBracket.fill(-1);
@@ -3054,14 +5046,47 @@ function redactEmailsByBoundary(
   // Pair unescaped double quotes. quoteOpenFor[closingQuote] = paired opening quote, or -1.
   const quoteOpenFor = new Int32Array(n);
   quoteOpenFor.fill(-1);
+  // R141-r13 FIX-R12-1 / R141-r14 REQ-1/REQ-2/REQ-3: a quote pair is trustworthy only when
+  // untainted. Two independent parity contexts are tracked in this single pass:
+  //   - non-JSON: `nonJsonParityTainted`, forward-only on the physical line, reset at newline;
+  //   - JSON escaped content: `escapedParityTainted`, forward-only inside one raw JSON string
+  //     (reset at every unescaped `"` delimiter or physical line break).
+  // Taint sources (fail-closed, no blacklist):
+  //   - pushing an opening quote outside the dedicated quoted-mention boundary;
+  //   - an EMPTY pair (`""` non-JSON / `\"\"` escaped, zero content bytes) — always, and such
+  //     a pair is never recorded as a clean matched opener;
+  //   - a closing quote whose right neighbour is outside the strict whitelist
+  //     (isCleanQuoteCloseRight; the escaped side also allows the outer unescaped `"`);
+  //   - any escaped quote in a backslash run >= 3 (escaped side);
+  //   - REQ-3: any odd-backslash escaped quote OUTSIDE a valid JSON string (non-JSON side).
+  // ONLY an untainted opening quote that later closes cleanly is recorded as a clean matched
+  // opener: `matchedCleanOpenQuote` (non-JSON, indexed by opener) and
+  // `matchedCleanOpenEscapedQuote` (JSON escaped content, contains opener positions). The
+  // closing->opening map for JSON quoted local parts likewise records clean pairs only.
+  // R141-r14 REQ-3: the SAME O(n) memoized recovery JSON parser instance is created before
+  // the pairing loop and reused by the "@" loop below — zero repeated parsing overhead.
+  const jsonParser = createRecoveryJsonParser(text);
+  const matchedCleanOpenQuote = new Uint8Array(n);
+  const matchedCleanOpenEscapedQuote = new Set<number>();
+  const escapedQuoteOpeningFor = new Map<number, number>();
+  const escapedQuoteBackslashRun = new Uint8Array(n);
+  const escapedQuoteStack: number[] = [];
   const openQuotes: number[] = [];
+  let nonJsonParityTainted = false;
+  let escapedParityTainted = false;
+  let escapedStringContentStart = 0;
   let backslashRun = 0;
   for (let pos = 0; pos < n; pos += 1) {
     const code = text.charCodeAt(pos);
     // Quoted local parts never span physical lines; an opening quote on a previous line is not
-    // a valid pair for a closing quote here (the unmatched case masks to THIS line's start).
+    // a valid pair closing here (the unmatched case masks to THIS line's start). Both parity
+    // contexts restart at a physical line break.
     if (isPhysicalLineBreakCode(code)) {
       openQuotes.length = 0;
+      escapedQuoteStack.length = 0;
+      nonJsonParityTainted = false;
+      escapedParityTainted = false;
+      escapedStringContentStart = pos + 1;
       backslashRun = 0;
       continue;
     }
@@ -3071,24 +5096,108 @@ function redactEmailsByBoundary(
     }
     if (code === 34) {
       if (backslashRun % 2 === 0) {
-        const opened = openQuotes.length > 0 ? openQuotes.pop()! : -1;
-        if (opened >= 0) quoteOpenFor[pos] = opened;
-        else openQuotes.push(pos);
+        // An unescaped quote is a raw JSON string delimiter boundary (also a normal non-JSON
+        // quote): both the escaped-parity stack and its taint belong to the string just ended.
+        escapedQuoteStack.length = 0;
+        escapedParityTainted = false;
+        escapedStringContentStart = pos + 1;
+        if (openQuotes.length > 0) {
+          const opened = openQuotes.pop()!;
+          quoteOpenFor[pos] = opened;
+          // R141-r14 REQ-1(a): an empty pair `""` has zero content and can never be a
+          // trustworthy mention delimiter — taint unconditionally, never record it clean.
+          if (opened + 1 === pos) nonJsonParityTainted = true;
+          // R141-r14 REQ-1(b): strict right whitelist (fail-closed) replaces the former
+          // alnum/`"` blacklist; forward taint protects later quotes on this line.
+          // R141-r15 FIX-R14-1: right `@` is clean only when genuinely consumed.
+          if (!isCleanQuoteCloseRight(text, pos, false, rightRunEnd, nextCloseBracket, lineEndAt, jsonParser)) nonJsonParityTainted = true;
+          if (!nonJsonParityTainted) matchedCleanOpenQuote[opened] = 1;
+        } else {
+          if (!isQuotedMentionLeftBoundary(text, pos, lineStartAt[pos]!, nonWrapperLeftPos)) nonJsonParityTainted = true;
+          openQuotes.push(pos);
+        }
+      } else {
+        // Odd backslash run: JSON string content's escaped quote token. Runs >= 3 are ambiguous
+        // raw parity pollution for the rest of this string; store only the distinction we need.
+        escapedQuoteBackslashRun[pos] = backslashRun === 1 ? 1 : 3;
+        if (backslashRun >= 3) escapedParityTainted = true;
+        // R141-r14 REQ-3: an escaped quote token OUTSIDE any valid JSON string is mixed
+        // escape pollution on the non-JSON line — taint it (naturally reset at newline).
+        // Inside a valid JSON string it stays on the escaped-parity channel only, so legal
+        // mentions later on the same line outside JSON are never collateral-damaged.
+        if (jsonParser.findValidJsonStringSpan(pos) === null) nonJsonParityTainted = true;
+        if (escapedQuoteStack.length > 0) {
+          const opened = escapedQuoteStack.pop()!;
+          // R141-r14 REQ-2(a): an empty escaped pair `\"\"` (zero content bytes) always
+          // taints and is never recorded as a clean matched opener.
+          if (opened + 2 === pos) escapedParityTainted = true;
+          // R141-r14 REQ-2(b): the SAME strict right whitelist as the non-JSON side; the
+          // unescaped outer JSON string closing delimiter `"` may directly follow.
+          // R141-r15 FIX-R14-1: right `@` is clean only when genuinely consumed.
+          if (!isCleanQuoteCloseRight(text, pos, true, rightRunEnd, nextCloseBracket, lineEndAt, jsonParser)) escapedParityTainted = true;
+          if (!escapedParityTainted) {
+            matchedCleanOpenEscapedQuote.add(opened);
+            escapedQuoteOpeningFor.set(pos, opened);
+          }
+        } else {
+          // The escaped token logically starts at its backslash; a run >= 3 already tainted.
+          if (!isQuotedMentionLeftBoundary(text, pos - 1, escapedStringContentStart, nonWrapperLeftPos)) escapedParityTainted = true;
+          escapedQuoteStack.push(pos);
+        }
       }
     }
     backslashRun = 0;
   }
 
+  // R141-r11: valid complete JSON strings are authoritative lexical shells. Only queried info is
+  // used to keep every replacement strictly INSIDE a string's content (never across its `"`
+  // delimiters) and to respect JSON backslash escapes at the span edges.
+  // R141-r14: jsonParser was created before the quote-pairing loop (REQ-3) and is reused here.
   const diff = new Int32Array(n + 1);
   const allowedOriginal: Array<{ start: number; end: number }> = [];
   let at = text.indexOf("@");
   while (at >= 0) {
+    const jsonSpan = jsonParser.findValidJsonStringSpan(at);
     let start = -1;
     if (at > 0) {
       const prev = text[at - 1]!;
       if (prev === "\"") {
         const paired = quoteOpenFor[at - 1]!;
-        start = paired >= 0 ? paired : lineStartAt[at]!;
+        if (jsonSpan !== null) {
+          if (at - 1 === jsonSpan.openQuote) {
+            // `"@...` : the quote is this JSON string's opening delimiter, so the "@" has no
+            // local part at all. Never walk back to the physical line start across JSON fields.
+            start = -1;
+          } else if (escapedQuoteOpeningFor.has(at - 1)) {
+            // R141-r13: at-1 is a CLOSING escaped content quote of an UNTAINTED clean pair in
+            // this same raw JSON string; absorb from its paired opening backslash through the
+            // domain so no orphan backslash can corrupt the JSON string (quoted-local form).
+            start = escapedQuoteOpeningFor.get(at - 1)! - 1;
+          } else {
+            // R141-r13 FIX-R12-1 JSON side: at-1 is an opening or single escaped content quote.
+            // Only an escaped token that is exactly the first content byte (`\"` with one
+            // backslash), or a CLEAN matched escaped opener at a dedicated left boundary, is a
+            // real mention delimiter. Everything else fails closed from the first content byte:
+            // zero leak and the outer JSON string delimiters stay intact / strictly valid.
+            const openingAtContentStart = at - 2 === jsonSpan.openQuote + 1 && escapedQuoteBackslashRun[at - 1] === 1;
+            const openingCleanlyPaired = matchedCleanOpenEscapedQuote.has(at - 1);
+            start = openingAtContentStart || openingCleanlyPaired ? -1 : jsonSpan.openQuote + 1;
+          }
+        } else if (paired >= 0 && matchedCleanOpenQuote[paired] === 1) {
+          // A closing quote masks its quoted local part only when the opener was itself clean and
+          // the pair closed cleanly; tainted parity falls through to the fail-closed line start.
+          start = paired;
+        } else if (matchedCleanOpenQuote[at - 1] === 1) {
+          // R141-r13 FIX-R12-2: outside JSON an UNTAINTED opening quote that closed cleanly is
+          // a real mention delimiter only if it passed the dedicated boundary when pushed
+          // (start of line, whitespace, opening/separator, Chinese punctuation, or contextual
+          // `{`/`'` wrapper runs of any depth, R141-r14 FIX-1). This never includes ASCII
+          // `) ] > " \` or a glued identifier.
+          start = -1;
+        } else {
+          // Including tainted pairs: fail closed to the physical line start.
+          start = lineStartAt[at]!;
+        }
       } else if (!isEmailLeftBreak(prev)) {
         start = leftRunStart[at - 1]!;
       }
@@ -3104,14 +5213,30 @@ function redactEmailsByBoundary(
         // remaining placeholder awareness: a real literal may merely START with the configured
         // placeholder text and carry a glued NON-delimiter tail before its true close; in that case
         // close at the next unescaped "]" AFTER the prefix so the glued tail cannot leak either.
-        const firstClose = nextCloseBracket[at + 1]!;
-        end = firstClose >= 0 ? firstClose + 1 : lineEndAt[at + 1]!;
-        if (text.startsWith(placeholder, at + 1)) {
-          const afterPlaceholder = at + 1 + placeholder.length;
-          const after = afterPlaceholder < n ? text[afterPlaceholder] : undefined;
-          if (after !== undefined && !isEmailRightBreak(after)) {
-            const close = afterPlaceholder < n ? nextCloseBracket[afterPlaceholder]! : -1;
-            end = close >= 0 ? close + 1 : lineEndAt[at + 1]!;
+        if (jsonSpan !== null) {
+          // Inside a valid JSON string an unclosed domain literal stops at the string's closing
+          // delimiter instead of the physical line end, so the JSON shell stays intact.
+          const jsonCloseLimit = jsonSpan.closeQuote;
+          const firstClose = nextCloseBracket[at + 1]!;
+          end = firstClose >= 0 && firstClose < jsonCloseLimit ? firstClose + 1 : jsonCloseLimit;
+          if (text.startsWith(placeholder, at + 1)) {
+            const afterPlaceholder = at + 1 + placeholder.length;
+            const after = afterPlaceholder < n ? text[afterPlaceholder] : undefined;
+            if (after !== undefined && !isEmailRightBreak(after)) {
+              const close = afterPlaceholder < n ? nextCloseBracket[afterPlaceholder]! : -1;
+              end = close >= 0 && close < jsonCloseLimit ? close + 1 : jsonCloseLimit;
+            }
+          }
+        } else {
+          const firstClose = nextCloseBracket[at + 1]!;
+          end = firstClose >= 0 ? firstClose + 1 : lineEndAt[at + 1]!;
+          if (text.startsWith(placeholder, at + 1)) {
+            const afterPlaceholder = at + 1 + placeholder.length;
+            const after = afterPlaceholder < n ? text[afterPlaceholder] : undefined;
+            if (after !== undefined && !isEmailRightBreak(after)) {
+              const close = afterPlaceholder < n ? nextCloseBracket[afterPlaceholder]! : -1;
+              end = close >= 0 ? close + 1 : lineEndAt[at + 1]!;
+            }
           }
         }
       } else {
@@ -3123,6 +5248,17 @@ function redactEmailsByBoundary(
         } else if (!isEmailRightBreak(next)) {
           end = rightRunEnd[at + 1]!;
         }
+      }
+    }
+    if (jsonSpan !== null && end > at + 1) {
+      if (end > jsonSpan.closeQuote) end = jsonSpan.closeQuote;
+      // A right run may have swallowed the backslash of a following JSON escape `\"` (content
+      // quote). Leave the whole backslash run outside the replaced span; otherwise the orphaned
+      // `"` would terminate the JSON string early and break the document.
+      if (end < jsonSpan.closeQuote && text.charCodeAt(end) === 34) {
+        let runStart = end - 1;
+        while (runStart >= at + 1 && text.charCodeAt(runStart) === 92) runStart -= 1;
+        if ((end - 1 - runStart) % 2 === 1) end = runStart + 1;
       }
     }
     if (start >= 0 && end > at + 1) {
@@ -3451,15 +5587,20 @@ const AUTH_SCHEME_TOKEN_RE =
  * is consumed whole and URL userinfo keeps its legacy render shape. `atSeparator` is a private
  * guard in the full funnel and a literal "@" for the legacy credentials-only helper.
  */
-function redactStructuredBeforeEmail(text: string, credentialPlaceholder: string, atSeparator: string, preserveLegacyBracket: boolean = true): string {
+function redactStructuredBeforeEmail(text: string, credentialPlaceholder: string, atSeparator: string, preserveLegacyBracket: boolean = true, recoverExtendedUrlUserinfo: boolean = false): string {
   let out = text;
+  // R141: disruptive credential userinfo (raw space / TAB / ? / # / / / \ / quote) and transport
+  // schemes (ssh/git/git+ssh/ssh+git) must be claimed whole before any query/e-mail rule can
+  // truncate it. The full funnel runs this once on the raw pass input at stage 1b; the legacy
+  // credentials-only helper opts in here.
+  if (recoverExtendedUrlUserinfo) out = redactDisruptiveUrlUserinfo(out, credentialPlaceholder, atSeparator);
   // 1. URL userinfo: special schemes per WHATWG preprocessing (ignored tab/LF/CR bytes, any
   //    number of '/' or '\' separators, complete userinfo) plus the established literal ://
   //    form for arbitrary schemes.
   out = redactSpecialUrlUserinfo(out, credentialPlaceholder, atSeparator, ":", preserveLegacyBracket);
-  out = out.replace(URL_USERINFO_RE, (_match, scheme: string) => `${scheme}${credentialPlaceholder}${atSeparator}`);
+  out = redactLiteralUrlUserinfo(out, credentialPlaceholder, atSeparator);
   // 2. URL query strings: scheme://host/path?query[#frag] -> ...?<cred>[#frag]
-  out = out.replace(URL_QUERY_RE, (_match, base: string) => `${base}?${credentialPlaceholder}`);
+  out = redactUrlQueriesLinear(out, credentialPlaceholder);
   // 3. Authorization: consume the ENTIRE following non-delimiter token, including any "@"
   //    or long address-like local part (email stage never sees a half-masked fragment).
   out = out.replace(AUTH_SCHEME_TOKEN_RE, (_match, scheme: string, spacing: string) => `${scheme}${spacing}${credentialPlaceholder}`);
@@ -3470,8 +5611,39 @@ function redactStructuredBeforeEmail(text: string, credentialPlaceholder: string
   return out;
 }
 
+/** Numeric fast path for the LONG_SECRET_RUN_RE class (ASCII only). */
+function isLongSecretRunCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) ||
+    code === 43 || code === 47 || code === 95 || code === 61 || code === 45
+  );
+}
+
+/**
+ * R141-r11: manual single forward scan equivalent to the global LONG_SECRET_RUN_RE replace
+ * (`[A-Za-z0-9+/_=-]{32,}`): only complete runs of >=32 class bytes are classified by the
+ * unchanged `shouldMaskLongSecretRun`; shorter runs and every other byte are copied verbatim.
+ * Avoids running the regex engine over hundreds of KB of already-masked short-URL JSON twice.
+ */
 function redactLongSecretRuns(text: string, credentialPlaceholder: string): string {
-  return text.replace(LONG_SECRET_RUN_RE, (run) => (shouldMaskLongSecretRun(run) ? credentialPlaceholder : run));
+  const n = text.length;
+  let i = 0;
+  let out = "";
+  let last = 0;
+  while (i < n) {
+    if (!isLongSecretRunCode(text.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < n && isLongSecretRunCode(text.charCodeAt(j))) j += 1;
+    if (j - i >= 32 && shouldMaskLongSecretRun(text.slice(i, j))) {
+      out += text.slice(last, i) + credentialPlaceholder;
+      last = j;
+    }
+    i = j;
+  }
+  return last === 0 ? text : out + text.slice(last);
 }
 
 /** Remaining credential heuristics, deliberately AFTER the e-mail stage. */
@@ -3492,7 +5664,7 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
   let out = redactPemPrivateKeyBlocks(text, credentialPlaceholder);
   // R98-r4 R3-01: credentials-only helper is fail-closed for invalid bracketed hosts on every
   // non-file special scheme, including shapes the full funnel preserves for legacy e-mail output.
-  out = redactStructuredBeforeEmail(out, credentialPlaceholder, "@", false);
+  out = redactStructuredBeforeEmail(out, credentialPlaceholder, "@", false, true);
   return redactResidualCredentialHeuristics(out, credentialPlaceholder);
 }
 
@@ -3606,6 +5778,10 @@ function redactCore(text: string, coreOpts: RedactPrivateTextOptions): string {
 
   // 1. PEM private-key blocks: multiline, any inner bytes; must be claimed before everything.
   out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
+  // 1a. R141 (SH-242A4-01): whole-userinfo recovery for URL credentials whose password carries
+  //     raw spaces/TABS/`?`/`#`/slash/quote delimiters, plus ssh/git/git+ssh/ssh+git transports.
+  //     Runs once on the raw pass input before paths/query/e-mail stages can split the prefix.
+  out = redactDisruptiveUrlUserinfo(out, credentialPlaceholder, atGuard);
   // 1b. R98-r2 D3: special-scheme URL userinfo (WHATWG ignored bytes + arbitrary '/', '\'
   //     separators) must be claimed before paths so `file:///user:pass@host` renders the same
   //     safe `scheme://[REDACTED]@host` shape as every other special scheme, and before e-mail so

@@ -1,7 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const DEV = 'refs/heads/dev';
 const MAIN = 'refs/heads/main';
@@ -13,6 +17,7 @@ const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const oldPrefix = /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*·\s*)+/i;
 const bumps = ['major', 'minor', 'patch'];
 let cwd = process.cwd();
+let activeTarget = null;
 
 function git(args, { input, env = process.env, trim = true } = {}) {
   const result = spawnSync('git', args, { cwd, env, input, encoding: 'utf8', windowsHide: true });
@@ -23,12 +28,12 @@ function git(args, { input, env = process.env, trim = true } = {}) {
   return trim ? result.stdout.trimEnd() : result.stdout;
 }
 
-function runNpmScript(scriptName) {
+function runNpmScript(scriptName, workdir) {
   const npmExecPath = process.env.npm_execpath;
   let result;
   if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
     result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
-      cwd,
+      cwd: workdir,
       shell: false,
       stdio: 'pipe',
       encoding: 'utf8',
@@ -36,7 +41,7 @@ function runNpmScript(scriptName) {
     });
   } else if (process.platform === 'win32') {
     result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
-      cwd,
+      cwd: workdir,
       shell: false,
       stdio: 'pipe',
       encoding: 'utf8',
@@ -44,7 +49,7 @@ function runNpmScript(scriptName) {
     });
   } else {
     result = spawnSync('npm', ['run', scriptName], {
-      cwd,
+      cwd: workdir,
       shell: false,
       stdio: 'pipe',
       encoding: 'utf8',
@@ -58,35 +63,35 @@ function runNpmScript(scriptName) {
   }
 }
 
-function runWorkspaceChecks() {
+function runWorkspaceChecks(workdir) {
   let pkg;
   try {
-    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
+    pkg = JSON.parse(readFileSync(join(workdir, PACKAGE), 'utf8'));
   } catch (error) {
     throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
   }
   const scripts = pkg.scripts ?? {};
-  if (scripts.typecheck) runNpmScript('typecheck');
-  if (scripts['build:check']) runNpmScript('build:check');
+  if (scripts.typecheck) runNpmScript('typecheck', workdir);
+  if (scripts['build:check']) runNpmScript('build:check', workdir);
   // G1-11: the real host-compile gate (--managed-install) is mandatory whenever synced into the repo;
   // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
-  const hostCompileGate = join(cwd, 'scripts', 'check-host-compile.mjs');
+  const hostCompileGate = join(workdir, 'scripts', 'check-host-compile.mjs');
   if (existsSync(hostCompileGate)) {
-    const result = spawnSync(process.execPath, [hostCompileGate, '--managed-install'], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, [hostCompileGate, '--managed-install'], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
     if (result.stdout) console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
     if (result.status !== 0) throw new Error('check-host-compile.mjs --managed-install failed with status ' + result.status);
   }
-  if (scripts.test) runNpmScript('test');
+  if (scripts.test) runNpmScript('test', workdir);
   // Standalone UI gates run only when `test` does not already invoke them, so a
   // repository whose test chain includes the UI gate never runs it twice.
-  if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure');
-  if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui');
+  if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure', workdir);
+  if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui', workdir);
   // Dispatch 53 / R20: when the requirements gate is synced into the repo, run it before publishing;
   // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
-  const reqGate = join(cwd, 'scripts', 'check-requirements.mjs');
+  const reqGate = join(workdir, 'scripts', 'check-requirements.mjs');
   if (existsSync(reqGate)) {
-    const result = spawnSync(process.execPath, [reqGate, cwd], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, [reqGate, workdir], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
     if (result.stdout) console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
     if (result.status !== 0) throw new Error('check-requirements.mjs failed with status ' + result.status);
@@ -94,9 +99,9 @@ function runWorkspaceChecks() {
   // Dispatch 65-E (C1/C2): the deterministic docs/version-drift and error-log hygiene gates are
   // mandatory pre-release checks whenever synced into the repo (same contract as check-requirements).
   for (const gate of ['check-docs.mjs', 'check-log-sanitize.mjs']) {
-    const gatePath = join(cwd, 'scripts', gate);
+    const gatePath = join(workdir, 'scripts', gate);
     if (!existsSync(gatePath)) continue;
-    const result = spawnSync(process.execPath, [gatePath, cwd], { cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, [gatePath, workdir], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
     if (result.stdout) console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
     if (result.status !== 0) throw new Error(gate + ' failed with status ' + result.status);
@@ -225,6 +230,142 @@ function createTree(base, edits) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* R141 / AE-242A4-02: check the real target tree, not the old base    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Materialize the COMPLETE pending release tree (base tracked files + every prepared release edit:
+ * package.json, package-lock.json, paseo-plugin.json, shared/version.ts, CHANGELOG/OVERVIEW …)
+ * in an independent temporary directory BEFORE any mandatory gate runs. The caller's worktree,
+ * index and refs are never touched here: a private temporary index feeds `git checkout-index`
+ * and edited files are written only under the temp prefix. `tmp` lives under the repository's
+ * git metadata directory so Node/npm dependency resolution still reaches the repo's node_modules
+ * without copying or linking dependencies.
+ *
+ * Child scripts that intentionally write `.git/<marker>` during tests (and any tool that reads
+ * repository metadata relative to its cwd) see a link to the original `.git` directory; the link
+ * is removed WITHOUT following it during cleanup. Real gate scripts only inspect the target tree.
+ */
+function createTargetWorkspace(base, edits) {
+  const gitDir = resolve(cwd, git(['rev-parse', '--git-dir']));
+  const parent = mkdtempSync(join(gitDir, 'paseo-release-target-'));
+  const dir = join(parent, 'tree');
+  try {
+    mkdirSync(dir, { recursive: true });
+    const indexDir = join(parent, 'index');
+    mkdirSync(indexDir, { recursive: true });
+    const tempIndex = join(indexDir, 'index');
+    const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
+    git(['read-tree', base], { env });
+    const prefix = dir.replace(/\\/g, '/').replace(/\/?$/, '/');
+    git(['checkout-index', '--all', '--force', '--prefix=' + prefix], { env });
+    for (const [file, value] of edits) {
+      const dest = join(dir, ...file.split('/'));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, typeof value === 'string' ? value : formatJson(value), 'utf8');
+    }
+    try {
+      const originalDotGit = resolve(cwd, '.git');
+      const st = lstatSync(originalDotGit);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        symlinkSync(originalDotGit, join(dir, '.git'), process.platform === 'win32' ? 'junction' : 'dir');
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    return { parent, dir };
+  } catch (error) {
+    try {
+      cleanupTargetWorkspace({ parent, dir });
+    } catch {
+      // preserve the original materialization error
+    }
+    throw error;
+  }
+}
+
+function cleanupTargetWorkspace(target) {
+  if (!target || !existsSync(target.parent)) return;
+  const dotGit = join(target.dir, '.git');
+  try {
+    const st = lstatSync(dotGit);
+    if (st.isSymbolicLink()) {
+      if (process.platform === 'win32') rmdirSync(dotGit);
+      else unlinkSync(dotGit);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  rmSync(target.parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+function cleanupActiveTarget() {
+  if (!activeTarget) return;
+  const target = activeTarget;
+  activeTarget = null;
+  try {
+    cleanupTargetWorkspace(target);
+  } catch {
+    // exit-time best effort; normal paths report cleanup failures synchronously in release()
+  }
+}
+
+let cleanupHooksInstalled = false;
+function installCleanupHooks() {
+  if (cleanupHooksInstalled) return;
+  cleanupHooksInstalled = true;
+  process.once('exit', cleanupActiveTarget);
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    process.once(signal, () => {
+      cleanupActiveTarget();
+      process.exit(code);
+    });
+  }
+}
+
+function snapshotTargetTree(dir) {
+  const out = new Map();
+  const walk = (absBase, relBase) => {
+    for (const entry of readdirSync(absBase, { withFileTypes: true })) {
+      if (relBase === '' && entry.name === '.git') continue; // metadata link is not part of the release tree
+      const rel = relBase === '' ? entry.name : relBase + '/' + entry.name;
+      const abs = join(absBase, entry.name);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        out.set(rel, { type: 'symlink', target: readlinkSync(abs) });
+      } else if (st.isDirectory()) {
+        walk(abs, rel);
+      } else if (st.isFile()) {
+        out.set(rel, { type: 'file', size: st.size, sha256: createHash('sha256').update(readFileSync(abs)).digest('hex') });
+      } else {
+        out.set(rel, { type: 'other' });
+      }
+    }
+  };
+  walk(dir, '');
+  return out;
+}
+
+function verifyTargetTreeUnchanged(dir, snapshot) {
+  const after = snapshotTargetTree(dir);
+  const problems = [];
+  for (const [rel, before] of snapshot) {
+    const now = after.get(rel);
+    if (!now) {
+      problems.push(rel + ' (missing)');
+    } else if (before.type !== now.type || before.sha256 !== now.sha256 || before.target !== now.target) {
+      problems.push(rel + ' (modified)');
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      'Pre-release checks modified the materialized target tree: ' + problems.slice(0, 8).join(', ') +
+      (problems.length > 8 ? ' (+' + (problems.length - 8) + ' more)' : ''),
+    );
+  }
+}
+
 function requireCleanDev() {
   if (git(['branch', '--show-current']) !== 'dev') throw new Error('Run from branch dev');
   for (const state of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']) {
@@ -304,8 +445,22 @@ function release(input) {
   // Dispatch 65-E (C1): promote Unreleased -> vX.Y.Z (or validate an existing entry) before checks/tree.
   prepareHistoryEdit(base, version, edits);
 
-  // Dispatch 143-M M01: every pre-release gate is mandatory. No parameter can bypass them.
-  runWorkspaceChecks();
+  // R141 / AE-242A4-02: every pre-release gate is mandatory and now runs against the REAL pending
+  // target tree with all release edits already applied. The commit/tag are created only after the
+  // checked bytes are proven unchanged and every gate passed; the temporary tree is always removed.
+  installCleanupHooks();
+  let target = null;
+  try {
+    target = createTargetWorkspace(base, edits);
+    activeTarget = target;
+    const targetSnapshot = snapshotTargetTree(target.dir);
+    // Dispatch 143-M M01: every pre-release gate is mandatory. No parameter can bypass them.
+    runWorkspaceChecks(target.dir);
+    verifyTargetTreeUnchanged(target.dir, targetSnapshot);
+  } finally {
+    activeTarget = null;
+    if (target) cleanupTargetWorkspace(target);
+  }
   const tree = createTree(base, edits);
   const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,6 +96,9 @@ function fixture(t, options = {}) {
   }
   if (!options.noHistory) {
     writeText('OVERVIEW.md', options.history ?? '# Test plugin\n\nPresent-tense overview.\n\n## Version notes\n\n### Unreleased\n\n- dev changes\n\n### v0.2.3 (2026-01-01) — baseline\n');
+  }
+  if (options.extraFiles) {
+    for (const [file, value] of Object.entries(options.extraFiles)) writeText(file, value);
   }
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
@@ -652,4 +655,126 @@ test('M01: --skip-checks never bypasses a failing check-host-compile --managed-i
   assert.match(result.stderr, /--skip-checks is forbidden/);
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
+});
+
+// --- R141 / AE-242A4-02: release gates must inspect the REAL pending target tree ------------------
+
+const targetConsistencySource = (marker) => [
+  "import { appendFileSync, readFileSync } from 'node:fs';",
+  "const pkg = JSON.parse(readFileSync('package.json', 'utf8'));",
+  "const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));",
+  "const manifest = JSON.parse(readFileSync('paseo-plugin.json', 'utf8'));",
+  "const versionTs = readFileSync('shared/version.ts', 'utf8');",
+  "const changelog = readFileSync('CHANGELOG.md', 'utf8');",
+  `const marker = ${JSON.stringify(marker)};`,
+  "const seen = [",
+  "  pkg.version,",
+  "  lock.version,",
+  "  lock.packages[''].version,",
+  "  manifest.description,",
+  "  manifest.translations['zh-CN'].description,",
+  "  versionTs.includes('PLUGIN_VERSION = \"0.2.4\"') ? 'vts-ok' : 'vts-old',",
+  "  changelog.startsWith('# Changelog') && /^## v0\\.2\\.4（/m.test(changelog) && !/^## Unreleased/m.test(changelog) ? 'history-ok' : 'history-old',",
+  "].join('|');",
+  "appendFileSync(marker, seen + '\\n');",
+  "const expected = '0.2.4|0.2.4|0.2.4|v0.2.4 · Root description|v0.2.4 · 中文描述|vts-ok|history-ok';",
+  "if (seen !== expected) { console.error('target-tree version mismatch: ' + seen); process.exit(1); }",
+  '',
+].join('\n');
+const TARGET_SEEN = '0.2.4|0.2.4|0.2.4|v0.2.4 · Root description|v0.2.4 · 中文描述|vts-ok|history-ok\n';
+const versionSensitiveGateSource = [
+  "import { appendFileSync, readFileSync } from 'node:fs';",
+  "const pkg = JSON.parse(readFileSync('package.json', 'utf8'));",
+  "const req = readFileSync('REQUIREMENTS.md', 'utf8');",
+  "appendFileSync('.git/version-gate-observed', pkg.version + '\\n');",
+  "if (!req.includes('current=' + pkg.version)) { console.error('version drift: requirements current != package ' + pkg.version); process.exit(1); }",
+  '',
+].join('\n');
+const versionSensitiveTestSource = [
+  "import { appendFileSync, readFileSync } from 'node:fs';",
+  "const pkg = JSON.parse(readFileSync('package.json', 'utf8'));",
+  "const req = readFileSync('REQUIREMENTS.md', 'utf8');",
+  "appendFileSync('.git/version-test-observed', pkg.version + '\\n');",
+  "if (!req.includes('current=' + pkg.version)) { console.error('version drift: requirements current != package ' + pkg.version); process.exit(1); }",
+  '',
+].join('\n');
+
+test('R141/AE-242A4-02: blocks release when a synced gate is green on the old base tree but fails on the pending target tree', (t) => {
+  const { cwd, read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+    extraFiles: {
+      'REQUIREMENTS.md': '# Requirements\n\n- version: current=0.2.3\n',
+      'scripts/check-docs.mjs': versionSensitiveGateSource,
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0, `release must fail on target-tree version drift: ${result.stdout}\n${result.stderr}`);
+  assert.match(result.stderr, /check-docs\.mjs failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3', 'original worktree metadata must stay untouched');
+  assert.equal(read('package-lock.json').packages[''].version, '0.2.3');
+  assert.equal(readFileSync(join(cwd, '.git', 'version-gate-observed'), 'utf8'), '0.2.4\n', 'gate must observe the pending target version, not the base version');
+  assert.deepEqual(readdirSync(join(cwd, '.git')).filter((name) => name.startsWith('paseo-release-target-')), [], 'temporary target tree must be cleaned up after refusal');
+});
+
+test('R141/AE-242A4-02: blocks release when npm test is green on the old base tree but fails on the pending target tree', (t) => {
+  const { cwd, read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    scripts: { test: 'node scripts/version-sync.test.mjs' },
+    extraFiles: {
+      'REQUIREMENTS.md': '# Requirements\n\n- version: current=0.2.3\n',
+      'scripts/version-sync.test.mjs': versionSensitiveTestSource,
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0, `release must fail on target-tree version-sensitive test: ${result.stdout}\n${result.stderr}`);
+  assert.match(result.stderr, /test failed with status 1/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+  assert.equal(readFileSync(join(cwd, '.git', 'version-test-observed'), 'utf8'), '0.2.4\n', 'npm test must observe the pending target version');
+  assert.deepEqual(readdirSync(join(cwd, '.git')).filter((name) => name.startsWith('paseo-release-target-')), [], 'temporary target tree must be cleaned up after refusal');
+});
+
+test('R141/AE-242A4-02: runs every mandatory check against the fully materialized pending target tree and then commits it', (t) => {
+  const { cwd, git, read, run } = fixture(t, {
+    mainBranch: true,
+    versionTs: 'export const PLUGIN_VERSION = "0.2.3";\n',
+    changelog: '# Changelog\n\n## Unreleased\n\n- dev changes\n\n## v0.2.3\n\n- baseline\n',
+    scripts: {
+      typecheck: 'node scripts/target-typecheck.mjs',
+      'build:check': 'node scripts/target-build-check.mjs',
+      test: 'node scripts/target-consistency.test.mjs',
+    },
+    extraFiles: {
+      'scripts/check-docs.mjs': targetConsistencySource('.git/target-gate-observed'),
+      'scripts/target-typecheck.mjs': targetConsistencySource('.git/target-typecheck-observed'),
+      'scripts/target-build-check.mjs': targetConsistencySource('.git/target-buildcheck-observed'),
+      'scripts/target-consistency.test.mjs': targetConsistencySource('.git/target-test-observed'),
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(git('status', '--porcelain'), '');
+  for (const marker of ['target-gate-observed', 'target-typecheck-observed', 'target-buildcheck-observed', 'target-test-observed']) {
+    assert.equal(readFileSync(join(cwd, '.git', marker), 'utf8'), TARGET_SEEN, `${marker}: check must have read the pending target metadata`);
+  }
+  assert.deepEqual(readdirSync(join(cwd, '.git')).filter((name) => name.startsWith('paseo-release-target-')), [], 'temporary target tree must be cleaned up after success');
+  assert.deepEqual(readdirSync(cwd).filter((name) => name.startsWith('paseo-release-')), [], 'no temporary release artifacts may leak into the worktree');
+});
+
+test('R141/AE-242A4-02: refuses release when a gate mutates the checked target tree after passing', (t) => {
+  const mutate = 'node -e "require(\'fs\').appendFileSync(\'package.json\',\' \')"';
+  const { cwd, read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: mutate },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0, `release must refuse bytes changed after checks: ${result.stdout}\n${result.stderr}`);
+  assert.match(result.stderr, /modified the materialized target tree/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3', 'original worktree package.json must remain untouched');
+  assert.deepEqual(readdirSync(join(cwd, '.git')).filter((name) => name.startsWith('paseo-release-target-')), [], 'temporary target tree must be cleaned up after mutation refusal');
 });
