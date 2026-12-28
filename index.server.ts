@@ -20,6 +20,7 @@ import { sanitizeDisplayText, sanitizeRpcError, wrapPluginHandler } from "./serv
 import { buildDshPoolHealthView, createDshUsageSource } from "./server/usage-source.ts";
 import {
   clearBreaker,
+  getCapabilities,
   deleteSupplier,
   exportSuppliersJson,
   exportToLocalDsh,
@@ -541,7 +542,14 @@ export function createServerContribution(options?: ServerContributionOptions) {
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
       const settings = (await settingsGate.refresh()).values;
       if (disposed) throw new Error("dsh-orchestrator has been disposed.");
-      return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel);
+      return engine.clearBreaker(context.paseo, settings, input.modelId, input.viewModel, input.supplierId);
+    });
+
+    handleSanitized(getCapabilities, async (input) => {
+      void input;
+      await readyPromise;
+      if (disposed) throw new Error("dsh-orchestrator has been disposed.");
+      return { clearBreakerBySupplier: true };
     });
 
     handleSanitized(resetState, async (input, context) => {

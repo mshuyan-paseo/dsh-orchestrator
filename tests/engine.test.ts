@@ -451,6 +451,39 @@ test("clearBreaker rejects when breaker persistence fails instead of swallowing 
   }
 });
 
+test("R200-A3 clearBreaker supplierId only clears matching supplier; other suppliers and intersection stay untouched", async () => {
+  const harness = await createEngineHarness();
+  try {
+    const makeOpen = (modelId: string, supplier: string, modelName: string) => ({
+      modelId, supplier, modelName, state: "open" as const, tripKind: "rate_limit" as const, trippedAt: 100, resetAt: 200, lastError: "quota", tripCount: 1,
+      consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null, lastSuccessAt: null,
+    });
+    Object.assign(harness.store.current.breakers, {
+      "tp-model": makeOpen("tp-model", "tokenplan", "DS"),
+      "tp-model-2": makeOpen("tp-model-2", " TokenPlan ", "DS2"),
+      "other-model": makeOpen("other-model", "deepseek", "DS"),
+    });
+    // supplier only: canonical match clears both tokenplan entries, other supplier stays open.
+    await harness.engine.clearBreaker(harness.api, harness.settings, undefined, undefined, "tokenplan");
+    assert.equal(harness.store.current.breakers["tp-model"].state, "closed");
+    assert.equal(harness.store.current.breakers["tp-model-2"].state, "closed");
+    assert.equal(harness.store.current.breakers["other-model"].state, "open");
+    assert.equal(harness.store.current.breakers["other-model"].tripKind, "rate_limit");
+    // intersection: tokenplan + a deepseek modelId clears nothing.
+    Object.assign(harness.store.current.breakers["tp-model"], makeOpen("tp-model", "tokenplan", "DS"));
+    await harness.engine.clearBreaker(harness.api, harness.settings, "other-model", undefined, "tokenplan");
+    assert.equal(harness.store.current.breakers["other-model"].state, "open");
+    assert.equal(harness.store.current.breakers["tp-model"].state, "open");
+    // both matching modelId and supplier clears only that key.
+    await harness.engine.clearBreaker(harness.api, harness.settings, "tp-model", undefined, "tokenplan");
+    assert.equal(harness.store.current.breakers["tp-model"].state, "closed");
+    assert.equal(harness.store.current.breakers["other-model"].state, "open");
+    assert.deepEqual((await import("../shared/contracts.ts")).getCapabilities.output.parse({ clearBreakerBySupplier: true }), { clearBreakerBySupplier: true });
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("completion delivers one idempotent notification and followup reuses the same child", async () => {
   const harness = await createEngineHarness();
   try {

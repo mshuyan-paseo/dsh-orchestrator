@@ -3348,11 +3348,16 @@ ${reason}
    * `viewModel` only selects which model the returned snapshot describes (the settings UI's
    * per-model viewer); it never changes which breakers get cleared.
    */
-  async clearBreaker(paseo: PaseoApi, settings: OrchestratorSettingsValues, modelId?: string, viewModel?: string): Promise<Snapshot> {
+  async clearBreaker(paseo: PaseoApi, settings: OrchestratorSettingsValues, modelId?: string, viewModel?: string, supplierId?: string): Promise<Snapshot> {
     if (this.#disposed) throw new Error("dsh-orchestrator has been disposed.");
+    const wantedSupplier = typeof supplierId === "string" ? supplierId.trim().toLowerCase() : "";
+    if (supplierId !== undefined && !wantedSupplier) throw new Error("supplierId must not be blank.");
     await this.#store.saveBreakerMutation((draft) => {
-      for (const entry of modelId !== undefined ? [draft[modelId]] : Object.values(draft)) {
+      for (const [key, entry] of Object.entries(draft)) {
         if (!entry) continue;
+        // modelId + supplierId is an intersection; either alone filters; neither keeps legacy clear-all.
+        if (modelId !== undefined && key !== modelId) continue;
+        if (wantedSupplier && String(entry.supplier ?? "default").trim().toLowerCase() !== wantedSupplier) continue;
         Object.assign(entry, { state: "closed", tripKind: null, trippedAt: null, resetAt: null, lastError: null, consecutiveBurstTrips: 0, probeInFlightJobId: null, probeLeaseExpiresAt: null });
       }
     }, { allowRuntimeDegradedRetry: true });

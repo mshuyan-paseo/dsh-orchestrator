@@ -136,8 +136,17 @@ export const clearBreaker = defineRpc({
   input: z.object({
     modelId: z.string().min(1).optional(),
     viewModel: z.string().trim().min(1).optional(),
+    /** R200-A3: canonical supplier filter. Omitted keeps the legacy all-breakers clear. */
+    supplierId: z.string().trim().min(1).optional(),
   }),
   output: SnapshotSchema,
+});
+
+/** R200-A3 capability declaration (v0.9.19+). Older servers lack this RPC entirely. */
+export const getCapabilities = defineRpc({
+  name: "dsh-orchestrator.get-capabilities",
+  input: z.object({}).strict(),
+  output: z.object({ clearBreakerBySupplier: z.boolean() }),
 });
 
 export const resetState = defineRpc({
