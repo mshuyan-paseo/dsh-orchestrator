@@ -484,7 +484,9 @@ remains removed.
 
 ## Version notes
 
-### Unreleased（R224 Wave 2B，目标 v0.10.0；版本保持 0.9.21、不发版，仅推送特性分支 `feat/r224-0230-simplify`）
+### Unreleased
+
+（R224 Wave 2B，目标 v0.10.0；版本保持 0.9.21、不发版，仅推送特性分支 `feat/r224-0230-simplify`）
 
 - **R224 r1 跨机终审返工（必修 2 / 建议 3，普通追加提交）**：
   - **必修-1（防超时后陈旧提交）**：`#resumeInPlace` 在 `await switchAgentModelInPlace` 返回后、任何 `appliedRuntime` 赋值/状态写盘/发送前再次检查 `epochStale()` 与 `params.signal?.aborted`；迟到的切换成功只返回 `fallback`，绝不把旧 `429` 误归到 `tp2`、不写 `running/resumeMessageId`。同步补齐 `#failover`、`#spawnReplacement`、`#resumeInPlace` 在 `withEscalationChainLock` / `store.save` / `#fetchCatalog` / `#pickCandidate` / `#resolveDirectory` / `#spawnChild` / `#findChildAgentByJobId` / `send` 等全部 await 之后的 abort/epoch/disposed 守卫；`#failover` 仅在真正提交时保留预增的 `attempts`，中止未提交时回滚计数；任何 signal abort 后零陈旧 job 落盘、零错归供应商、零外部发送。
