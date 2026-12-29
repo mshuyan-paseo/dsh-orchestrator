@@ -11,6 +11,7 @@ import test from "node:test";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { isUncertainTransportError } from "../server/errors.ts";
 import { redactAndCapLog } from "../server/log-sanitize.ts";
+import { sanitizeJob } from "../server/state-codec.ts";
 import type { ManagedJob } from "../server/state-store.ts";
 import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
 import { TEST_HOOK_CALLER, assistantTimeline, createEngineHarness, toolContext, waitFor, type FakeAgentState } from "./helpers.ts";
@@ -81,6 +82,56 @@ function makeTerminalJob(jobId: string): ManagedJob {
       notificationFailedAt: null,
       notificationError: null,
     },
+  };
+}
+
+function makeUnconfirmedResumeJob(jobId: string, now: number, resumeMessageId: string, overrides: Partial<ManagedJob> = {}): ManagedJob {
+  return {
+    jobId,
+    title: jobId,
+    prompt: "original prompt",
+    originalPrompt: "original prompt",
+    followupHistory: [],
+    followupCount: 0,
+    parentAgentId: "parent-1",
+    workspaceId: null,
+    cwd: process.cwd(),
+    targetModel: DEFAULT_TARGET_MODEL,
+    requestedThinkingOptionId: "high",
+    attempts: 2,
+    triedModelIds: [targetModelId("tp1"), targetModelId("tp2")],
+    triedSuppliers: ["tp1", "tp2"],
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+    phase: {
+      kind: "running",
+      runtime: {
+        childAgentId: "child-resume",
+        providerId: "dsh-managed",
+        modelId: targetModelId("tp2"),
+        supplier: "tp2",
+        thinkingOptionId: "high",
+      },
+      activeAttempt: {
+        providerId: "dsh-managed",
+        modelId: targetModelId("tp2"),
+        supplier: "tp2",
+        promptMessageId: resumeMessageId,
+        attempt: 2,
+        breakerTripCount: 0,
+        isProbe: false,
+        startedAt: now,
+        thinkingOptionId: "high",
+      },
+      resumeMessageId,
+      resumeSendUnconfirmed: true,
+      afterSeq: 2,
+      priorTurnIds: ["turn-old-429"],
+      pendingTimelineCheck: true,
+      recheckAt: now + 5_000,
+    },
+    ...overrides,
   };
 }
 
@@ -851,6 +902,386 @@ test("R224 r3 suggestion-1: a failed cancel-state save rolls back and surfaces a
   } finally {
     harness.paseo.spawnGate = null;
     await harness.cleanup();
+  }
+});
+
+test("R224 r4 mandatory-1 status-error resend: a real status=error child with the old 429 lastError but no resumeMessageId is redelivered immediately with the same idempotent id", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  const controller = new AbortController();
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "r4-status-error-resend", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const before = harness.store.getJob(jobId)!;
+    assert.equal(before.phase.kind, "running");
+    const beforeAttempts = before.attempts;
+    const childId = before.phase.runtime.childAgentId;
+    const oldPromptId = before.phase.activeAttempt.promptMessageId;
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+    child.timeline = [
+      { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: oldPromptId, clientMessageId: oldPromptId, text: "task" } },
+      { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+    ];
+    const resumeMessageId = `dsh-orch:resume:${jobId}:${beforeAttempts + 1}`;
+
+    let sendCalls = 0;
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        const originalSend = handle.send;
+        handle.send = async (text: string, options?: Record<string, unknown>) => {
+          sendCalls += 1;
+          if (sendCalls === 1) {
+            await new Promise<void>((_resolve, reject) => {
+              controller.signal.addEventListener(
+                "abort",
+                () => reject(Object.assign(new Error("recovery budget expired"), { name: "AbortError", code: "ABORT_ERR" })),
+                { once: true },
+              );
+            });
+          }
+          return originalSend(text, options);
+        };
+      }
+      return handle;
+    };
+
+    const first = harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+      signal: controller.signal,
+    });
+    await waitFor(() => sendCalls >= 1);
+    controller.abort();
+    await first;
+    const afterAbort = harness.store.getJob(jobId)!;
+    assert.equal(afterAbort.phase.kind, "running");
+    if (afterAbort.phase.kind === "running") {
+      assert.equal(afterAbort.phase.resumeMessageId, resumeMessageId);
+      assert.equal(afterAbort.phase.resumeSendUnconfirmed, true);
+    }
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0);
+    // Real 0.23.0 host still reports the old failed turn: status error carries the old 429 lastError.
+    assert.equal(child.status, "error");
+    assert.equal(child.activeTurn, null);
+    assert.equal(child.lastError, "429 rate limit exceeded");
+    assert.equal(
+      child.timeline.some((entry) => entry.item?.messageId === resumeMessageId || entry.item?.clientMessageId === resumeMessageId),
+      false,
+    );
+
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+    });
+    assert.equal(changed, 1, "status=error without activeTurn must resend immediately, never defer forever");
+    const afterResend = harness.store.getJob(jobId)!;
+    assert.equal(afterResend.phase.kind, "running");
+    if (afterResend.phase.kind === "running") {
+      assert.equal(afterResend.phase.runtime.supplier, "tp2");
+      assert.equal(afterResend.phase.resumeMessageId, resumeMessageId);
+      assert.equal(afterResend.phase.resumeSendUnconfirmed, false);
+      assert.equal(afterResend.phase.pendingTimelineCheck, true);
+      assert.ok(typeof afterResend.phase.recheckAt === "number" && afterResend.phase.recheckAt > now);
+    }
+    assert.equal(afterResend.lastError, null);
+    const recordedChildSends = harness.paseo.sends.filter((send) => send.agentId === childId);
+    assert.equal(recordedChildSends.length, 1);
+    assert.equal(recordedChildSends[0]?.options?.messageId, resumeMessageId);
+    assert.equal(harness.store.current.breakers[targetModelId("tp2")]?.state ?? "closed", "closed");
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0);
+  } finally {
+    if (!controller.signal.aborted) controller.abort();
+    await harness.cleanup();
+  }
+});
+
+test("R224 r4 mandatory-1 stale-error guard: after the resume send RPC confirms, a reconcile before the new turn writes resumeMessageId defers without blaming tp2 or settling all_exhausted, then real output completes", async () => {
+  const now = 1_795_844_000_000;
+  let currentNow = now;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "r4-stale-error-guard", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const before = harness.store.getJob(jobId)!;
+    assert.equal(before.phase.kind, "running");
+    const beforeAttempts = before.attempts;
+    const childId = before.phase.runtime.childAgentId;
+    const oldPromptId = before.phase.activeAttempt.promptMessageId;
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+    child.timeline = [
+      { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: oldPromptId, clientMessageId: oldPromptId, text: "task" } },
+      { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+    ];
+
+    // First recovery switches to tp2 and the resume send RPC explicitly succeeds. The fake host
+    // snapshot intentionally keeps the real 0.23.0 old failed-turn shape until the new turn starts.
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const resumeMessageId = `dsh-orch:resume:${jobId}:${beforeAttempts + 1}`;
+    const afterSend = harness.store.getJob(jobId)!;
+    assert.equal(afterSend.phase.kind, "running");
+    if (afterSend.phase.kind === "running") {
+      assert.equal(afterSend.phase.runtime.supplier, "tp2");
+      assert.equal(afterSend.phase.resumeMessageId, resumeMessageId);
+      assert.equal(afterSend.phase.resumeSendUnconfirmed, false);
+    }
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 1);
+    assert.equal(child.status, "error");
+    assert.equal(child.lastError, "429 rate limit exceeded");
+    assert.equal(
+      child.timeline.some((entry) => entry.item?.messageId === resumeMessageId || entry.item?.clientMessageId === resumeMessageId),
+      false,
+    );
+
+    // Next beat: RPC returned and flag is false, but the new turn has not started/written M yet.
+    // The stale lastError/status error must not be attributed to tp2 or trip all_exhausted.
+    const nextBeat = await harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+    });
+    assert.equal(nextBeat, 0, "stale-error guard must only defer within the bounded first-turn window");
+    const deferred = harness.store.getJob(jobId)!;
+    assert.equal(
+      deferred.phase.kind,
+      "running",
+      `old lastError must not be attributed to tp2 before resumeMessageId appears: phase=${deferred.phase.kind} lastError=${deferred.lastError}`,
+    );
+    if (deferred.phase.kind === "running") {
+      assert.equal(deferred.phase.runtime.supplier, "tp2");
+      assert.equal(deferred.phase.resumeMessageId, resumeMessageId);
+      assert.equal(deferred.phase.resumeSendUnconfirmed, false);
+      assert.equal(deferred.phase.pendingTimelineCheck, true);
+      assert.ok(typeof deferred.phase.recheckAt === "number" && deferred.phase.recheckAt > currentNow);
+    }
+    assert.equal(deferred.lastError, null);
+    assert.equal(deferred.attempts, beforeAttempts + 1);
+    assert.deepEqual(deferred.triedSuppliers, ["tp1", "tp2"]);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 1, "guard must not duplicate the confirmed send");
+    assert.equal(harness.store.current.breakers[targetModelId("tp2")]?.state ?? "closed", "closed", "stale old 429 must never trip tp2");
+    const parentSendsBeforeOutput = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(parentSendsBeforeOutput.length, 0, "no all_exhausted / failure notice may be sent for the old 429");
+
+    // Real new turn output enters the timeline; the host also clears lastError as the new turn starts.
+    child.status = "idle";
+    child.activeTurn = null;
+    child.lastError = "";
+    child.updatedAt = new Date(currentNow).toISOString();
+    child.timeline = [
+      ...child.timeline,
+      { turnId: "turn-resume", seqStart: 3, seqEnd: 3, item: { type: "user_message", messageId: resumeMessageId, clientMessageId: resumeMessageId, text: "resume" } },
+      { turnId: "turn-resume", seqStart: 4, seqEnd: 4, item: { type: "assistant_message", text: "final answer after resume" } },
+    ];
+    currentNow += 6_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r4 delivered-anchor: when the timeline already contains resumeMessageId, reconcile clears resumeSendUnconfirmed without resending", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "r4-delivered-anchor";
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    harness.store.upsertJob(makeUnconfirmedResumeJob(jobId, now, resumeMessageId));
+    await harness.store.save();
+    const child = harness.paseo.addAgent({
+      id: "child-resume",
+      status: "idle",
+      activeTurn: null,
+      lastError: "",
+      updatedAt: new Date(now).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+        { turnId: "turn-resume", seqStart: 3, seqEnd: 3, item: { type: "user_message", messageId: resumeMessageId, clientMessageId: resumeMessageId, text: "resume" } },
+      ],
+    });
+    assert.ok(child.timeline.some((entry) => entry.item?.messageId === resumeMessageId));
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "running");
+    if (after.phase.kind === "running") {
+      assert.equal(after.phase.runtime.supplier, "tp2");
+      assert.equal(after.phase.resumeMessageId, resumeMessageId);
+      assert.equal(after.phase.resumeSendUnconfirmed, false, "an already-delivered resumeMessageId must clear the unconfirmed flag");
+      assert.equal(after.phase.pendingTimelineCheck, true);
+    }
+    assert.equal(after.lastError, null);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "child-resume").length, 0, "already-delivered resume must never be sent again");
+    assert.equal(harness.store.current.breakers[targetModelId("tp2")]?.state ?? "closed", "closed");
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { resumeSendUnconfirmed?: boolean; resumeMessageId?: string | null } }>;
+    };
+    assert.equal(persisted.jobs?.[jobId]?.phase?.resumeSendUnconfirmed, false);
+    assert.equal(persisted.jobs?.[jobId]?.phase?.resumeMessageId, resumeMessageId);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r4 defer unreadable: an unreadable timeline defers 30s while keeping resumeSendUnconfirmed true and never resends or misattributes", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "r4-unreadable-timeline";
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    harness.store.upsertJob(makeUnconfirmedResumeJob(jobId, now, resumeMessageId));
+    await harness.store.save();
+    harness.paseo.addAgent({
+      id: "child-resume",
+      status: "error",
+      activeTurn: null,
+      lastError: "429 rate limit exceeded",
+      updatedAt: new Date(now - 60_000).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+      ],
+    });
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-resume") {
+        handle.timeline = { refetch: async () => { throw new Error("timeline unavailable"); } };
+      }
+      return handle;
+    };
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(changed, 0);
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "running");
+    if (after.phase.kind === "running") {
+      assert.equal(after.phase.resumeSendUnconfirmed, true);
+      assert.equal(after.phase.resumeMessageId, resumeMessageId);
+      assert.ok(typeof after.phase.recheckAt === "number" && after.phase.recheckAt >= now + 30_000, "unreadable timeline must defer ~30s");
+    }
+    assert.equal(after.lastError, null);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "child-resume").length, 0);
+    assert.equal(harness.store.current.breakers[targetModelId("tp2")]?.state ?? "closed", "closed");
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r4 defer active: a running child with an activeTurn defers 5s while keeping resumeSendUnconfirmed true and never resends or misattributes", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "r4-running-active-turn";
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    harness.store.upsertJob(makeUnconfirmedResumeJob(jobId, now, resumeMessageId));
+    await harness.store.save();
+    harness.paseo.addAgent({
+      id: "child-resume",
+      status: "running",
+      activeTurn: { turnId: "turn-active" },
+      lastError: "429 rate limit exceeded",
+      updatedAt: new Date(now).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+      ],
+    });
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(changed, 0);
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "running");
+    if (after.phase.kind === "running") {
+      assert.equal(after.phase.resumeSendUnconfirmed, true);
+      assert.equal(after.phase.resumeMessageId, resumeMessageId);
+      assert.equal(after.phase.pendingTimelineCheck, true);
+      assert.ok(typeof after.phase.recheckAt === "number" && after.phase.recheckAt >= now + 5_000, "running/active child must defer ~5s");
+    }
+    assert.equal(after.lastError, null);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "child-resume").length, 0);
+    assert.equal(harness.store.current.breakers[targetModelId("tp2")]?.state ?? "closed", "closed");
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r4 old snapshot compatibility: state-codec decodes a running phase without resumeSendUnconfirmed as false", () => {
+  const now = 1_795_844_000_000;
+  const tp2Id = targetModelId("tp2");
+  const raw = {
+    jobId: "r4-old-snapshot",
+    title: "old snapshot",
+    prompt: "original prompt",
+    originalPrompt: "original prompt",
+    followupHistory: [],
+    followupCount: 0,
+    parentAgentId: "parent-1",
+    workspaceId: null,
+    cwd: process.cwd(),
+    targetModel: DEFAULT_TARGET_MODEL,
+    attempts: 2,
+    triedModelIds: [targetModelId("tp1"), tp2Id],
+    triedSuppliers: ["tp1", "tp2"],
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "child-legacy", providerId: "dsh-managed", modelId: tp2Id, supplier: "tp2" },
+      activeAttempt: {
+        providerId: "dsh-managed",
+        modelId: tp2Id,
+        supplier: "tp2",
+        promptMessageId: "dsh-orch:resume:r4-old-snapshot:2",
+        attempt: 2,
+        breakerTripCount: 0,
+        isProbe: false,
+        startedAt: now,
+      },
+      resumeMessageId: "dsh-orch:resume:r4-old-snapshot:2",
+      afterSeq: 2,
+      priorTurnIds: ["turn-old"],
+      pendingTimelineCheck: true,
+      recheckAt: now + 5_000,
+      // deliberately omits resumeSendUnconfirmed, as persisted by R3 and earlier builds
+    },
+  };
+  const decoded = sanitizeJob(raw, now);
+  assert.ok(decoded, "an old running snapshot without resumeSendUnconfirmed must remain valid");
+  assert.equal(decoded.phase.kind, "running");
+  if (decoded.phase.kind === "running") {
+    assert.equal(decoded.phase.resumeSendUnconfirmed, false, "missing field must default to false");
+    assert.equal(decoded.phase.resumeMessageId, "dsh-orch:resume:r4-old-snapshot:2");
+    assert.equal(decoded.phase.pendingTimelineCheck, true);
+  }
+  const decodedUnconfirmed = sanitizeJob({ ...raw, phase: { ...raw.phase, resumeSendUnconfirmed: true } }, now);
+  assert.ok(decodedUnconfirmed);
+  if (decodedUnconfirmed.phase.kind === "running") {
+    assert.equal(decodedUnconfirmed.phase.resumeSendUnconfirmed, true, "explicit true must round-trip through the codec");
   }
 });
 

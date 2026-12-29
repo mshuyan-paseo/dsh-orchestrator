@@ -259,6 +259,13 @@ const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeli
 const NOTIFY_RETRY_DELAYS: readonly number[] = [5_000, 15_000, 30_000];
 const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
+/**
+ * R224 r4: bounded grace for an in-place resume's first new turn to enter the child timeline after
+ * send() confirmed. Until the resumeMessageId user message is observed, the host may still expose
+ * the previous failed turn (status:"error" + old lastError); never attribute that stale error to
+ * the current supplier. The window is anchored on job.updatedAt (set at send confirmation).
+ */
+const RESUME_FIRST_TURN_GRACE_MS = 60_000;
 /** R224 S4: bounded conservative pending window for a truncated tail that still shows a running tool call. */
 export const TRUNCATED_RUNNING_PENDING_MAX_MS = 5 * 60_000;
 /** R224 S4: bounded number of conservative pending rechecks for the same truncated running tail. */
@@ -3939,6 +3946,33 @@ ${reason}
   }
 
   /**
+   * R224 r4: an in-place resume whose send RPC has returned (resumeSendUnconfirmed cleared) may run
+   * one reconcile beat before the host starts the new turn and writes its resumeMessageId user
+   * message. While the timeline has no such anchor and the snapshot still exposes the old failed
+   * turn, defer on the existing pendingTimelineCheck/recheckAt cadence inside a bounded grace
+   * anchored on job.updatedAt (send confirmation). Returns false once the grace is exhausted so the
+   * caller can apply the existing "no new timeline entries after resume" fallback without ever
+   * blaming the old error on the current supplier.
+   */
+  async #deferResumeAnchorPending(job: ManagedJob, now: number, signal: AbortSignal | undefined, expectedEpoch: number): Promise<boolean> {
+    if (job.phase.kind !== "running" || !job.phase.resumeMessageId) return false;
+    if (now - job.updatedAt >= RESUME_FIRST_TURN_GRACE_MS) return false;
+    const phase = job.phase;
+    const next = Math.max(phase.recheckAt ?? 0, now + TURN_RECHECK_MS);
+    let mutated = false;
+    if (!phase.pendingTimelineCheck) {
+      phase.pendingTimelineCheck = true;
+      mutated = true;
+    }
+    if (phase.recheckAt !== next) {
+      phase.recheckAt = next;
+      mutated = true;
+    }
+    if (mutated) await this.#commitJob(job, "deferred resume first turn pending", true, expectedEpoch);
+    return !(this.#disposed || signal?.aborted || expectedEpoch !== this.#resetEpoch);
+  }
+
+  /**
    * R224 S4: record one conservative observation of a truncated tail that still shows a running
    * tool call. The first observation starts the persisted window; every later observation
    * increments the persisted recheck count. Either bound ends the pending loop.
@@ -4230,10 +4264,12 @@ ${reason}
       // the process crashed between save and confirmation). Verify the child timeline first:
       // - resumeMessageId user message present => delivery really happened; clear the marker and
       //   continue with the normal reconcile judgment;
-      // - absent + idle child => the resume was never delivered; old errors on the timeline belong
-      //   to the previous supplier, so NEVER attribute them to the current tp2 / all_exhausted.
-      //   Redeliver ONE idempotent resume with the same resumeMessageId, then let a later reconcile
-      //   settle from the real new turn output.
+      // - absent + idle/error child with no activeTurn => the resume was never delivered; old
+      //   errors on the timeline belong to the previous supplier, so NEVER attribute them to the
+      //   current tp2 / all_exhausted. Redeliver ONE idempotent resume with the same
+      //   resumeMessageId, then let a later reconcile settle from the real new turn output.
+      //   R224 r4: real 0.23.0 keeps status:"error" + lastError until the new turn starts, so
+      //   status:"error" without activeTurn must trigger the same-id redelivery immediately too.
       if (phase.resumeSendUnconfirmed === true && phase.resumeMessageId) {
         const resumeMessageId = phase.resumeMessageId;
         const deliveryInspection = await withCombinedAbortSignal(this.#disposeController.signal, signal, (boundSignal) =>
@@ -4255,7 +4291,7 @@ ${reason}
           // Cannot prove delivery or absence yet: defer without misattributing old timeline errors.
           await this.#deferJob(job, this.#now() + 30_000, "deferred unconfirmed resume timeline", signal, epoch);
           return changed;
-        } else if (agent.status === "idle" && !agent.activeTurn) {
+        } else if (!agent.activeTurn && (agent.status === "idle" || agent.status === "error")) {
           const resumeText = resumeMessageId.startsWith("dsh-orch:followup:")
             ? (() => {
                 const round = Math.max(1, job.followupCount);
@@ -4339,6 +4375,23 @@ ${reason}
           inspectAttemptTimeline(paseo, targetChildId, job, { signal: boundSignal, timeoutMs: this.#timeouts.timeline }),
         );
         if (epochStale() || signal?.aborted) return false;
+        // R224 r4 mandatory: an in-place resume may still expose the previous failed turn
+        // (status:"error"/"closed" + old lastError) until the new turn writes its resumeMessageId
+        // user message. Never consume that stale error for the current supplier: defer within the
+        // bounded first-turn grace, then use the "no new timeline entries after resume" fallback
+        // without recording a breaker failure for the current supplier.
+        if (phase.resumeMessageId && !inspection?.foundAnchor && (rawAgentError || (inspection?.unrecoveredErrors.length ?? 0) > 0)) {
+          if (await this.#deferResumeAnchorPending(job, now, signal, epoch)) return changed;
+          if (epochStale() || signal?.aborted) return false;
+          const staleReason = "切源续跑后子代理未产生任何新时间线条目（仍停留在上一段失败态；旧失败不归因当前供应商，未触发熔断）";
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: this.#now(), lastError: staleReason,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${staleReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` },
+            paseo,
+            expectedEpoch: epoch,
+            signal,
+          })).ok;
+        }
         if (inspection?.permanentUnreadableError && !rawAgentError) {
           const reason = `子代理在守护进程重启或异常后已关闭，且会话历史不可恢复（${inspection.permanentUnreadableError}）`;
           return (await this.#terminateJob({
@@ -4411,6 +4464,21 @@ ${reason}
           }
           await this.#deferJob(job, now + 60_000, "deferred unreadable idle tail", signal, epoch);
           return changed;
+        }
+        // R224 r4 mandatory: the idle snapshot may still carry the previous failed turn's old
+        // lastError before the new turn's resumeMessageId anchor appears; bound the wait and fall
+        // back without ever attributing the stale error to the current supplier / tripping a breaker.
+        if (phase.resumeMessageId && !inspection?.foundAnchor && (rawAgentError || (inspection?.unrecoveredErrors.length ?? 0) > 0)) {
+          if (await this.#deferResumeAnchorPending(job, now, signal, epoch)) return changed;
+          if (epochStale() || signal?.aborted) return false;
+          const staleReason = "切源续跑后子代理未产生任何新时间线条目（旧失败态尚未被新回合替换；旧失败不归因当前供应商，未触发熔断）";
+          return (await this.#terminateJob({
+            job, status: "failed", nowMs: this.#now(), lastError: staleReason,
+            notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${staleReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` },
+            paseo,
+            expectedEpoch: epoch,
+            signal,
+          })).ok;
         }
         const combinedError = [rawAgentError, inspection?.unrecoveredErrors.join("\n") ?? ""].filter(Boolean).join("\n");
         if (combinedError) {
