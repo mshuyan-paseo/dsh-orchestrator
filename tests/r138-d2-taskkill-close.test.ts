@@ -50,7 +50,10 @@ const openCase = async (fakeOptions: FaithfulSdkInnerOptions = {}): Promise<Open
   try {
     const store = await makeR138Store(dir, { supplierId: SUPPLIER_ID });
     const fake = makeFaithfulSdkInner(fakeOptions);
-    const provider = makeR138Provider({ dir, proxy, store, fake });
+    // R219 R1 M1: the fake taskkill PID 4321 is not tied to the host PID table; inject deterministic
+    // ESRCH proof for cases that simulate an already-exited target (negative cases still fail on their
+    // explicit denial/timeout/still-alive/255 evidence before any probe).
+    const provider = makeR138Provider({ dir, proxy, store, fake, extra: { taskkillProcessGoneProbe: () => true } });
     conn = await connectR138Managed(provider);
     const received: ProviderEvent[] = [];
     conn.onEvent((event) => received.push(event));

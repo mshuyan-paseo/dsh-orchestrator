@@ -11,6 +11,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { isBenignTaskkillAlreadyExitedError } from "../server/managed-provider.ts";
+import { inspectAttemptTimeline } from "../server/timeline.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import {
   connectR138Managed,
@@ -296,4 +297,212 @@ test("R219 D-A7 launcher: generated taskkill invocation requests raw bytes for G
   assert.match(DSH_LAUNCHER_SOURCE, /execFile\("taskkill\.exe"[\s\S]{0,240}encoding:\s*"buffer"/);
   assert.match(DSH_LAUNCHER_SOURCE, /function decodeTaskkillOutput\(/);
   assert.match(DSH_LAUNCHER_SOURCE, /function isTaskkillProcessGone\(/);
+});
+
+test("R219 R1 S1: enableLivenessProbe with no valid positive PID never falls back to code-128/ESRCH leniency; explicit readable benign text still matches", () => {
+  const noPidOrInvalidPid: unknown[] = [
+    { message: "taskkill.exe /T /F", code: 128 },
+    { message: "taskkill.exe /T /F failed", code: 128 },
+    { message: "taskkill.exe /PID 0 /T /F", code: 128 },
+    { message: "taskkill.exe /PID -7 /T /F", code: 128 },
+    { message: "taskkill.exe /PID not-a-number /T /F", code: 128 },
+    { message: "taskkill.exe /PID 99999999999999 /T /F", code: 128 },
+    { message: "taskkill.exe /PID 0 /T /F", code: "128" },
+    { message: "taskkill.exe /PID 0 /T /F", code: "ESRCH" },
+    { message: "taskkill.exe /PID 0 /T /F failed", code: "ESRCH" },
+    { message: "taskkill.exe /PID 0 /T /F failed", code: 128, stderr: "Command failed" },
+  ];
+  for (const error of noPidOrInvalidPid) {
+    assert.equal(
+      isBenignTaskkillAlreadyExitedError(error, { enableLivenessProbe: true }),
+      false,
+      `unknown/invalid PID must fail closed under enableLivenessProbe: ${JSON.stringify(error)}`,
+    );
+    assert.equal(
+      isBenignTaskkillAlreadyExitedError(error, { enableLivenessProbe: true, isProcessGone: () => true }),
+      false,
+      `an injected probe cannot prove an unknown/invalid PID gone: ${JSON.stringify(error)}`,
+    );
+  }
+  // Explicit readable benign text is still allowed without a parseable PID.
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError(
+      { message: "taskkill.exe failed\nReason: There is no running instance of the task.", code: 128 },
+      { enableLivenessProbe: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError(
+      { message: "taskkill.exe failed\n原因: 没有此任务的运行实例。", code: 128 },
+      { enableLivenessProbe: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError(
+      { message: 'taskkill.exe failed\n错误: 没有找到进程 "0"。', code: 128 },
+      { enableLivenessProbe: true },
+    ),
+    true,
+  );
+  // A valid PID parsed from readable text still requires the injected gone proof.
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError(
+      { message: 'taskkill.exe failed\nERROR: The process "4321" not found.', code: 128 },
+      { enableLivenessProbe: true, isProcessGone: (pid) => pid === 4321 },
+    ),
+    true,
+  );
+});
+
+test("R219 R1 guard: a fake taskkill PID equal to this live process.pid is fail-closed under the real default probe and passes only with deterministic gone injection", async () => {
+  const mod = (await import("../server/taskkill.ts")) as {
+    defaultIsProcessGone?: (pid: number) => boolean;
+  };
+  assert.equal(typeof mod.defaultIsProcessGone, "function");
+  const livePid = process.pid;
+  // The current test process is objectively alive: the real zero-dependency probe must not report ESRCH.
+  assert.equal(mod.defaultIsProcessGone!(livePid), false);
+  const garbled = `Command failed: taskkill.exe /PID ${livePid} /T /F\n${garbledFromGbk(GBK_MISSING_HEX, livePid)}`;
+  const exactReadable = `Command failed: taskkill.exe /PID ${livePid} /T /F\nERROR: The process "${livePid}" not found.\r\n`;
+  assert.ok(garbled.includes("\uFFFD"));
+  // No injection: real default probe sees the live host PID and must fail closed even for garbled/128/255/exact text.
+  assert.equal(isBenignTaskkillAlreadyExitedError(garbled), false);
+  assert.equal(isBenignTaskkillAlreadyExitedError({ message: garbled, code: 255 }, { enableLivenessProbe: true }), false);
+  assert.equal(isBenignTaskkillAlreadyExitedError({ message: garbled, code: 128 }, { enableLivenessProbe: true }), false);
+  assert.equal(isBenignTaskkillAlreadyExitedError({ message: exactReadable, code: 128 }, { enableLivenessProbe: true }), false);
+  // Deterministic gone injection decouples unit fixtures from the host PID table.
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError({ message: garbled, code: 255 }, { enableLivenessProbe: true, isProcessGone: (pid) => pid === livePid }),
+    true,
+  );
+  assert.equal(
+    isBenignTaskkillAlreadyExitedError({ message: exactReadable, code: 128 }, { enableLivenessProbe: true, isProcessGone: () => true }),
+    true,
+  );
+
+  // The provider-facing test seam uses the same deterministic injection for a fake PID == process.pid.
+  const warnLines: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnLines.push(args.map(String).join(" "));
+  };
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r219-r1-guard-"));
+  const proxy = new LocalUpstreamProxy();
+  let conn: Awaited<ReturnType<typeof connectR138Managed>> | null = null;
+  try {
+    const store = await makeR138Store(dir, { supplierId: SUPPLIER_ID });
+    const fake = makeFaithfulSdkInner({ closeFailures: [garbled] });
+    const provider = makeR138Provider({
+      dir,
+      proxy,
+      store,
+      fake,
+      extra: { taskkillProcessGoneProbe: () => true },
+    });
+    conn = await connectR138Managed(provider);
+    const received: ProviderEvent[] = [];
+    conn.onEvent((event) => received.push(event));
+    await openAndReadyR138(conn, fake, "open-r219-r1-guard", SESSION_ID, dir, received);
+    const closeRequestId = "close-r219-r1-guard";
+    await conn.send({ type: "session.close", requestId: closeRequestId, sessionId: SESSION_ID });
+    await waitFor(
+      () => received.some((event) => event.type === "request.completed" && event.requestId === closeRequestId),
+      3000,
+      "injected probe closes fake PID == live process.pid",
+    );
+    assert.equal(received.some((event) => event.type === "request.failed" && event.requestId === closeRequestId), false);
+    assert.deepEqual(fake.sessionsSnapshot(), []);
+    assert.equal(warnLines.some((line) => line.includes("Inner session.close failed") && line.includes(SESSION_ID)), false);
+  } finally {
+    console.warn = originalWarn;
+    if (conn) await conn.close().catch(() => undefined);
+    await proxy.close().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R219 R1 O1: cross-page accumulation explicitly dedupes overlapping seq keys and sorts entries monotonically by seq/seqEnd", async () => {
+  const anchor = "pm-r219-r1-o1";
+  const summary = "R219_R1_O1_SUMMARY_SENTINEL";
+  const turnId = "turn-r219-r1-o1";
+  const entries = [
+    { turnId, seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: anchor, clientMessageId: anchor } },
+    { turnId, seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: summary } },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      turnId,
+      seqStart: index + 3,
+      seqEnd: index + 3,
+      item: {
+        type: index % 2 === 0 ? "tool_call" : "tool_result",
+        status: "completed",
+        name: `o1-tool-${index}`,
+        text: `row-${index}`,
+      },
+    })),
+  ];
+  const newestPage = entries.slice(4); // seq 5..8
+  const olderPageReversed = [...entries.slice(0, 6)].reverse(); // seq 6..1 reversed, overlaps seq 5/6
+  const payloads = [
+    { entries: newestPage, hasOlder: true, startCursor: { epoch: "epoch-r1", seq: 5 }, endCursor: null, epoch: "epoch-r1" },
+    { entries: olderPageReversed, hasOlder: false, startCursor: { epoch: "epoch-r1", seq: 6 }, endCursor: null, epoch: "epoch-r1" },
+  ];
+  let pageReads = 0;
+  const handle = {
+    id: "child",
+    timeline: {
+      refetch: async () => {
+        throw new Error("O1 regression must use bounded pages(), not refetch()");
+      },
+      pages: (opts: { signal?: AbortSignal } = {}) =>
+        (async function* () {
+          for (const payload of payloads) {
+            if (opts.signal?.aborted) {
+              const error = new Error("aborted");
+              error.name = "AbortError";
+              throw error;
+            }
+            pageReads += 1;
+            yield payload;
+          }
+        })(),
+    },
+  };
+  const job = {
+    phase: {
+      kind: "running",
+      runtime: { childAgentId: "child", providerId: "p", modelId: "m", supplier: "s" },
+      activeAttempt: { promptMessageId: anchor, attempt: 1 },
+      resumeMessageId: null,
+      afterSeq: null,
+      priorTurnIds: [],
+    },
+  };
+  const inspection = await inspectAttemptTimeline(
+    { agents: { ref: () => handle } } as never,
+    "child",
+    job,
+    { timeoutMs: 2_000 },
+  );
+  assert.ok(inspection);
+  assert.equal(pageReads, 2);
+  assert.equal(inspection.foundAnchor, true);
+  assert.equal(inspection.resolvedTurnId, turnId);
+  assert.equal(inspection.hasNormalAssistant, true);
+  assert.equal(inspection.scopedEntries.length, entries.length, "overlapping page rows must be deduplicated");
+  assert.equal(inspection.rawEntries.length, entries.length, "raw accumulated rows must not repeat boundary duplicates");
+  assert.deepEqual(
+    inspection.rawEntries.map((entry) => entry.seqStart),
+    entries.map((entry) => entry.seqStart),
+    "entries must be monotonically sorted by seq",
+  );
+  assert.deepEqual(
+    inspection.rawEntries.map((entry) => entry.seqEnd),
+    entries.map((entry) => entry.seqEnd),
+    "entries must be monotonically sorted by seqEnd",
+  );
+  assert.equal(inspection.summary.split(summary).length - 1, 1, "assistant summary must appear exactly once after dedupe");
+  assert.equal(inspection.truncated, false);
+  assert.equal(inspection.judgment, "completed");
 });

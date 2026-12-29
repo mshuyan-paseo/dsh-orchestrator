@@ -44,7 +44,9 @@ const runOutOfBandRace = async (variant: "runtime_failed" | "session.closed"): P
         }
       },
     });
-    const provider = makeR138Provider({ dir, proxy, store, fake });
+    // R219 R1 M1: deterministic gone proof for the fake taskkill PID 4321 so the 0ms retire window
+    // outcome does not depend on whether the host happens to own that numeric PID.
+    const provider = makeR138Provider({ dir, proxy, store, fake, extra: { taskkillProcessGoneProbe: () => true } });
     conn = await connectR138Managed(provider);
     const received: ProviderEvent[] = [];
     conn.onEvent((event) => received.push(event));

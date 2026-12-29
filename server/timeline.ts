@@ -373,6 +373,68 @@ const serializedEntryBytes = (entry: TimelineLikeEntry): number => {
   }
 };
 
+const timelineEntrySequence = (entry: TimelineLikeEntry): { start: number; end: number } | null => {
+  const start = typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart) ? entry.seqStart : null;
+  const end = typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd) ? entry.seqEnd : null;
+  if (start === null && end === null) return null;
+  const resolvedStart = start ?? end!;
+  const resolvedEnd = end ?? start!;
+  return { start: resolvedStart, end: resolvedEnd };
+};
+
+const stableTimelineEntryKey = (entry: TimelineLikeEntry): string | null => {
+  const start = typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart) ? entry.seqStart : null;
+  const end = typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd) ? entry.seqEnd : null;
+  if (start !== null || end !== null) return `seq:${start ?? ""}:${end ?? ""}`;
+  try {
+    // Entries without sequence fields still get a deterministic content key for overlap dedupe.
+    return `json:${entry.turnId ?? ""}:${JSON.stringify(entry)}`;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * R219 R1 O1: explicitly merge an older tail page into the accumulated newer suffix.
+ * - dedupe by seq/seqEnd (or a stable content key for sequence-less entries); the already-held
+ *   newer page wins on overlaps, so an upstream inclusive cursor boundary cannot duplicate rows;
+ * - monotonically sort by seqStart/seqEnd so accumulation never relies on pages being ordered or
+ *   disjoint upstream.
+ */
+function mergeTimelineTailEntries(
+  existingNewer: readonly TimelineLikeEntry[],
+  olderPage: readonly TimelineLikeEntry[],
+): TimelineLikeEntry[] {
+  const merged = new Map<string, TimelineLikeEntry>();
+  const unkeyed: TimelineLikeEntry[] = [];
+  const insert = (entry: TimelineLikeEntry): void => {
+    const key = stableTimelineEntryKey(entry);
+    if (key === null) {
+      unkeyed.push(entry);
+      return;
+    }
+    merged.set(key, entry);
+  };
+  // Insert the older page first so sequence-less fallback keys preserve older-before-newer order;
+  // inserting the existing newer suffix afterwards overwrites overlapping values with newer data.
+  for (const entry of olderPage) insert(entry);
+  for (const entry of existingNewer) insert(entry);
+  const ordered = [...merged.values(), ...unkeyed];
+  ordered.sort((left, right) => {
+    const leftSeq = timelineEntrySequence(left);
+    const rightSeq = timelineEntrySequence(right);
+    if (leftSeq && rightSeq) {
+      if (leftSeq.start !== rightSeq.start) return leftSeq.start - rightSeq.start;
+      if (leftSeq.end !== rightSeq.end) return leftSeq.end - rightSeq.end;
+      return 0;
+    }
+    if (leftSeq) return -1;
+    if (rightSeq) return 1;
+    return 0;
+  });
+  return ordered;
+}
+
 const positiveBound = (value: number | undefined, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : fallback;
 
@@ -588,11 +650,9 @@ async function collectBoundedTimelinePages(
       pagesRead += 1;
       const pageEntries = Array.isArray(page?.entries) ? (page.entries as readonly TimelineLikeEntry[]) : [];
       if (pageEntries.length > 0) {
-        const olderSizes = pageEntries.map(serializedEntryBytes);
-        const olderBytes = olderSizes.reduce((sum, size) => sum + size, 0);
-        rawEntries = [...pageEntries, ...rawEntries];
-        rawSizes = [...olderSizes, ...rawSizes];
-        totalBytes += olderBytes;
+        rawEntries = mergeTimelineTailEntries(rawEntries, pageEntries);
+        rawSizes = rawEntries.map(serializedEntryBytes);
+        totalBytes = rawSizes.reduce((sum, size) => sum + size, 0);
       }
       if (rawEntries.length > maxEntries || totalBytes > maxBytes) {
         const overCount = rawEntries.length > maxEntries;

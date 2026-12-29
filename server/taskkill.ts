@@ -319,11 +319,10 @@ export function isBenignTaskkillAlreadyExitedError(error: unknown, options?: Tas
 
     if (probeActive) {
       if (probedGone && hasFailureEvidence && livenessBodyEvidence) return true;
-      // No probe could be performed (missing/unparseable PID): only an explicit known-benign
-      // taskkill 128 survives, under the same fail-closed error-body guard as before.
-      if (pid === null && known128) {
-        return !/\b(?:error|erreur|fehler)\b|错误|錯誤|エラー/i.test(text);
-      }
+      // R219 R1 S1: in liveness-probe mode a missing/invalid PID can never prove ESRCH. Structured
+      // code 128/ESRCH (or an error body without an explicit readable Chinese/English benign
+      // phrase, which was already handled above) must not escape through a text-only leniency
+      // branch; unknown PIDs stay fail-closed.
       return false;
     }
 

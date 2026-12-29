@@ -127,7 +127,9 @@ test("R138 r2 D2 log: benign convergence reason is extracted from structured Pro
     const store = await makeR138Store(dir, { supplierId: SUPPLIER_ID });
     const failure = 'Command failed: taskkill.exe /PID 4321 /T /F\nERROR: The process "4321" not found.\r\n';
     const fake = makeFaithfulSdkInner({ closeFailures: [failure] });
-    const provider = makeR138Provider({ dir, proxy, store, fake });
+    // R219 R1 M1: deterministic gone proof for the fake taskkill PID 4321 (the host PID table may
+    // legitimately contain an unrelated live process with that numeric id).
+    const provider = makeR138Provider({ dir, proxy, store, fake, extra: { taskkillProcessGoneProbe: () => true } });
     conn = await connectR138Managed(provider);
     const received: ProviderEvent[] = [];
     conn.onEvent((event) => received.push(event));
