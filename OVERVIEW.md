@@ -484,7 +484,7 @@ remains removed.
 
 ## Version notes
 
-### Unreleased
+### v0.10.0（2026-12-30）
 
 （R224 Wave 2B，目标 v0.10.0；版本保持 0.9.21、不发版，仅推送特性分支 `feat/r224-0230-simplify`）
 
