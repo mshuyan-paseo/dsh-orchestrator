@@ -26,17 +26,47 @@ export const waitFor = async (predicate: () => boolean, timeoutMs = 4000, label 
   }
 };
 
-export const waitForFileRemoved = async (filePath: string, timeoutMs = 3000): Promise<void> => {
-  const start = Date.now();
+/**
+ * Wait until `filePath` is objectively gone (readFile throws ENOENT) within `timeoutMs`.
+ * R219 R2 M2: on Windows a delete-pending / briefly locked file can throw transient EPERM
+ * (errno -4048), EACCES or EBUSY even though deletion is in progress. Those three errno codes are
+ * retried exactly like "file still exists" until the deadline; success is still ONLY an observed
+ * ENOENT. If the whole timeout window passes while the file remains locked or present, the failure
+ * explicitly includes the last errno code (or "file still exists") and the target path. Any other
+ * filesystem error is rethrown immediately.
+ */
+export const waitForFileRemoved = async (
+  filePath: string,
+  timeoutMs = 3000,
+  readProbe: () => Promise<unknown> = () => readFile(filePath, "utf8"),
+): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  const TRANSIENT_REMOVAL_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+  let lastTransientCode: string | null = null;
+  let lastReadable = false;
   for (;;) {
     try {
-      await readFile(filePath, "utf8");
+      await readProbe();
+      lastReadable = true;
+      lastTransientCode = null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code === "ENOENT") return;
+      if (typeof code === "string" && TRANSIENT_REMOVAL_CODES.has(code)) {
+        lastTransientCode = code;
+        lastReadable = false;
+      } else {
+        throw error;
+      }
     }
-    if (Date.now() - start > timeoutMs) throw new Error(`file was not removed within ${timeoutMs}ms: ${filePath}`);
-    await sleep(10);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const detail = lastTransientCode
+        ? `last error=${lastTransientCode}${lastReadable ? " (file still exists)" : ""}`
+        : "file still exists";
+      throw new Error(`waitForFileRemoved timed out after ${timeoutMs}ms: ${filePath} (${detail})`);
+    }
+    await sleep(Math.min(10, remaining));
   }
 };
 

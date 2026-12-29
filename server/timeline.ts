@@ -222,6 +222,8 @@ export interface AttemptTimelineInspection {
   foundAnchor: boolean;
   hasNormalAssistant: boolean;
   isPureToolTurn: boolean;
+  /** R219 R2 S2: true when the scoped slice still contains an unfinished running tool call. */
+  hasRunningToolCall: boolean;
   unrecoveredErrors: string[];
   summary: string;
   judgment: "completed" | "failed" | "defer";
@@ -855,7 +857,7 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
   if (collection.kind === "permanent") {
     return {
       hasTail: false, rawEntries: [], scopedEntries: [], resolvedTurnId: null,
-      foundAnchor: false, hasNormalAssistant: false, isPureToolTurn: false,
+      foundAnchor: false, hasNormalAssistant: false, isPureToolTurn: false, hasRunningToolCall: false,
       unrecoveredErrors: [], summary: "", judgment: "failed",
       truncated: false, truncationReason: null, pagesRead: 0,
       permanentUnreadableError: collection.message,
@@ -909,7 +911,7 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
   const summary = summarizeTimeline(scoped, turnId, options?.summaryMaxChars ?? 12_000, readOptions);
   return {
     hasTail: true, rawEntries, scopedEntries: scoped, resolvedTurnId: sliced.resolvedTurnId,
-    foundAnchor: sliced.foundAnchor, hasNormalAssistant, isPureToolTurn, unrecoveredErrors, summary,
+    foundAnchor: sliced.foundAnchor, hasNormalAssistant, isPureToolTurn, hasRunningToolCall, unrecoveredErrors, summary,
     judgment:
       unrecoveredErrors.length > 0
         ? "failed"

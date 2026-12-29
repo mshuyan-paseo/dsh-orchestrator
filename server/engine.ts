@@ -3158,7 +3158,7 @@ ${reason}
 
       if (payload.outcome.kind === "completed" && failureKind === "none" && !unrecovered) {
         if (inspection.judgment !== "completed") {
-          if (inspection.truncated) {
+          if (inspection.truncated && !inspection.hasRunningToolCall) {
             // The provider reported a normal completion and the newest suffix carries no
             // unrecovered error, but the summary lies before the protection-budget edge.
             // Complete honestly with an explicit truncation notice instead of polling forever,
@@ -3173,6 +3173,8 @@ ${reason}
             });
             return;
           }
+          // R219 R2 S2: a truncated slice whose tail still has a running tool call is NOT proven
+          // complete; fall through to the existing pending-timeline recheck below.
           const phase = job.phase;
           phase.pendingTimelineCheck = true;
           phase.recheckAt = now + TURN_RECHECK_MS;
@@ -3813,6 +3815,12 @@ ${reason}
         }
         if (!inspection) {
           await this.#deferJob(job, now + 60_000, "deferred empty idle tail", signal, epoch);
+          return changed;
+        }
+        if (inspection.truncated && inspection.hasRunningToolCall) {
+          // R219 R2 S2: idle + truncated tail with an unfinished running tool call stays pending
+          // verification/in-progress instead of being marked completed (or failed) prematurely.
+          await this.#deferJob(job, now + 60_000, "deferred pending-verification idle turn (truncated running tool)", signal, epoch);
           return changed;
         }
         if (inspection.judgment === "completed" || inspection.truncated) {
