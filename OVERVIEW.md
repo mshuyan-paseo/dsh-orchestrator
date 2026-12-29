@@ -463,7 +463,7 @@ with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temp
 
 ## Version notes
 
-### Unreleased
+### v0.9.20（2026-12-29）
 
 - **R132 共享脱敏母版 a9fc4d76 与发布门禁模板同步（个人隔离空间，仓外独立 worktree `artifacts/work-r132-master-sync/dsh-orchestrator`，分支 `chore/r132-master-sync-a9fc4d76` 基于 `origin/main` `a84bafc3dac0f26c0610e9b139edfa3a5f371cdc`，版本保持 `0.9.19`，不升版本号、不发版，仅推功能分支）**：经母仓 `node scripts/sync-gates.mjs --apply --repos dsh-orchestrator` 精准同步本仓对应 10 个模板副本（哈希口径统一为 LF 规范 Git blob SHA-256，旧侧按基线 `HEAD` tracked blob 复算）：`shared/private-text-redaction.ts` 287,019 B / `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646` → 300,767 B / `a9fc4d76ec8c6a8d0a1c81df5b0ec013699f26c8ef592fbf18f6aaaddda42379`（R142 v11 跨行裸 authority/@ 结构化脱敏；导出名集合仍 19 个）；`scripts/release.mjs` 22,541 B / `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb` → 23,292 B / `039d998e3918301e395c1660776ef9efe9f75b5648df0f81342764173b38c87e`，`scripts/release-selftest.mjs` 35,833 B / `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6` → 43,247 B / `7fa0a3807f2b742416d2c3de4bfd6e40562471b4d1487506922593d42dd309f6`（旧副本经核实为上一代已批准模板的旧版本，非本地定制）。`tests/fixtures/path-redaction-vectors.json` 保持 619,511 B / `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`（1,892 条），`server/local-daemon-connection.ts` 与五个门禁脚本原已与现行模板一致，Git canonical 无 diff（apply 仅统一工作树 LF）。新母版导出名/签名对 `server/log-sanitize.ts`、`server/engine.ts`、`server/model-fetcher.ts`、`server/state-store.ts` 等全部调用点成立，生产业务源码零适配，零既有测试改动（既有向量/脱敏回归断言全部原样通过）。脱敏运行时行为随母版收紧，`release.mjs`/`release-selftest.mjs` 仅发布工具链升级，需随下一次正式发版生效；`sync-gates --check` PASS，官方门禁与 release 目标树模拟结果见仓外报告 `artifacts/work-r132-master-sync/REPORT.md`。
 
