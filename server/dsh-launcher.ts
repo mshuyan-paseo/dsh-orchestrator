@@ -650,6 +650,67 @@ function redactHomePath(text) {
   return result + out.slice(last);
 }
 
+// R219 D-A7 (zero-dependency self-contained): Windows zh-CN taskkill.exe writes GBK/CP936 bytes
+// to a redirected pipe. ExecFile with the default UTF-8 string encoding turns them into U+FFFD
+// mojibake, so our own taskkill call captures raw bytes (encoding: "buffer") and decodes strict
+// UTF-8 first with a GBK fallback. Benign already-exited failures are suppressed ONLY when the
+// target PID is objectively gone (process.kill(pid, 0) -> ESRCH) and the exit code/negative
+// signals allow it; live targets, EPERM/permission denial, timeouts and invalid options still
+// report a readable, redacted failure.
+function decodeTaskkillOutput(data) {
+  if (typeof data === "string") return data;
+  if (!data || typeof data.length !== "number") return "";
+  var bytes = data instanceof Uint8Array ? data : Uint8Array.from(data);
+  if (bytes.length === 0) return "";
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (e) {}
+  try { return new TextDecoder("gbk").decode(bytes); } catch (e) {}
+  try { return new TextDecoder("gb18030").decode(bytes); } catch (e) {}
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+function isTaskkillProcessGone(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2147483647) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return Boolean(error && error.code === "ESRCH");
+  }
+}
+
+function normalizeTaskkillFailureText(text) {
+  var input = String(text == null ? "" : text);
+  var lines = input.split(/\r?\n/);
+  var out = [];
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    if (line.indexOf("\uFFFD") === -1) { out.push(line); continue; }
+    var cut = line.indexOf("\uFFFD");
+    var before = line.slice(0, cut).replace(/[^\x20-\x7e]+/g, " ").trim();
+    var marker = "[taskkill 输出为非 UTF-8 控制台编码，无法逐字解码]";
+    out.push(before && before.length <= 80 ? before + " " + marker : marker);
+  }
+  var normalized = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (normalized.indexOf("\uFFFD") !== -1) normalized = normalized.replace(/\uFFFD+/g, "[taskkill 输出无法按 UTF-8 解码]");
+  return normalized;
+}
+
+function isBenignTaskkillFailure(err, decodedText, pid) {
+  if (!err) return false;
+  var rawCode = err.code === undefined || err.code === null ? "" : String(err.code).trim().toUpperCase();
+  if (rawCode !== "128" && rawCode !== "255" && rawCode !== "ESRCH") return false;
+  var combined = String(err.message || "") + "\n" + String(decodedText || "");
+  var denial = /\b(?:access\s+(?:is\s+)?denied|access_denied|error_access_denied|eperm|eacces)\b|permission\s+denied|operation\s+not\s+permitted|acc[eè]s\s+(?:est\s+)?refus[eé]|zugriff\s+(?:wurde\s+)?verweigert|拒绝访问|访问被拒绝|权限不足|没有权限|拒絕訪問|權限不足|沒有權限/i;
+  var timeoutKill = /\b(?:etimedout|timed?\s*out|timeout|killed|sigterm|sigkill|aborted|abort)\b|超时|超時/i;
+  var invalidOption = /\binvalid\s+(?:argument|option)|unknown\s+option|not\s+recognized|无效参数|无效选项/i;
+  var stillAlive = /\b(?:still\s+(?:running|alive|active|exists?|present)|remains?\s+(?:running|alive|active)|did\s+not\s+(?:terminate|exit)|has\s+not\s+(?:terminated|exited)|failed\s+to\s+(?:terminate|kill)|could\s+not\s+(?:terminate|kill)|unable\s+to\s+(?:terminate|kill)|not\s+terminated)\b|仍在运行|仍然存活|仍存活|未(?:能)?终止|没有终止/i;
+  if (denial.test(combined) || timeoutKill.test(combined) || invalidOption.test(combined) || stillAlive.test(combined)) return false;
+  if (/\bcould\s+not\s+be\s+terminated\b|\bwas\s+not\s+terminated\b/i.test(combined) && !/\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\.?/i.test(combined)) return false;
+  // Objective ESRCH proof is mandatory: a live target, EPERM/EACCES or an inconclusive probe
+  // never suppresses the failure even when taskkill returned exit code 128/255.
+  return isTaskkillProcessGone(pid);
+}
+
 function hasPathSeparator(value) {
   return value.includes("/") || value.includes("\\");
 }
@@ -1182,8 +1243,12 @@ const forwardSignal = (signal) => {
     return;
   }
   if (child.pid !== undefined) {
-    execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
-      if (err) process.stderr.write(sanitizeLogText("dsh-launcher: taskkill failed for PID " + child.pid + ": " + err.message) + "\n");
+    execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, encoding: "buffer" }, (err, stdout, stderr) => {
+      if (!err) return;
+      var rawOutput = stderr !== undefined && stderr !== null ? stderr : err.stderr;
+      var decoded = decodeTaskkillOutput(rawOutput);
+      if (isBenignTaskkillFailure(err, decoded, child.pid)) return;
+      process.stderr.write(sanitizeLogText(redactHomePath("dsh-launcher: taskkill failed for PID " + child.pid + (err.code !== undefined && err.code !== null && err.code !== "" ? " (code=" + String(err.code) + ")" : "") + ": " + normalizeTaskkillFailureText(decoded && decoded.trim() ? decoded : err.message))) + "\n");
     });
   }
 };

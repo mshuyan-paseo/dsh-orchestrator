@@ -25,6 +25,12 @@ import { createFailureThrottle, preserveDiagnosticCodes, redactAbsolutePaths, re
 import { sanitizeDisplayText } from "./rpc-boundary.ts";
 import { assessDshVersion, explainDshCompatError } from "./dsh-version.ts";
 import {
+  defaultIsProcessGone,
+  isBenignTaskkillAlreadyExitedError,
+  readableTaskkillErrorSummary,
+  type TaskkillPredicateOptions,
+} from "./taskkill.ts";
+import {
   buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
   cleanupPatchFile,
@@ -49,104 +55,13 @@ import type { SupplierStore } from "./supplier-store.ts";
 import type { LocalUpstreamProxy, SessionUpstreamFailure } from "./upstream-proxy.ts";
 
 export { DSH_LAUNCHER_SOURCE };
+/** R219 D-A7: re-exported from ./taskkill.ts for existing callers/tests. */
+export { isBenignTaskkillAlreadyExitedError };
 
 /** R96: a session open slower than this gets exactly one structured, redacted stage summary. */
 export const DSH_SLOW_STARTUP_THRESHOLD_MS = 5_000;
 /** Internal env var carrying the per-launch startup-trace side-channel path to our launcher. */
 export const DSH_STARTUP_TRACE_ENV = "DSH_ORCH_STARTUP_TRACE_FILE";
-
-/**
- * R138 D2 + r2 (242-DO): decide whether an inner `session.close` failure is ONLY the benign race
- * where the target PID no longer exists when Windows `taskkill.exe /PID <pid> /T /F` runs.
- *
- * The real @getpaseo/plugin@0.22.4 `terminateWindowsTree` (dist/server/process.js:313-333) lets a
- * taskkill exit failure escape; connection.js:269-275 then emits `request.failed` WITHOUT calling
- * `state.retireSession`. The wrapper uses this predicate only for `owner.kind === "close"`, and on
- * a true result drives an internal SDK `session.close` retry so the real SDK removes its registry
- * entry before the host close is completed (never merely faking the host-visible outcome).
- *
- * r2 fail-closed contract (after independent review proved the r1 heuristic over-accepted):
- * - `taskkill(.exe)` command context is mandatory; a standalone "not found" / "process not found"
- *   wording, `/PID` alone, or any non-taskkill error is NEVER benign;
- * - the message must positively state PID nonexistence in EXACT known taskkill semantics:
- *   `ERROR: The process "<pid>" not found.` / `The process with PID <n> ... was not found`, or the
- *   documented `Reason: There is no running instance of the task.`, or the exact zh-CN localized
- *   `错误: 没有找到进程 "<pid>"。`, or a structured/text known taskkill not-found exit code 128;
- * - a bare exit code 255 (text or structured `.code`) is NOT proof of a gone PID and never enough;
- * - any structured `.code` outside the known gone codes {128, 255, "ESRCH"} rejects (e.g. code "1"
- *   or "EPERM" contradicting the phrasing);
- * - localized or English permission denial (Accès refusé / Zugriff verweigert / アクセスが拒否されました
- *   / 拒绝访问 / Access is denied / ERROR_ACCESS_DENIED / EPERM / EACCES ...), invalid argument or
- *   option, timeout/kill and still-alive signals all reject regardless of a 255 nearby;
- * - generic/empty/malformed/hostile-getter inputs fail closed.
- */
-export function isBenignTaskkillAlreadyExitedError(error: unknown): boolean {
-  let text = "";
-  let structuredCode: unknown;
-  try {
-    if (typeof error === "string") {
-      text = error;
-    } else if (error && typeof error === "object") {
-      const candidate = error as { message?: unknown; diagnostic?: unknown; code?: unknown; stderr?: unknown };
-      const pieces: string[] = [];
-      if (typeof candidate.message === "string") pieces.push(candidate.message);
-      if (typeof candidate.diagnostic === "string") pieces.push(candidate.diagnostic);
-      if (typeof candidate.stderr === "string") pieces.push(candidate.stderr);
-      text = pieces.join("\n");
-      structuredCode = candidate.code;
-    } else {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  if (!text.trim()) return false;
-
-  // The failure must come from the taskkill command itself (not a generic process/session error).
-  const mentionsTaskkill = /\btaskkill(?:\.exe)?\b/i.test(text);
-  if (!mentionsTaskkill) return false;
-
-  const rawCode = structuredCode === undefined || structuredCode === null ? "" : String(structuredCode).trim().toUpperCase();
-  const hasStructuredCode = rawCode.length > 0;
-  const KNOWN_GONE_CODES = new Set(["128", "255", "ESRCH"]);
-  if (hasStructuredCode && !KNOWN_GONE_CODES.has(rawCode)) return false;
-
-  // Exact positive taskkill PID-not-found semantics only.
-  const exactPidNotFound =
-    /\bthe\s+process\s+(?:"[^"]+"|\d+|with\s+PID\s+\d+)\s+(?:was\s+|is\s+)?not\s+found\.?/i.test(text) ||
-    /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\.?/i.test(text) ||
-    /(?:错误|錯誤)\s*[:：]\s*没有找到进程\s*"[^"]+"\s*[。.]?/.test(text);
-  const exactNoRunningInstance = /\bthere\s+is\s+no\s+running\s+instance\s+of\s+the\s+task\.?/i.test(text);
-  const known128 =
-    rawCode === "128" ||
-    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:code\s+|status\s+)?128|code\s*[=:]?\s*128|status\s*[=:]?\s*128)\b/i.test(text);
-
-  const DENIAL_RE =
-    /\b(?:access\s+(?:is\s+)?denied|access_denied|error_access_denied|eperm|eacces)\b|permission\s+denied|operation\s+not\s+permitted|not\s+permitted|elevation\s+(?:is\s+)?required|requires?\s+elevation|acc[eè]s\s+(?:est\s+)?refus[eé]|autorisation\s+refus[eé]e|zugriff\s+(?:wurde\s+)?verweigert|zugriff\s+nicht\s+m[oö]glich|アクセスが拒否|アクセスは拒否|アクセス権がありません|acceso\s+denegado|accesso\s+negato|acesso\s+negado|доступ\s+запрещ[её]н|拒绝访问|访问被拒绝|权限不足|没有权限|需要管理员|拒絕訪問|權限不足|沒有權限/i;
-  const TIMEOUT_KILL_RE = /\b(?:etimedout|timed?\s*out|timeout|killed|sigterm|sigkill|aborted|abort)\b|超时|超時|タイムアウト|zeitüberschreitung|d[eé]lai\s+d[eé]pass[eé]/i;
-  const INVALID_OPTION_RE =
-    /\binvalid\s+(?:argument|option)|unknown\s+option|not\s+recognized|无效参数|無效參數|无效选项|ung[uü]ltig(?:es|er|e)?\s+(?:argument|option)|argument\s+non\s+valide|option\s+non\s+valide|引数が無効|不正な引数|オプションが無効/i;
-  const STILL_ALIVE_RE =
-    /\b(?:still\s+(?:running|alive|active|exists?|present)|remains?\s+(?:running|alive|active)|did\s+not\s+(?:terminate|exit)|has\s+not\s+(?:terminated|exited)|failed\s+to\s+(?:terminate|kill)|could\s+not\s+(?:terminate|kill)|unable\s+to\s+(?:terminate|kill)|not\s+terminated)\b|仍在运行|仍然存活|仍存活|未(?:能)?终止|没有终止|実行中のまま|まだ実行中|noch\s+ausgeführt|toujours\s+en\s+cours/i;
-  const ambiguousTerminated = /\bcould\s+not\s+be\s+terminated\b|\bwas\s+not\s+terminated\b/i.test(text);
-  if (
-    DENIAL_RE.test(text) ||
-    TIMEOUT_KILL_RE.test(text) ||
-    INVALID_OPTION_RE.test(text) ||
-    STILL_ALIVE_RE.test(text) ||
-    (ambiguousTerminated && !exactNoRunningInstance)
-  ) {
-    return false;
-  }
-
-  if (exactPidNotFound || exactNoRunningInstance) return true;
-  // A known taskkill not-found exit code 128 is acceptable only in taskkill context with no
-  // negative signal above; bare/generic 255 never qualifies without positive PID-not-found text.
-  if (!known128) return false;
-  // Exit code 128 alone is only trusted when the message does not carry a separate error body
-  // (localized denial/invalid-option bodies in unknown locales fail closed).
-  return !/\b(?:error|erreur|fehler)\b|错误|錯誤|エラー/i.test(text);
-}
 
 /**
  * R138 r2 D2: turn any thrown value / structured ProviderError (`{message, code?, diagnostic?}`)
@@ -235,6 +150,12 @@ export interface ManagedDshProviderOptions {
    * without sleeping five seconds. Non-positive/non-finite values are ignored.
    */
   startupSummaryThresholdMs?: number;
+  /**
+   * R219 D-A7 test seam for Windows taskkill liveness proof. Returns true ONLY when the target
+   * PID is objectively gone (ESRCH); production defaults to the zero-dependency
+   * `process.kill(pid, 0)` probe. Live processes and EPERM/EACCES must return false.
+   */
+  taskkillProcessGoneProbe?: (pid: number) => boolean;
 }
 
 /**
@@ -1223,9 +1144,18 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         // 派单 144-A：动态供应商密钥原值精确替换 + 共享模块统一脱敏（路径/凭据/邮箱）；不再保留本地 sk- 正则。
         return preserveDiagnosticCodes(message, redactSecretFromError(message, undefined, [...storeSecrets, ...proxyPinned]));
       };
+        // R219 D-A7: taskkill failures may carry GBK bytes decoded as U+FFFD by Node. Rebuild a
+        // readable summary (raw buffers are decoded with GBK fallback; irrecoverable mojibake is
+        // replaced by an explicit marker + structured exit code) before the redaction funnel.
+        const readableErrorReasonText = (err: unknown): string =>
+          readableTaskkillErrorSummary(err, providerErrorReasonText(err));
         // R138 r3: structured ProviderError objects must produce a readable redacted reason, never
         // `[object Object]`, across every legacy errorMessage() log/error call site (incl. auto-close).
-        const errorMessage = (err: unknown): string => redactSessionErrorText(providerErrorReasonText(err));
+        const errorMessage = (err: unknown): string => redactSessionErrorText(readableErrorReasonText(err));
+        const taskkillPredicateOptions: TaskkillPredicateOptions = {
+          enableLivenessProbe: true,
+          isProcessGone: typeof options.taskkillProcessGoneProbe === "function" ? options.taskkillProcessGoneProbe : defaultIsProcessGone,
+        };
 
       const closeInnerOnce = (inner: ProviderConnection): Promise<void> => {
         if (!innerClosePromise) {
@@ -1966,7 +1896,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
 
       // ---- R138 r2 D2: real SDK session retirement after a benign taskkill already-exited race ----
       const sanitizedErrorReason = (rawError: unknown, cap = 500): string =>
-        oneLine(sanitizeLogText(redactSessionErrorText(providerErrorReasonText(rawError)), cap), cap);
+        oneLine(sanitizeLogText(redactSessionErrorText(readableErrorReasonText(rawError)), cap), cap);
       const clearCloseRetireTimer = (state: CloseRetireState): void => {
         if (!state.timer) return;
         clearTimeout(state.timer);
@@ -2003,7 +1933,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
         console.warn(`[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${reason}`);
         requestRegistry.delete(originalRequestId);
         record.pendingCloseRequestIds.delete(originalRequestId);
-        failRequest(originalRequestId, redactSessionErrorText(providerErrorReasonText(rawError)));
+        failRequest(originalRequestId, redactSessionErrorText(readableErrorReasonText(rawError)));
       };
       const scheduleCloseRetireAttempt = (state: CloseRetireState, delayIndex: number): void => {
         clearCloseRetireTimer(state);
@@ -2051,7 +1981,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           forgetCloseRetireState(state);
           return;
         }
-        if (isBenignTaskkillAlreadyExitedError(rawError) && state.attempts < SDK_CLOSE_RETIRE_RETRY_DELAYS_MS.length) {
+        if (isBenignTaskkillAlreadyExitedError(rawError, taskkillPredicateOptions) && state.attempts < SDK_CLOSE_RETIRE_RETRY_DELAYS_MS.length) {
           scheduleCloseRetireAttempt(state, state.attempts);
           return;
         }
@@ -2677,7 +2607,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               if (record.autoClose) record.autoClose.waitReady = true;
             } else if (record) {
               console.warn(
-                `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${record.sessionId}: ${sanitizeLogText(errorMessage(event.error))}`,
+                `[dsh-orchestrator] Inner session.close failed for auto-closed opening session ${record.sessionId}: ${sanitizedErrorReason(event.error, 500)}`,
               );
               retireUnconfirmedAutoClose(record, "上一代次自动关闭失败");
             }
@@ -2706,7 +2636,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             return;
           }
           if (owner.kind === "close") {
-            if (isBenignTaskkillAlreadyExitedError(event.error)) {
+            if (isBenignTaskkillAlreadyExitedError(event.error, taskkillPredicateOptions)) {
               // R138 D2 + r2: only host close failures with certain taskkill PID-not-found
               // semantics enter the real SDK retire retry; every other error stays explicit.
               beginSdkCloseRetire(record, event.requestId, event.error);
@@ -2719,7 +2649,15 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                 `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${sanitizedErrorReason(event.error, 500)}`,
               );
             }
-            emitToAll(event);
+            // R219 D-A7: when the upstream error text was damaged by Node's UTF-8 decoding of
+            // GBK taskkill output, forward the rebuilt readable summary (still redacted by
+            // emitToAll's sanitizeProviderError funnel) instead of echoing U+FFFD mojibake.
+            const readableReason = readableErrorReasonText(event.error);
+            const normalizedEvent =
+              readableReason === providerErrorReasonText(event.error)
+                ? event
+                : { ...event, error: { ...(event.error ?? {}), message: readableReason } };
+            emitToAll(normalizedEvent);
             return;
           }
           requestRegistry.delete(event.requestId);
@@ -3142,7 +3080,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           try {
             await inner.send(input);
           } catch (err) {
-            if (isBenignTaskkillAlreadyExitedError(err)) {
+            if (isBenignTaskkillAlreadyExitedError(err, taskkillPredicateOptions)) {
               // R138 D2 + r2: a direct send rejection from the same already-exited taskkill race
               // also drives the real SDK retire before the host close completes.
               beginSdkCloseRetire(record, input.requestId, err);
@@ -3151,7 +3089,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             // Keep the record awaiting a late session.closed; settle the host close once as failed.
             record.pendingCloseRequestIds.delete(input.requestId);
             requestRegistry.delete(input.requestId);
-            const msg = redactSessionErrorText(providerErrorReasonText(err));
+            const msg = redactSessionErrorText(readableErrorReasonText(err));
             console.warn(
               `[dsh-orchestrator] Inner session.close failed for session ${record.sessionId}: ${oneLine(sanitizeLogText(msg, 500), 500)}`,
             );

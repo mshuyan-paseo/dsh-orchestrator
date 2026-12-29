@@ -225,10 +225,81 @@ export interface AttemptTimelineInspection {
   unrecoveredErrors: string[];
   summary: string;
   judgment: "completed" | "failed" | "defer";
+  /**
+   * R219 D-A9: true when an explicit protection bound (maxEntries / maxBytes / timeout /
+   * maxPages) stopped the bounded tail walk before the complete target turn was covered.
+   * A truncated slice is never silently reported as a completed pure-tool turn with no summary
+   * and is never judged failed just because its summary was not reached.
+   */
+  truncated: boolean;
+  truncationReason: TimelineTruncationReason | null;
+  /** Number of bounded timeline pages consumed (1 for the legacy single-page refetch). */
+  pagesRead: number;
   permanentUnreadableError?: string | null;
 }
 
-export interface InspectTimelineOptions { signal?: AbortSignal; timeoutMs?: number; summaryMaxChars?: number; explicitTurnId?: string | null }
+export type TimelineTruncationReason = "maxEntries" | "maxBytes" | "timeout" | "maxPages";
+
+export interface InspectTimelineOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  summaryMaxChars?: number;
+  explicitTurnId?: string | null;
+  /** Explicit protection bound: max retained timeline rows (newest suffix kept). Default 2000. */
+  maxEntries?: number;
+  /** Explicit protection bound: max retained serialized UTF-8 bytes of entries. Default 8 MiB. */
+  maxBytes?: number;
+  /** Explicit protection bound: max bounded page RPCs walked. Default 64. */
+  maxPages?: number;
+}
+
+/** Paseo 0.23.0 bounded timeline page budget (host enforces <=200 rows / 512 KiB per page). */
+export const TIMELINE_PAGE_LIMIT = 200;
+export const DEFAULT_TIMELINE_MAX_ENTRIES = 2_000;
+export const DEFAULT_TIMELINE_MAX_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_TIMELINE_MAX_PAGES = 64;
+
+export interface TimelineCursorLike {
+  epoch: string;
+  seq: number;
+}
+
+export interface TimelinePageOptionsLike {
+  direction?: "tail" | "before" | "after";
+  cursor?: TimelineCursorLike;
+  limit?: number;
+  wholeTurns?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  projection?: "projected" | "canonical";
+}
+
+/**
+ * Narrow structural view of the runtime-injected timeline handle. `@getpaseo/client@0.22.4`
+ * (our compile-time dependency in Wave 2A) has no `pages` declaration; 0.23.0 hosts inject the
+ * async-iterable `pages()` method at runtime. Keeping this explicit optional shape avoids `any`
+ * while compiling cleanly against the pinned 0.22.4 TypeScript types.
+ */
+export interface TimelinePagePayloadLike {
+  entries?: readonly TimelineLikeEntry[] | null;
+  hasOlder?: boolean;
+  startCursor?: TimelineCursorLike | null;
+  endCursor?: TimelineCursorLike | null;
+  epoch?: string;
+  reset?: boolean;
+  staleCursor?: boolean;
+  gap?: boolean;
+}
+
+export interface TimelineRuntimeHandleLike {
+  refetch(options?: {
+    direction?: "tail" | "before" | "after";
+    cursor?: TimelineCursorLike;
+    limit?: number;
+    wholeTurns?: boolean;
+  }): Promise<TimelinePagePayloadLike | null>;
+  pages?(options?: TimelinePageOptionsLike): AsyncIterable<TimelinePagePayloadLike>;
+}
 
 const PERMANENT_TIMELINE_ERROR_PATTERN = /does not support session\.persistence|session.*not.*found|unknown agent|agent.*not.*found/i;
 const timelineAbortError = (): Error => Object.assign(new Error("timeline fetch was aborted"), { name: "AbortError", code: "ABORT_ERR" });
@@ -267,40 +338,474 @@ async function runTimelineFetch<T>(run: () => Promise<T>, options?: InspectTimel
   }
 }
 
-/**
- * Single attempt reader: tail 20, widen to 80 only when the prompt anchor is absent, then judge
- * structurally (normal reply or a clean pure-tool turn).
- */
-export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: string, job: TimelineJobView, options?: InspectTimelineOptions): Promise<AttemptTimelineInspection | null> {
-  const refetch = async (limit: number) => {
-    const tail = await paseo.agents.ref(childAgentId).timeline.refetch({ direction: "tail", limit, wholeTurns: true });
-    return tail as unknown as { entries?: readonly TimelineLikeEntry[] | null } | null;
-  };
-  const first = await runTimelineFetch(() => refetch(20), options);
-  if (!first.ok) {
-    if (first.permanent) {
-      return {
-        hasTail: false, rawEntries: [], scopedEntries: [], resolvedTurnId: null,
-        foundAnchor: false, hasNormalAssistant: false, isPureToolTurn: false,
-        unrecoveredErrors: [], summary: "", judgment: "failed",
-        permanentUnreadableError: first.message,
-      };
+type TimelineTailCollection =
+  | {
+      kind: "ok";
+      entries: TimelineLikeEntry[];
+      truncated: boolean;
+      truncationReason: TimelineTruncationReason | null;
+      pagesRead: number;
     }
+  | { kind: "permanent"; message: string }
+  | { kind: "transient"; message: string };
+
+type TimelineNextOutcome =
+  | { kind: "page"; page: TimelinePagePayloadLike }
+  | { kind: "done" }
+  | { kind: "timeout" }
+  | { kind: "abort" }
+  | { kind: "error"; error: unknown };
+
+const resolveTimelineHandle = (paseo: PaseoApi, childAgentId: string): TimelineRuntimeHandleLike | null => {
+  try {
+    const handle = (paseo.agents.ref(childAgentId) as unknown as { timeline?: TimelineRuntimeHandleLike }).timeline;
+    return handle ?? null;
+  } catch {
     return null;
   }
-  const tail = first.value;
-  if (!tail) return null;
-  let rawEntries = (tail.entries ?? []) as readonly TimelineLikeEntry[];
-  let sliced = sliceAttempt(rawEntries, job, options?.explicitTurnId);
-  if (!sliced.foundAnchor && activeMessageId(job) && rawEntries.length >= 20) {
-    const wider = await runTimelineFetch(() => refetch(80), options);
-    if (wider.ok && wider.value) {
-      rawEntries = (wider.value.entries ?? []) as readonly TimelineLikeEntry[];
-      sliced = sliceAttempt(rawEntries, job, options?.explicitTurnId);
-    }
+};
+
+const serializedEntryBytes = (entry: TimelineLikeEntry): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(entry) ?? "", "utf8");
+  } catch {
+    return 0;
   }
+};
+
+const positiveBound = (value: number | undefined, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : fallback;
+
+const timelineFailureFromError = (error: unknown): TimelineTailCollection => {
+  const message = error instanceof Error ? error.message : String(error);
+  return PERMANENT_TIMELINE_ERROR_PATTERN.test(message)
+    ? { kind: "permanent", message }
+    : { kind: "transient", message };
+};
+
+/**
+ * True once the accumulated newest suffix covers the target turn:
+ * - anchored attempts require the exact prompt anchor user_message to be covered;
+ * - explicit-turn readers also accept reaching the target turn start boundary (its first row is
+ *   a user_message, or older rows from a preceding turn have entered the window);
+ * - afterSeq resume readers require crossing the seq fence;
+ * - otherwise only an explicit end-of-history signal or a budget bound ends the walk.
+ */
+function targetTurnCovered(entries: readonly TimelineLikeEntry[], job: TimelineJobView, explicitTurnId?: string | null): boolean {
+  const sliced = sliceAttempt(entries, job, explicitTurnId);
+  if (sliced.foundAnchor) return true;
+  const targetTurn = typeof explicitTurnId === "string" && explicitTurnId.length > 0 ? explicitTurnId : null;
+  if (targetTurn) {
+    const firstTargetIndex = entries.findIndex((entry) => entry.turnId === targetTurn);
+    if (firstTargetIndex < 0) return false;
+    if (firstTargetIndex > 0) return entries[firstTargetIndex - 1]?.turnId !== targetTurn;
+    return entries[0]?.item?.type === "user_message";
+  }
+  const afterSeq = job.phase.afterSeq;
+  if (typeof afterSeq === "number") {
+    return entries.some((entry) => typeof entry.seqEnd === "number" && entry.seqEnd <= afterSeq);
+  }
+  return false;
+}
+
+/** 0.22.4 fallback: a single bounded tail refetch (no 20 -> 80 widening chain). */
+async function collectLegacyTimelineTail(
+  timeline: TimelineRuntimeHandleLike,
+  options?: InspectTimelineOptions,
+): Promise<TimelineTailCollection> {
+  const fetched = await runTimelineFetch(
+    () => timeline.refetch({ direction: "tail", limit: TIMELINE_PAGE_LIMIT, wholeTurns: true }),
+    options,
+  );
+  if (!fetched.ok) {
+    return fetched.permanent
+      ? { kind: "permanent", message: fetched.message }
+      : { kind: "transient", message: fetched.message };
+  }
+  const tail = fetched.value;
+  if (!tail) return { kind: "transient", message: "empty timeline response" };
+  return {
+    kind: "ok",
+    entries: Array.from(tail.entries ?? []),
+    truncated: false,
+    truncationReason: null,
+    pagesRead: 1,
+  };
+}
+
+/**
+ * 0.23.0 bounded reader: walk `pages({direction:"tail", limit:200, wholeTurns:true, signal,
+ * timeoutMs})` from the newest page backwards, accumulating whole pages, until the target turn
+ * start/anchor is covered, history ends (`hasOlder === false`), or an explicit protection bound
+ * (maxEntries / maxBytes / timeout / maxPages) trips. Over-budget incomplete slices surface
+ * `truncated` with a reason; they are never silently treated as complete or failed.
+ */
+async function collectBoundedTimelinePages(
+  timeline: TimelineRuntimeHandleLike,
+  job: TimelineJobView,
+  options?: InspectTimelineOptions,
+): Promise<TimelineTailCollection> {
+  const pagesFn = timeline.pages;
+  if (typeof pagesFn !== "function") return collectLegacyTimelineTail(timeline, options);
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) throw timelineAbortError();
+  const maxEntries = positiveBound(options?.maxEntries, DEFAULT_TIMELINE_MAX_ENTRIES);
+  const maxBytes = positiveBound(options?.maxBytes, DEFAULT_TIMELINE_MAX_BYTES);
+  const maxPages = positiveBound(options?.maxPages, DEFAULT_TIMELINE_MAX_PAGES);
+  const overallTimeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : undefined;
+
+  const controller = new AbortController();
+  let callerAborted = false;
+  let resolveAbortMarker: (() => void) | null = null;
+  const abortMarkerPromise = callerSignal
+    ? new Promise<{ kind: "abort" }>((resolve) => {
+        resolveAbortMarker = () => resolve({ kind: "abort" });
+      })
+    : null;
+  const onCallerAbort = () => {
+    callerAborted = true;
+    try {
+      controller.abort();
+    } catch {
+      // abort() never throws for a fresh controller; keep the cancellation path total anyway.
+    }
+    resolveAbortMarker?.();
+  };
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+
+  let timedOut = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveTimeoutMarker: (() => void) | null = null;
+  const timeoutMarkerPromise = overallTimeoutMs !== undefined
+    ? new Promise<{ kind: "timeout" }>((resolve) => {
+        resolveTimeoutMarker = () => resolve({ kind: "timeout" });
+      })
+    : null;
+  if (overallTimeoutMs !== undefined) {
+    deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort implementation failures; the race marker below still settles the walk.
+      }
+      resolveTimeoutMarker?.();
+    }, overallTimeoutMs);
+    deadlineTimer.unref?.();
+  }
+
+  let iterator: AsyncIterator<TimelinePagePayloadLike> | null = null;
+  let iteratorClosed = false;
+  const closeIterator = (): void => {
+    if (iteratorClosed || !iterator) return;
+    iteratorClosed = true;
+    try {
+      const returned = iterator.return?.();
+      if (returned && typeof (returned as PromiseLike<IteratorResult<TimelinePagePayloadLike>>).then === "function") {
+        void Promise.resolve(returned).catch(() => undefined);
+      }
+    } catch {
+      // Closing a finished generator must never mask the inspection result.
+    }
+  };
+  const cleanup = (): void => {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
+    }
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  };
+
+  try {
+    let iterable: AsyncIterable<TimelinePagePayloadLike>;
+    try {
+      iterable = pagesFn.call(timeline, {
+        direction: "tail",
+        limit: TIMELINE_PAGE_LIMIT,
+        wholeTurns: true,
+        signal: controller.signal,
+        timeoutMs: overallTimeoutMs,
+      });
+    } catch (error) {
+      if (callerSignal?.aborted || callerAborted) throw timelineAbortError();
+      if (timedOut) return { kind: "transient", message: "timeline fetch timed out" };
+      return timelineFailureFromError(error);
+    }
+    iterator = iterable[Symbol.asyncIterator]();
+
+    const nextPage = (): Promise<TimelineNextOutcome> => {
+      let nextPromise: Promise<IteratorResult<TimelinePagePayloadLike>>;
+      try {
+        nextPromise = Promise.resolve(iterator!.next());
+      } catch (error) {
+        return Promise.resolve({ kind: "error", error });
+      }
+      const normalized: Promise<TimelineNextOutcome> = nextPromise.then(
+        (result): TimelineNextOutcome => (result.done ? { kind: "done" } : { kind: "page", page: result.value }),
+        (error: unknown): TimelineNextOutcome => ({ kind: "error", error }),
+      );
+      const racers: Promise<TimelineNextOutcome>[] = [normalized];
+      if (timeoutMarkerPromise) racers.push(timeoutMarkerPromise.then(() => ({ kind: "timeout" as const })));
+      if (abortMarkerPromise) racers.push(abortMarkerPromise.then(() => ({ kind: "abort" as const })));
+      return Promise.race(racers);
+    };
+
+    let rawEntries: TimelineLikeEntry[] = [];
+    let rawSizes: number[] = [];
+    let totalBytes = 0;
+    let pagesRead = 0;
+    let truncated = false;
+    let truncationReason: TimelineTruncationReason | null = null;
+
+    for (;;) {
+      if (callerSignal?.aborted || callerAborted) throw timelineAbortError();
+      let outcome: TimelineNextOutcome;
+      try {
+        outcome = await nextPage();
+      } catch (error) {
+        if (callerSignal?.aborted || callerAborted) throw timelineAbortError();
+        return timelineFailureFromError(error);
+      }
+      if (callerSignal?.aborted || callerAborted || outcome.kind === "abort") throw timelineAbortError();
+      if (outcome.kind === "timeout" || (timedOut && outcome.kind === "error")) {
+        if (pagesRead === 0) return { kind: "transient", message: "timeline fetch timed out" };
+        truncated = true;
+        truncationReason = "timeout";
+        break;
+      }
+      if (outcome.kind === "error") {
+        return timelineFailureFromError(outcome.error);
+      }
+      if (outcome.kind === "done") {
+        if (pagesRead === 0) return { kind: "transient", message: "empty timeline response" };
+        if (!truncated) truncationReason = null;
+        break;
+      }
+      const page = outcome.page;
+      pagesRead += 1;
+      const pageEntries = Array.isArray(page?.entries) ? (page.entries as readonly TimelineLikeEntry[]) : [];
+      if (pageEntries.length > 0) {
+        const olderSizes = pageEntries.map(serializedEntryBytes);
+        const olderBytes = olderSizes.reduce((sum, size) => sum + size, 0);
+        rawEntries = [...pageEntries, ...rawEntries];
+        rawSizes = [...olderSizes, ...rawSizes];
+        totalBytes += olderBytes;
+      }
+      if (rawEntries.length > maxEntries || totalBytes > maxBytes) {
+        const overCount = rawEntries.length > maxEntries;
+        let drop = 0;
+        while (drop < rawEntries.length && (rawEntries.length - drop > maxEntries || totalBytes > maxBytes)) {
+          totalBytes -= rawSizes[drop] ?? 0;
+          drop += 1;
+        }
+        if (drop > 0) {
+          rawEntries = rawEntries.slice(drop);
+          rawSizes = rawSizes.slice(drop);
+        }
+        truncated = true;
+        truncationReason = overCount ? "maxEntries" : "maxBytes";
+      }
+      // Coverage wins over an irrelevant older-history trim: if the target turn is complete in
+      // the retained newest suffix, the inspection is not truncated.
+      if (targetTurnCovered(rawEntries, job, options?.explicitTurnId)) {
+        truncated = false;
+        truncationReason = null;
+        break;
+      }
+      if (page?.hasOlder === false) {
+        if (!truncated) truncationReason = null;
+        break;
+      }
+      if (truncated) break;
+      if (rawEntries.length >= maxEntries) {
+        truncated = true;
+        truncationReason = "maxEntries";
+        break;
+      }
+      if (totalBytes >= maxBytes) {
+        truncated = true;
+        truncationReason = "maxBytes";
+        break;
+      }
+      if (pagesRead >= maxPages) {
+        truncated = true;
+        truncationReason = "maxPages";
+        break;
+      }
+    }
+
+    return {
+      kind: "ok",
+      entries: rawEntries,
+      truncated,
+      truncationReason: truncated ? truncationReason : null,
+      pagesRead,
+    };
+  } finally {
+    cleanup();
+    closeIterator();
+  }
+}
+
+/**
+ * #timelineTail helper: consume ONLY the newest bounded page (one RPC, never walks older history)
+ * for afterSeq/priorTurnIds bookkeeping. 0.23.0 hosts use the first `pages()` yield; 0.22.4 hosts
+ * without `pages()` fall back to one bounded `refetch`.
+ */
+export async function readLatestTimelineTailPage(
+  paseo: PaseoApi,
+  childAgentId: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<TimelinePagePayloadLike | null> {
+  const timeline = resolveTimelineHandle(paseo, childAgentId);
+  if (!timeline) return null;
+  let pagesFn: TimelineRuntimeHandleLike["pages"];
+  try {
+    pagesFn = typeof timeline.pages === "function" ? timeline.pages : undefined;
+  } catch {
+    pagesFn = undefined;
+  }
+  if (typeof pagesFn !== "function") {
+    const fetched = await runTimelineFetch(
+      () => timeline.refetch({ direction: "tail", limit: TIMELINE_PAGE_LIMIT, wholeTurns: true }),
+      { signal: options?.signal, timeoutMs: options?.timeoutMs },
+    );
+    if (!fetched.ok) throw new Error(fetched.message);
+    return fetched.value;
+  }
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) throw timelineAbortError();
+  const overallTimeoutMs =
+    typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : undefined;
+  const controller = new AbortController();
+  let callerAborted = false;
+  let resolveAbortMarker: (() => void) | null = null;
+  const abortMarkerPromise = callerSignal
+    ? new Promise<{ kind: "abort" }>((resolve) => {
+        resolveAbortMarker = () => resolve({ kind: "abort" });
+      })
+    : null;
+  const onCallerAbort = () => {
+    callerAborted = true;
+    try {
+      controller.abort();
+    } catch {
+      // See collectBoundedTimelinePages: marking the race is sufficient.
+    }
+    resolveAbortMarker?.();
+  };
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  let timedOut = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveTimeoutMarker: (() => void) | null = null;
+  const timeoutMarkerPromise = overallTimeoutMs !== undefined
+    ? new Promise<{ kind: "timeout" }>((resolve) => {
+        resolveTimeoutMarker = () => resolve({ kind: "timeout" });
+      })
+    : null;
+  if (overallTimeoutMs !== undefined) {
+    deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // Race marker still settles below.
+      }
+      resolveTimeoutMarker?.();
+    }, overallTimeoutMs);
+    deadlineTimer.unref?.();
+  }
+  let iterator: AsyncIterator<TimelinePagePayloadLike> | null = null;
+  let iteratorClosed = false;
+  const closeIterator = (): void => {
+    if (iteratorClosed || !iterator) return;
+    iteratorClosed = true;
+    try {
+      const returned = iterator.return?.();
+      if (returned && typeof (returned as PromiseLike<IteratorResult<TimelinePagePayloadLike>>).then === "function") {
+        void Promise.resolve(returned).catch(() => undefined);
+      }
+    } catch {
+      // Ignore generator teardown failures.
+    }
+  };
+  try {
+    let iterable: AsyncIterable<TimelinePagePayloadLike>;
+    try {
+      iterable = pagesFn.call(timeline, {
+        direction: "tail",
+        limit: TIMELINE_PAGE_LIMIT,
+        wholeTurns: true,
+        signal: controller.signal,
+        timeoutMs: overallTimeoutMs,
+      });
+    } catch (error) {
+      if (callerSignal?.aborted || callerAborted) throw timelineAbortError();
+      throw error;
+    }
+    iterator = iterable[Symbol.asyncIterator]();
+    const nextPromise: Promise<TimelineNextOutcome> = Promise.resolve(iterator.next()).then(
+      (result): TimelineNextOutcome => (result.done ? { kind: "done" } : { kind: "page", page: result.value }),
+      (error: unknown): TimelineNextOutcome => ({ kind: "error", error }),
+    );
+    const racers: Promise<TimelineNextOutcome>[] = [nextPromise];
+    if (timeoutMarkerPromise) racers.push(timeoutMarkerPromise.then(() => ({ kind: "timeout" as const })));
+    if (abortMarkerPromise) racers.push(abortMarkerPromise.then(() => ({ kind: "abort" as const })));
+    const outcome = await Promise.race(racers);
+    if (callerSignal?.aborted || callerAborted || outcome.kind === "abort") throw timelineAbortError();
+    if (outcome.kind === "timeout" || (timedOut && outcome.kind === "error")) {
+      throw Object.assign(new Error("timeline tail timed out"), { code: "ETIMEDOUT" });
+    }
+    if (outcome.kind === "error") throw outcome.error;
+    if (outcome.kind === "done") return null;
+    return outcome.page;
+  } finally {
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+    closeIterator();
+  }
+}
+
+/**
+ * Single attempt reader over the unified bounded tail path, then structural judgment.
+ * - 0.23.0 host (`handle.timeline.pages` present): cross-page tail walk until the target turn is
+ *   covered, history ends, or an explicit limit trips (`truncated`).
+ * - 0.22.4 host (`pages` absent): one bounded `refetch` fallback.
+ * A truncated incomplete slice is judged "defer" (never fake completion with no summary, never
+ * failed merely because the summary lives before the budget edge).
+ */
+export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: string, job: TimelineJobView, options?: InspectTimelineOptions): Promise<AttemptTimelineInspection | null> {
+  const timeline = resolveTimelineHandle(paseo, childAgentId);
+  if (!timeline) return null;
+  let hasPages = false;
+  try {
+    hasPages = typeof timeline.pages === "function";
+  } catch {
+    hasPages = false;
+  }
+  const collection = hasPages
+    ? await collectBoundedTimelinePages(timeline, job, options)
+    : await collectLegacyTimelineTail(timeline, options);
+  if (collection.kind === "transient") return null;
+  if (collection.kind === "permanent") {
+    return {
+      hasTail: false, rawEntries: [], scopedEntries: [], resolvedTurnId: null,
+      foundAnchor: false, hasNormalAssistant: false, isPureToolTurn: false,
+      unrecoveredErrors: [], summary: "", judgment: "failed",
+      truncated: false, truncationReason: null, pagesRead: 0,
+      permanentUnreadableError: collection.message,
+    };
+  }
+  const rawEntries = collection.entries;
+  const sliced = sliceAttempt(rawEntries, job, options?.explicitTurnId);
   const scoped = sliced.entries;
   const turnId = sliced.resolvedTurnId ?? options?.explicitTurnId ?? null;
+  const truncated = collection.truncated;
   const hasNormalAssistant = scoped.some((entry) => isNormalAssistantItem(entry.item));
   const hasRunningToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running");
   const hasNonUserItem = scoped.some((entry) => entry.item && entry.item.type !== "user_message");
@@ -334,11 +839,25 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
     ...extractUnrecoveredErrorItemsFromTimeline(scoped, turnId, readOptions),
     ...toolFailureErrors,
   ];
-  const isPureToolTurn = scoped.length > 0 && hasNonUserItem && !hasNormalAssistant && !hasRunningToolCall && unrecoveredErrors.length === 0;
+  const isPureToolTurn =
+    !truncated &&
+    scoped.length > 0 &&
+    hasNonUserItem &&
+    !hasNormalAssistant &&
+    !hasRunningToolCall &&
+    unrecoveredErrors.length === 0;
   const summary = summarizeTimeline(scoped, turnId, options?.summaryMaxChars ?? 12_000, readOptions);
   return {
     hasTail: true, rawEntries, scopedEntries: scoped, resolvedTurnId: sliced.resolvedTurnId,
     foundAnchor: sliced.foundAnchor, hasNormalAssistant, isPureToolTurn, unrecoveredErrors, summary,
-    judgment: unrecoveredErrors.length > 0 ? "failed" : hasNormalAssistant || isPureToolTurn ? "completed" : "defer",
+    judgment:
+      unrecoveredErrors.length > 0
+        ? "failed"
+        : !truncated && (hasNormalAssistant || isPureToolTurn)
+          ? "completed"
+          : "defer",
+    truncated,
+    truncationReason: collection.truncationReason,
+    pagesRead: collection.pagesRead,
   };
 }

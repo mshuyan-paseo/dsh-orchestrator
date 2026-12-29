@@ -49,7 +49,7 @@ import {
   type RuntimeBinding,
   type StateStore,
 } from "./state-store.ts";
-import { inspectAttemptTimeline, maxEntrySeq } from "./timeline.ts";
+import { inspectAttemptTimeline, maxEntrySeq, readLatestTimelineTailPage } from "./timeline.ts";
 
 /**
  * 240-DO-r116-r2 S-01/M3: FIFO keyed async mutex used by the escalation chain. Same-key critical
@@ -259,6 +259,18 @@ const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeli
 const NOTIFY_RETRY_DELAYS: readonly number[] = [5_000, 15_000, 30_000];
 const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
+
+/**
+ * R219 D-A9: a truncated timeline slice is never silently presented as "no text summary" nor
+ * converted into a failure when the provider already reported normal completion and the newest
+ * suffix shows no unrecovered error. Make the truncation explicit in the completion summary.
+ */
+function withTimelineTruncationNotice<T extends { truncated?: boolean; truncationReason?: string | null; summary: string }>(inspection: T): T {
+  if (!inspection.truncated) return inspection;
+  const reason = inspection.truncationReason ?? "budget";
+  const notice = `[时间线读取已超出保护上限（${reason}），未覆盖完整回合；以上为已读取到的最新尾部内容，可能缺少较早的助手文本摘要。]`;
+  return { ...inspection, summary: inspection.summary ? `${inspection.summary}\n\n${notice}` : notice };
+}
 const MAX_NOTIFY_ATTEMPTS = 20;
 const MAX_FOLLOWUPS = 3;
 /** 派单 207-C DSH-05：升级后的千问 max 任务只允许两轮返工，之后必须交回主会话/跨主机降级。 */
@@ -1987,7 +1999,9 @@ export class DshOrchestrator {
 
   async #timelineTail(paseo: PaseoApi, childAgentId: string): Promise<{ afterSeq: number | null; priorTurnIds: string[] }> {
     try {
-      const tail = await raceTimeout(paseo.agents.ref(childAgentId).timeline.refetch({ direction: "tail", limit: 20, wholeTurns: true }), this.#timeouts.timeline);
+      // R219 D-A9: #timelineTail needs only the newest single bounded page and latest row. On
+      // 0.23.0 hosts this consumes exactly the first pages() yield; older pages are never walked.
+      const tail = await readLatestTimelineTailPage(paseo, childAgentId, { timeoutMs: this.#timeouts.timeline });
       let afterSeq: number | null = null;
       const priorTurnIds: string[] = [];
       for (const entry of tail?.entries ?? []) {
@@ -3144,6 +3158,21 @@ ${reason}
 
       if (payload.outcome.kind === "completed" && failureKind === "none" && !unrecovered) {
         if (inspection.judgment !== "completed") {
+          if (inspection.truncated) {
+            // The provider reported a normal completion and the newest suffix carries no
+            // unrecovered error, but the summary lies before the protection-budget edge.
+            // Complete honestly with an explicit truncation notice instead of polling forever,
+            // faking a blank summary, or misclassifying the normal completion as failed.
+            await this.#settleCompletedTurn({
+              job,
+              paseo: context.paseo,
+              childAgentId: payload.agent.id,
+              inspection: withTimelineTruncationNotice(inspection),
+              reconciled: false,
+              expectedEpoch: epoch,
+            });
+            return;
+          }
           const phase = job.phase;
           phase.pendingTimelineCheck = true;
           phase.recheckAt = now + TURN_RECHECK_MS;
@@ -3786,12 +3815,12 @@ ${reason}
           await this.#deferJob(job, now + 60_000, "deferred empty idle tail", signal, epoch);
           return changed;
         }
-        if (inspection.judgment === "completed") {
+        if (inspection.judgment === "completed" || inspection.truncated) {
           await this.#settleCompletedTurn({
             job,
             paseo,
             childAgentId: targetChildId,
-            inspection,
+            inspection: inspection.judgment === "completed" ? inspection : withTimelineTruncationNotice(inspection),
             reconciled: true,
             expectedEpoch: epoch,
           });
