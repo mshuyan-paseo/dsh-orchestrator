@@ -86,12 +86,27 @@ const FALLBACK_429_TEXT_PATTERNS: readonly RegExp[] = [
 ];
 const SHORT_BURST_RETRY_HINT_PATTERN = /\b(?:try|retry)\s+(?:again\s+)?in\s+\d+\s*(?:s|sec|second)s?\b/i;
 const QUOTA_VOCAB_PATTERN = /\b(?:quota|allocation|billing|credit|balance|usage[_ -]?limit|arrearage)\b|额度|配额|余额|欠费/iu;
-const UNCERTAIN_TRANSPORT_ERROR_PATTERN = /timed?\s*out|timeout|etimedout|socket|econnreset|econnrefused|epipe|connection\s+(?:closed|reset|lost|dropped|terminated)|disconnected|broken\s+pipe|hang\s+up|transport\s+(?:closed|error|lost)|fetch\s+failed/i;
+// R224 r1 mandatory-2: @getpaseo/client@0.23.0 throws DaemonConnectionError for shared
+// server.paseo transport loss/timeouts. Recognize its exact structured codes/name first, then
+// accurate connection messages. DAEMON_IDENTITY_MISMATCH is a definite auth failure, not a
+// recoverable transport interruption; business HTTP/model errors (400/401/403/429/quota) never
+// match these daemon codes or phrases.
+const UNCERTAIN_TRANSPORT_ERROR_CODES = new Set(["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT", "DAEMON_NOT_CONNECTED"]);
+const DEFINITE_DAEMON_AUTH_CODES = new Set(["DAEMON_IDENTITY_MISMATCH"]);
+const UNCERTAIN_TRANSPORT_ERROR_PATTERN = /timed?\s*out|timeout|etimedout|socket|econnreset|econnrefused|epipe|connection\s+(?:closed|reset|lost|dropped|terminated)|connection\s+changed\s+during\s+file\s+upload|disconnected|broken\s+pipe|hang\s+up|transport\s+(?:closed|error|lost|not\s+connected)|daemon\s+client\s+(?:is\s+)?(?:disposed|closed)|fetch\s+failed/i;
 
 export function isUncertainTransportError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  const code = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : "";
-  return UNCERTAIN_TRANSPORT_ERROR_PATTERN.test(message) || UNCERTAIN_TRANSPORT_ERROR_PATTERN.test(code);
+  const record = error && typeof error === "object" ? (error as { code?: unknown; name?: unknown }) : null;
+  const rawCode = typeof record?.code === "string" ? record.code.trim() : "";
+  const normalizedCode = rawCode.toUpperCase();
+  const name = typeof record?.name === "string" ? record.name : "";
+  if (DEFINITE_DAEMON_AUTH_CODES.has(normalizedCode)) return false;
+  if (UNCERTAIN_TRANSPORT_ERROR_CODES.has(normalizedCode)) return true;
+  // The real 0.23.0 class only carries CONNECTION_LOST / REQUEST_TIMEOUT / IDENTITY_MISMATCH;
+  // identity rejection was handled above, so any remaining DaemonConnectionError is transport.
+  if (name === "DaemonConnectionError") return true;
+  return UNCERTAIN_TRANSPORT_ERROR_PATTERN.test(message) || UNCERTAIN_TRANSPORT_ERROR_PATTERN.test(rawCode);
 }
 
 const normalizeErrorCode = (code: unknown): string => (typeof code === "string" ? code.trim().toLowerCase().replace(/[\s-]+/g, "_") : "");
