@@ -2080,6 +2080,73 @@ export class DshOrchestrator {
     }
   }
 
+  /**
+   * R224 r2 invariant 3: the single durable foreground-cancel commit for an attempt.
+   * A foreground user cancellation (signal aborted while cancelOnAbort !== false) is NOT a
+   * background recovery-budget expiry: it restores the pre-attempt follow-up fields, rolls the
+   * attempt number back, releases every probe owned by the job and atomically persists
+   * `canceling`, so the next reconcile archives any possibly-created child and settles `canceled`
+   * (never `failed` with the creation-failure notification).
+   */
+  async #commitUserAbortedCancel(params: {
+    job: ManagedJob;
+    before: JobRollback;
+    failedChildAgentId?: string;
+    childAgentId?: string | null;
+    error: string;
+    expectedEpoch?: number;
+  }): Promise<{ ok: false; aborted: true; canceled: true; error: string; classificationMessage: string }> {
+    const { job, before } = params;
+    const epochStale = (): boolean =>
+      this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
+    const errorText = errorMessage(params.error);
+    const classificationMessage = rawErrorMessage(params.error);
+    if (epochStale()) return { ok: false, aborted: true, canceled: true, error: "reset", classificationMessage };
+    const chainRoot = job.escalation?.fromJobId ?? job.jobId;
+    const childAgentId = params.childAgentId ?? null;
+    const committed = await this.#withEscalationChainLock(chainRoot, async () => {
+      if (epochStale()) return false;
+      const previous = snapshotJob(job);
+      const { ids, snapshot: beforeBreakers } = this.#breakerSnapshot(job);
+      const nowMs = this.#now();
+      job.phase = {
+        kind: "canceling",
+        childAgentId,
+        runtime: null,
+        // Keep the historical pendingArchiveChildIds shape; reconcile archives the explicit
+        // childAgentId (or scans by jobId when none was created yet).
+        pendingArchiveChildIds: params.failedChildAgentId ? [params.failedChildAgentId] : [],
+        recheckAt: nowMs + 5_000,
+      };
+      // A canceled follow-up must not leave a polluted counter/prompt/selection on the original job.
+      job.followupCount = before.followupCount;
+      job.followupHistory = before.followupHistory.map((entry) => ({ ...entry }));
+      job.prompt = before.prompt;
+      job.targetModel = before.targetModel;
+      job.requestedThinkingOptionId = before.requestedThinkingOptionId;
+      job.attempts = before.attempts;
+      this.#store.releaseAllProbesForJob(job);
+      const afterBreakers = this.#store.snapshotBreakersForModels(ids);
+      job.lastError = errorText;
+      job.updatedAt = nowMs;
+      this.#store.upsertJob(job);
+      try {
+        await this.#store.save(nowMs);
+      } catch {
+        if (epochStale()) return false;
+        restoreJob(job, previous);
+        for (const modelId of ids) {
+          this.#store.restoreBreakersCas(modelId, afterBreakers[modelId], beforeBreakers[modelId] ?? null);
+        }
+        this.#store.upsertJob(job);
+        return false;
+      }
+      return true;
+    });
+    if (committed) this.#onChanged?.();
+    return { ok: false, aborted: true, canceled: true, error: errorText, classificationMessage };
+  }
+
   /** Tries the confirmed in-place path; returns false when a replacement child is required. */
   async #resumeInPlace(params: {
     job: ManagedJob;
@@ -2165,9 +2232,13 @@ export class DshOrchestrator {
       }
 
       let before!: JobRollback;
-      let now = 0;
       const chainRoot = params.revivalRootJobId ?? job.escalation?.fromJobId ?? job.jobId;
-      const commit = await this.#withEscalationChainLock(chainRoot, () => {
+      // R224 r2 invariant 2: the unique irreversible commit point is a successful save INSIDE the
+      // escalation-chain critical section. Abort/epoch guards run before any memory mutation
+      // (zero mutation, zero ghost state); a failed save restores the full pre-mutation snapshot
+      // and stays uncommitted; a successful save is final and must never be answered with
+      // "fallback" just because the recovery signal aborted while the save was in flight.
+      const commit = await this.#withEscalationChainLock(chainRoot, async () => {
         if (epochStale() || params.signal?.aborted) return { kind: "fallback" as const };
         if (params.revivalRootJobId) {
           // Atomic check-and-commit against the live record (never the stale object reference).
@@ -2207,13 +2278,32 @@ export class DshOrchestrator {
           job.phase.recheckAt = commitNow + TURN_RECHECK_MS;
         }
         this.#store.upsertJob(job);
+        try {
+          await this.#store.save(commitNow); // Write-ahead: the durable commit point.
+        } catch (error) {
+          if (epochStale()) return { kind: "reset" as const };
+          // Save failed: nothing was committed. Roll memory back to the exact pre-mutation snapshot.
+          restoreJob(job, snapshot);
+          if (appliedRuntime && job.phase.kind === "terminal" && job.phase.runtime?.childAgentId === params.childAgentId) {
+            job.phase.runtime = appliedRuntime;
+          }
+          this.#store.upsertJob(job);
+          return { kind: "save_failed" as const, error };
+        }
         return { kind: "committed" as const, before: snapshot, now: commitNow };
       });
       if (commit.kind === "replaced") return "replaced";
+      if (commit.kind === "reset") return "fallback";
+      if (commit.kind === "save_failed") {
+        if (params.signal?.aborted) return "fallback";
+        throw commit.error;
+      }
       if (commit.kind !== "committed") return "fallback";
-      if (epochStale() || params.signal?.aborted) return "fallback";
       before = commit.before;
-      now = commit.now;
+      // From here on the running/resume write-ahead is durably committed. Never return "fallback"
+      // on abort/epoch signals: the outer attempt scope keeps the committed lease and attempts.
+      if (epochStale()) return "resumed";
+      if (params.signal?.aborted) return "resumed";
       // After a rollback to a terminal phase that still names the same child, keep the runtime the
       // daemon actually applied instead of resurrecting the stale pre-switch binding.
       const preserveAppliedRuntime = (): void => {
@@ -2221,20 +2311,6 @@ export class DshOrchestrator {
           job.phase.runtime = appliedRuntime;
         }
       };
-      try {
-        await this.#store.save(now); // Write-ahead: a crash after send leaves a resumable running phase.
-      } catch (error) {
-        if (epochStale()) return "fallback";
-        restoreJob(job, before);
-        preserveAppliedRuntime();
-        this.#store.upsertJob(job);
-        this.#store.releaseProbe(candidate.modelId, job.jobId);
-        if (params.signal?.aborted) return "fallback";
-        throw error;
-      }
-
-      if (epochStale()) return "fallback";
-      if (params.signal?.aborted) return "resumed";
       try {
         const sent = await raceTimeout(
           paseo.agents.ref(params.childAgentId).send(params.messageText, {
@@ -2249,12 +2325,10 @@ export class DshOrchestrator {
       } catch (error) {
         if (epochStale()) return "resumed";
         if (params.signal?.aborted) {
-          if (params.cancelOnAbort === false) {
-            // R224: the recovery budget expired after the write-ahead. Do NOT mutate or commit
-            // stale state after the abort: the persisted running phase (with pendingTimelineCheck
-            // and recheckAt armed in the write-ahead above) is left for the next recovery pass.
-            return "resumed";
-          }
+          // R224: the recovery budget expired (or foreground user aborted) after the durable
+          // write-ahead. Do NOT mutate or commit stale state after the abort: the persisted running
+          // phase (with pendingTimelineCheck/recheckAt armed for background recovery) is left for
+          // the next recovery pass. Never roll the committed attempts back into a ghost state.
           return "resumed";
         }
         if (isUncertainTransportError(error)) {
@@ -2263,8 +2337,9 @@ export class DshOrchestrator {
           await this.#commitJob(job, "resume uncertain send retained", true, params.expectedEpoch);
           return "resumed";
         }
-        // Definite rejection: undo mutations, but keep the probe lease so the outer replacement
-        // inherit/releases it atomically instead of opening a concurrent-probe window.
+        // Definite rejection: undo mutations, but keep the probe lease in the calling attempt's
+        // scope so the outer replacement inherit/releases it atomically instead of opening a
+        // concurrent-probe window.
         restoreJob(job, before);
         preserveAppliedRuntime();
         await this.#commitJob(job, "resume rejected rollback", false, params.expectedEpoch);
@@ -2316,20 +2391,35 @@ export class DshOrchestrator {
     const { job, candidate, attempt } = params;
     const epochStale = (): boolean =>
       this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
+    // R224 r2 invariant 3: two different abort signals with two different transitions.
+    // - background recovery budget (cancelOnAbort === false): abort only this round, preserve the
+    //   persisted active/spawning state for the next recovery pass;
+    // - foreground user cancellation (cancelOnAbort !== false): durable userAborted -> canceling,
+    //   never a stale spawning that later reports a creation failure to the parent.
+    const isBackgroundRecovery = params.cancelOnAbort === false;
     if (epochStale()) return { ok: false, aborted: true, error: "reset" };
     if (params.signal?.aborted) {
-      return { ok: false, aborted: true, error: params.cancelOnAbort === false ? "recovery budget expired" : "aborted" };
+      if (isBackgroundRecovery) return { ok: false, aborted: true, error: "recovery budget expired" };
+      return this.#commitUserAbortedCancel({
+        job,
+        before: snapshotJob(job),
+        failedChildAgentId: params.failedChildAgentId,
+        error: "aborted",
+        expectedEpoch: params.expectedEpoch,
+      });
     }
     let before!: JobRollback;
-    let now = 0;
     let spec!: AttemptSpec;
     let resolvedThinking: ReturnType<typeof resolveSchedulingThinkingOption> = null;
     const chainRoot = job.escalation?.fromJobId ?? job.jobId;
-    // 240-DO-r116 F-01: terminal → spawning is the atomic revival commit. It runs under the
-    // escalation-chain mutex after re-reading the live store record, so a followup that was
-    // suspended at an I/O await can never overwrite a replacedBy marker with a running phase.
-    const commit = await this.#withEscalationChainLock(chainRoot, () => {
-      if (epochStale() || params.signal?.aborted) return { kind: "stale" as const };
+    // 240-DO-r116 F-01 + R224 r2 invariant 2: the spawning write-ahead is an atomic commit under
+    // the escalation-chain mutex. Abort checks run before any memory mutation; a failed save
+    // restores the full snapshot; only a successful save commits `spawning` and its attempt number.
+    const commit = await this.#withEscalationChainLock(chainRoot, async () => {
+      if (epochStale()) return { kind: "stale" as const };
+      if (params.signal?.aborted) {
+        return { kind: isBackgroundRecovery ? ("budget_aborted" as const) : ("user_aborted" as const) };
+      }
       const current = this.#store.getJob(job.jobId);
       if (!current) return { kind: "missing" as const };
       if (current.replacedBy) return { kind: "replaced" as const, replacedBy: current.replacedBy };
@@ -2348,48 +2438,89 @@ export class DshOrchestrator {
         reason: params.reason,
         // R224: background recovery arms a short recheck in the write-ahead state itself, so a
         // budget abort during directory/spawn needs no post-abort stale commit to be recoverable.
-        recheckAt: params.cancelOnAbort === false ? commitNow + TURN_RECHECK_MS : null,
+        recheckAt: isBackgroundRecovery ? commitNow + TURN_RECHECK_MS : null,
       };
       job.attempts = attempt;
       applyFollowupUpdate(job, params.followupUpdate);
       job.updatedAt = commitNow;
       this.#store.upsertJob(job);
       this.#spawning.add(job.jobId);
+      try {
+        await this.#store.save(commitNow);
+      } catch (error) {
+        if (epochStale()) return { kind: "stale" as const };
+        restoreJob(job, snapshot);
+        this.#store.upsertJob(job);
+        this.#spawning.delete(job.jobId);
+        return { kind: "save_failed" as const, error };
+      }
       return { kind: "committed" as const, before: snapshot, now: commitNow, spec: attemptSpec, resolvedThinking: resolved };
     });
     if (commit.kind === "stale") return { ok: false, aborted: true, error: "reset" };
+    if (commit.kind === "budget_aborted") return { ok: false, aborted: true, error: "recovery budget expired" };
+    if (commit.kind === "user_aborted") {
+      return this.#commitUserAbortedCancel({
+        job,
+        before: snapshotJob(job),
+        failedChildAgentId: params.failedChildAgentId,
+        error: "aborted",
+        expectedEpoch: params.expectedEpoch,
+      });
+    }
     if (commit.kind === "missing") return { ok: false, notTerminal: true, error: "job record no longer exists" };
     if (commit.kind === "replaced") return { ok: false, replacedBy: commit.replacedBy, error: "job was superseded by a newer escalation retry" };
     if (commit.kind === "not_terminal") return { ok: false, notTerminal: true, error: "job is no longer terminal" };
-    before = commit.before;
-    now = commit.now;
-    spec = commit.spec;
-    resolvedThinking = commit.resolvedThinking;
+    if (commit.kind === "save_failed") {
+      if (params.signal?.aborted) {
+        if (isBackgroundRecovery) {
+          return { ok: false, aborted: true, error: errorMessage(commit.error), classificationMessage: rawErrorMessage(commit.error) };
+        }
+        return this.#commitUserAbortedCancel({
+          job,
+          before: snapshotJob(job),
+          failedChildAgentId: params.failedChildAgentId,
+          error: rawErrorMessage(commit.error),
+          expectedEpoch: params.expectedEpoch,
+        });
+      }
+      return { ok: false, error: errorMessage(commit.error), classificationMessage: rawErrorMessage(commit.error) };
+    }
+    before = commit.before!;
+    spec = commit.spec!;
+    resolvedThinking = commit.resolvedThinking ?? null;
     // Every step after the add (save, directory resolution, spawn) must stay inside this one
     // try/finally: a throw from #resolveDirectory used to escape both cleanup blocks and leak
     // the #spawning entry, permanently shielding the job from reconcile and recovery wake-ups.
     try {
-      try {
-        await this.#store.save(now);
-      } catch (error) {
-        if (epochStale()) return { ok: false, aborted: true, error: "reset" };
-        restoreJob(job, before);
-        this.#store.upsertJob(job);
-        if (params.signal?.aborted) return { ok: false, aborted: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
-        return { ok: false, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
-      }
       if (epochStale()) return { ok: false, aborted: true, error: "reset" };
-      if (params.signal?.aborted) {
-        return { ok: false, aborted: true, error: params.cancelOnAbort === false ? "recovery budget expired" : "aborted" };
-      }
       this.#onChanged?.();
+      if (params.signal?.aborted) {
+        // The spawning write-ahead is already durably committed. Background recovery keeps it
+        // untouched for the next reconcile; foreground user cancellation must move it to the
+        // durable canceling state instead of leaving a stale spawning record.
+        if (isBackgroundRecovery) return { ok: false, aborted: true, error: "recovery budget expired" };
+        return this.#commitUserAbortedCancel({
+          job,
+          before,
+          failedChildAgentId: params.failedChildAgentId,
+          error: "aborted",
+          expectedEpoch: params.expectedEpoch,
+        });
+      }
 
       let useWorkspace = false;
       if (job.workspaceId) {
         const resolved = await this.#resolveDirectory(params.paseo, job.workspaceId);
         if (epochStale()) return { ok: false, aborted: true, error: "reset" };
         if (params.signal?.aborted) {
-          return { ok: false, aborted: true, error: params.cancelOnAbort === false ? "recovery budget expired" : "aborted" };
+          if (isBackgroundRecovery) return { ok: false, aborted: true, error: "recovery budget expired" };
+          return this.#commitUserAbortedCancel({
+            job,
+            before,
+            failedChildAgentId: params.failedChildAgentId,
+            error: "aborted",
+            expectedEpoch: params.expectedEpoch,
+          });
         }
         useWorkspace = resolved.kind === "ok" && sameDirectory(resolved.directory, job.cwd);
       }
@@ -2404,9 +2535,21 @@ export class DshOrchestrator {
         return { ok: false, aborted: true, error: "disposed" };
       }
       if (params.signal?.aborted) {
-        // R224 r1: no stale commit after any abort. The child (if it really was created) is left
-        // labelled for the next reconcile pass to bind, never mutated here.
-        return { ok: false, aborted: true, error: params.cancelOnAbort === false ? "recovery budget expired" : "aborted" };
+        if (isBackgroundRecovery) {
+          // R224: a background budget abort after the spawning commit leaves the write-ahead
+          // spawning state for the next reconcile pass to bind (the created child is labelled).
+          return { ok: false, aborted: true, error: "recovery budget expired" };
+        }
+        // The daemon already created a real replacement child: persist canceling with that child
+        // id so reconcile archives/stops it deterministically (no orphan, no failed notification).
+        return this.#commitUserAbortedCancel({
+          job,
+          before,
+          failedChildAgentId: params.failedChildAgentId,
+          childAgentId: handle.id,
+          error: "aborted",
+          expectedEpoch: params.expectedEpoch,
+        });
       }
       const confirmedAt = this.#now();
       this.#applyRunning({
@@ -2436,15 +2579,32 @@ export class DshOrchestrator {
     } catch (error) {
       if (epochStale()) return { ok: false, aborted: true, error: "reset" };
       if (params.signal?.aborted) {
-        // R224 r1: any abort mid-spawn means zero stale job mutation/commit. For background
-        // recovery the write-ahead spawning phase already carries the short recheck; the next
-        // reconcile pass binds or settles a possibly-created child.
-        return { ok: false, aborted: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
+        if (isBackgroundRecovery) {
+          // R224 r1: any abort mid-spawn after the spawning write-ahead means zero stale job
+          // mutation/commit. The next reconcile pass binds or settles a possibly-created child.
+          return { ok: false, aborted: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
+        }
+        return this.#commitUserAbortedCancel({
+          job,
+          before,
+          failedChildAgentId: params.failedChildAgentId,
+          error: rawErrorMessage(error),
+          expectedEpoch: params.expectedEpoch,
+        });
       }
       if (isUncertainTransportError(error) || isAbortError(error)) {
         const found = await this.#findChildAgentByJobId(params.paseo, job.jobId, attempt, params.signal);
-        if (epochStale() || params.signal?.aborted) {
-          return { ok: false, aborted: true, error: epochStale() ? "reset" : "aborted" };
+        if (epochStale()) return { ok: false, aborted: true, error: "reset" };
+        if (params.signal?.aborted) {
+          if (isBackgroundRecovery) return { ok: false, aborted: true, error: "recovery budget expired" };
+          return this.#commitUserAbortedCancel({
+            job,
+            before,
+            failedChildAgentId: params.failedChildAgentId,
+            childAgentId: found.foundId ?? null,
+            error: rawErrorMessage(error),
+            expectedEpoch: params.expectedEpoch,
+          });
         }
         if (found.foundId) {
           const confirmedAt = this.#now();
@@ -2468,18 +2628,17 @@ export class DshOrchestrator {
           if (!epochStale() && !params.signal?.aborted) this.#consumeEarlyTurn(job.jobId, params.expectedEpoch);
           return { ok: true, newChildAgentId: found.foundId };
         }
-        if (epochStale() || params.signal?.aborted) {
-          return { ok: false, aborted: true, error: epochStale() ? "reset" : "aborted" };
-        }
         job.lastError = errorMessage(error);
         job.updatedAt = this.#now();
         await this.#commitJob(job, "replacement uncertain retained", false, params.expectedEpoch);
         return { ok: false, uncertain: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
       }
       restoreJob(job, before);
+      // Failover keeps the historical attempt number on a definite replacement failure (the
+      // attempt was made); follow-up cancellation semantics stay the pre-attempt snapshot.
+      if (params.reason === "failover") job.attempts = attempt;
       job.lastError = errorMessage(error);
       job.updatedAt = this.#now();
-      this.#store.releaseProbe(candidate.modelId, job.jobId);
       await this.#commitJob(job, "replacement definite failure", false, params.expectedEpoch);
       return { ok: false, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
     } finally {
@@ -2508,10 +2667,26 @@ export class DshOrchestrator {
   }): Promise<void> {
     const epoch = params.expectedEpoch ?? this.#resetEpoch;
     const epochStale = (): boolean => this.#disposed || epoch !== this.#resetEpoch;
+    const foregroundCancel = (): boolean => params.cancelOnAbort !== false && Boolean(params.signal?.aborted);
+    // R224 r2 invariant 3: foreground user cancellation performs the durable canceling transition;
+    // a background recovery-budget expiry only aborts this round and leaves the active record
+    // (and its breakers) for the next recovery pass to re-observe.
+    const cancelForUserAbort = async (): Promise<void> => {
+      if (!foregroundCancel() || epochStale() || params.job.phase.kind === "canceling") return;
+      await this.#commitUserAbortedCancel({
+        job: params.job,
+        before: snapshotJob(params.job),
+        failedChildAgentId: params.failedChildAgentId,
+        childAgentId: params.job.phase.kind === "running" ? params.job.phase.runtime.childAgentId : null,
+        error: "aborted",
+        expectedEpoch: epoch,
+      });
+    };
     if (epochStale()) return;
-    // R224 r1: an aborted recovery budget (or cancelled caller) must abort this retry round
-    // before any breaker/job mutation; the next recovery pass re-observes the failure.
-    if (params.signal?.aborted) return;
+    if (params.signal?.aborted) {
+      if (foregroundCancel()) await cancelForUserAbort();
+      return;
+    }
     this.#recordFailure(
       {
         modelId: currentModelId(params.job),
@@ -2524,10 +2699,18 @@ export class DshOrchestrator {
       params.retryAfterMs,
     );
     await this.#persistSafe(this.#now(), "supplier tripped");
-    if (epochStale() || params.signal?.aborted) return;
+    if (epochStale()) return;
+    if (params.signal?.aborted) {
+      if (foregroundCancel()) await cancelForUserAbort();
+      return;
+    }
 
     const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
-    if (epochStale() || params.signal?.aborted) return;
+    if (epochStale()) return;
+    if (params.signal?.aborted) {
+      if (foregroundCancel()) await cancelForUserAbort();
+      return;
+    }
     // 派单 141 + 143-A DSH02：切源也走唯一调度解析。旧 qwen/glm 目标不是 DeepSeek，会被解析成
     // DeepSeek（迁移规则保持）；既有 DeepSeek 目标以 pinModel 钉定，只在它的多个供应商间按
     // 优先级/熔断切源；原型号已不在实时目录时 pinnedUnavailable，明确失败而不换到其他型号。
@@ -2569,13 +2752,17 @@ export class DshOrchestrator {
     let latestError = params.combinedError;
     let attempt = params.job.attempts;
     for (;;) {
-      if (epochStale() || params.signal?.aborted) return;
-      const picked = await this.#pickCandidate(candidates, excluded, params.job.jobId);
-      if (epochStale() || params.signal?.aborted) {
-        if (picked) this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
+      if (epochStale()) return;
+      if (params.signal?.aborted) {
+        if (foregroundCancel()) await cancelForUserAbort();
         return;
       }
+      const picked = await this.#pickCandidate(candidates, excluded, params.job.jobId);
       if (!picked) {
+        if (epochStale() || params.signal?.aborted) {
+          if (foregroundCancel()) await cancelForUserAbort();
+          return;
+        }
         const exhausted = this.#noCandidate(candidates, excluded, resolvedTargetModel, false, escalationJob);
         await this.#terminateJob({
           job: params.job, status: exhausted.status === "all_exhausted" ? "all_exhausted" : "failed", nowMs: this.#now(), lastError: latestError,
@@ -2586,71 +2773,110 @@ export class DshOrchestrator {
         });
         return;
       }
-      excluded.add(picked.candidate.modelId);
-      attempt += 1;
-      const attemptsBeforeCandidate = params.job.attempts;
-      params.job.attempts = attempt;
-      const priorTurnIds = new Set(params.job.phase.kind === "running" ? params.job.phase.priorTurnIds : []);
-      if (params.failedTurnId) priorTurnIds.add(params.failedTurnId);
-      const resumed = await this.#resumeInPlace({
-        job: params.job, paseo: params.paseo, childAgentId: params.failedChildAgentId, candidate: picked.candidate,
-        providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
-        thinkingOptionId: resolveSchedulingThinkingOption(params.requestedThinking, picked.candidate),
-        messageId: `dsh-orch:resume:${params.job.jobId}:${attempt}`,
-        messageText: buildResumePrompt(picked.candidate.supplier, params.job.prompt),
-        afterSeq: params.preSwitchSeq ?? (params.job.phase.kind === "running" ? params.job.phase.afterSeq : null),
-        priorTurnIds: [...priorTurnIds],
-        switchedSupplier: picked.candidate.modelId !== currentModelId(params.job),
-        signal: params.signal,
-        cancelOnAbort: params.cancelOnAbort,
-        expectedEpoch: epoch,
-      });
-      if (resumed === "resumed" || resumed === "replaced") return;
-      if (epochStale() || params.signal?.aborted) {
-        // The resume never committed (an aborted switch/send write-ahead is handled inside
-        // #resumeInPlace and returns "resumed" when a durable write-ahead already landed).
-        params.job.attempts = attemptsBeforeCandidate;
-        return;
-      }
-
-      const replacement = await this.#spawnReplacement({
-        job: params.job, paseo: params.paseo, failedChildAgentId: params.failedChildAgentId, candidate: picked.candidate,
-        providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
-        settings: params.settings, requestedThinking: params.requestedThinking, title: `${params.job.title} (${picked.candidate.supplier})`,
-        prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.prompt), reason: "failover", signal: params.signal,
-        cancelOnAbort: params.cancelOnAbort,
-        expectedEpoch: epoch,
-      });
-      if (replacement.ok) return;
-      if (replacement.aborted || epochStale() || params.signal?.aborted) {
-        // Only restore the pre-attempt count when no write-ahead spawning phase was committed;
-        // a committed spawning phase already carries the new attempt number for recovery.
-        if (params.job.phase.kind !== "spawning") params.job.attempts = attemptsBeforeCandidate;
-        this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
-        return;
-      }
-      if (replacement.uncertain) {
-        this.#onChanged?.();
-        return;
-      }
-      const classificationText = replacement.classificationMessage ?? replacement.error ?? "未知切源错误";
-      latestError = replacement.error ?? "未知切源错误";
-      this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
-      const kind = classifySupplierFailure({ message: classificationText });
-      if (kind === "none") {
-        await this.#terminateJob({
-          job: params.job, status: "failed", nowMs: this.#now(), lastError: latestError,
-          notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${sanitizeDisplayText(latestError)}\n请改由你（主 Agent）直接处理。` },
-          paseo: params.paseo,
-          expectedEpoch: epoch,
+      // R224 r2 invariant 1: from the moment #pickCandidate claims a half-open probe lease, its
+      // lifecycle is bound to THIS candidate-attempt scope. Only a real commit (resume committed
+      // or a persisted spawning write-ahead / bound running phase) commits the lease; every other
+      // exit (fallback + abort, epoch stale, exception, replaced, definite failure) releases it
+      // in the finally block. No candidate attempt can ever leak a probe lease.
+      const leaseHeld =
+        picked.isProbe &&
+        this.#store.current.breakers[picked.candidate.modelId]?.probeInFlightJobId === params.job.jobId;
+      let leaseCommitted = false;
+      try {
+        if (epochStale()) return;
+        if (params.signal?.aborted) {
+          if (foregroundCancel()) await cancelForUserAbort();
+          return;
+        }
+        excluded.add(picked.candidate.modelId);
+        attempt += 1;
+        const priorTurnIds = new Set(params.job.phase.kind === "running" ? params.job.phase.priorTurnIds : []);
+        if (params.failedTurnId) priorTurnIds.add(params.failedTurnId);
+        // Do not pre-mutate job.attempts before the atomic commit: the attempt number lands only
+        // with the running/spawning write-ahead (or rolls back together with it).
+        const resumed = await this.#resumeInPlace({
+          job: params.job, paseo: params.paseo, childAgentId: params.failedChildAgentId, candidate: picked.candidate,
+          providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+          thinkingOptionId: resolveSchedulingThinkingOption(params.requestedThinking, picked.candidate),
+          messageId: `dsh-orch:resume:${params.job.jobId}:${attempt}`,
+          messageText: buildResumePrompt(picked.candidate.supplier, params.job.prompt),
+          afterSeq: params.preSwitchSeq ?? (params.job.phase.kind === "running" ? params.job.phase.afterSeq : null),
+          priorTurnIds: [...priorTurnIds],
+          switchedSupplier: picked.candidate.modelId !== currentModelId(params.job),
           signal: params.signal,
+          cancelOnAbort: params.cancelOnAbort,
+          expectedEpoch: epoch,
         });
-        return;
+        if (resumed === "resumed") {
+          leaseCommitted = true;
+          return;
+        }
+        if (resumed === "replaced") return;
+        if (epochStale()) return;
+        if (params.signal?.aborted) {
+          // #resumeInPlace returned fallback before committing: zero job/attempt mutation. A
+          // foreground user abort still settles the durable canceling transition; a background
+          // budget abort leaves the active running state and merely releases the probe lease.
+          if (foregroundCancel()) await cancelForUserAbort();
+          return;
+        }
+
+        const replacement = await this.#spawnReplacement({
+          job: params.job, paseo: params.paseo, failedChildAgentId: params.failedChildAgentId, candidate: picked.candidate,
+          providerId: this.#providerId, attempt, breakerTripCount: picked.breakerTripCount, isProbe: picked.isProbe,
+          settings: params.settings, requestedThinking: params.requestedThinking, title: `${params.job.title} (${picked.candidate.supplier})`,
+          prompt: buildReplacementPrompt(picked.candidate.supplier, params.job.prompt), reason: "failover", signal: params.signal,
+          cancelOnAbort: params.cancelOnAbort,
+          expectedEpoch: epoch,
+        });
+        if (replacement.ok) {
+          leaseCommitted = true;
+          return;
+        }
+        if (epochStale()) return;
+        const stillSpawningThisAttempt =
+          params.job.phase.kind === "spawning" && params.job.phase.attempt.attempt === attempt;
+        if (replacement.aborted) {
+          // A persisted spawning write-ahead (background budget abort mid-spawn) stays active and
+          // owns its probe lease for reconciliation; a foreground canceling transition or a
+          // pre-commit abort releases it in finally.
+          if (stillSpawningThisAttempt) leaseCommitted = true;
+          return;
+        }
+        if (replacement.uncertain) {
+          // Uncertain transport retains the committed spawning phase for recovery: the attempt is
+          // still active and owns its probe lease until reconcile binds or terminates it.
+          if (stillSpawningThisAttempt) leaseCommitted = true;
+          this.#onChanged?.();
+          return;
+        }
+        if (replacement.replacedBy || replacement.notTerminal) return;
+        const classificationText = replacement.classificationMessage ?? replacement.error ?? "未知切源错误";
+        latestError = replacement.error ?? "未知切源错误";
+        const kind = classifySupplierFailure({ message: classificationText });
+        if (kind === "none") {
+          await this.#terminateJob({
+            job: params.job, status: "failed", nowMs: this.#now(), lastError: latestError,
+            notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${sanitizeDisplayText(latestError)}\n请改由你（主 Agent）直接处理。` },
+            paseo: params.paseo,
+            expectedEpoch: epoch,
+            signal: params.signal,
+          });
+          return;
+        }
+        this.#recordFailure(picked.candidate, kind, classificationText, this.#now());
+        await this.#persistSafe(this.#now(), "immediate failover breaker");
+        if (epochStale()) return;
+        if (params.signal?.aborted) {
+          if (foregroundCancel()) await cancelForUserAbort();
+          return;
+        }
+        this.#onChanged?.();
+      } finally {
+        if (leaseHeld && !leaseCommitted) {
+          this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
+        }
       }
-      this.#recordFailure(picked.candidate, kind, classificationText, this.#now());
-      await this.#persistSafe(this.#now(), "immediate failover breaker");
-      if (epochStale() || params.signal?.aborted) return;
-      this.#onChanged?.();
     }
   }
 
@@ -2914,6 +3140,14 @@ export class DshOrchestrator {
               return recheck;
             }
           }
+          // R224 r2 invariant 1: the half-open probe lease claimed by #admit belongs to this hop
+          // scope; only a committed resume / persisted spawning / bound running keeps it, every
+          // other exit (cancel, replaced, notTerminal, throw, definite failure) releases it here.
+          const leaseHeld =
+            picked.isProbe &&
+            this.#store.current.breakers[picked.candidate.modelId]?.probeInFlightJobId === jobId;
+          let leaseCommitted = false;
+          try {
           excluded.add(picked.candidate.modelId);
           const thinkingOptionId = resolveSchedulingThinkingOption(requestedThinking, picked.candidate);
           // DSH06：请求档位仅对真正支持推理的候选落盘；明确不支持时清除名义 high/max。
@@ -2942,6 +3176,7 @@ export class DshOrchestrator {
               return jobReplaced(current?.replacedBy ?? "");
             }
             if (resumed === "resumed" && !this.#disposed) {
+              leaseCommitted = true;
               firstHop = false;
               return {
                 status: "dispatched", jobId, agentId: childAgentId, supplier: picked.candidate.supplier,
@@ -2966,6 +3201,7 @@ export class DshOrchestrator {
             return { status: "invalid_job", jobId, message: `任务 ${jobId} 已被重置，请通过 dsh_dispatch 新建任务。` };
           }
           if (replacement.ok) {
+            leaseCommitted = true;
             firstHop = false;
             return {
               status: "dispatched", jobId, agentId: replacement.newChildAgentId ?? "", supplier: picked.candidate.supplier,
@@ -2989,6 +3225,9 @@ export class DshOrchestrator {
             return { status: "canceled", message: "返工任务在创建替换子代理过程中已被取消。" };
           }
           if (replacement.uncertain) {
+            // The committed spawning write-ahead stays active for recovery and keeps the lease
+            // until reconcile binds or terminates it.
+            if ((job.phase as JobPhase).kind === "spawning") leaseCommitted = true;
             this.#onChanged?.();
             throw new Error(replacement.error ?? "uncertain replacement spawn");
           }
@@ -3005,6 +3244,9 @@ export class DshOrchestrator {
           if (kind === "none") throw new Error(replacement.error ?? "replacement spawn failed");
           this.#recordFailure(picked.candidate, kind, classificationText, this.#now());
           await this.#persistSafe(this.#now(), "followup replacement breaker");
+          } finally {
+            if (leaseHeld && !leaseCommitted) this.#store.releaseProbe(picked.candidate.modelId, jobId);
+          }
         }
       } finally {
         this.#releaseAdmission(jobId, epoch);

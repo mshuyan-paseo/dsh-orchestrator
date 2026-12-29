@@ -11,8 +11,9 @@ import test from "node:test";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { isUncertainTransportError } from "../server/errors.ts";
 import { redactAndCapLog } from "../server/log-sanitize.ts";
+import type { ManagedJob } from "../server/state-store.ts";
 import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
-import { TEST_HOOK_CALLER, createEngineHarness, toolContext, waitFor, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER, assistantTimeline, createEngineHarness, toolContext, waitFor, type FakeAgentState } from "./helpers.ts";
 
 const tick = (ms = 10) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -26,6 +27,60 @@ function hookAgent(state: FakeAgentState) {
     title: "worker",
     background: false,
     metadata: state.metadata as never,
+  };
+}
+
+function targetModelId(supplier: string): string {
+  return JSON.stringify([supplier, DEFAULT_TARGET_MODEL]);
+}
+
+function openHalfOpenBreaker(supplier: string, now: number) {
+  const modelId = targetModelId(supplier);
+  return {
+    modelId,
+    supplier,
+    modelName: DEFAULT_TARGET_MODEL,
+    state: "open" as const,
+    tripKind: "quota" as const,
+    trippedAt: now - 10_000,
+    resetAt: now - 1,
+    lastError: "quota exhausted",
+    tripCount: 1,
+    consecutiveBurstTrips: 0,
+    probeInFlightJobId: null,
+    probeLeaseExpiresAt: null,
+    lastSuccessAt: null,
+  };
+}
+
+function makeTerminalJob(jobId: string): ManagedJob {
+  const now = Date.now();
+  return {
+    jobId,
+    title: jobId,
+    prompt: "original prompt",
+    originalPrompt: "original prompt",
+    followupHistory: [],
+    followupCount: 0,
+    parentAgentId: "parent-1",
+    workspaceId: null,
+    cwd: process.cwd(),
+    targetModel: DEFAULT_TARGET_MODEL,
+    attempts: 1,
+    triedModelIds: [targetModelId("tp1")],
+    triedSuppliers: ["tp1"],
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+    phase: {
+      kind: "terminal",
+      status: "completed",
+      runtime: { childAgentId: "child-terminal", providerId: "dsh-managed", modelId: targetModelId("tp1"), supplier: "tp1" },
+      finishedAt: now,
+      notification: null,
+      notificationFailedAt: null,
+      notificationError: null,
+    },
   };
 }
 
@@ -106,12 +161,362 @@ test("R224 r1 mandatory-1: a late in-place switch success after the recovery sig
       state?: { jobs?: Record<string, { phase?: { kind?: string; runtime?: { supplier?: string; modelId?: string }; resumeMessageId?: string | null } }> };
     };
     const savedJob = persisted.jobs?.[jobId] ?? persisted.state?.jobs?.[jobId];
-    if (savedJob?.phase?.kind === "running") {
-      assert.equal(savedJob.phase.runtime?.supplier, initialSupplier, "persisted state must not attribute the old 429 to tp2");
-      assert.equal(savedJob.phase.runtime?.modelId, initialModelId);
-      assert.equal(savedJob.phase.resumeMessageId ?? null, null);
-    }
+    assert.ok(savedJob, "the pre-switch running job must stay durably persisted");
+    assert.equal(savedJob.phase?.kind, "running", "persisted state must stay in the pre-switch running phase");
+    assert.equal(savedJob.phase.runtime?.supplier, initialSupplier, "persisted state must not attribute the old 429 to tp2");
+    assert.equal(savedJob.phase.runtime?.modelId, initialModelId);
+    assert.equal(savedJob.phase.resumeMessageId ?? null, null);
   } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r2 mandatory-1: an aborted half-open probe in #resumeInPlace releases its lease so the next recovery resumes on tp2", async () => {
+  const now = 1_795_844_000_000;
+  const tp1Id = targetModelId("tp1");
+  const tp2Id = targetModelId("tp2");
+  const harness = await createEngineHarness({ now: () => now });
+  const controller = new AbortController();
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "half-open-abort-resume", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const before = harness.store.getJob(jobId)!;
+    assert.equal(before.phase.kind, "running");
+    const beforeAttempts = before.attempts;
+    const childId = before.phase.runtime.childAgentId;
+    assert.equal(before.phase.runtime.supplier, "tp1");
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+
+    // tp2 is the only remaining candidate and is half-open with no active lease: picking it claims
+    // a probe lease that must be released when the in-place resume aborts before committing.
+    harness.store.current.breakers[tp2Id] = openHalfOpenBreaker("tp2", now);
+
+    let releaseSwitch: (() => void) | undefined;
+    const switchGate = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    let switchCalls = 0;
+    harness.daemon.onSwitch = async () => {
+      switchCalls += 1;
+      if (switchCalls === 1) await switchGate;
+    };
+
+    const first = harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+      signal: controller.signal,
+    });
+    await waitFor(() => switchCalls >= 1);
+    // While the switch RPC is in flight the half-open probe lease is claimed by this job.
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, jobId);
+    assert.ok(typeof harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt === "number");
+    controller.abort();
+    // The already in-flight switch succeeds only after the recovery budget aborted the attempt.
+    releaseSwitch?.();
+    await first;
+
+    // Invariant 1: any abort/fallback exit from the attempt scope releases an uncommitted lease.
+    assert.equal(
+      harness.store.current.breakers[tp2Id]?.probeInFlightJobId,
+      null,
+      "an aborted half-open probe attempt must release its lease deterministically",
+    );
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt, null);
+    const afterAborted = harness.store.getJob(jobId)!;
+    assert.equal(afterAborted.phase.kind, "running");
+    if (afterAborted.phase.kind === "running") {
+      assert.equal(afterAborted.phase.runtime.supplier, "tp1");
+      assert.equal(afterAborted.phase.runtime.childAgentId, childId);
+      assert.equal(afterAborted.phase.resumeMessageId, null);
+      assert.equal(afterAborted.phase.pendingTimelineCheck, false);
+      assert.equal(afterAborted.phase.recheckAt, null);
+    }
+    assert.equal(afterAborted.attempts, beforeAttempts);
+    assert.deepEqual(afterAborted.triedModelIds, [tp1Id]);
+    assert.deepEqual(afterAborted.triedSuppliers, ["tp1"]);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0);
+
+    // Next recovery round: the job itself must be able to reclaim its probe and switch to tp2.
+    const second = new AbortController();
+    await harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+      signal: second.signal,
+    });
+    const resumed = harness.store.getJob(jobId)!;
+    assert.equal(
+      resumed.phase.kind,
+      "running",
+      `next recovery must resume on tp2 instead of failing as probe_in_flight; lastError=${resumed.lastError}`,
+    );
+    if (resumed.phase.kind === "running") {
+      assert.equal(resumed.phase.runtime.supplier, "tp2");
+      assert.equal(resumed.phase.runtime.modelId, tp2Id);
+      assert.equal(resumed.phase.runtime.childAgentId, childId);
+      assert.ok(resumed.phase.resumeMessageId);
+      assert.equal(resumed.phase.pendingTimelineCheck, true);
+      assert.ok(typeof resumed.phase.recheckAt === "number");
+      assert.equal(resumed.phase.activeAttempt.isProbe, true);
+      assert.equal(resumed.phase.activeAttempt.attempt, beforeAttempts + 1);
+    }
+    assert.equal(resumed.attempts, beforeAttempts + 1);
+    assert.deepEqual(resumed.triedModelIds, [tp1Id, tp2Id]);
+    assert.deepEqual(resumed.triedSuppliers, ["tp1", "tp2"]);
+    // The committed resume now owns the half-open probe lease.
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, jobId);
+    assert.ok(typeof harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt === "number");
+    const resumeSends = harness.paseo.sends.filter((send) => send.agentId === childId);
+    assert.equal(resumeSends.length, 1, "the next recovery must deliver the tp2 resume prompt");
+    assert.equal(resumeSends[0]?.options?.messageId, `dsh-orch:resume:${jobId}:${beforeAttempts + 1}`);
+    assert.equal(
+      harness.paseo.sends.some((send) => send.text.includes("正处于半开恢复探测中")),
+      false,
+      "a released probe lease must never trigger the probe_in_flight failure notice",
+    );
+  } finally {
+    harness.daemon.onSwitch = undefined;
+    await harness.cleanup();
+  }
+});
+
+test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memory and disk atomically consistent without ghost tp2 state", async () => {
+  const now = 1_795_844_000_000;
+  const tp1Id = targetModelId("tp1");
+  const tp2Id = targetModelId("tp2");
+  const controller = new AbortController();
+  let armed = false;
+  let fired = false;
+  const events: Array<{ rootJobId: string; phase: "enter" | "exit" }> = [];
+  const harness = await createEngineHarness({
+    now: () => now,
+    chainLockObserver: (event) => {
+      events.push(event);
+      if (armed && !fired && event.phase === "exit") {
+        fired = true;
+        controller.abort();
+      }
+    },
+  });
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "commit-boundary-abort", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const before = harness.store.getJob(jobId)!;
+    assert.equal(before.phase.kind, "running");
+    const childId = before.phase.runtime.childAgentId;
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+    harness.store.current.breakers[tp2Id] = openHalfOpenBreaker("tp2", now);
+
+    // Fire the recovery-budget abort synchronously when the resume commit critical section
+    // leaves the escalation-chain lock (the exact commit boundary old code left a ghost state on).
+    armed = true;
+    await harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+      signal: controller.signal,
+    });
+    armed = false;
+    assert.equal(fired, true, "the chainLockObserver must have fired a synchronous abort at the exit boundary");
+    assert.ok(events.some((event) => event.rootJobId === jobId && event.phase === "enter"));
+    assert.ok(events.some((event) => event.rootJobId === jobId && event.phase === "exit"));
+
+    const after = harness.store.getJob(jobId)!;
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, Record<string, unknown>>;
+      breakers?: Record<string, { probeInFlightJobId?: string | null; probeLeaseExpiresAt?: number | null }>;
+      state?: { jobs?: Record<string, Record<string, unknown>>; breakers?: Record<string, { probeInFlightJobId?: string | null; probeLeaseExpiresAt?: number | null }> };
+    };
+    const savedJobs = persisted.jobs ?? persisted.state?.jobs;
+    const savedBreakers = persisted.breakers ?? persisted.state?.breakers;
+    const saved = savedJobs?.[jobId] as
+      | {
+          phase?: { kind?: string; runtime?: { supplier?: string; modelId?: string; childAgentId?: string }; activeAttempt?: { attempt?: number; isProbe?: boolean }; resumeMessageId?: string | null; pendingTimelineCheck?: boolean; recheckAt?: number | null };
+          attempts?: number;
+          triedModelIds?: string[];
+          triedSuppliers?: string[];
+          lastError?: string | null;
+          targetModel?: string;
+          requestedThinkingOptionId?: string;
+          followupCount?: number;
+        }
+      | undefined;
+    assert.ok(saved, "the job must be durably persisted");
+
+    // Memory and disk must agree on every state-bearing field: no half-written ghost tp2 state.
+    const afterPhase = after.phase;
+    assert.equal(afterPhase.kind, "running");
+    const memoryProjection = {
+      phaseKind: afterPhase.kind,
+      supplier: afterPhase.kind === "running" ? afterPhase.runtime.supplier : null,
+      modelId: afterPhase.kind === "running" ? afterPhase.runtime.modelId : null,
+      childAgentId: afterPhase.kind === "running" ? afterPhase.runtime.childAgentId : null,
+      resumeMessageId: afterPhase.kind === "running" ? afterPhase.resumeMessageId : null,
+      pendingTimelineCheck: afterPhase.kind === "running" ? afterPhase.pendingTimelineCheck : null,
+      recheckAt: afterPhase.kind === "running" ? afterPhase.recheckAt : null,
+      attempt: afterPhase.kind === "running" ? afterPhase.activeAttempt.attempt : null,
+      attempts: after.attempts,
+      triedModelIds: after.triedModelIds,
+      triedSuppliers: after.triedSuppliers,
+      lastError: after.lastError,
+      targetModel: after.targetModel ?? null,
+      requestedThinkingOptionId: after.requestedThinkingOptionId ?? null,
+      followupCount: after.followupCount,
+    };
+    const diskProjection = {
+      phaseKind: saved!.phase?.kind ?? null,
+      supplier: saved!.phase?.runtime?.supplier ?? null,
+      modelId: saved!.phase?.runtime?.modelId ?? null,
+      childAgentId: saved!.phase?.runtime?.childAgentId ?? null,
+      resumeMessageId: saved!.phase?.resumeMessageId ?? null,
+      pendingTimelineCheck: saved!.phase?.pendingTimelineCheck ?? null,
+      recheckAt: saved!.phase?.recheckAt ?? null,
+      attempt: saved!.phase?.activeAttempt?.attempt ?? null,
+      attempts: saved!.attempts ?? null,
+      triedModelIds: saved!.triedModelIds ?? null,
+      triedSuppliers: saved!.triedSuppliers ?? null,
+      lastError: saved!.lastError ?? null,
+      targetModel: saved!.targetModel ?? null,
+      requestedThinkingOptionId: saved!.requestedThinkingOptionId ?? null,
+      followupCount: saved!.followupCount ?? null,
+    };
+    assert.deepEqual(memoryProjection, diskProjection, "memory and persisted disk state must stay atomically identical");
+
+    // The save already succeeded inside the lock before the exit observer aborted: the committed
+    // write-ahead must be returned as resumed (never rolled back to a tp1 ghost with stale attempts).
+    if (after.phase.kind === "running") {
+      assert.equal(after.phase.runtime.supplier, "tp2");
+      assert.equal(after.phase.runtime.modelId, tp2Id);
+      assert.equal(after.phase.runtime.childAgentId, childId);
+      assert.equal(after.phase.resumeMessageId, `dsh-orch:resume:${jobId}:2`);
+      assert.equal(after.phase.pendingTimelineCheck, true);
+      assert.ok(typeof after.phase.recheckAt === "number");
+      assert.equal(after.phase.activeAttempt.attempt, 2);
+      assert.equal(after.phase.activeAttempt.isProbe, true);
+    }
+    assert.equal(after.attempts, 2);
+    assert.deepEqual(after.triedModelIds, [tp1Id, tp2Id]);
+    assert.deepEqual(after.triedSuppliers, ["tp1", "tp2"]);
+    assert.equal(after.lastError, null);
+    // The committed probe lease belongs to the active running probe, both in memory and on disk.
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, jobId);
+    assert.ok(typeof harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt === "number");
+    assert.equal(savedBreakers?.[tp2Id]?.probeInFlightJobId, jobId);
+    // Save -> send boundary: the aborted round sends nothing, and the next recovery settles the
+    // durable write-ahead normally instead of reporting a creation failure.
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0);
+    child.status = "idle";
+    child.activeTurn = null;
+    child.lastError = "";
+    child.timeline = assistantTimeline(after.phase.kind === "running" ? after.phase.resumeMessageId! : "", "recovered after commit-boundary abort");
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+  } finally {
+    armed = false;
+    await harness.cleanup();
+  }
+});
+
+test("R224 r2 mandatory-3: foreground user abort during #spawnReplacement persists canceling, settles canceled and never reports creation failure", async () => {
+  const now = 1_795_844_000_000;
+  let currentNow = now;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  const controller = new AbortController();
+  try {
+    const jobId = "r2-user-abort-followup";
+    const seed = makeTerminalJob(jobId);
+    harness.store.upsertJob(seed);
+    await harness.store.save();
+    // An archived previous child forces the follow-up onto the replacement-spawn path.
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle", archivedAt: new Date(now - 1_000).toISOString() });
+
+    let rejectSpawn: ((error: Error) => void) | undefined;
+    const spawnGate = new Promise<void>((_resolve, reject) => {
+      rejectSpawn = reject;
+    });
+    spawnGate.catch(() => undefined);
+    harness.paseo.spawnGate = spawnGate;
+
+    const following = harness.engine.followupJob(
+      { jobId, prompt: "retry after foreground cancel" },
+      toolContext(harness.paseo, {}, controller.signal),
+      harness.settings,
+    );
+    await waitFor(() => harness.paseo.created.length >= 1);
+    // The spawning write-ahead is already durably committed while create is in flight.
+    assert.equal(harness.store.getJob(jobId)?.phase.kind, "spawning");
+    controller.abort();
+    rejectSpawn?.(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    const result = await following;
+    assert.equal(result.status, "canceled");
+
+    // Invariant 3: a foreground userAborted must perform the durable userAborted -> canceling
+    // transition (rolling back follow-up pollution), never leave a stale spawning record behind.
+    const afterAbort = harness.store.getJob(jobId)!;
+    assert.equal(
+      afterAbort.phase.kind,
+      "canceling",
+      `foreground user abort must persist canceling instead of leaving ${afterAbort.phase.kind}`,
+    );
+    if (afterAbort.phase.kind === "canceling") {
+      assert.equal(afterAbort.phase.childAgentId, null);
+      assert.deepEqual(afterAbort.phase.pendingArchiveChildIds, ["child-terminal"]);
+      assert.ok(typeof afterAbort.phase.recheckAt === "number" && afterAbort.phase.recheckAt > currentNow);
+    }
+    assert.equal(afterAbort.followupCount, 0, "a canceled follow-up must not pollute counters/prompts");
+    assert.equal(afterAbort.prompt, "original prompt");
+    assert.equal(afterAbort.followupHistory.length, 0);
+    assert.equal(afterAbort.attempts, seed.attempts);
+    assert.ok(typeof afterAbort.lastError === "string" && afterAbort.lastError.length > 0);
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { kind?: string } }>;
+      state?: { jobs?: Record<string, { phase?: { kind?: string } }> };
+    };
+    const savedJob = persisted.jobs?.[jobId] ?? persisted.state?.jobs?.[jobId];
+    assert.ok(savedJob, "the canceled job must be durably persisted");
+    assert.equal(savedJob.phase?.kind, "canceling", "persisted state must agree with memory: canceling, not spawning");
+
+    // A later recovery pass must converge to canceled, never failed, and never tell the parent the
+    // child creation failed or was interrupted.
+    currentNow += 61_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "canceled");
+      assert.equal(settled.phase.notification, null);
+    }
+    assert.equal(settled.lastError, afterAbort.lastError, "recovery must not overwrite the cancel reason with a creation failure");
+    const parentSends = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(
+      parentSends.some((send) => send.text.includes("子代理创建失败或中断") || send.text.includes("DSH 子任务创建失败")),
+      false,
+      "a user-canceled replacement must never emit the creation-failure notification",
+    );
+    assert.equal(parentSends.length, 0);
+  } finally {
+    harness.paseo.spawnGate = null;
     await harness.cleanup();
   }
 });
