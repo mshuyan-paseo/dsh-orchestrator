@@ -5,6 +5,7 @@ import { DshOrchestrator } from "../server/engine.ts";
 import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type JobPhase, type ManagedJob } from "../server/state-store.ts";
 import { waitFor, createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 /** 240-O R106 D5：每次尝试的实际推理等级持久化，重启对账/早到回合恢复时还原；旧数据缺失如实标未知。 */
 
@@ -57,7 +58,7 @@ async function completeTurn(
   child.activeTurn = null;
   await engine.handleTurnAfter(
     { agent: hookAgent(child), turnId, outcome: { kind: "completed" } as never },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   return store.getJob(jobId)!;
@@ -186,7 +187,7 @@ test("240-O R106 D5: an early turn binding a persisted spawning attempt restores
     engine2 = restartedEngine(harness, store2);
     await engine2.handleTurnAfter(
       { agent: hookAgent(child), turnId, outcome: { kind: "completed" } as never },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const ended = store2.getJob(spawning.jobId)!;

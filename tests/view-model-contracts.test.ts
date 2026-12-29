@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { clearBreaker, getSnapshot, statusUpdates } from "../shared/contracts.ts";

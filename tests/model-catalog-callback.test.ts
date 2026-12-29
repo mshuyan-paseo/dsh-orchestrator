@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import { ModelCatalogCache } from "../server/models.ts";
 
 /**

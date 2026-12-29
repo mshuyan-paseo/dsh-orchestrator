@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server.ts";
 import { buildOrchestratorPrompt } from "../server/prompt.ts";

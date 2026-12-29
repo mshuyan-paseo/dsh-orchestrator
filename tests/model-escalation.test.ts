@@ -13,6 +13,7 @@ import { StateStore, type JobPhase, type ManagedJob } from "../server/state-stor
 import { SnapshotSchema } from "../shared/contracts.ts";
 import { DEFAULT_SETTINGS, SCHEDULING_DISPATCH_DEFAULT_SEMANTICS, SCHEDULING_THINKING_TIERS } from "../shared/settings.ts";
 import { waitFor, createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const DS_NEW = "deepseek-v4.1-flash-1214";
 const DS_NEXT = "deepseek-v5.0-pro-20270101";
@@ -98,7 +99,7 @@ async function triggerTurn(
   child.activeTurn = null;
   await engine.handleTurnAfter(
     { agent: hookAgent(child), turnId, outcome: outcome as never },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   return store.getJob(jobId)!;

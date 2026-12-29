@@ -1,11 +1,11 @@
-import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { cleanupStalePatchFiles, defaultPatchDir } from "./server/dsh-patch.ts";
 import { exportSuppliersToLocalDsh, importSuppliersFromLocalDsh } from "./server/dsh-sync.ts";
 import { createDshAclSkillCleanupScheduler, type DshAclSkillCleanupScheduler } from "./server/dsh-temp-cleanup.ts";
 import { DshOrchestrator } from "./server/engine.ts";
-import { LocalDaemonClient } from "./server/local-daemon.ts";
+import { requireServicePaseo, ServicePaseoAdapter, type ServicePaseoClient } from "./server/service-paseo-adapter.ts";
+import type { PaseoApi } from "./server/paseo-types.ts";
 import { createManagedDshProvider } from "./server/managed-provider.ts";
 import { fetchUpstreamModels } from "./server/model-fetcher.ts";
 import { MANAGED_DSH_PROVIDER_ID, ModelCatalogCache, parseDshModelEntry, summarizeAvailableModels } from "./server/models.ts";
@@ -43,7 +43,7 @@ import { orchestratorSettings, SCHEDULING_DISPATCH_DEFAULT_SEMANTICS, SCHEDULING
 import { resolveRedactedHeaders, sameUrlOrigin } from "./shared/suppliers.ts";
 
 export interface ServerContributionOptions {
-  createDaemonClient?: () => Pick<LocalDaemonClient, "switchAgentModelInPlace" | "withPaseoApi" | "dispose">;
+  createDaemonClient?: () => ServicePaseoClient;
   supplierStore?: SupplierStore;
   /** Test injection point for the durable state store (fault-injected fs doubles, dispatch 140-A). */
   stateStore?: StateStore;
@@ -96,7 +96,9 @@ export function createServerContribution(options?: ServerContributionOptions) {
         void pruneStaleBreakersBestEffort(activeIds);
       },
     });
-    const daemon = options?.createDaemonClient?.() ?? new LocalDaemonClient();
+    // R224 S-A5: Wave 2B requires the real host-provided server.paseo; fail closed at the entry
+    // when it is missing or unusable instead of falling back to a self-managed connection layer.
+    const daemon = options?.createDaemonClient?.() ?? new ServicePaseoAdapter(requireServicePaseo(server));
     const proxy = new LocalUpstreamProxy();
     const healthProbe = new SupplierHealthProbe({
       supplierStore,

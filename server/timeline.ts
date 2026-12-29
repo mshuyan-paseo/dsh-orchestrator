@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.ts";
 
 export interface TimelineLikeEntry {
   turnId?: string | null;
@@ -277,7 +277,7 @@ export interface TimelinePageOptionsLike {
 }
 
 /**
- * Narrow structural view of the runtime-injected timeline handle. `@getpaseo/client@0.22.4`
+ * Narrow structural view of the runtime-injected timeline handle. `@getpaseo/client@0.23.0`
  * (our compile-time dependency in Wave 2A) has no `pages` declaration; 0.23.0 hosts inject the
  * async-iterable `pages()` method at runtime. Keeping this explicit optional shape avoids `any`
  * while compiling cleanly against the pinned 0.22.4 TypeScript types.
@@ -869,7 +869,16 @@ export async function inspectAttemptTimeline(paseo: PaseoApi, childAgentId: stri
   const turnId = sliced.resolvedTurnId ?? options?.explicitTurnId ?? null;
   const truncated = collection.truncated;
   const hasNormalAssistant = scoped.some((entry) => isNormalAssistantItem(entry.item));
-  const hasRunningToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running");
+  // R224 S4: when an extreme row trips the byte budget (e.g. a ~200KB tool row) and the anchor
+  // is trimmed away, `scoped` can be empty even though the newest retained raw tail still ends
+  // with a running tool call. In that case inspect the retained raw tail conservatively so the
+  // turn is never misjudged "completed" while the latest visible tool call is still running.
+  const rawTailRunningToolCall =
+    truncated && scoped.length === 0
+      ? rawEntries.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running")
+      : false;
+  const hasRunningToolCall =
+    scoped.some((entry) => entry.item?.type === "tool_call" && entry.item.status === "running") || rawTailRunningToolCall;
   const hasNonUserItem = scoped.some((entry) => entry.item && entry.item.type !== "user_message");
   const hasFailedToolCall = scoped.some((entry) => entry.item?.type === "tool_call" && (entry.item.status === "failed" || entry.item.status === "canceled"));
   // A failed/canceled tool call self-heals when a normal assistant reply OR a later completed

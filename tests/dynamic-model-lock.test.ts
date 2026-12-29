@@ -5,6 +5,7 @@ import { buildDispatchToolDescription, buildFollowupToolDescription, buildOrches
 import { DEFAULT_SETTINGS, orchestratorSettingsSchema } from "../shared/settings.ts";
 import * as schedulingSettings from "../shared/settings.ts";
 import { assistantTimeline, createEngineHarness, toolContext, type EngineHarness } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 // 派单 141：调度固定 DeepSeek，只按任务选推理等级。旧 dynamic-model-lock 中“AI 自选模型/
 // 三角色推荐”的断言按新契约改写；手动新建会话的自由选型与最高档默认逻辑仍由本文件保护。
@@ -46,7 +47,7 @@ async function dispatchAndComplete(harness: EngineHarness, input: DispatchInput)
   child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
   await harness.engine.handleTurnAfter(
     { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   assert.equal(harness.store.getJob(jobId)?.phase.kind, "terminal");
@@ -193,7 +194,7 @@ test("followupJob only adjusts reasoning level on the fixed DeepSeek model and k
     child.timeline = assistantTimeline(running.phase.kind === "running" ? running.phase.activeAttempt.promptMessageId : "", "done-2");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-2", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     child.status = "idle";

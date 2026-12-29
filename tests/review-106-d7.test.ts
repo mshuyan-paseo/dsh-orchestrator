@@ -37,7 +37,7 @@ test("240-O R106 D7: package.json version is stable semver >= 0.9.13 and strictl
   const pluginVersion = /PLUGIN_VERSION\s*=\s*["']([^"']+)["']/.exec(versionTs)?.[1];
   assert.equal(pluginVersion, version, "shared/version.ts PLUGIN_VERSION must match package.json.version");
   assert.ok(manifest.description.startsWith(`v${version} · `), `paseo-plugin.json.description must start with "v${version} · "`);
-  assert.equal(manifest.requirements.paseo, ">=0.22.4");
+  assert.equal(manifest.requirements.paseo, ">=0.23.0");
 });
 
 test("240-O R106 D7: REQUIREMENTS header reflects v0.9.14 while historical records are preserved and the usage windows note is platform-accurate", async () => {

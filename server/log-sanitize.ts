@@ -263,6 +263,27 @@ export function sanitizeLogText(text: unknown, cap = 200): string {
   });
 }
 
+// R224 S-A5: redactAndCapLog used to live in the shared local-daemon-connection template and
+// was also consumed by the retired SDK logger injection. The connection module is gone; this
+// public sanitizer (declared in package.json paseoGates.sanitizers) stays here with unchanged
+// behavior: fold newlines, redact via the shared master (mode home, credentials `<REDACTED>`),
+// count the `…[truncated]` marker within maxLen, default 800.
+const TRUNCATION_MARKER = "…[truncated]";
+
+export function redactAndCapLog(value: unknown, maxLen = 800, homeDir?: string): string {
+  let text = value instanceof Error ? (value.stack ?? value.message) : String(value);
+  text = text.replace(/\r\n/g, "\n").replace(/[\r\n]+/g, " ");
+  return redactPrivateText(text, {
+    mode: "home",
+    homeDirs: [homeDir ?? homedir()],
+    homePlaceholder: "~",
+    credentialPlaceholder: "<REDACTED>",
+    redactEmails: true,
+    maxLength: maxLen,
+    truncationMarker: TRUNCATION_MARKER,
+  });
+}
+
 export interface FailureThrottle {
   /** Returns true when this failure should be logged (1st, then every 10th). */
   next(): boolean;

@@ -8,6 +8,7 @@ import { ModelCatalogCache } from "../server/models.ts";
 import { StateStore } from "../server/state-store.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
 import { FakeDaemon, FakePaseo, assistantTimeline, toolContext } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const TARGET_MODEL = DEFAULT_TARGET_MODEL;
 const MAX_INFLIGHT = 6;
@@ -258,7 +259,7 @@ test("engine invariants across 240 seeded interleaved dispatch/followup/failover
               trace.push(`step ${step}: handleTurnAfter 429(${targetJob.jobId}, failSwitch=${daemon.failSwitch})`);
               const p = engine.handleTurnAfter(
                 { agent: hookAgent(childId, targetJob.jobId), turnId: tid, outcome: { kind: "failed", error: { message: "429 rate limit exceeded" } } },
-                { paseo: paseo.asApi(), signal: new AbortController().signal },
+                { paseo: paseo.asApi(), signal: new AbortController().signal, ...TEST_HOOK_CALLER },
                 DEFAULT_SETTINGS,
               );
               pendingOps.push(p);
@@ -269,7 +270,7 @@ test("engine invariants across 240 seeded interleaved dispatch/followup/failover
               trace.push(`step ${step}: handleTurnAfter completed(${targetJob.jobId})`);
               const p = engine.handleTurnAfter(
                 { agent: hookAgent(childId, targetJob.jobId), turnId: tid, outcome: { kind: "completed" } },
-                { paseo: paseo.asApi(), signal: new AbortController().signal },
+                { paseo: paseo.asApi(), signal: new AbortController().signal, ...TEST_HOOK_CALLER },
                 DEFAULT_SETTINGS,
               );
               pendingOps.push(p);

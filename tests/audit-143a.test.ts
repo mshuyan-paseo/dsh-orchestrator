@@ -10,6 +10,7 @@ import { StateStore } from "../server/state-store.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { compatForPreset } from "../shared/suppliers.ts";
 import { assistantTimeline, createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const DS_OLD = "deepseek-v4.1-flash-1017";
 const DS_NEW = "deepseek-v4.1-flash-1214";
@@ -51,7 +52,7 @@ async function dispatchAndComplete(harness: EngineHarness, input: { title: strin
   child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
   await harness.engine.handleTurnAfter(
     { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   assert.equal(harness.store.getJob(jobId)?.phase.kind, "terminal");
@@ -188,7 +189,7 @@ test("DSH02: 既有 DeepSeek 任务额度失败切源时原型号下架——终
     ];
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-quota", outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -319,7 +320,7 @@ test("DSH06: 真实 SupplierStore 仅非推理 DeepSeek 时派发返回值/任�
     child.timeline = assistantTimeline(job.phase.activeAttempt.promptMessageId, "done");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-nonthinking", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     assert.equal(harness.store.getJob(dispatched.jobId)?.phase.kind, "terminal");

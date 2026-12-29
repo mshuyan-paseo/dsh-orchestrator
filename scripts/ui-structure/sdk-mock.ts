@@ -1,9 +1,10 @@
 /**
  * @getpaseo/plugin root-entry stand-in — canonical-v3 G2 core (v3-r2).
  *
- * PROVENANCE: behavior mirrors @getpaseo/plugin@0.20.3 dist/{rpc,settings,attachments,icons}.js
+ * PROVENANCE: behavior mirrors @getpaseo/plugin@0.23.0 dist/{rpc,settings,attachments,icons}.js
+ * and the root re-export of DirectoryFieldValueSchema from @getpaseo/protocol/provider-config.
  * VERBATIM (the root entry's dist JS is a real implementation, not a stub). The export
- * surface is exactly the 9 runtime value exports of dist/index.d.ts; `definePlugin`
+ * surface is exactly the 10 runtime value exports of @getpaseo/plugin@0.23.0; `definePlugin`
  * (present in earlier drafts) does NOT exist in SDK 0.20.3 and was removed.
  * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
  */
@@ -105,3 +106,9 @@ export function findSvgIconProblem(svg: string): string | null {
   }
   return null;
 }
+
+// --- @getpaseo/protocol/provider-config.js (re-exported by plugin root, 0.23.0) ---
+export const DirectoryFieldValueSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("managed") }),
+  z.object({ mode: z.literal("custom"), path: z.string().trim().min(1) }),
+]);

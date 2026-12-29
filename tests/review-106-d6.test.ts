@@ -5,6 +5,7 @@ import { DshOrchestrator } from "../server/engine.ts";
 import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type JobPhase, type ManagedJob } from "../server/state-store.ts";
 import { createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 /** 240-O R106 D6：升级重试成功后，被替换且从未运行的旧任务持久标记 replacedBy 并拒绝 followup。 */
 
@@ -52,7 +53,7 @@ async function triggerCompletedTurn(harness: EngineHarness, jobId: string): Prom
   child.activeTurn = null;
   await harness.engine.handleTurnAfter(
     { agent: hookAgent(child), turnId, outcome: { kind: "completed" } as never },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   return harness.store.getJob(jobId)!;

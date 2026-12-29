@@ -1,5 +1,5 @@
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "../server/paseo-types.ts";
+import type { PluginHookContext, PluginNotifications } from "@getpaseo/plugin/server";
 import { accessSync, constants } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,6 +11,21 @@ import { StateStore, type ManagedJob } from "../server/state-store.ts";
 import type { SupplierStore } from "../server/supplier-store.ts";
 import type { TimelineLikeEntry } from "../server/timeline.ts";
 import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, type OrchestratorSettingsValues } from "../shared/settings.ts";
+
+// R224 D-A8: @getpaseo/plugin@0.23.0 PluginHookContext requires the calling account + origin.
+// Shared fixtures keep all 49 hook callsites honest without weakening their assertions.
+export const TEST_HOOK_ACCOUNT = {
+  id: "test-account",
+  service: false,
+  label: "Test Account",
+  permissions: ["daemon.manage"],
+  metadata: {},
+} as const satisfies PluginHookContext["account"];
+export const TEST_HOOK_ORIGIN = {
+  sessionId: "test-session",
+  transport: "local_ipc",
+} as const satisfies PluginHookContext["origin"];
+export const TEST_HOOK_CALLER = { account: TEST_HOOK_ACCOUNT, origin: TEST_HOOK_ORIGIN } as const;
 
 /**
  * Reads one route's profile from a dsh >= 0.3.0 per-session overlay: the plugin inserts one

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { AddressInfo } from "node:net";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import { buildChildPrompt, DshOrchestrator } from "../server/engine.ts";
 import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { ModelCatalogCache } from "../server/models.ts";
@@ -23,6 +23,7 @@ import {
   type EngineHarness,
   type FakeAgentState,
 } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const TARGET_MODEL = DEFAULT_TARGET_MODEL;
 
@@ -267,7 +268,7 @@ test("a 429 turn failure trips the source, switches model in place and retries t
         turnId: "turn-2",
         outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } },
       },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -394,7 +395,7 @@ test("terminal write-ahead failure rolls the job back and a later reconcile comp
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const rolledBack = harness.store.getJob(jobId)!;
@@ -497,7 +498,7 @@ test("completion delivers one idempotent notification and followup reuses the sa
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const completed = harness.store.getJob(jobId)!;
@@ -534,7 +535,7 @@ test("a late turn event from the replaced child cannot settle the new child", as
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(oldChild), turnId: "late-turn", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const current = harness.store.getJob(dispatched.jobId)!;
@@ -571,7 +572,7 @@ test("an early turn event during spawn is re-checked after binding and can compl
     });
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -828,7 +829,7 @@ test("real LocalUpstreamProxy routes the post-failover request to the second sup
     const child = harness.paseo.agents.get(childId)!;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-x", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     assert.equal(tp1Hits, 0);
@@ -873,7 +874,7 @@ test("buildSnapshot and failover fall back to LKG cache when forceRefresh times 
     const child = paseo.agents.get(childId)!;
     await engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-lkg", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: api, signal: new AbortController().signal },
+      { paseo: api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       DEFAULT_SETTINGS,
     );
 
@@ -1373,7 +1374,7 @@ test("notification retry prefers a fresh withPaseoApi handle and stays silent wh
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: staleApi, signal: new AbortController().signal },
+      { paseo: staleApi, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const terminal = harness.store.getJob(jobId)!;
@@ -1426,7 +1427,7 @@ test("exhausted local notification backoff yields a stable attempts-free recover
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: failingApi, signal: new AbortController().signal },
+      { paseo: failingApi, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     assert.equal(failingSends, 1);
@@ -1993,7 +1994,7 @@ test("429 failover keeps the job's pinned model and thinking instead of the sett
     const child = harness.paseo.agents.get(childId)!;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-2", outcome: { kind: "failed", error: { message: "429 rate limit exceeded" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const updated = harness.store.getJob(dispatched.jobId)!;
@@ -2063,7 +2064,7 @@ async function completedFlashJob(harness: EngineHarness, thinking: "high" | "max
   child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
   await harness.engine.handleTurnAfter(
     { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   assert.equal(harness.store.getJob(jobId)?.phase.kind, "terminal");
@@ -2320,7 +2321,7 @@ test("followup first hop resets triedModelIds so a recovered source is failover-
     child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     child.status = "idle";
@@ -2344,7 +2345,7 @@ test("followup first hop resets triedModelIds so a recovered source is failover-
     child.timeline = assistantTimeline(running1.phase.kind === "running" ? running1.phase.activeAttempt.promptMessageId : "", "done-2");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-2", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     child.status = "idle";
@@ -2360,7 +2361,7 @@ test("followup first hop resets triedModelIds so a recovered source is failover-
     const running2 = harness.store.getJob(jobId)!;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-3", outcome: { kind: "failed", error: { message: "429 rate limit exceeded" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const final = harness.store.getJob(jobId)!;
@@ -2619,9 +2620,11 @@ test("background recovery budget expiry during replacement spawn keeps spawning 
     await reconciling;
 
     // The job must stay tracked as spawning with a short recheck — never canceling/terminal.
+    // R224: the write-ahead spawning phase already carried recheckAt; after the recovery budget
+    // aborts, no stale post-abort mutation (e.g. lastError) is committed.
     const retained = harness.store.getJob(jobId)!;
     assert.equal(retained.phase.kind, "spawning");
-    assert.equal(retained.lastError !== null, true);
+    assert.equal(retained.lastError, null, "no stale post-abort commit may mutate the job after the recovery budget expired");
     if (retained.phase.kind === "spawning") {
       assert.ok(typeof retained.phase.recheckAt === "number");
       assert.ok(retained.phase.recheckAt! <= Date.now() + 5_500);
@@ -2649,7 +2652,7 @@ test("background recovery budget expiry during replacement spawn keeps spawning 
   }
 });
 
-test("background recovery budget expiry during resume send retains running state with a recorded error", async () => {
+test("background recovery budget expiry during resume send leaves the persisted write-ahead running state untouched without a stale commit", async () => {
   const harness = await createEngineHarness();
   const controller = new AbortController();
   try {
@@ -2693,10 +2696,11 @@ test("background recovery budget expiry during resume send retains running state
     controller.abort();
     await reconciling;
 
-    // Write-ahead running state survives with the error recorded — not a silent fake success.
+    // R224: the write-ahead running state (new supplier, pendingTimelineCheck, recheckAt) survives
+    // untouched. The abort handler must not commit a stale lastError or any other post-abort mutation.
     const retained = harness.store.getJob(jobId)!;
     assert.equal(retained.phase.kind, "running");
-    assert.equal(retained.lastError !== null, true);
+    assert.equal(retained.lastError, null, "no stale post-abort commit may record an error after the recovery budget expired");
     if (retained.phase.kind === "running") {
       assert.equal(retained.phase.runtime.supplier, "tp2");
       assert.equal(retained.phase.pendingTimelineCheck, true);
@@ -2745,7 +2749,7 @@ test("notification retry entering the job lock with an aborted signal consumes n
     child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: staleApi, signal: new AbortController().signal },
+      { paseo: staleApi, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const terminal = harness.store.getJob(jobId)!;
@@ -2789,7 +2793,7 @@ test("clearTransientStateForReset disarms notify timers and re-exposes pending n
     child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "finished");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: staleApi, signal: new AbortController().signal },
+      { paseo: staleApi, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     // The armed local retry timer shields the job from the recovery signature.
@@ -2869,7 +2873,7 @@ test("resetEpoch: a failover suspended on the in-place switch never resurrects t
         turnId: "turn-1",
         outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } },
       },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     await waitFor(() => switchStarted);
@@ -2951,7 +2955,7 @@ test("a turn ending on a failed tool call without a final reply settles as faile
     ];
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const settled = harness.store.getJob(jobId)!;
@@ -2995,7 +2999,7 @@ test("resetEpoch: handleTurnAfter suspended on timeline inspection never resurre
 
     const turnPromise = harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     await waitFor(() => timelineStarted);
@@ -3159,7 +3163,7 @@ test("an early turn recorded during spawn is discarded on cancel-terminate; a re
     const earlyAgent = paseo.addAgent({ id: "early-child", status: "idle", metadata: { "dsh-orchestrator.jobId": "job-reused" } });
     await engine.handleTurnAfter(
       { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
-      { paseo: api, signal: new AbortController().signal },
+      { paseo: api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       DEFAULT_SETTINGS,
     );
 
@@ -3217,7 +3221,7 @@ test("clearTransientStateForReset discards pending early-turn records: a post-re
     const earlyAgent = paseo.addAgent({ id: "early-child", status: "idle", metadata: { "dsh-orchestrator.jobId": "job-reused" } });
     await engine.handleTurnAfter(
       { agent: hookAgent(earlyAgent), turnId: "early-turn", outcome: { kind: "completed" } },
-      { paseo: api, signal: new AbortController().signal },
+      { paseo: api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       DEFAULT_SETTINGS,
     );
 
@@ -3275,7 +3279,7 @@ test("a #resolveDirectory throw during replacement spawn never leaks #spawning: 
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -3380,7 +3384,7 @@ test("E1 failover keeps full followup execution prompt across both in-place resu
     );
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(firstChild), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     firstChild.status = "idle";
@@ -3400,7 +3404,7 @@ test("E1 failover keeps full followup execution prompt across both in-place resu
     );
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(firstChild), turnId: "turn-2", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     firstChild.status = "idle";
@@ -3416,7 +3420,7 @@ test("E1 failover keeps full followup execution prompt across both in-place resu
     const sendsBeforeResume = harness.paseo.sends.length;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(firstChild), turnId: "turn-3", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const resumeSend = harness.paseo.sends.slice(sendsBeforeResume).find((entry) => entry.agentId === firstChildId);
@@ -3430,7 +3434,7 @@ test("E1 failover keeps full followup execution prompt across both in-place resu
     const createdBeforeReplacement = harness.paseo.created.length;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(firstChild), turnId: "turn-4", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const replacementCreated = harness.paseo.created[createdBeforeReplacement];
@@ -3515,7 +3519,7 @@ test("E2 followup only consumes firstHop reset on actual bind success: second-ho
     harness.daemon.failSwitch = false;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child3), turnId: "turn-e2-3", outcome: { kind: "failed", error: { message: "429 too many requests" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const failedOver = harness.store.getJob("e2-job")!;
@@ -3730,7 +3734,7 @@ test("DSH-01: upstream_proxy_error 502 ETIMEDOUT short-cools tp1 (no monthly loc
         turnId: "turn-502",
         outcome: { kind: "failed", error: { message: errText } },
       },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 

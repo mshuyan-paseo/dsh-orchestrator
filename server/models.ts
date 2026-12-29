@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.ts";
 import type { AvailableModel } from "../shared/contracts.ts";
 import { DEFAULT_TARGET_MODEL, LEGACY_MANUAL_DEFAULT_MODEL, MODEL_THINKING_ORDER } from "../shared/settings.ts";
 import { compareDeepSeekModelNames, isDeepSeekModelName, isQwenMaxModelName } from "../shared/suppliers.ts";

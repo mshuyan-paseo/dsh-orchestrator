@@ -103,6 +103,10 @@ export type JobPhase =
       priorTurnIds: string[];
       pendingTimelineCheck: boolean;
       recheckAt: number | null;
+      /** R224 S4: first observation time of a truncated tail that still shows a running tool call. */
+      truncatedRunningSince?: number | null;
+      /** R224 S4: number of conservative pending rechecks recorded for that truncated running tail. */
+      truncatedRunningRechecks?: number;
     }
   | { kind: "canceling"; childAgentId: string | null; runtime: RuntimeBinding | null; pendingArchiveChildIds: string[]; recheckAt: number | null }
   | {
@@ -344,6 +348,8 @@ function asPhase(raw: unknown, updatedAt: number): JobPhase | null {
       resumeMessageId: asOptionalString(record.resumeMessageId), afterSeq: asOptionalNumber(record.afterSeq),
       priorTurnIds: asStringArray(record.priorTurnIds),
       pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
+      truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),
+      truncatedRunningRechecks: Math.max(0, Math.floor(asNumber(record.truncatedRunningRechecks, 0))),
     };
   }
   if (record.kind === "canceling") {
@@ -437,6 +443,8 @@ function legacyPhase(record: RawRecord, updatedAt: number): JobPhase | null {
       kind: "running", runtime, activeAttempt: attempt, resumeMessageId: asString(resume.messageId) || null,
       afterSeq: asOptionalNumber(resume.preSwitchSeq), priorTurnIds,
       pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
+      truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),
+      truncatedRunningRechecks: Math.max(0, Math.floor(asNumber(record.truncatedRunningRechecks, 0))),
     };
   }
 
@@ -446,6 +454,8 @@ function legacyPhase(record: RawRecord, updatedAt: number): JobPhase | null {
     resumeMessageId: asOptionalString(record.resumeMessageId), afterSeq: asOptionalNumber(record.resumeAfterSeq),
     priorTurnIds: asStringArray(record.resumeFailedTurnIds),
     pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
+    truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),
+    truncatedRunningRechecks: Math.max(0, Math.floor(asNumber(record.truncatedRunningRechecks, 0))),
   };
 }
 

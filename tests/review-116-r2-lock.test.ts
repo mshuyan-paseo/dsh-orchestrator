@@ -6,6 +6,7 @@ import type { DispatchInput, DispatchResult, FollowupResult } from "../server/en
 import type { RawProviderModel } from "../server/models.ts";
 import type { JobPhase, ManagedJob } from "../server/state-store.ts";
 import { createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const DS_NEW = "deepseek-v4.1-flash-1214";
 const QWEN_NEW = "qwen4-max";
@@ -50,7 +51,7 @@ async function triggerCompletedTurn(harness: EngineHarness, jobId: string): Prom
   child.activeTurn = null;
   await harness.engine.handleTurnAfter(
     { agent: hookAgent(child), turnId, outcome: { kind: "completed" } as never },
-    { paseo: harness.api, signal: new AbortController().signal },
+    { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
     harness.settings,
   );
   return harness.store.getJob(jobId)!;

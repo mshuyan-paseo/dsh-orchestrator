@@ -12,6 +12,7 @@ import { ModelCatalogCache, type RawProviderModel } from "../server/models.ts";
 import { StateStore, type JobPhase, type ManagedJob } from "../server/state-store.ts";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
 import { createEngineHarness, FakePaseo, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const DS_NEW = "deepseek-v4.1-flash-1214";
 const SK_KEY = "sk-live-AUDITPROBE1234567890";
@@ -102,7 +103,7 @@ test("240-DO-r116 F-02: non-quota runtime/timeline error with sk-/Bearer/URL use
     child.activeTurn = null;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "f02-turn-1", outcome: { kind: "completed" } as never },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -153,7 +154,7 @@ test("240-DO-r116 F-02: quota/rate-limit breaker path redacts breaker.lastError,
     child.activeTurn = null;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "f02-turn-2", outcome: { kind: "completed" } as never },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 

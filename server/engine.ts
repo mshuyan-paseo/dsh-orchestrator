@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.ts";
 import type { AgentToolContext, PluginHookAgent, PluginHookContext, PluginHookRequests, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AvailabilityReason, JobStatus, Snapshot } from "../shared/contracts.ts";
 import { QUOTA_RESET_POLICY } from "../shared/reset-policy.ts";
@@ -13,7 +13,7 @@ import {
 } from "../shared/settings.ts";
 import { isDeepSeekModelName } from "../shared/suppliers.ts";
 import { classifySupplierFailure, classifyTurnFailure, extractRetryAfterMsFromText, isUncertainTransportError, type FailureKind } from "./errors.ts";
-import type { LocalDaemonClient } from "./local-daemon.ts";
+import type { ServicePaseoAdapter } from "./service-paseo-adapter.ts";
 import {
   MANAGED_DSH_PROVIDER_ID,
   filterMatchingCandidates,
@@ -202,7 +202,7 @@ export type FollowupResult =
 export interface EngineDeps {
   store: StateStore;
   catalog: ModelCatalogCache;
-  daemon: Pick<LocalDaemonClient, "switchAgentModelInPlace"> & Partial<Pick<LocalDaemonClient, "withPaseoApi">>;
+      daemon: Pick<ServicePaseoAdapter, "switchAgentModelInPlace"> & Partial<Pick<ServicePaseoAdapter, "withPaseoApi">>;
   supplierStore?: SupplierStore;
   managedProviderId?: string;
   now?: () => number;
@@ -259,6 +259,10 @@ const DEFAULT_RPC_TIMEOUTS: RpcTimeouts = { create: 30_000, send: 15_000, timeli
 const NOTIFY_RETRY_DELAYS: readonly number[] = [5_000, 15_000, 30_000];
 const SAVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000];
 const TURN_RECHECK_MS = 5_000;
+/** R224 S4: bounded conservative pending window for a truncated tail that still shows a running tool call. */
+export const TRUNCATED_RUNNING_PENDING_MAX_MS = 5 * 60_000;
+/** R224 S4: bounded number of conservative pending rechecks for the same truncated running tail. */
+export const TRUNCATED_RUNNING_PENDING_MAX_RECHECKS = 5;
 
 /**
  * R219 D-A9: a truncated timeline slice is never silently presented as "no text summary" nor
@@ -270,6 +274,49 @@ function withTimelineTruncationNotice<T extends { truncated?: boolean; truncatio
   const reason = inspection.truncationReason ?? "budget";
   const notice = `[时间线读取已超出保护上限（${reason}），未覆盖完整回合；以上为已读取到的最新尾部内容，可能缺少较早的助手文本摘要。]`;
   return { ...inspection, summary: inspection.summary ? `${inspection.summary}\n\n${notice}` : notice };
+}
+
+/**
+ * R224 S4: when the bounded pending window for a truncated+running tail is exhausted, close the
+ * turn with an explicit auditable notice instead of polling every interval forever. The parent
+ * still receives the normal completion callback, with this warning appended to its summary.
+ */
+function withTruncatedRunningTimeoutNotice<T extends { truncated?: boolean; truncationReason?: string | null; summary: string }>(
+  inspection: T,
+  details: { since: number; rechecks: number; now: number },
+): T {
+  const base = withTimelineTruncationNotice(inspection);
+  const waitedSeconds = Math.max(0, Math.round((details.now - details.since) / 1000));
+  const notice = `[时间线保护上限：最新尾部工具调用持续显示 running，已等待 ${waitedSeconds} 秒并完成 ${details.rechecks} 次保守重检仍未观察到终态；按有界重检上限收口，请主代理核对工具实际结果后再采用本摘要。]`;
+  return { ...base, summary: base.summary ? `${base.summary}\n\n${notice}` : notice };
+}
+
+/**
+ * Run one timeline read bound to both the plugin-dispose signal and the optional per-call
+ * recovery-budget signal, cleaning up both listeners when the read settles.
+ */
+async function withCombinedAbortSignal<T>(
+  disposeSignal: AbortSignal,
+  callSignal: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (!callSignal || callSignal === disposeSignal) return run(disposeSignal);
+  const controller = new AbortController();
+  const forward = (): void => controller.abort();
+  const cleanup = (): void => {
+    disposeSignal.removeEventListener("abort", forward);
+    callSignal.removeEventListener("abort", forward);
+  };
+  if (disposeSignal.aborted || callSignal.aborted) forward();
+  else {
+    disposeSignal.addEventListener("abort", forward, { once: true });
+    callSignal.addEventListener("abort", forward, { once: true });
+  }
+  try {
+    return await run(controller.signal);
+  } finally {
+    cleanup();
+  }
 }
 const MAX_NOTIFY_ATTEMPTS = 20;
 const MAX_FOLLOWUPS = 3;
@@ -1008,14 +1055,17 @@ export class DshOrchestrator {
 
   async #archiveAgent(paseo: PaseoApi, agentId: string, signal?: AbortSignal): Promise<boolean> {
     if (!agentId) return true;
+    if (this.#disposed || signal?.aborted) return false;
     try {
       const archived = await raceTimeout(paseo.agents.ref(agentId).archive(), 5_000);
       if (archived === null) throw Object.assign(new Error("archive timed out"), { code: "ETIMEDOUT" });
+      if (this.#disposed || signal?.aborted) return false;
       return true;
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) return false;
       try {
         const snapshot = await raceTimeout(paseo.agents.ref(agentId).refresh(), 3_000);
+        if (this.#disposed || signal?.aborted) return false;
         // A timed-out refresh proves nothing: never claim the agent is archived on missing evidence.
         if (snapshot === null) return false;
         return !snapshot.agent || Boolean(snapshot.agent.archivedAt);
@@ -1624,14 +1674,16 @@ export class DshOrchestrator {
       .catch((error) => console.warn(`[dsh-orchestrator] Failed to send user notification: ${sanitizeLogText(errorMessage(error))}`));
   }
 
-  async #deadLetterNotification(job: ManagedJob, pending: { lastError: string | null }, expectedEpoch?: number): Promise<false> {
+  async #deadLetterNotification(job: ManagedJob, pending: { lastError: string | null }, expectedEpoch?: number, signal?: AbortSignal): Promise<false> {
     const phase = job.phase;
     if (phase.kind !== "terminal") return false;
+    if (this.#disposed || signal?.aborted || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
     phase.notificationFailedAt = this.#now();
     phase.notificationError = pending.lastError ? sanitizeStoredErrorText(pending.lastError) : "父代理通知重试次数已达上限";
     phase.notification = null;
     this.#clearNotifyTimer(job.jobId);
     await this.#commitJob(job, "notification dead letter", true, expectedEpoch);
+    if (this.#disposed || signal?.aborted) return false;
     // The parent agent never received the terminal callback: surface the dead letter to the user
     // directly so the task result is not silently lost.
     this.#notifyUser({
@@ -1643,12 +1695,13 @@ export class DshOrchestrator {
     return false;
   }
 
-  async #deliverNotification(job: ManagedJob, paseo: PaseoApi, expectedEpoch?: number): Promise<boolean> {
+  async #deliverNotification(job: ManagedJob, paseo: PaseoApi, expectedEpoch?: number, signal?: AbortSignal): Promise<boolean> {
     const phase = job.phase;
     if (phase.kind !== "terminal" || !phase.notification) return false;
+    if (this.#disposed || signal?.aborted || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
     const pending = phase.notification;
     if (pending.attempts >= MAX_NOTIFY_ATTEMPTS) {
-      return this.#deadLetterNotification(job, { lastError: pending.lastError }, expectedEpoch);
+      return this.#deadLetterNotification(job, { lastError: pending.lastError }, expectedEpoch, signal);
     }
 
     try {
@@ -1662,22 +1715,22 @@ export class DshOrchestrator {
       );
       if (sent === null) throw new Error("notify parent agent timed out");
     } catch (error) {
-      if (this.#disposed || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
+      if (this.#disposed || signal?.aborted || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
       pending.attempts += 1;
       pending.lastAttemptAt = this.#now();
       pending.lastError = errorMessage(error);
       if (pending.attempts >= MAX_NOTIFY_ATTEMPTS) {
-        return this.#deadLetterNotification(job, { lastError: pending.lastError }, expectedEpoch);
+        return this.#deadLetterNotification(job, { lastError: pending.lastError }, expectedEpoch, signal);
       }
       await this.#commitJob(job, "notification retry", false, expectedEpoch);
       const delay = this.#notifyRetryDelays[pending.attempts - 1];
-      if (delay !== undefined && !this.#disposed && (expectedEpoch === undefined || expectedEpoch === this.#resetEpoch)) {
+      if (delay !== undefined && !this.#disposed && !signal?.aborted && (expectedEpoch === undefined || expectedEpoch === this.#resetEpoch)) {
         this.#scheduleNotificationRetry(job.jobId, delay, paseo, expectedEpoch);
       }
       return false;
     }
 
-    if (this.#disposed || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
+    if (this.#disposed || signal?.aborted || (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch)) return false;
     phase.notification = null;
     this.#clearNotifyTimer(job.jobId);
     await this.#commitJob(job, "notification delivered", true, expectedEpoch);
@@ -1700,7 +1753,7 @@ export class DshOrchestrator {
           if (this.#disposed || signal?.aborted || epoch !== this.#resetEpoch) return;
           const job = this.#store.getJob(jobId);
           if (!job || job.phase.kind !== "terminal" || !job.phase.notification) return;
-          await this.#deliverNotification(job, activePaseo, epoch);
+          await this.#deliverNotification(job, activePaseo, epoch, signal);
         });
       };
 
@@ -1747,9 +1800,11 @@ export class DshOrchestrator {
     beforeSave?: () => void;
     /** Epoch captured by the calling long-running coroutine; a reset invalidates this transition. */
     expectedEpoch?: number;
+    /** R224: per-call recovery budget. Abort before the durable transition skips all stale commits/notifications. */
+    signal?: AbortSignal;
   }): Promise<{ ok: boolean; delivered: boolean }> {
     const job = params.job;
-    if (this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch)) {
+    if (this.#disposed || params.signal?.aborted || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch)) {
       return { ok: false, delivered: false };
     }
     if (job.phase.kind === "terminal") return { ok: false, delivered: false };
@@ -1840,6 +1895,7 @@ export class DshOrchestrator {
     // Every supplier for the job's target model is breaker-open and failover found no candidate:
     // the user must know the task stopped even when the parent agent is idle or away. Sent after
     // the durable terminal save so a rolled-back transition can never push a phantom exhaustion.
+    if (params.signal?.aborted) return { ok: true, delivered: false };
     if (params.status === "all_exhausted" && !(params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch)) {
       const modelName = job.targetModel || parseDshModelEntry({ id: currentModelId(job) }).modelName;
       this.#notifyUser({
@@ -1850,7 +1906,8 @@ export class DshOrchestrator {
       });
     }
 
-    const delivered = notification && params.paseo ? await this.#deliverNotification(job, params.paseo, params.expectedEpoch) : false;
+    if (this.#disposed || params.signal?.aborted) return { ok: true, delivered: false };
+    const delivered = notification && params.paseo ? await this.#deliverNotification(job, params.paseo, params.expectedEpoch, params.signal) : false;
     this.#onChanged?.();
     return { ok: true, delivered };
   }
@@ -1863,7 +1920,9 @@ export class DshOrchestrator {
     inspection: Awaited<ReturnType<typeof inspectAttemptTimeline>>;
     reconciled: boolean;
     expectedEpoch?: number;
+    signal?: AbortSignal;
   }): Promise<void> {
+    if (this.#disposed || params.signal?.aborted || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch)) return;
     const now = this.#now();
     const attempt = activeAttemptOf(params.job);
     await this.#terminateJob({
@@ -1871,6 +1930,7 @@ export class DshOrchestrator {
       status: "completed",
       nowMs: now,
       expectedEpoch: params.expectedEpoch,
+      signal: params.signal,
       notification: {
         sourceAgentId: params.childAgentId,
         text: buildCompletionNotificationBody({
@@ -1919,6 +1979,7 @@ export class DshOrchestrator {
     expectedEpoch?: number;
   }): Promise<void> {
     const epoch = params.expectedEpoch ?? this.#resetEpoch;
+    if (this.#disposed || params.signal?.aborted || epoch !== this.#resetEpoch) return;
     if (params.failureKind !== "none" && params.allowFailover) {
       await this.#failover({
         paseo: params.paseo,
@@ -1936,9 +1997,11 @@ export class DshOrchestrator {
         cancelOnAbort: params.cancelOnAbort,
         expectedEpoch: epoch,
       });
+      if (this.#disposed || params.signal?.aborted || epoch !== this.#resetEpoch) return;
       return;
     }
 
+    if (this.#disposed || params.signal?.aborted || epoch !== this.#resetEpoch) return;
     const skipped = params.failureKind === "none"
       ? "非额度任务错误，不触发熔断"
       : params.failureKind === "supplier_unavailable"
@@ -1952,6 +2015,7 @@ export class DshOrchestrator {
       nowMs: this.#now(),
       lastError,
       expectedEpoch: epoch,
+      signal: params.signal,
       notification: {
         sourceAgentId: params.childAgentId,
         text: `[dsh-orchestrator] ${prefix}（${skipped}。任务：${params.job.title} | 供应商：${safeSupplier(params.job)}）：\n${sanitizeDisplayText(params.combinedError)}`,
@@ -1984,6 +2048,8 @@ export class DshOrchestrator {
       priorTurnIds: [...new Set(params.priorTurnIds)],
       pendingTimelineCheck: false,
       recheckAt: null,
+      truncatedRunningSince: null,
+      truncatedRunningRechecks: 0,
     };
     job.attempts = Math.max(job.attempts, attempt.attempt);
     if (params.resetTriedModelIds) {
@@ -2056,6 +2122,7 @@ export class DshOrchestrator {
     const { job, paseo, candidate } = params;
     const epochStale = (): boolean =>
       this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
+    if (params.signal?.aborted && params.cancelOnAbort === false) return "fallback";
     this.#switching.add(job.jobId);
     // Once the daemon confirms the in-place switch, the child really runs this config. A later
     // write-ahead/send rollback must not report the stale pre-switch runtime for that same child.
@@ -2129,6 +2196,12 @@ export class DshOrchestrator {
         // The follow-up counters/prompt land in the same durable write as the running phase.
         applyFollowupUpdate(job, params.followupUpdate);
         job.updatedAt = commitNow;
+        if (params.cancelOnAbort === false && job.phase.kind === "running") {
+          // R224: background recovery records the pending check in the write-ahead state itself,
+          // so a budget abort during the send needs no post-abort stale commit to stay recoverable.
+          job.phase.pendingTimelineCheck = true;
+          job.phase.recheckAt = commitNow + TURN_RECHECK_MS;
+        }
         this.#store.upsertJob(job);
         return { kind: "committed" as const, before: snapshot, now: commitNow };
       });
@@ -2154,6 +2227,7 @@ export class DshOrchestrator {
         throw error;
       }
 
+      if (params.signal?.aborted && params.cancelOnAbort === false) return "resumed";
       try {
         const sent = await raceTimeout(
           paseo.agents.ref(params.childAgentId).send(params.messageText, {
@@ -2168,16 +2242,10 @@ export class DshOrchestrator {
         if (epochStale()) return "resumed";
         if (params.signal?.aborted) {
           if (params.cancelOnAbort === false) {
-            // Background recovery budget expired after the write-ahead: the send may or may not
-            // have landed. Keep the running phase, record the error, and let the next reconcile
-            // settle it — never pretend the send succeeded without a trace.
-            job.lastError = errorMessage(error);
-            job.updatedAt = this.#now();
-            if (job.phase.kind === "running") {
-              job.phase.pendingTimelineCheck = true;
-              job.phase.recheckAt = this.#now() + TURN_RECHECK_MS;
-            }
-            await this.#commitJob(job, "resume uncertain send retained (recovery budget)", true, params.expectedEpoch);
+            // R224: the recovery budget expired after the write-ahead. Do NOT mutate or commit
+            // stale state after the abort: the persisted running phase (with pendingTimelineCheck
+            // and recheckAt armed in the write-ahead above) is left for the next recovery pass.
+            return "resumed";
           }
           return "resumed";
         }
@@ -2241,6 +2309,7 @@ export class DshOrchestrator {
     const epochStale = (): boolean =>
       this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
     if (epochStale()) return { ok: false, aborted: true, error: "reset" };
+    if (params.signal?.aborted && params.cancelOnAbort === false) return { ok: false, aborted: true, error: "recovery budget expired" };
     let before!: JobRollback;
     let now = 0;
     let spec!: AttemptSpec;
@@ -2267,7 +2336,9 @@ export class DshOrchestrator {
         attempt: attemptSpec,
         replacingChildId: params.failedChildAgentId || undefined,
         reason: params.reason,
-        recheckAt: null,
+        // R224: background recovery arms a short recheck in the write-ahead state itself, so a
+        // budget abort during directory/spawn needs no post-abort stale commit to be recoverable.
+        recheckAt: params.cancelOnAbort === false ? commitNow + TURN_RECHECK_MS : null,
       };
       job.attempts = attempt;
       applyFollowupUpdate(job, params.followupUpdate);
@@ -2296,11 +2367,13 @@ export class DshOrchestrator {
         this.#store.upsertJob(job);
         return { ok: false, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
       }
-      this.#onChanged?.();
+      if (!(params.signal?.aborted && params.cancelOnAbort === false)) this.#onChanged?.();
+      if (params.signal?.aborted && params.cancelOnAbort === false) return { ok: false, aborted: true, error: "recovery budget expired" };
 
       let useWorkspace = false;
       if (job.workspaceId) {
         const resolved = await this.#resolveDirectory(params.paseo, job.workspaceId);
+        if (params.signal?.aborted && params.cancelOnAbort === false) return { ok: false, aborted: true, error: "recovery budget expired" };
         useWorkspace = resolved.kind === "ok" && sameDirectory(resolved.directory, job.cwd);
       }
 
@@ -2312,6 +2385,11 @@ export class DshOrchestrator {
         this.#store.releaseProbe(candidate.modelId, job.jobId);
         await this.#archiveAgent(params.paseo, handle.id);
         return { ok: false, aborted: true, error: "disposed" };
+      }
+      if (params.signal?.aborted && params.cancelOnAbort === false) {
+        // R224: no stale commit after the recovery budget expired. The child (if it really was
+        // created) is left labelled for the next reconcile pass to bind, never mutated here.
+        return { ok: false, aborted: true, error: "recovery budget expired" };
       }
       const confirmedAt = this.#now();
       this.#applyRunning({
@@ -2360,17 +2438,13 @@ export class DshOrchestrator {
         return { ok: false, aborted: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
       }
       if (params.signal?.aborted) {
-        // Background recovery budget expired mid-spawn: the replacement child may already exist.
-        // Keep the spawning phase with a short recheck so the next reconcile binds or settles it;
-        // turning this into `canceling` would silently drop a possibly-running task.
-        if (job.phase.kind === "spawning") job.phase.recheckAt = this.#now() + 5_000;
-        job.lastError = errorMessage(error);
-        job.updatedAt = this.#now();
-        await this.#commitJob(job, "replacement budget-expired spawn retained", false, params.expectedEpoch);
-        return { ok: false, uncertain: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
+        // R224: background recovery budget expired mid-spawn. Do NOT mutate or commit the job
+        // after the abort: the write-ahead spawning phase already carries the short recheck, and
+        // the next reconcile pass binds or settles a possibly-created child.
+        return { ok: false, aborted: true, error: errorMessage(error), classificationMessage: rawErrorMessage(error) };
       }
       if (isUncertainTransportError(error) || isAbortError(error)) {
-        const found = await this.#findChildAgentByJobId(params.paseo, job.jobId, attempt);
+        const found = await this.#findChildAgentByJobId(params.paseo, job.jobId, attempt, params.signal);
         if (epochStale()) return { ok: false, aborted: true, error: "reset" };
         if (found.foundId) {
           const confirmedAt = this.#now();
@@ -2448,6 +2522,7 @@ export class DshOrchestrator {
     );
     await this.#persistSafe(this.#now(), "supplier tripped");
     if (epochStale()) return;
+    if (params.signal?.aborted && params.cancelOnAbort === false) return;
 
     const refreshed = await this.#fetchCatalog(params.paseo, { cwd: params.job.cwd, forceRefresh: true, signal: params.signal });
     if (epochStale()) return;
@@ -2484,6 +2559,7 @@ export class DshOrchestrator {
         notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 当前供应商失败后，${reason}，未能完成自动切源（任务：${params.job.title} | 当前供应商：${safeSupplier(params.job)}）。\n最近报错：${sanitizeDisplayText(params.combinedError)}\n请检查 DSH 配置或改由你（主 Agent）直接处理。` },
         paseo: params.paseo,
         expectedEpoch: epoch,
+        signal: params.signal,
       });
       return;
     }
@@ -2495,7 +2571,7 @@ export class DshOrchestrator {
       if (epochStale()) return;
       if (params.signal?.aborted && params.cancelOnAbort === false) return;
       const picked = await this.#pickCandidate(candidates, excluded, params.job.jobId);
-      if (epochStale()) {
+      if (epochStale() || (params.signal?.aborted && params.cancelOnAbort === false)) {
         if (picked) this.#store.releaseProbe(picked.candidate.modelId, params.job.jobId);
         return;
       }
@@ -2506,6 +2582,7 @@ export class DshOrchestrator {
           notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] ${exhausted.message}\n任务：${params.job.title}\n最近报错：${latestError}` },
           paseo: params.paseo,
           expectedEpoch: epoch,
+          signal: params.signal,
         });
         return;
       }
@@ -2558,12 +2635,14 @@ export class DshOrchestrator {
           notification: { sourceAgentId: params.failedChildAgentId, text: `[dsh-orchestrator] 已将供应商切换至 ${sanitizePromptConfigText(picked.candidate.supplier)}，但续跑失败（任务：${params.job.title}）：\n${sanitizeDisplayText(latestError)}\n请改由你（主 Agent）直接处理。` },
           paseo: params.paseo,
           expectedEpoch: epoch,
+          signal: params.signal,
         });
         return;
       }
       this.#recordFailure(picked.candidate, kind, classificationText, this.#now());
       await this.#persistSafe(this.#now(), "immediate failover breaker");
       if (epochStale()) return;
+      if (params.signal?.aborted && params.cancelOnAbort === false) return;
       this.#onChanged?.();
     }
   }
@@ -3175,11 +3254,29 @@ ${reason}
           }
           // R219 R2 S2: a truncated slice whose tail still has a running tool call is NOT proven
           // complete; fall through to the existing pending-timeline recheck below.
-          const phase = job.phase;
-          phase.pendingTimelineCheck = true;
-          phase.recheckAt = now + TURN_RECHECK_MS;
-          job.updatedAt = now;
-          await this.#commitJob(job, "turn deferred on empty timeline slice", true, epoch);
+          // R224 S4: bound the conservative pending rechecks so a tool stuck in `running` can
+          // never poll forever; after the explicit window close with an auditable warning notice.
+          const observation = this.#noteTruncatedRunningObservation(job, now);
+          if (observation.exhausted) {
+            await this.#settleCompletedTurn({
+              job,
+              paseo: context.paseo,
+              childAgentId: payload.agent.id,
+              inspection: withTruncatedRunningTimeoutNotice(inspection, { since: observation.since, rechecks: observation.rechecks, now }),
+              reconciled: false,
+              expectedEpoch: epoch,
+            });
+            return;
+          }
+          await this.#armTruncatedRunningPending(
+            job,
+            now,
+            now + TURN_RECHECK_MS,
+            observation,
+            "turn deferred on empty timeline slice",
+            undefined,
+            epoch,
+          );
           return;
         }
         await this.#settleCompletedTurn({
@@ -3405,7 +3502,7 @@ ${reason}
    * Abnormal termination (disposed, RPC error/timeout, repeated/empty cursor, page cap)
    * reports scanComplete:false while still returning the best match found so far.
    */
-  async #findChildAgentByJobId(paseo: PaseoApi, jobId: string, attempt?: number): Promise<{ foundId: string | null; scanComplete: boolean }> {
+  async #findChildAgentByJobId(paseo: PaseoApi, jobId: string, attempt?: number, signal?: AbortSignal): Promise<{ foundId: string | null; scanComplete: boolean }> {
     if (typeof paseo.agents.list !== "function") return { foundId: null, scanComplete: false };
     const expectedAttempt = attempt !== undefined ? String(attempt) : null;
     const scan = async (labels: Record<string, string>) => {
@@ -3414,7 +3511,7 @@ ${reason}
       let bestId: string | null = null;
       let bestUpdatedAt = -1;
       for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-        if (this.#disposed) return { foundId: bestId, scanComplete: false };
+        if (this.#disposed || signal?.aborted) return { foundId: bestId, scanComplete: false };
         let result;
         try {
           result = await raceTimeout(
@@ -3428,7 +3525,7 @@ ${reason}
         } catch {
           return { foundId: bestId, scanComplete: false };
         }
-        if (!result) return { foundId: bestId, scanComplete: false };
+        if (!result || this.#disposed || signal?.aborted) return { foundId: bestId, scanComplete: false };
         for (const entry of result.entries) {
           const agent = (entry as { agent?: Record<string, unknown> }).agent;
           if (!agent || typeof agent.id !== "string" || !agent.id) continue;
@@ -3462,8 +3559,10 @@ ${reason}
       const exact = await scan({ "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId, "dsh-orchestrator.attempt": expectedAttempt });
       if (exact.foundId || !exact.scanComplete) return exact;
     }
+    if (this.#disposed || signal?.aborted) return { foundId: null, scanComplete: false };
     const primary = await scan({ "dsh-orchestrator.role": "worker", "dsh-orchestrator.job-id": jobId });
     if (primary.foundId || !primary.scanComplete) return primary;
+    if (this.#disposed || signal?.aborted) return { foundId: null, scanComplete: false };
     return scan({ "dsh-orchestrator.role": "worker" });
   }
 
@@ -3475,6 +3574,48 @@ ${reason}
     const next = Math.max(job.phase.recheckAt ?? 0, Math.max(now + 1, Math.ceil(dueAt)));
     if (job.phase.recheckAt === next) return;
     job.phase.recheckAt = next;
+    await this.#commitJob(job, label, true, expectedEpoch);
+  }
+
+  /**
+   * R224 S4: record one conservative observation of a truncated tail that still shows a running
+   * tool call. The first observation starts the persisted window; every later observation
+   * increments the persisted recheck count. Either bound ends the pending loop.
+   */
+  #noteTruncatedRunningObservation(job: ManagedJob, now: number): { since: number; rechecks: number; exhausted: boolean } {
+    const phase = job.phase;
+    const previousSince =
+      phase.kind === "running" && typeof phase.truncatedRunningSince === "number" && Number.isFinite(phase.truncatedRunningSince)
+        ? phase.truncatedRunningSince
+        : null;
+    const previousRechecks =
+      phase.kind === "running" && typeof phase.truncatedRunningRechecks === "number" && Number.isFinite(phase.truncatedRunningRechecks)
+        ? Math.max(0, Math.floor(phase.truncatedRunningRechecks))
+        : 0;
+    const since = previousSince ?? now;
+    const rechecks = previousRechecks + 1;
+    const exhausted = rechecks >= TRUNCATED_RUNNING_PENDING_MAX_RECHECKS || now - since >= TRUNCATED_RUNNING_PENDING_MAX_MS;
+    return { since, rechecks, exhausted };
+  }
+
+  async #armTruncatedRunningPending(
+    job: ManagedJob,
+    now: number,
+    dueAt: number,
+    details: { since: number; rechecks: number },
+    label: string,
+    signal?: AbortSignal,
+    expectedEpoch?: number,
+  ): Promise<void> {
+    if (this.#disposed || signal?.aborted) return;
+    if (expectedEpoch !== undefined && expectedEpoch !== this.#resetEpoch) return;
+    if (job.phase.kind !== "running") return;
+    const phase = job.phase;
+    phase.pendingTimelineCheck = true;
+    phase.truncatedRunningSince = details.since;
+    phase.truncatedRunningRechecks = details.rechecks;
+    phase.recheckAt = Math.max(phase.recheckAt ?? 0, Math.max(now + 1, Math.ceil(dueAt)));
+    job.updatedAt = now;
     await this.#commitJob(job, label, true, expectedEpoch);
   }
 
@@ -3494,6 +3635,7 @@ ${reason}
     if (this.#disposed || options?.signal?.aborted) return 0;
     if (this.#store.isDegraded) return 0;
     await this.#withSelectionLock(() => { if (!this.#disposed) this.#store.reclaimExpiredProbes(this.#now()); });
+    if (this.#disposed || options?.signal?.aborted) return 0;
 
     if (options?.jobId) {
       const changed = await this.#reconcileOne(
@@ -3506,7 +3648,8 @@ ${reason}
         options.signal,
         true,
       );
-      if (changed && !this.#disposed) this.#onChanged?.();
+      if (this.#disposed || options?.signal?.aborted) return 0;
+      if (changed) this.#onChanged?.();
       return changed ? 1 : 0;
     }
 
@@ -3528,14 +3671,18 @@ ${reason}
         for (const snapshot of ordered) {
           if (this.#disposed || signal?.aborted) break;
           if (snapshot.phase.kind === "terminal") continue; // Delivered once by #flushNotifications below.
-          if (await this.#reconcileOne(paseo, settings, snapshot.jobId, "", reconcileFresh, allowFailover, signal, false)) changed += 1;
+          const jobChanged = await this.#reconcileOne(paseo, settings, snapshot.jobId, "", reconcileFresh, allowFailover, signal, false);
+          if (this.#disposed || signal?.aborted) break;
+          if (jobChanged) changed += 1;
         }
+        if (this.#disposed || signal?.aborted) return 0;
         this.#cursor = (start + 1) % Math.max(1, jobs.length);
         if (!this.#disposed && !signal?.aborted) {
           const delivered = await this.#flushNotifications(paseo, signal);
+          if (this.#disposed || signal?.aborted) return 0;
           if (delivered > 0) changed += 1;
         }
-        if (changed > 0 && !this.#disposed) this.#onChanged?.();
+        if (changed > 0 && !this.#disposed && !signal?.aborted) this.#onChanged?.();
         return changed;
       } finally {
         this.#reconciling = null;
@@ -3553,12 +3700,13 @@ ${reason}
       if (this.#notifyTimers.has(job.jobId)) continue;
       const sent = await this.#withJobLock(job.jobId, async () => {
         const epoch = this.#resetEpoch;
-        if (this.#disposed || epoch !== this.#resetEpoch) return false;
+        if (this.#disposed || signal?.aborted || epoch !== this.#resetEpoch) return false;
         const current = this.#store.getJob(job.jobId);
         if (!current || current.phase.kind !== "terminal" || !current.phase.notification) return false;
         // Dead-letter convergence lives in #deliverNotification so every caller shares it.
-        return this.#deliverNotification(current, paseo, epoch);
+        return this.#deliverNotification(current, paseo, epoch, signal);
       });
+      if (this.#disposed || signal?.aborted) break;
       if (sent) delivered += 1;
     }
     return delivered;
@@ -3582,13 +3730,13 @@ ${reason}
       if (!job) return false;
       const phase = job.phase;
       if (phase.kind === "terminal") {
-        return deliverTerminal && phase.notification ? this.#deliverNotification(job, paseo, epoch) : false;
+        return deliverTerminal && phase.notification ? this.#deliverNotification(job, paseo, epoch, signal) : false;
       }
       let changed = false;
 
       if (phase.kind === "spawning") {
         if (phase.replacingChildId && phase.replacingChildId === expectedChildAgentId) return false;
-        const found = await this.#findChildAgentByJobId(paseo, jobId, phase.attempt.attempt);
+        const found = await this.#findChildAgentByJobId(paseo, jobId, phase.attempt.attempt, signal);
         if (epochStale() || signal?.aborted) return false;
         if (found.foundId) {
           const now = this.#now();
@@ -3604,8 +3752,10 @@ ${reason}
             resumeMessageId: null, afterSeq: null, priorTurnIds: [], nowMs: now,
           });
           await this.#commitJob(job, "reconcile bound spawning job", true, epoch);
-          if (phase.replacingChildId) void this.#archiveAgent(paseo, phase.replacingChildId).catch(() => undefined);
-          this.#consumeEarlyTurn(job.jobId, epoch);
+          if (!epochStale() && !signal?.aborted) {
+            if (phase.replacingChildId) void this.#archiveAgent(paseo, phase.replacingChildId, signal).catch(() => undefined);
+            this.#consumeEarlyTurn(job.jobId, epoch);
+          }
           return true;
         }
         if (!found.scanComplete) {
@@ -3621,6 +3771,7 @@ ${reason}
           notification: { sourceAgentId: job.parentAgentId, text: `[dsh-orchestrator] DSH 子任务创建失败或中断（对账补偿，任务：${job.title} | 供应商：${sanitizePromptConfigText(phase.attempt.supplier)}）。\n请改由你（主 Agent）确认或直接处理。` },
           paseo,
           expectedEpoch: epoch,
+          signal,
         })).ok;
       }
 
@@ -3629,7 +3780,7 @@ ${reason}
         // 已持久化 childAgentId 说明此前对账已找回真实子会话；回收旧记录时同样按已交付占用名额。
         if (childId) job.firstPromptDelivered = true;
         if (!childId) {
-          const found = await this.#findChildAgentByJobId(paseo, jobId);
+          const found = await this.#findChildAgentByJobId(paseo, jobId, undefined, signal);
           if (epochStale() || signal?.aborted) return false;
           if (found.foundId) {
             childId = found.foundId;
@@ -3638,11 +3789,12 @@ ${reason}
             job.updatedAt = this.#now();
             await this.#commitJob(job, "reconcile rebound canceling child", false, epoch);
             changed = true;
+            if (epochStale() || signal?.aborted) return false;
           } else if (!found.scanComplete) {
             await this.#deferJob(job, this.#now() + 15_000, "deferred cancel bind scan", signal, epoch);
             return changed;
           } else {
-            return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null, expectedEpoch: epoch })).ok;
+            return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null, expectedEpoch: epoch, signal })).ok;
           }
         }
         if (expectedChildAgentId && childId !== expectedChildAgentId) return changed;
@@ -3650,12 +3802,13 @@ ${reason}
           if (!epochStale() && !signal?.aborted) await this.#deferJob(job, this.#now() + 15_000, "deferred cancel archive", signal, epoch);
           return changed;
         }
-        return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null, expectedEpoch: epoch })).ok;
+        if (epochStale() || signal?.aborted) return false;
+        return (await this.#terminateJob({ job, status: "canceled", nowMs: this.#now(), notification: null, expectedEpoch: epoch, signal })).ok;
       }
 
       const targetChildId = phase.runtime.childAgentId;
       if (expectedChildAgentId && targetChildId !== expectedChildAgentId) return changed;
-      const snapshot = await this.#probeAgent(paseo, targetChildId);
+      const snapshot = await this.#probeAgent(paseo, targetChildId, signal);
       if (epochStale() || signal?.aborted) return false;
       const now = this.#now();
 
@@ -3665,7 +3818,7 @@ ${reason}
         const since = this.#unreadableSince.get(jobId) ?? now;
         this.#unreadableSince.set(jobId, since);
         if (now - since >= 5 * 60_000) {
-          const found = await this.#findChildAgentByJobId(paseo, jobId, phase.activeAttempt.attempt);
+          const found = await this.#findChildAgentByJobId(paseo, jobId, phase.activeAttempt.attempt, signal);
           if (epochStale() || signal?.aborted) return false;
           if (found.foundId) {
             this.#unreadableSince.delete(jobId);
@@ -3684,6 +3837,7 @@ ${reason}
             job, status: "failed", nowMs: now, lastError: "子代理连续不可读且未能在守护进程中找回",
             notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务丢失（对账补偿，任务：${job.title}）。\n请改由你（主 Agent）确认或直接处理。` }, paseo,
             expectedEpoch: epoch,
+            signal,
           })).ok;
         }
         await this.#deferJob(job, now + 30_000, "deferred unreadable child snapshot", signal, epoch);
@@ -3702,6 +3856,7 @@ ${reason}
           job, status: "canceled", nowMs: now,
           notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务已取消或被清理（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）。` }, paseo,
           expectedEpoch: epoch,
+          signal,
         })).ok;
       }
 
@@ -3714,7 +3869,9 @@ ${reason}
           await this.#deferJob(job, lastActivity + 30_000, "deferred error reconcile", signal, epoch);
           return changed;
         }
-        const inspection = await inspectAttemptTimeline(paseo, targetChildId, job, { signal: this.#disposeController.signal, timeoutMs: this.#timeouts.timeline });
+        const inspection = await withCombinedAbortSignal(this.#disposeController.signal, signal, (boundSignal) =>
+          inspectAttemptTimeline(paseo, targetChildId, job, { signal: boundSignal, timeoutMs: this.#timeouts.timeline }),
+        );
         if (epochStale() || signal?.aborted) return false;
         if (inspection?.permanentUnreadableError && !rawAgentError) {
           const reason = `子代理在守护进程重启或异常后已关闭，且会话历史不可恢复（${inspection.permanentUnreadableError}）`;
@@ -3725,6 +3882,7 @@ ${reason}
 请改由你（主 Agent）确认或直接处理。` },
             paseo,
             expectedEpoch: epoch,
+            signal,
           })).ok;
         }
         if (!inspection && !rawAgentError) {
@@ -3737,6 +3895,7 @@ ${reason}
 请改由你（主 Agent）确认或直接处理。` },
               paseo,
               expectedEpoch: epoch,
+              signal,
             })).ok;
           }
           await this.#deferJob(job, now + 30_000, "deferred unreadable error tail", signal, epoch);
@@ -3758,6 +3917,7 @@ ${reason}
           allowFailover, signal, source: "reconcile", cancelOnAbort: false,
           expectedEpoch: epoch,
         });
+        if (epochStale() || signal?.aborted) return false;
         return true;
       }
 
@@ -3766,7 +3926,9 @@ ${reason}
           await this.#deferJob(job, lastActivity + 60_000, "deferred idle reconcile", signal, epoch);
           return changed;
         }
-        const inspection = await inspectAttemptTimeline(paseo, targetChildId, job, { signal: this.#disposeController.signal, timeoutMs: this.#timeouts.timeline });
+        const inspection = await withCombinedAbortSignal(this.#disposeController.signal, signal, (boundSignal) =>
+          inspectAttemptTimeline(paseo, targetChildId, job, { signal: boundSignal, timeoutMs: this.#timeouts.timeline }),
+        );
         if (epochStale() || signal?.aborted) return false;
         if (!inspection && !rawAgentError) {
           if (now - lastActivity >= 5 * 60_000) {
@@ -3778,6 +3940,7 @@ ${reason}
 请改由你（主 Agent）确认或直接处理。` },
               paseo,
               expectedEpoch: epoch,
+              signal,
             })).ok;
           }
           await this.#deferJob(job, now + 60_000, "deferred unreadable idle tail", signal, epoch);
@@ -3800,6 +3963,7 @@ ${reason}
             allowFailover, signal, source: "reconcile", cancelOnAbort: false,
             expectedEpoch: epoch,
           });
+          if (epochStale() || signal?.aborted) return false;
           return true;
         }
         if (inspection?.permanentUnreadableError) {
@@ -3811,6 +3975,7 @@ ${reason}
 请检查子代理状态或改由你（主 Agent）直接处理。` },
             paseo,
             expectedEpoch: epoch,
+            signal,
           })).ok;
         }
         if (!inspection) {
@@ -3820,7 +3985,30 @@ ${reason}
         if (inspection.truncated && inspection.hasRunningToolCall) {
           // R219 R2 S2: idle + truncated tail with an unfinished running tool call stays pending
           // verification/in-progress instead of being marked completed (or failed) prematurely.
-          await this.#deferJob(job, now + 60_000, "deferred pending-verification idle turn (truncated running tool)", signal, epoch);
+          // R224 S4: bound the pending rechecks so a tool that never leaves `running` closes with
+          // an auditable warning notice instead of polling every 60s forever.
+          const observation = this.#noteTruncatedRunningObservation(job, now);
+          if (observation.exhausted) {
+            await this.#settleCompletedTurn({
+              job,
+              paseo,
+              childAgentId: targetChildId,
+              inspection: withTruncatedRunningTimeoutNotice(inspection, { since: observation.since, rechecks: observation.rechecks, now }),
+              reconciled: true,
+              expectedEpoch: epoch,
+              signal,
+            });
+            return !(epochStale() || signal?.aborted);
+          }
+          await this.#armTruncatedRunningPending(
+            job,
+            now,
+            now + 60_000,
+            observation,
+            "deferred pending-verification idle turn (truncated running tool)",
+            signal,
+            epoch,
+          );
           return changed;
         }
         if (inspection.judgment === "completed" || inspection.truncated) {
@@ -3831,8 +4019,9 @@ ${reason}
             inspection: inspection.judgment === "completed" ? inspection : withTimelineTruncationNotice(inspection),
             reconciled: true,
             expectedEpoch: epoch,
+            signal,
           });
-          return true;
+          return !(epochStale() || signal?.aborted);
         }
         if (now - lastActivity >= 60_000) {
           const emptyReason = phase.resumeMessageId
@@ -3842,6 +4031,7 @@ ${reason}
             job, status: "failed", nowMs: now, lastError: emptyReason,
             notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${emptyReason}\n请检查子代理状态或改由你（主 Agent）直接处理。` }, paseo,
             expectedEpoch: epoch,
+            signal,
           })).ok;
         }
         await this.#deferJob(job, now + 60_000, "deferred incomplete idle turn", signal, epoch);
@@ -3857,9 +4047,12 @@ ${reason}
     });
   }
 
-  async #probeAgent(paseo: PaseoApi, childAgentId: string) {
+  async #probeAgent(paseo: PaseoApi, childAgentId: string, signal?: AbortSignal) {
+    if (this.#disposed || signal?.aborted) return null;
     try {
-      return await raceTimeout(paseo.agents.ref(childAgentId).refresh(), this.#timeouts.probe);
+      const snapshot = await raceTimeout(paseo.agents.ref(childAgentId).refresh(), this.#timeouts.probe);
+      if (this.#disposed || signal?.aborted) return null;
+      return snapshot;
     } catch {
       return null;
     }

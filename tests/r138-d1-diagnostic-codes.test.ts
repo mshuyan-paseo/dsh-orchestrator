@@ -2,8 +2,7 @@
 // 仅标准 Node/errno 诊断码白名单可被保留（或读取结构化 Error.code 且仍受同一白名单约束）。
 import assert from "node:assert/strict";
 import test from "node:test";
-import { redactAndCapLog } from "../server/local-daemon-connection.ts";
-import { preserveDiagnosticCodes, redactLogSecrets, sanitizeLogText } from "../server/log-sanitize.ts";
+import { preserveDiagnosticCodes, redactAndCapLog, redactLogSecrets, sanitizeLogText } from "../server/log-sanitize.ts";
 import { sanitizeDisplayText, sanitizeRpcError } from "../server/rpc-boundary.ts";
 
 const ERR_SHAPED_KEY = "ERR_SK_SECRET_TOKEN_9F8E7D6C5B4A3210";

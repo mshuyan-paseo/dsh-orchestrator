@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import type { PluginNotificationSendInput, PluginNotificationSendResult, PluginNotifications } from "@getpaseo/plugin/server";
 import { DEFAULT_TARGET_MODEL } from "../shared/settings.ts";
 import type { ManagedJob, StateStore } from "../server/state-store.ts";
@@ -12,6 +12,7 @@ import {
   FakePaseo,
   type FakeAgentState,
 } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 /**
  * v0.6.0 item 3: dead-letter and all-suppliers-exhausted events reach the user through the
@@ -102,7 +103,7 @@ test("dead-lettered parent notification pushes one official user notification wi
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: failingApi, signal: new AbortController().signal },
+      { paseo: failingApi, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     // Local backoff queue ([5,5]) exhausts after attempt 3 with no armed timer; retries alone
@@ -148,7 +149,7 @@ test("all-suppliers-exhausted terminal pushes the user while the parent outbox s
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "failed", error: { message: "429 insufficient_quota" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
 
@@ -187,7 +188,7 @@ test("a failing notification channel never blocks or rolls back the terminal tra
 
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "failed", error: { message: "429 insufficient_quota" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     // The fire-and-forget send rejects on a microtask; give it one turn before asserting.
@@ -218,7 +219,7 @@ test("ordinary completed jobs do not push user notifications", async () => {
     child.timeline = assistantTimeline(job.phase.kind === "running" ? job.phase.activeAttempt.promptMessageId : "", "done");
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "turn-1", outcome: { kind: "completed" } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const final = harness.store.getJob(jobId)!;

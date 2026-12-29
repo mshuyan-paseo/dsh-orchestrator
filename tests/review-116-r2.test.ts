@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../server/paseo-types.ts";
 import type { ProviderConnectRequest, ProviderConnection, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { DshOrchestrator } from "../server/engine.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
@@ -14,6 +14,7 @@ import { ModelCatalogCache } from "../server/models.ts";
 import { SettingsGate } from "../server/settings-gate.ts";
 import { StateStore, type JobPhase, type ManagedJob } from "../server/state-store.ts";
 import { createEngineHarness, toolContext, type EngineHarness, type FakeAgentState, type FakePaseo } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const SK_KEY = "sk-live-AUDITR2PROBE1234567890";
 const BEARER_TOKEN = "eyJhbGciOiJIUzI1NiJ9.r2auditBearerPayload0123456789";
@@ -432,7 +433,7 @@ test("240-DO-r116-r2 R2-REG-01: completed delivery summary keeps business paths,
     // in memory and on disk after the terminal save.
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(child), turnId: "r2-success-turn", outcome: { kind: "completed" } as never },
-      { paseo: parentSendFailingApi(harness.paseo), signal: new AbortController().signal },
+      { paseo: parentSendFailingApi(harness.paseo), signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const final = harness.store.getJob(jobId)!;

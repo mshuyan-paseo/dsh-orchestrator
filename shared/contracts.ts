@@ -124,6 +124,7 @@ export type Snapshot = z.infer<typeof SnapshotSchema>;
 
 export const getSnapshot = defineRpc({
   name: "dsh-orchestrator.snapshot",
+  permissions: ["daemon.manage"],
   input: z.object({
     refreshModels: z.boolean().optional(),
     model: z.string().trim().min(1).optional(),
@@ -133,6 +134,7 @@ export const getSnapshot = defineRpc({
 
 export const clearBreaker = defineRpc({
   name: "dsh-orchestrator.clear-breaker",
+  permissions: ["daemon.manage"],
   input: z.object({
     modelId: z.string().min(1).optional(),
     viewModel: z.string().trim().min(1).optional(),
@@ -145,12 +147,14 @@ export const clearBreaker = defineRpc({
 /** R200-A3 capability declaration (v0.9.19+). Older servers lack this RPC entirely. */
 export const getCapabilities = defineRpc({
   name: "dsh-orchestrator.get-capabilities",
+  permissions: ["daemon.manage"],
   input: z.object({}).strict(),
   output: z.object({ clearBreakerBySupplier: z.boolean() }),
 });
 
 export const resetState = defineRpc({
   name: "dsh-orchestrator.reset-state",
+  permissions: ["daemon.manage"],
   input: z.object({
     viewModel: z.string().trim().min(1).optional(),
   }),
@@ -159,6 +163,7 @@ export const resetState = defineRpc({
 
 export const statusUpdates = defineSubscription({
   name: "dsh-orchestrator.updates",
+  permissions: ["daemon.manage"],
   input: z.object({
     // 客户端重订阅令牌：useSubscription 按输入浅比较决定是否重订阅，重连靠此字段变化触发，
     // 服务端不消费、不得删除（S4 返工，主控选项 B；见 reports/S4.md P2-2 停手项实证）。
@@ -206,12 +211,14 @@ export type SupplierRegistryState = z.infer<typeof SupplierRegistryStateSchema>;
 
 export const getSupplierRegistry = defineRpc({
   name: "dsh-orchestrator.suppliers.get",
+  permissions: ["daemon.manage"],
   input: z.object({}),
   output: SupplierRegistryStateSchema,
 });
 
 export const upsertSupplier = defineRpc({
   name: "dsh-orchestrator.suppliers.upsert",
+  permissions: ["daemon.manage"],
   input: z.object({
     supplier: ManagedSupplierConfigSchema,
     apiKey: z.string().optional(),
@@ -228,6 +235,7 @@ export const upsertSupplier = defineRpc({
 
 export const deleteSupplier = defineRpc({
   name: "dsh-orchestrator.suppliers.delete",
+  permissions: ["daemon.manage"],
   input: z.object({
     supplierId: z.string().trim().min(1),
   }),
@@ -239,6 +247,7 @@ export const deleteSupplier = defineRpc({
 
 export const toggleSupplier = defineRpc({
   name: "dsh-orchestrator.suppliers.toggle",
+  permissions: ["daemon.manage"],
   input: z.object({
     supplierId: z.string().trim().min(1),
     enabled: z.boolean(),
@@ -251,6 +260,7 @@ export const toggleSupplier = defineRpc({
 
 export const reorderSupplier = defineRpc({
   name: "dsh-orchestrator.suppliers.reorder",
+  permissions: ["daemon.manage"],
   input: z.object({
     supplierId: z.string().trim().min(1),
     direction: z.enum(["up", "down"]),
@@ -263,6 +273,7 @@ export const reorderSupplier = defineRpc({
 
 export const updateRoutingRoles = defineRpc({
   name: "dsh-orchestrator.suppliers.routing-roles",
+  permissions: ["daemon.manage"],
   input: z.object({
     routingRoles: RoutingRolesUpdateSchema,
   }),
@@ -274,6 +285,7 @@ export const updateRoutingRoles = defineRpc({
 
 export const fetchSupplierModels = defineRpc({
   name: "dsh-orchestrator.suppliers.fetch-models",
+  permissions: ["daemon.manage"],
   input: z.object({
     baseURL: z.string().trim().min(1),
     apiKey: z.string().optional(),
@@ -288,6 +300,7 @@ export const fetchSupplierModels = defineRpc({
 
 export const testSupplierConnection = defineRpc({
   name: "dsh-orchestrator.suppliers.test",
+  permissions: ["daemon.manage"],
   input: z.object({
     baseURL: z.string().trim().min(1),
     apiKey: z.string().optional(),
@@ -304,6 +317,7 @@ export const testSupplierConnection = defineRpc({
 
 export const importFromLocalDsh = defineRpc({
   name: "dsh-orchestrator.suppliers.import-local-dsh",
+  permissions: ["daemon.manage"],
   input: z.object({
     mode: z.enum(["merge", "replace"]).default("merge"),
   }),
@@ -317,6 +331,7 @@ export const importFromLocalDsh = defineRpc({
 
 export const exportToLocalDsh = defineRpc({
   name: "dsh-orchestrator.suppliers.export-local-dsh",
+  permissions: ["daemon.manage"],
   input: z.object({}),
   output: z.object({
     backupDir: z.string(),
@@ -328,6 +343,7 @@ export const exportToLocalDsh = defineRpc({
 
 export const exportSuppliersJson = defineRpc({
   name: "dsh-orchestrator.suppliers.export-json",
+  permissions: ["daemon.manage"],
   input: z.object({
     includeSecrets: z.boolean().default(false),
   }),
@@ -340,6 +356,7 @@ export const exportSuppliersJson = defineRpc({
 
 export const importSuppliersJson = defineRpc({
   name: "dsh-orchestrator.suppliers.import-json",
+  permissions: ["daemon.manage"],
   input: z.object({
     json: z.string().min(1),
     mode: z.enum(["merge", "replace"]).default("merge"),
@@ -387,6 +404,7 @@ export type SupplierFailureFacts = z.infer<typeof SupplierFailureFactsSchema>;
 
 export const getSupplierFailureFacts = defineRpc({
   name: "dsh-orchestrator.get-supplier-failure-facts",
+  permissions: ["daemon.manage"],
   input: z.object({}).strict(),
   output: SupplierFailureFactsSchema,
 });
@@ -429,6 +447,7 @@ export type SupplierHealthProbeResult = z.infer<typeof SupplierHealthProbeResult
 
 export const probeSupplierHealth = defineRpc({
   name: "dsh-orchestrator.probe-supplier-health",
+  permissions: ["daemon.manage"],
   input: ProbeSupplierHealthInputSchema,
   output: SupplierHealthProbeResultSchema,
 });

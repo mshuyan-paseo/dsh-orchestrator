@@ -9,12 +9,13 @@ stderr diagnostic inside the generated launcher passes a self-contained zero-dep
 `sanitizeLogText` funnel (email/Bearer/credential params/long secrets redacted before a 200-char
 cap; dispatch 100-C DSH-2), so launcher diagnostics never leak credential material.
 
-## Provider contract (Paseo >=0.22.4; SDK pins 0.22.4)
+## Provider contract (Paseo >=0.23.0; SDK pins 0.23.0)
 
-The plugin requires Paseo `>=0.22.4` (the development/release host runs `0.22.4`;
-`@getpaseo/plugin` and `@getpaseo/client` are pinned at `0.22.4`, with `@getpaseo/protocol`
-and `@getpaseo/relay` aligned in the lockfile; the manifest floor was raised to `>=0.22.4`
-by dispatch 207-C after the fleet was confirmed stable on 0.22.4) and registers `dsh-managed`
+The plugin requires Paseo `>=0.23.0` (the development/release host runs `0.23.0`;
+`@getpaseo/plugin` is pinned at `0.23.0`, with its peer `@getpaseo/client`, `@getpaseo/protocol`
+and `@getpaseo/relay` aligned at `0.23.0` in the lockfile as dev/peer-only packages — they are
+not declared runtime dependencies; runtime dependencies are just `yaml`. The manifest floor was
+raised to `>=0.23.0` by R224 Wave 2B after the real 0.23.0 host source was verified) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
 
 - `launchWrap: true`: `agent.open.before` hooks may wrap this provider's sessions. The SDK's
@@ -45,7 +46,7 @@ against the official `ProviderRegistration` contract:
   versions return `unknown`, never a throw. `installUrl` / `updateUrl` point at the public npm
   package page. **`update` is deliberately NOT implemented**: hosts have different install
   layouts, and an upgrade would interrupt running DSH sessions (including the orchestrator's
-own). The manifest floor (`>=0.22.4`, raised by dispatch 207-C; originally dispatch 137-A C1) guarantees the host supports this field.
+own). The manifest floor (`>=0.23.0`, raised by R224 Wave 2B; previously `>=0.22.4` by dispatch 207-C; originally dispatch 137-A C1) guarantees the host supports this field.
 
 ## Mid-stream switch / resume notices (B-DSH-1, #13453)
 
@@ -74,24 +75,41 @@ available/total model channels, tripped channel count, the active default-route 
 explicit note that the current supplier APIs expose no numeric remaining quota. No percentage or
 progress bar is ever fabricated.
 
-## Lean local daemon client (A-DSH-1)
+## Host-provided server.paseo adapter (R224 S-A5; replaces retired LocalDaemonClient)
 
-Background daemon connections (in-place model switching, recovery, notification redelivery, close
-reconciliation) use the official `createLeanHostClient` from `@getpaseo/client/node/lean`. The lean
-client parses protocol envelopes without preloading the 11.5 MB AOT validator, the full Zod message
-schemas or relay E2EE, removing that heap load from every short-lived connection. Everything the
-plugin calls lives on `DaemonClientCore`, so behavior is unchanged; the dual-track local endpoint
-resolution, owner-IPC credential boundary and one-shot stale-endpoint fallback described below all
-apply unchanged. The test injection type is `typeof createLeanHostClient`.
+Wave 2B retires the self-managed dial/connection layer (`server/local-daemon.ts`,
+`server/local-daemon-connection.ts`, `server/ws.d.ts`) and removes the runtime `ws` and
+`@getpaseo/client` dependencies. Background work (in-place model thinking switching, recovery
+reconcile, notification redelivery, close reconciliation) now runs through
+`server/service-paseo-adapter.ts` over the plugin host's shared `server.paseo` (Paseo
+`>=0.23.0`). The contribution entry fails closed if `server.paseo` is absent or unusable.
 
-DSH-07 (dispatch 207-C): `LocalDaemonClient` injects the shared `createSanitizedSdkLogger` from
-`server/local-daemon-connection.ts` into every lean client, so SDK diagnostics are redacted,
-length-capped and per-key throttled instead of flowing through the SDK default raw
-`consoleLogger`. Healthy connection/recovery calls `reset()`. `withPaseoApi` no longer passes its
-abortable per-call signal to `createPaseoApi` (the callback still receives it for cooperative
-cancellation); API teardown is explicit `dispose()` before `close()`, avoiding the SDK abort
-listener's bare `console.error`. The upstream SDK's own `console.error` fallback for API
-subscription cleanup remains an upstream boundary outside plugin-owned logs.
+- The adapter never disposes or closes the host-owned shared `server.paseo`.
+- `withPaseoApi(fn, { timeoutMs })` creates a per-call AbortController and hard timer
+  (default/recovery 90s; notification-retry and close-reconcile callers still pass their explicit
+  30s budget), passes the signal to `fn(server.paseo, signal)`, rejects with
+  `withPaseoApi timed out after <ms>ms` on expiry, and swallows late settlements of abandoned
+  callbacks.
+- `switchAgentModelInPlace` calls `server.paseo.agents.ref(agentId).applyConfig({ model, ... })`
+  with one atomic config patch and the 8s default guard. DSH06 is preserved: a null/blank
+  thinking option is omitted from the patch entirely. Timeout rejects with
+  `switchAgentModelInPlace timed out after <ms>ms`; neither timeout nor `dispose()` ever disposes
+  the shared API.
+- `dispose()` only aborts plugin-owned active calls; the host owns the shared API lifecycle.
+  The retired shared `redactAndCapLog` sanitizer now lives in `server/log-sanitize.ts` with
+  unchanged behavior.
+- `engine.reconcile` and its failover/spawn/notification/persistence paths check
+  `signal?.aborted` after await boundaries before mutating state or delivering notifications;
+  a background recovery abort leaves write-ahead state for the next pass instead of committing
+  stale post-timeout state.
+- R224 S4: when `maxBytes` trims the anchor of an extreme-row page (`truncated && scoped.length === 0`),
+  `hasRunningToolCall` conservatively inspects the retained raw tail; truncated+running pending
+  rechecks are bounded (`TRUNCATED_RUNNING_PENDING_MAX_MS = 5 min`, at most 5 observations) and end
+  with an audited completion notice instead of polling every 60s forever.
+- All 19 management RPC/subscription contracts explicitly declare
+  `permissions: ["daemon.manage"]`. The only `scripts/**` change is
+  `scripts/ui-structure/sdk-mock.ts`, which now matches the 10/10 root exports of the installed
+  plugin SDK by adding `DirectoryFieldValueSchema`.
 
 ## User-facing notifications
 
@@ -448,20 +466,27 @@ no pre-response replay was observed, the dispatch precondition for enabling
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
 
-## SDK 0.22.4 pin (dependency alignment dispatch 207-C; originally dispatch 120-C; floor raised dispatch 137-A/207-C)
+## SDK 0.23.0 pin (R224 Wave 2B alignment; previously dispatch 207-C pinned 0.22.4)
 
-The repo pins `@getpaseo/plugin` (dev) and `@getpaseo/client` (runtime) at `0.22.4` (exactly
-upgraded from `0.22.3` by dispatch 207-C DSH-01/AG-01/X-01; `package-lock.json` only moves
-`@getpaseo/{client,plugin,protocol,relay}` to `0.22.4`), while
-`requirements.paseo` is `>=0.22.4` (dispatch 207-C X-01, aligned with the shared `sync-gates.mjs`
-REQUIRED_PASEO; previously raised from `>=0.22.0` to `>=0.22.2` by dispatch 137-A C1). The
-development/release host already runs Paseo `0.22.4` (all four hosts confirmed stable on 0.22.4;
-dispatch 134-C corrected the stale "cage runs 0.22.1" narrative). Legacy
-`readLocalCredentialText` / `legacyLocalCredential` / `pid.sockPath` paths are retired in sync
-with the shared `local-daemon-connection.ts` template (`G1-MASTER-04`). The temporary type-only
-`zod-aot` dependency remains removed (upstream `0.22.1+` inlines `CompiledSchema`).
+The repo pins `@getpaseo/plugin` (dev) at `0.23.0`, aligned with the real host
+`@getpaseo/server` 0.23.0 read directly from the installed desktop `app.asar`. Its peer packages
+`@getpaseo/client`, `@getpaseo/protocol` and `@getpaseo/relay` are lockfile-resolved at `0.23.0`
+as dev/peer-only transitive packages; the repository declares only `yaml` as a runtime dependency
+and no longer imports `@getpaseo/client` or `ws` in source/tests. `paseo-plugin.json`
+`requirements.paseo` is `">=0.23.0"`. The package version stays `0.9.21` on this feature branch
+(next release is expected to be `v0.10.0`; no version bump, tag or release is performed here).
+The former self-managed local-dialer/IPC paths (`readLocalCredentialText` /
+`legacyLocalCredential` / `pid.sockPath`) are removed with `local-daemon-connection.ts`; only the
+host-provided `server.paseo` service API is used. The temporary type-only `zod-aot` dependency
+remains removed.
 
 ## Version notes
+
+### Unreleased（R224 Wave 2B，目标 v0.10.0；版本保持 0.9.21、不发版，仅推送特性分支 `feat/r224-0230-simplify`）
+
+- **S-A5（退役 LocalDaemonClient）**：删除 `server/local-daemon.ts`、`server/local-daemon-connection.ts`、`server/ws.d.ts`；新增 `server/paseo-types.ts`（`PaseoApi` 类型取自 `@getpaseo/plugin/server`，零 `@getpaseo/client` 源码依赖）与 `server/service-paseo-adapter.ts`（薄适配宿主 `server.paseo`）。入口 `index.server.ts` 强制 `requireServicePaseo(server)` fail-closed；超时/`dispose()` 仅 abort 本轮专属 `AbortSignal` 并 reject 本次调用，绝不 dispose/close 共享 `server.paseo`；`withPaseoApi` 默认/恢复 90s 硬上限，`switchAgentModelInPlace` 默认 8s 守卫并保留 DSH06（null/空不发送 `thinkingOptionId`），统一走 0.23.0 `agents.ref(id).applyConfig({model,...})`；`reconcile` 全链路 await 边界/写状态/通知前检查 `signal?.aborted`，修复恢复超时后陈旧提交。`redactAndCapLog` 迁入 `server/log-sanitize.ts` 行为不变；`package.json` 移除 `ws`/`@getpaseo/client` 运行时依赖，`@getpaseo/plugin` 精确升至 `0.23.0`，`paseo-plugin.json` `requirements.paseo` 升至 `>=0.23.0`，锁文件同步（`@getpaseo/{client,protocol,relay}` 仅为 SDK 的 dev/peer 传递依赖）。`scripts/**` 仅更新 `scripts/ui-structure/sdk-mock.ts` 补齐 `DirectoryFieldValueSchema`（10/10 根导出，逐字对齐 `@getpaseo/protocol/provider-config` 的 discriminated union 定义）。
+- **D-A8（0.23.0 `PluginHookContext` 夹具）**：13 个测试文件共 49 处 hook 调用统一补齐 `account`/`origin`（`tests/helpers.ts` 导出 `TEST_HOOK_CALLER`，`TEST_HOOK_ACCOUNT`/`TEST_HOOK_ORIGIN` 满足 0.23.0 类型）；`npm run typecheck` 由基线 49 error 降至 0 error，未删弱任何断言，未用 `as any`。
+- **R224 权限与测试**：`shared/contracts.ts` 全部 18 个管理 RPC + 1 个订阅显式声明 `permissions: ["daemon.manage"]`（对齐 0.23.0 契约，不放宽权限边界）。新增/重写测试：`tests/local-daemon.test.ts`（适配层 `withPaseoApi` 超时/销毁绝不 dispose 共享 API、`switchAgentModelInPlace` 8s/DSH06）、`tests/local-daemon-ipc.test.ts`（入口缺失 `server.paseo` fail-closed、19 契约显式权限、`withPaseoApi` 超时后 reconcile 不提交陈旧完成/通知）、`tests/r224-s4-truncated-running.test.ts`（极大行 `maxBytes` 裁掉锚点但 raw 尾部 running 不误判 completed + 有界重检终态告警）。退役过时的 `local-daemon-connection.test.ts`、`fix-207c-sdk-logger.test.ts`、`fix-215b-sdk-logger-email.test.ts`（SDK logger 注入已随连接层退役；共享脱敏仍由 1,892 条向量与 `r138-d1` 覆盖），并清理 REQUIREMENTS 断链、新增 REQ-22。R219 S4 先红后绿：仓外 `logs/red-s4.log` 2 tests / 0 pass / 2 fail（旧 `timeline.ts`），修复后 `logs/green-s4.log` 2 tests / 2 pass / 0 fail。
 
 ### v0.9.21（2026-12-29）
 

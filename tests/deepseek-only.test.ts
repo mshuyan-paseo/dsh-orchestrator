@@ -13,6 +13,7 @@ import { DEFAULT_SETTINGS, DEFAULT_TARGET_MODEL, DEFAULT_THINKING_OPTION } from 
 import * as schedulingSettings from "../shared/settings.ts";
 import { inferModelDefaults } from "../shared/suppliers.ts";
 import { createEngineHarness, toolContext, type EngineHarness, type FakeAgentState } from "./helpers.ts";
+import { TEST_HOOK_CALLER } from "./helpers.ts";
 
 const DS_OLD = "deepseek-v4.1-flash-1017";
 const DS_NEW = "deepseek-v4.1-flash-1214";
@@ -531,7 +532,7 @@ test("重启恢复遇旧 qwen 任务额度失败时切源到 DeepSeek；正常�
     const runningChild = harness.paseo.agents.get(runningChildId)!;
     await harness.engine.handleTurnAfter(
       { agent: hookAgent(runningChild), turnId: "turn-2", outcome: { kind: "failed", error: { message: "429 rate limit exceeded, retry in 10 seconds" } } },
-      { paseo: harness.api, signal: new AbortController().signal },
+      { paseo: harness.api, signal: new AbortController().signal, ...TEST_HOOK_CALLER },
       harness.settings,
     );
     const updated = harness.store.getJob(dispatched.jobId)!;
