@@ -1285,6 +1285,185 @@ test("R224 r4 old snapshot compatibility: state-codec decodes a running phase wi
   }
 });
 
+test("R224 r5 mandatory closed stop: a non-archived status=closed child with resumeSendUnconfirmed settles terminal/failed with a parent notice instead of deferring forever", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "r5-closed-unconfirmed";
+    const tp2Id = targetModelId("tp2");
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    harness.store.upsertJob(makeUnconfirmedResumeJob(jobId, now, resumeMessageId));
+    await harness.store.save();
+    harness.paseo.addAgent({
+      id: "child-resume",
+      status: "closed",
+      activeTurn: null,
+      archivedAt: null,
+      lastError: "429 rate limit exceeded",
+      updatedAt: new Date(now - 60_000).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+      ],
+    });
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(changed, 1, "a non-archived closed unconfirmed child must terminate on the first reconcile, never defer forever");
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "terminal");
+    if (after.phase.kind === "terminal") {
+      assert.equal(after.phase.status, "failed");
+    }
+    assert.ok(typeof after.lastError === "string" && after.lastError.includes("续跑消息尚未送达前子会话已关闭"));
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { kind?: string; status?: string } }>;
+    };
+    assert.equal(persisted.jobs?.[jobId]?.phase?.kind, "terminal");
+    assert.equal(persisted.jobs?.[jobId]?.phase?.status, "failed");
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "child-resume").length, 0, "a closed child must never be resent");
+    const parentSends = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(parentSends.length, 1, "terminal/failed must deliver the parent notification");
+    assert.ok(parentSends[0]?.text.includes("续跑消息尚未送达前子会话已关闭"));
+    assert.equal(harness.store.current.breakers[tp2Id]?.state ?? "closed", "closed", "stopping an undelivered closed child must not trip the tp2 breaker");
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId ?? null, null);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r5 grace expiry: the first-turn stale-error grace keeps running below 60s and settles terminal/failed at >=60s with tp2 breaker still closed and no all_exhausted notice", async () => {
+  const now = 1_795_844_000_000;
+  let currentNow = now;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  try {
+    const jobId = "r5-grace-expiry";
+    const tp2Id = targetModelId("tp2");
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    const seeded = makeUnconfirmedResumeJob(jobId, now, resumeMessageId);
+    if (seeded.phase.kind === "running") seeded.phase.resumeSendUnconfirmed = false;
+    seeded.updatedAt = now;
+    harness.store.upsertJob(seeded);
+    await harness.store.save();
+    harness.paseo.addAgent({
+      id: "child-resume",
+      status: "error",
+      activeTurn: null,
+      lastError: "429 rate limit exceeded",
+      updatedAt: new Date(now - 60_000).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+      ],
+    });
+
+    const below = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(below, 0);
+    const stillWaiting = harness.store.getJob(jobId)!;
+    assert.equal(stillWaiting.phase.kind, "running");
+    if (stillWaiting.phase.kind === "running") {
+      assert.equal(stillWaiting.phase.pendingTimelineCheck, true);
+      assert.ok(typeof stillWaiting.phase.recheckAt === "number" && stillWaiting.phase.recheckAt > currentNow);
+    }
+    assert.equal(stillWaiting.lastError, null);
+    assert.equal(harness.paseo.sends.length, 0);
+
+    currentNow = now + 59_999;
+    const almost = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(almost, 0, "59,999ms is still inside the 60s first-turn grace");
+    const almostJob = harness.store.getJob(jobId)!;
+    assert.equal(almostJob.phase.kind, "running");
+    assert.equal(almostJob.lastError, null);
+    assert.equal(harness.store.current.breakers[tp2Id]?.state ?? "closed", "closed");
+    assert.equal(harness.paseo.sends.length, 0);
+
+    currentNow = now + 60_000;
+    const expired = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(expired, 1, "at >=60s with no resumeMessageId anchor the bounded fallback must settle terminal/failed");
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "failed");
+    }
+    assert.ok(typeof settled.lastError === "string" && settled.lastError.includes("未产生任何新时间线条目"));
+    assert.ok(!/均已熔断|全源耗尽|熔断或限流/.test(settled.lastError ?? ""), "fallback must not attribute a breaker trip");
+    assert.equal(harness.store.current.breakers[tp2Id]?.state ?? "closed", "closed", "grace-expiry fallback must keep tp2 breaker closed (zero recordFailure)");
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId ?? null, null);
+    const parentSends = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(parentSends.length, 1);
+    assert.ok(parentSends[0]?.text.includes("未产出最终结果"));
+    assert.equal(parentSends.some((send) => send.text.includes("均已熔断")), false, "no all_exhausted notice may be emitted");
+    assert.equal(parentSends.some((send) => send.text.includes("全源耗尽")), false);
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { kind?: string; status?: string } }>;
+      breakers?: Record<string, { state?: string }>;
+    };
+    assert.equal(persisted.jobs?.[jobId]?.phase?.kind, "terminal");
+    assert.equal(persisted.jobs?.[jobId]?.phase?.status, "failed");
+    assert.notEqual(persisted.breakers?.[tp2Id]?.state, "open");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("R224 r5 anchored real error: once the timeline contains the resumeMessageId anchor, a real 429 after it still trips the tp2 breaker and settles all_exhausted", async () => {
+  const now = 1_795_844_000_000;
+  const harness = await createEngineHarness({ now: () => now });
+  try {
+    const jobId = "r5-anchored-real-429";
+    const tp1Id = targetModelId("tp1");
+    const tp2Id = targetModelId("tp2");
+    const resumeMessageId = `dsh-orch:resume:${jobId}:2`;
+    const seeded = makeUnconfirmedResumeJob(jobId, now, resumeMessageId);
+    if (seeded.phase.kind === "running") seeded.phase.resumeSendUnconfirmed = false;
+    seeded.updatedAt = now;
+    harness.store.upsertJob(seeded);
+    await harness.store.save();
+    harness.store.current.breakers[tp1Id] = {
+      modelId: tp1Id,
+      supplier: "tp1",
+      modelName: DEFAULT_TARGET_MODEL,
+      state: "open",
+      tripKind: "rate_limit",
+      trippedAt: now - 1_000,
+      resetAt: now + 120_000,
+      lastError: "429 rate limit exceeded",
+      tripCount: 1,
+      consecutiveBurstTrips: 0,
+      probeInFlightJobId: null,
+      probeLeaseExpiresAt: null,
+      lastSuccessAt: null,
+    };
+    harness.paseo.addAgent({
+      id: "child-resume",
+      status: "error",
+      activeTurn: null,
+      lastError: "429 rate limit exceeded",
+      updatedAt: new Date(now).toISOString(),
+      timeline: [
+        { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "dsh-orch:prompt:old:1", clientMessageId: "dsh-orch:prompt:old:1", text: "task" } },
+        { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+        { turnId: "turn-resume", seqStart: 3, seqEnd: 3, item: { type: "user_message", messageId: resumeMessageId, clientMessageId: resumeMessageId, text: "resume" } },
+        { turnId: "turn-resume", seqStart: 4, seqEnd: 4, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+      ],
+    });
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    assert.equal(changed, 1);
+    const tp2Breaker = harness.store.current.breakers[tp2Id];
+    assert.equal(tp2Breaker?.state, "open", "a real 429 observed after the resumeMessageId anchor must trip the current tp2 breaker");
+    assert.ok(tp2Breaker?.tripCount && tp2Breaker.tripCount >= 1);
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "all_exhausted");
+    }
+    assert.match(settled.lastError ?? "", /429 rate limit exceeded/);
+    const parentSends = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(parentSends.length, 1);
+    assert.ok(parentSends[0]?.text.includes("均已熔断") || parentSends[0]?.text.includes("限流冷却"));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("R224 r1 mandatory-2 unit: isUncertainTransportError recognizes real 0.23.0 DaemonConnectionError codes/messages and rejects business errors", () => {
   const transient = [
     new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST", { serverId: "srv-test", outcome: "unknown" }),

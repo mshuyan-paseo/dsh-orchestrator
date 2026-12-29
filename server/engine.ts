@@ -4291,6 +4291,11 @@ ${reason}
           // Cannot prove delivery or absence yet: defer without misattributing old timeline errors.
           await this.#deferJob(job, this.#now() + 30_000, "deferred unconfirmed resume timeline", signal, epoch);
           return changed;
+        } else if (Boolean(agent.activeTurn) || agent.status === "running" || (agent.status as string) === "initializing") {
+          // R224 r5 exhaustive state path 1: explicitly active child (active turn, running or
+          // initializing). Keep the 5s cadence, do not resend and never attribute old errors.
+          await this.#deferJob(job, this.#now() + TURN_RECHECK_MS, "deferred unconfirmed resume active child", signal, epoch);
+          return changed;
         } else if (!agent.activeTurn && (agent.status === "idle" || agent.status === "error")) {
           const resumeText = resumeMessageId.startsWith("dsh-orch:followup:")
             ? (() => {
@@ -4359,10 +4364,28 @@ ${reason}
             return !(epochStale() || signal?.aborted);
           }
         } else {
-          // No resumeMessageId user message yet, but the child is running/active: it may still be
-          // processing the send. Defer without attributing any stale error to the current supplier.
-          await this.#deferJob(job, this.#now() + TURN_RECHECK_MS, "deferred unconfirmed resume delivery", signal, epoch);
-          return changed;
+          // R224 r5 exhaustive state path 3: every remaining non-active stopped state (e.g. a
+          // non-archived status:"closed" or any other inactive stopped status). The resume prompt
+          // was never observed in the timeline and this child can no longer receive it: settle
+          // deterministically terminal/failed with a parent notice, clear resumeSendUnconfirmed,
+          // and NEVER call recordFailure to blame/trip the current tp2 breaker for an undelivered
+          // prompt. (Archived children were already handled by the earlier canceled path.)
+          const stoppedStatus = typeof agent.status === "string" && agent.status ? sanitizeDisplayText(agent.status) : "unknown";
+          const stoppedReason = `切源续跑消息尚未送达前子会话已关闭或停止（状态：${stoppedStatus}；未触发熔断，旧失败不归因当前供应商）`;
+          if (job.phase.kind === "running") job.phase.resumeSendUnconfirmed = false;
+          return (await this.#terminateJob({
+            job,
+            status: "failed",
+            nowMs: this.#now(),
+            lastError: stoppedReason,
+            notification: {
+              sourceAgentId: targetChildId,
+              text: `[dsh-orchestrator] DSH 子任务未产出最终结果（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${stoppedReason}\n请检查子代理状态或改由你（主 Agent）直接处理。`,
+            },
+            paseo,
+            expectedEpoch: epoch,
+            signal,
+          })).ok;
         }
       }
 
