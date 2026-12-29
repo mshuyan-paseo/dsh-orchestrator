@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DEV = 'refs/heads/dev';
 const MAIN = 'refs/heads/main';
@@ -16,50 +17,71 @@ const VERSION_TS = 'shared/version.ts';
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const oldPrefix = /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*·\s*)+/i;
 const bumps = ['major', 'minor', 'patch'];
+// 64 MiB: avoid Node's 1 MiB default spawnSync maxBuffer ENOBUFS when git reads large tracked blobs
+// such as package-lock.json or CHANGELOG.md.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 let cwd = process.cwd();
 let activeTarget = null;
 
+export function formatChildFailure(label, result) {
+  if (result.error) {
+    const code = result.error.code ? ' (' + result.error.code + ')' : '';
+    return label + ' failed to run' + code + ': ' + result.error.message;
+  }
+  if (result.signal) {
+    return label + ' failed: terminated by signal ' + result.signal;
+  }
+  if (result.status === null || result.status === undefined) {
+    return label + ' failed with unknown exit status (' + String(result.status) + ')';
+  }
+  return label + ' failed with status ' + result.status;
+}
+
 function git(args, { input, env = process.env, trim = true } = {}) {
-  const result = spawnSync('git', args, { cwd, env, input, encoding: 'utf8', windowsHide: true });
-  if (result.error) throw result.error;
+  const result = spawnSync('git', args, {
+    cwd,
+    env,
+    input,
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
+    windowsHide: true,
+  });
+  if (result.error) {
+    const code = result.error.code ? ' (' + result.error.code + ')' : '';
+    throw new Error('git ' + args[0] + ' failed to run' + code + ': ' + result.error.message);
+  }
+  if (result.signal) {
+    const detail = (result.stderr || result.stdout || '').trim();
+    throw new Error('git ' + args[0] + ' failed: terminated by signal ' + result.signal + (detail ? ': ' + detail : ''));
+  }
   if (result.status !== 0) {
-    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal || 'exit ' + result.status).trim());
+    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || 'exit ' + result.status).trim());
   }
   return trim ? result.stdout.trimEnd() : result.stdout;
 }
 
+function runGateCommand(label, command, args, workdir) {
+  // Stream gate stdout/stderr directly to the parent without Node's 1 MiB spawnSync pipe buffer
+  // (avoids ENOBUFS false failures on verbose test suites) while keeping stdin closed/non-interactive.
+  const result = spawnSync(command, args, {
+    cwd: workdir,
+    shell: false,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    windowsHide: true,
+  });
+  if (result.error || result.signal || result.status !== 0) {
+    throw new Error(formatChildFailure(label, result));
+  }
+}
+
 function runNpmScript(scriptName, workdir) {
   const npmExecPath = process.env.npm_execpath;
-  let result;
   if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
-    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
-      cwd: workdir,
-      shell: false,
-      stdio: 'pipe',
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    runGateCommand(scriptName, process.execPath, [npmExecPath, 'run', scriptName], workdir);
   } else if (process.platform === 'win32') {
-    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
-      cwd: workdir,
-      shell: false,
-      stdio: 'pipe',
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    runGateCommand(scriptName, process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], workdir);
   } else {
-    result = spawnSync('npm', ['run', scriptName], {
-      cwd: workdir,
-      shell: false,
-      stdio: 'pipe',
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-  }
-  if (result.stdout) console.log(result.stdout);
-  if (result.stderr) console.error(result.stderr);
-  if (result.status !== 0) {
-    throw new Error(scriptName + ' failed with status ' + result.status);
+    runGateCommand(scriptName, 'npm', ['run', scriptName], workdir);
   }
 }
 
@@ -77,10 +99,7 @@ function runWorkspaceChecks(workdir) {
   // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
   const hostCompileGate = join(workdir, 'scripts', 'check-host-compile.mjs');
   if (existsSync(hostCompileGate)) {
-    const result = spawnSync(process.execPath, [hostCompileGate, '--managed-install'], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
-    if (result.stdout) console.log(result.stdout);
-    if (result.stderr) console.error(result.stderr);
-    if (result.status !== 0) throw new Error('check-host-compile.mjs --managed-install failed with status ' + result.status);
+    runGateCommand('check-host-compile.mjs --managed-install', process.execPath, [hostCompileGate, '--managed-install'], workdir);
   }
   if (scripts.test) runNpmScript('test', workdir);
   // Standalone UI gates run only when `test` does not already invoke them, so a
@@ -91,20 +110,14 @@ function runWorkspaceChecks(workdir) {
   // a non-zero exit blocks the release. There is no bypass flag (dispatch 143-M M01).
   const reqGate = join(workdir, 'scripts', 'check-requirements.mjs');
   if (existsSync(reqGate)) {
-    const result = spawnSync(process.execPath, [reqGate, workdir], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
-    if (result.stdout) console.log(result.stdout);
-    if (result.stderr) console.error(result.stderr);
-    if (result.status !== 0) throw new Error('check-requirements.mjs failed with status ' + result.status);
+    runGateCommand('check-requirements.mjs', process.execPath, [reqGate, workdir], workdir);
   }
   // Dispatch 65-E (C1/C2): the deterministic docs/version-drift and error-log hygiene gates are
   // mandatory pre-release checks whenever synced into the repo (same contract as check-requirements).
   for (const gate of ['check-docs.mjs', 'check-log-sanitize.mjs']) {
     const gatePath = join(workdir, 'scripts', gate);
     if (!existsSync(gatePath)) continue;
-    const result = spawnSync(process.execPath, [gatePath, workdir], { cwd: workdir, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true });
-    if (result.stdout) console.log(result.stdout);
-    if (result.stderr) console.error(result.stderr);
-    if (result.status !== 0) throw new Error(gate + ' failed with status ' + result.status);
+    runGateCommand(gate, process.execPath, [gatePath, workdir], workdir);
   }
 }
 
@@ -502,23 +515,34 @@ function prepareHistoryEdit(base, version, edits) {
   edits.push([historyFile, rewritten]);
 }
 
-const args = process.argv.slice(2);
-if (args.includes('--skip-checks')) {
-  // Dispatch 143-M M01: reject outright before touching git, metadata or any gate.
-  console.error('Release failed: --skip-checks is forbidden; all pre-release gates are mandatory.');
-  process.exitCode = 1;
-} else {
-const positional = args;
-const argument = positional[0];
-if (!argument || positional.length !== 1 || argument === '--help' || argument === '-h') {
-  console.log('Usage: node scripts/release.mjs <X.Y.Z|patch|minor|major>');
-  process.exitCode = (argument === '--help' || argument === '-h') && positional.length <= 1 ? 0 : 1;
-} else {
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
   try {
-    release(argument);
-  } catch (error) {
-    console.error('Release failed: ' + error.message);
-    process.exitCode = 1;
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
   }
 }
+
+if (isDirectExecution()) {
+  const args = process.argv.slice(2);
+  if (args.includes('--skip-checks')) {
+    // Dispatch 143-M M01: reject outright before touching git, metadata or any gate.
+    console.error('Release failed: --skip-checks is forbidden; all pre-release gates are mandatory.');
+    process.exitCode = 1;
+  } else {
+    const positional = args;
+    const argument = positional[0];
+    if (!argument || positional.length !== 1 || argument === '--help' || argument === '-h') {
+      console.log('Usage: node scripts/release.mjs <X.Y.Z|patch|minor|major>');
+      process.exitCode = (argument === '--help' || argument === '-h') && positional.length <= 1 ? 0 : 1;
+    } else {
+      try {
+        release(argument);
+      } catch (error) {
+        console.error('Release failed: ' + error.message);
+        process.exitCode = 1;
+      }
+    }
+  }
 }

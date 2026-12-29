@@ -4069,6 +4069,153 @@ function createRecoveryLogfmtValidator(
   return { findValidLogfmtClose };
 }
 
+/**
+ * R142 v11 Rule 1 (structural, no token/host shape guessing): a `scheme://` whose authority runs to
+ * the END of its physical line (trailing space/TAB allowed) and whose NEXT physical line (leading
+ * space/TAB allowed) begins with `@` is a line-end bare authority followed by an independent
+ * mention/e-mail/host line. The authority content is masked to ONE credentialPlaceholder while the
+ * trailing whitespace, the physical newline and the ENTIRE next line are preserved byte-for-byte —
+ * the two lines are NEVER merged. The hostname itself is masked too; that is the deliberate
+ * zero-leak readability cost adjudicated for R142 (review must-fix-3 "宁遮勿漏", must-fix-4 "不合并").
+ *
+ * Hit set = the whitespace-free structural rule UNION b378's original cross-line credential hits:
+ *   - structural rule: content carries no `/ \ ? # @` and no internal whitespace;
+ *   - b378 union: content carries a credential structure (`:` username:password — possibly with raw
+ *     spaces in the password, e.g. `user:pa ss` — or a raw `@` userinfo fragment). b378's
+ *     special/disruptive scanners would have merged these into the next line's `@host`; v11 keeps
+ *     them claimed (only expands, never shrinks) but masks WITHOUT merging.
+ * A line-end URL that already carries a path/query/fragment (`https://host/org\n@alice`) is NOT a
+ * bare authority and is left untouched, exactly as b378. Same-line behaviour is unchanged.
+ */
+function isLineEndBareAuthorityCore(content: string, hadTrailingWhitespace: boolean): boolean {
+  // R142 v11 规则一: zero-width / invisible format characters (U+200B/U+180E/U+200C/U+200D/U+2060/
+  // U+FEFF) are ignored for the authority grammar, so `host:443​` is still a numeric-port bare
+  // authority (masked, never merged with the next-line @), not a credential.
+  content = content.replace(/[​᠎‌‍⁠﻿]/g, "");
+  let hasInternalWhitespace = false;
+  let hasAt = false;
+  let lastColon = -1;
+  for (let i = 0; i < content.length; i += 1) {
+    const c = content.charCodeAt(i);
+    // Path/query/fragment and raw quote/bracket/structural separators are never a bare authority.
+    if (c === 47 || c === 92 || c === 63 || c === 35) return false;
+    if (c === 34 || c === 39 || c === 60 || c === 62 || c === 123 || c === 125 || c === 44 || c === 59 || c === 96) return false;
+    if (c === 58) { lastColon = i; continue; }
+    if (c === 64) { hasAt = true; continue; }
+    if (c === 32 || c === 9) { hasInternalWhitespace = true; continue; }
+    if (c <= 0x20 || c === 0x7f) return false; // other control bytes
+    if (c > 0x7f && /\s/u.test(content[i]!)) return false; // non-ASCII whitespace
+  }
+  // A same-line `@` already closes the userinfo (e.g. `ssh://git@github.com`); that is a complete
+  // URL handled by the same-line rules, not a line-end bare authority.
+  if (hasAt) return false;
+  // A bracketed authority `[...]` is a host literal (IPv6, or an invalid bracket the fail-closed
+  // rules still mask); its interior colons are IPv6 separators, never a username:password colon.
+  if (content.charCodeAt(0) === 91) return !hasInternalWhitespace;
+  // Credential grammar (deterministic, NOT shape guessing): a username:password colon is one whose
+  // tail is not a pure numeric port. `first.last:443` / `intranet:8080` are host:port (bare authority);
+  // `alice:CANARYP` is a credential and keeps b378's whole-userinfo cross-line claim (vectors).
+  const isCredential = lastColon >= 0 && !/^[0-9]+$/.test(content.slice(lastColon + 1));
+  const bareAuthority = !hasInternalWhitespace && !isCredential;
+  // Rule 1 new rule masks a whitespace-free bare authority/token/host:port. The union also masks a
+  // credential whose password is followed by trailing space/TAB before the break (dispatch example
+  // `alice:CANARY \n@host`); a credential with NO trailing whitespace keeps b378's merge.
+  return bareAuthority || (isCredential && hadTrailingWhitespace);
+}
+
+function redactLineEndBareAuthority(text: string, credentialPlaceholder: string): string {
+  if (text.indexOf("@") < 0 || text.indexOf(":") < 0) return text;
+  const n = text.length;
+  let result = "";
+  let last = 0;
+  let pos = 0;
+  while (pos < n) {
+    const code = text.charCodeAt(pos);
+    if (!isAsciiAlphaCode(code)) { pos += 1; continue; }
+    const prevCode = pos > 0 ? text.charCodeAt(pos - 1) : -1;
+    if (prevCode >= 0 && !isWhatwgIgnoredByteCode(prevCode) && isUrlSchemeCode(prevCode, false)) { pos += 1; continue; }
+    const schemeRead = readRecoverySchemeCandidate(text, pos);
+    const rawScheme = schemeRead.rawScheme;
+    const k = schemeRead.k;
+    const colon = schemeRead.colon;
+    if (text.charCodeAt(colon) !== 58) { pos = Math.max(k, pos + 1); continue; }
+    const lowerScheme = rawScheme.toLowerCase();
+    const isSpecial = WHATWG_SPECIAL_URL_SCHEMES.has(lowerScheme);
+    const isTransport = RECOVERY_TRANSPORT_URL_SCHEMES.has(lowerScheme);
+    if (!isSpecial && !isTransport) { pos = colon + 1; continue; }
+    // Skip the scheme separators exactly as the recovery scanners do.
+    let authorityStart = colon + 1;
+    if (isSpecial) {
+      while (authorityStart < n) {
+        const c = text.charCodeAt(authorityStart);
+        if (isWhatwgIgnoredByteCode(c) || c === 47 || c === 92) { authorityStart += 1; continue; }
+        break;
+      }
+    } else {
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+      if (text.charCodeAt(authorityStart) !== 47) { pos = colon + 1; continue; }
+      authorityStart += 1;
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+      if (text.charCodeAt(authorityStart) !== 47) { pos = colon + 1; continue; }
+      authorityStart += 1;
+      while (authorityStart < n && isWhatwgIgnoredByteCode(text.charCodeAt(authorityStart))) authorityStart += 1;
+    }
+    // End of the CURRENT physical line (LF/CR). No newline => no cross-line pattern here.
+    let lineEnd = authorityStart;
+    while (lineEnd < n && text.charCodeAt(lineEnd) !== 10 && text.charCodeAt(lineEnd) !== 13) lineEnd += 1;
+    if (lineEnd >= n) { pos = Math.max(lineEnd, colon + 1); continue; }
+    // Strip trailing space/TAB to obtain the authority core; they are preserved in the output.
+    let contentEnd = lineEnd;
+    while (contentEnd > authorityStart && (text.charCodeAt(contentEnd - 1) === 32 || text.charCodeAt(contentEnd - 1) === 9)) contentEnd -= 1;
+    // Next physical line: skip the newline run (LF/CR/CRLF) then leading space/TAB.
+    let next = lineEnd;
+    while (next < n && (text.charCodeAt(next) === 10 || text.charCodeAt(next) === 13)) next += 1;
+    while (next < n && (text.charCodeAt(next) === 32 || text.charCodeAt(next) === 9)) next += 1;
+    if (next < n && text.charCodeAt(next) === 64 && contentEnd > authorityStart &&
+      isLineEndBareAuthorityCore(text.slice(authorityStart, contentEnd), lineEnd > contentEnd)) {
+      result += text.slice(last, authorityStart) + credentialPlaceholder;
+      last = contentEnd;
+      pos = contentEnd;
+      continue;
+    }
+    pos = Math.max(lineEnd, colon + 1);
+  }
+  return last === 0 ? text : result + text.slice(last);
+}
+
+/**
+ * R142 v11 Rule 1 union (transport cross-line username:password): when the username runs to the end
+ * of its physical line, the password colon may OPEN the next physical line (`ssh://USER\n:PASS@host`).
+ * Returns the index of that next-line password colon, or -1. A pure-digit `:80@...` is a port, not a
+ * password, so it never continues. Structural grammar only — no username/host shape guessing.
+ */
+function disruptiveNextLinePasswordColonAt(text: string, breakPos: number): number {
+  const n = text.length;
+  let i = breakPos;
+  while (i < n && (text.charCodeAt(i) === 10 || text.charCodeAt(i) === 13)) i += 1;
+  while (i < n && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
+  if (i >= n || text.charCodeAt(i) !== 58) return -1;
+  let j = i + 1;
+  while (j < n) {
+    const c = text.charCodeAt(j);
+    if (c === 64 || c <= 0x20 || c === 0x7f || c === 47 || c === 63 || c === 35) break;
+    j += 1;
+  }
+  const tok = text.slice(i + 1, j);
+  if (!/^[0-9]+$/.test(tok)) return i;
+  // R142 v11 返工#1 必修-2: a pure-numeric next-line token is an ordinary port-mention UNLESS the
+  // `@host` carries URL path structure (`:12345@github.com/org`); then it is a numeric password
+  // continuation and must be claimed fail-closed (no `12345` echo), matching b378 whole-span masking.
+  let h = j + 1;
+  while (h < n) {
+    const hc = text.charCodeAt(h);
+    if (hc === 47) return i;
+    if (hc === 63 || hc === 35 || hc <= 0x20 || hc === 0x7f || hc === 34 || hc === 39 || hc === 60 || hc === 62) break;
+    h += 1;
+  }
+  return -1;
+}
+
 function redactDisruptiveUrlUserinfo(text: string, credentialPlaceholder: string, atSeparator: string): string {
   if (text.indexOf(":") < 0 || text.indexOf("@") < 0) return text;
   const n = text.length;
@@ -4175,8 +4322,17 @@ function redactDisruptiveUrlUserinfo(text: string, credentialPlaceholder: string
         continue;
       }
       if (c === 58) break;
+      // R142 v11: the password colon may open the next physical line (cross-line username:password).
+      if (c === 10 || c === 13) {
+        const nextColon = disruptiveNextLinePasswordColonAt(text, usernameEnd);
+        if (nextColon >= 0) { usernameEnd = nextColon; break; }
+        usernameFailed = true;
+        break;
+      }
       if (
-        c === 64 || c === 47 || c === 63 || c === 35 || c === 92 || c === 34 || c === 39 || c === 60 || c === 62 ||
+        // R142 v11 返工#1 必修-2: apostrophe is RFC 3986 userinfo-legal (e.g. `o'neil`), so it is NOT a
+        // username terminator; the whole `o'neil:CANARYP'SS` userinfo must be claimed fail-closed.
+        c === 64 || c === 47 || c === 63 || c === 35 || c === 92 || c === 34 || c === 60 || c === 62 ||
         c <= 0x20 || c === 0x7f || (c > 0x7f && /\s/u.test(text[usernameEnd]!))
       ) {
         usernameFailed = true;
@@ -4332,6 +4488,74 @@ function redactDisruptiveUrlUserinfo(text: string, credentialPlaceholder: string
   }
   return last === 0 ? text : result + text.slice(last);
 }
+/**
+ * R142 v11 Rule 1 (structural line boundary for the special-scheme authority scan): at a physical
+ * LF/CR, the scan may continue ONLY for a genuine unclosed-credential continuation. It must STOP
+ * for a complete host, an already-masked authority, a port-mention, or an independent next-line
+ * mention/e-mail — so the next line is never folded into userinfo. No token/host shape guessing:
+ * the decision uses the next line's leading `@`/`:digit`/`:password` grammar and whether the
+ * authority so far already carries an unclosed `@` or username:password colon.
+ */
+function specialLineContinuesCredential(text: string, authorityStart: number, breakPos: number): boolean {
+  const n = text.length;
+  let i = breakPos;
+  while (i < n && (text.charCodeAt(i) === 10 || text.charCodeAt(i) === 13)) i += 1;
+  while (i < n && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
+  if (i >= n) return false;
+  const first = text.charCodeAt(i);
+  // Next line beginning with '@' is an independent mention/e-mail/host line (Rule 1 claims the
+  // bare-authority case upstream); never fold it into this URL's userinfo.
+  if (first === 64) return false;
+  const content = text.slice(authorityStart, breakPos);
+  if (first === 58) {
+    // `:password@host` continuation only when a NON-numeric token runs to '@'; `:80@...` is a port.
+    let j = i + 1;
+    while (j < n) {
+      const c = text.charCodeAt(j);
+      if (c === 64 || c <= 0x20 || c === 0x7f || c === 47 || c === 63 || c === 35) break;
+      j += 1;
+    }
+    const tok = text.slice(i + 1, j);
+    return j < n && text.charCodeAt(j) === 64 && tok.length > 0 && !/^[0-9]+$/.test(tok);
+  }
+  // Otherwise continue only if the authority so far is an unclosed userinfo: a raw '@', or a
+  // username:password colon whose tail is not a pure numeric port (empty tail = password continues).
+  if (content.includes("@")) return true;
+  const lastColon = content.lastIndexOf(":");
+  if (lastColon >= 0) {
+    const afterColon = content.slice(lastColon + 1).replace(/\t/g, "");
+    if (afterColon.length === 0 || !/^[0-9]+$/.test(afterColon)) return true;
+  }
+  // Credential continuation across the break: the next line carries `@host` WITH URL structure
+  // (a bracketed host literal, or a path/port/query/fragment after the host), e.g. the ignored-byte
+  // split username `TOK\rENUSER@[fd00::1]/a`. An independent next-line e-mail (`user@example.com`,
+  // no URL structure after the host) does NOT continue, so a complete line-end host is never folded
+  // into the next line. This is URL grammar (structural), not token/host shape guessing.
+  let j = i;
+  while (j < n) {
+    const c = text.charCodeAt(j);
+    if (c === 10 || c === 13) return false;
+    if (c === 64) {
+      const afterAt = j + 1;
+      if (afterAt < n && text.charCodeAt(afterAt) === 91) return true; // bracketed host literal
+      let k = afterAt;
+      while (k < n) {
+        const hc = text.charCodeAt(k);
+        if (hc === 47 || hc === 58 || hc === 63 || hc === 35 || hc === 92) return true;
+        if (hc === 10 || hc === 13 || hc <= 0x20 || hc === 0x7f) break;
+        if (hc === 34 || hc === 39 || hc === 60 || hc === 62 || hc === 44 || hc === 59 || hc === 96) break;
+        k += 1;
+      }
+      return false;
+    }
+    if (c <= 0x20 || c === 0x7f) return false;
+    if (c === 47 || c === 63 || c === 35 || c === 92) return false;
+    if (c === 34 || c === 39 || c === 60 || c === 62 || c === 44 || c === 59 || c === 96) return false;
+    j += 1;
+  }
+  return false;
+}
+
 function redactSpecialUrlUserinfo(text: string, credentialPlaceholder: string, atSeparator: string, colonToken: string = ":", preserveLegacyBracket: boolean = true): string {
   const n = text.length;
   let result = "";
@@ -4388,9 +4612,13 @@ function redactSpecialUrlUserinfo(text: string, credentialPlaceholder: string, a
     let lastAt = -1;
     while (scan < n) {
       const c = text.charCodeAt(scan);
-      if (isWhatwgIgnoredByteCode(c)) {
-        scan += 1;
-        continue;
+      // R142 v11: TAB stays a WHATWG-ignored byte WITHIN the physical line (same-line behaviour is
+      // unchanged from b378). LF/CR are physical line boundaries: continue only for a genuine
+      // unclosed-credential continuation, otherwise stop so the next line is never merged.
+      if (c === 9) { scan += 1; continue; }
+      if (c === 10 || c === 13) {
+        if (specialLineContinuesCredential(text, authorityStart, scan)) { scan += 1; continue; }
+        break;
       }
       if (c === 47 || c === 92 || c === 63 || c === 35) break;
       if (c <= 0x20 || c === 0x7f) break;
@@ -5662,6 +5890,8 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
   if (typeof text !== "string" || text.length === 0) return text;
   const credentialPlaceholder = inertPlaceholder(options.credentialPlaceholder, DEFAULT_CREDENTIAL_PLACEHOLDER);
   let out = redactPemPrivateKeyBlocks(text, credentialPlaceholder);
+  // R142 v11 Rule 1: claim line-end bare authority + next-line `@` before the userinfo scanners.
+  out = redactLineEndBareAuthority(out, credentialPlaceholder);
   // R98-r4 R3-01: credentials-only helper is fail-closed for invalid bracketed hosts on every
   // non-file special scheme, including shapes the full funnel preserves for legacy e-mail output.
   out = redactStructuredBeforeEmail(out, credentialPlaceholder, "@", false, true);
@@ -5778,6 +6008,10 @@ function redactCore(text: string, coreOpts: RedactPrivateTextOptions): string {
 
   // 1. PEM private-key blocks: multiline, any inner bytes; must be claimed before everything.
   out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
+  // 1-rule1. R142 v11 Rule 1: line-end bare authority + next-line `@` is masked in place WITHOUT
+  //     merging the next line. Runs before the userinfo scanners so they never absorb the next
+  //     line's independent mention/e-mail/host. Structural only — no token/host shape guessing.
+  out = redactLineEndBareAuthority(out, credentialPlaceholder);
   // 1a. R141 (SH-242A4-01): whole-userinfo recovery for URL credentials whose password carries
   //     raw spaces/TABS/`?`/`#`/slash/quote delimiters, plus ssh/git/git+ssh/ssh+git transports.
   //     Runs once on the raw pass input before paths/query/e-mail stages can split the prefix.

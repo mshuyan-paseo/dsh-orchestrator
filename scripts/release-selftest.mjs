@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 // S6 (dispatch 137-M): release.mjs is CO-LOCATED with this selftest both in the master
@@ -18,6 +18,19 @@ const json = (value) => JSON.stringify(value, null, 2) + '\n';
 const localDateStamp = (now = new Date()) =>
   `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
+function buildChildEnv(baseEnv, overrides) {
+  if (!overrides) return baseEnv;
+  const merged = { ...baseEnv };
+  for (const [key, value] of Object.entries(overrides)) {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(merged)) {
+      if (existing.toLowerCase() === lower) delete merged[existing];
+    }
+    if (value !== undefined) merged[key] = value;
+  }
+  return merged;
+}
+
 function fixture(t, options = {}) {
   const temp = realpathSync(tmpdir());
   const cwd = realpathSync(mkdtempSync(join(temp, 'paseo-release-test-')));
@@ -28,7 +41,7 @@ function fixture(t, options = {}) {
   });
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(cwd, '.git', 'empty-global') };
   const git = (...args) => {
-    const p = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+    const p = spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     assert.equal(p.status, 0, p.stderr || p.error?.message);
     return p.stdout.trim();
   };
@@ -51,7 +64,7 @@ function fixture(t, options = {}) {
     ...(options.scripts ? { scripts: options.scripts } : {}),
   });
   if (!options.noLock) {
-    write('package-lock.json', {
+    write('package-lock.json', options.lockfile ?? {
       name: 'test-plugin', version: '0.2.3', lockfileVersion: 3,
       packages: { '': { name: 'test-plugin', version: '0.2.3' }, 'node_modules/example': { version: '8.0.0' } },
     });
@@ -106,7 +119,11 @@ function fixture(t, options = {}) {
   if (options.mainBranch) {
     git('branch', 'main');
   }
-  const run = (argument, extraArgs = []) => spawnSync(process.execPath, [script, ...extraArgs, argument], { cwd, env, encoding: 'utf8' });
+  const run = (argument, extraArgs = [], envOverrides = null) => spawnSync(
+    process.execPath,
+    [script, ...extraArgs, argument],
+    { cwd, env: buildChildEnv(env, envOverrides), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+  );
   const unchanged = (tags = '') => {
     assert.equal(git('rev-parse', 'HEAD'), before);
     assert.equal(git('tag', '--list'), tags);
@@ -777,4 +794,156 @@ test('R141/AE-242A4-02: refuses release when a gate mutates the checked target t
   unchanged();
   assert.equal(read('package.json').version, '0.2.3', 'original worktree package.json must remain untouched');
   assert.deepEqual(readdirSync(join(cwd, '.git')).filter((name) => name.startsWith('paseo-release-target-')), [], 'temporary target tree must be cleaned up after mutation refusal');
+});
+
+// --- Child output buffer overflow (ENOBUFS) & child error/signal diagnostics --------------------
+
+const largeOutputScript = (marker) => [
+  "const line = 'x'.repeat(1023) + '\\n';",
+  'for (let i = 0; i < 1536; i += 1) process.stdout.write(line);',
+  `process.stdout.write(${JSON.stringify(marker + '\n')});`,
+  '',
+].join('\n');
+
+test('ENOBUFS fix: completes release when npm test emits >1 MiB stdout and exits 0', (t) => {
+  const { git, read, run } = fixture(t, {
+    mainBranch: true,
+    scripts: { test: 'node scripts/big-test-output.mjs' },
+    extraFiles: {
+      'scripts/big-test-output.mjs': largeOutputScript('BIG_NPM_TEST_COMPLETE'),
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, `release must not fail with ENOBUFS on >1 MiB npm test output:\n${result.stderr}`);
+  assert.ok(result.stdout.includes('BIG_NPM_TEST_COMPLETE'), 'full >1 MiB npm test stdout must stream through');
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('ENOBUFS fix: completes release when a synced node gate emits >1 MiB stdout and exits 0', (t) => {
+  const { git, read, run } = fixture(t, {
+    mainBranch: true,
+    scripts: { test: 'node -e "process.exit(0)"' },
+    extraFiles: {
+      'scripts/check-docs.mjs': largeOutputScript('BIG_GATE_OUTPUT_COMPLETE'),
+    },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, `release must not fail with ENOBUFS on >1 MiB gate output:\n${result.stderr}`);
+  assert.ok(result.stdout.includes('BIG_GATE_OUTPUT_COMPLETE'), 'full >1 MiB gate stdout must stream through');
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+test('ENOBUFS fix: git() handles >1 MiB tracked package-lock.json without maxBuffer overflow', (t) => {
+  const packages = { '': { name: 'test-plugin', version: '0.2.3' } };
+  const padding = 'p'.repeat(400);
+  for (let i = 0; i < 3000; i += 1) {
+    packages[`node_modules/pkg-${String(i).padStart(4, '0')}`] = { version: '1.0.0', integrity: padding };
+  }
+  const { git, read, run } = fixture(t, {
+    mainBranch: true,
+    lockfile: { name: 'test-plugin', version: '0.2.3', lockfileVersion: 3, packages },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, `git() must read >1 MiB package-lock.json without ENOBUFS:\n${result.stderr}`);
+  const lock = read('package-lock.json');
+  assert.equal(lock.version, '0.2.4');
+  assert.equal(lock.packages[''].version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+test('blocks release on non-zero child exit code with readable status and preserves child stderr', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    scripts: { test: 'node -e "console.error(\'intentional-test-failure\'); process.exit(2)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /test failed with status 2/);
+  assert.match(result.stderr, /intentional-test-failure/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('blocks release on child spawn failure (ENOENT) and reports the error code instead of status null', (t) => {
+  const { cwd, read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    scripts: { test: 'node -e "process.exit(0)"' },
+  });
+  let envOverrides;
+  if (process.platform === 'win32') {
+    envOverrides = {
+      npm_execpath: undefined,
+      ComSpec: join(cwd, 'definitely-missing-shell-for-selftest.exe'),
+    };
+  } else {
+    const whichGit = spawnSync('which', ['git'], { encoding: 'utf8' });
+    assert.equal(whichGit.status, 0, 'which git must succeed on POSIX');
+    const gitBin = whichGit.stdout.trim();
+    const binOnly = mkdtempSync(join(realpathSync(tmpdir()), 'paseo-release-git-only-'));
+    t.after(() => rmSync(binOnly, { recursive: true, force: true }));
+    symlinkSync(gitBin, join(binOnly, 'git'));
+    envOverrides = { npm_execpath: undefined, PATH: binOnly };
+  }
+  const result = run('patch', [], envOverrides);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /test failed to run \(ENOENT\)/, `expected ENOENT diagnostic, got:\n${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /failed with status null/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('blocks release when a child process is killed and formatChildFailure distinguishes signal, spawn error and exit code', async (t) => {
+  if (process.platform !== 'win32') {
+    const { read, run, unchanged } = fixture(t, {
+      mainBranch: true,
+      scripts: { test: 'node -e "process.kill(process.pid, \'SIGTERM\')"' },
+    });
+    const result = run('patch');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /test failed: terminated by signal SIGTERM/);
+    unchanged();
+    assert.equal(read('package.json').version, '0.2.3');
+  } else {
+    // On Windows, TerminateProcess maps SIGTERM to exit code 1 (no POSIX signal field);
+    // verify release still blocks cleanly and verify signal/error formatting via formatChildFailure.
+    const { read, run, unchanged } = fixture(t, {
+      mainBranch: true,
+      scripts: { test: 'node -e "process.kill(process.pid, \'SIGTERM\')"' },
+    });
+    const result = run('patch');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /test failed/);
+    unchanged();
+    assert.equal(read('package.json').version, '0.2.3');
+  }
+  const src = readFileSync(script, 'utf8');
+  assert.match(src, /export function formatChildFailure\b/, 'release.mjs must export formatChildFailure');
+  const { formatChildFailure } = await import(pathToFileURL(script).href);
+  assert.equal(
+    formatChildFailure('test', { status: 2, signal: null, error: undefined }),
+    'test failed with status 2',
+  );
+  assert.equal(
+    formatChildFailure('test', { status: null, signal: 'SIGTERM', error: undefined }),
+    'test failed: terminated by signal SIGTERM',
+  );
+  assert.equal(
+    formatChildFailure('check-docs.mjs', { status: null, signal: 'SIGKILL', error: undefined }),
+    'check-docs.mjs failed: terminated by signal SIGKILL',
+  );
+  assert.equal(
+    formatChildFailure('test', { status: null, signal: null, error: Object.assign(new Error('spawnSync npm ENOENT'), { code: 'ENOENT' }) }),
+    'test failed to run (ENOENT): spawnSync npm ENOENT',
+  );
+  assert.equal(
+    formatChildFailure('test', { status: null, signal: null, error: Object.assign(new Error('spawnSync npm ENOBUFS'), { code: 'ENOBUFS' }) }),
+    'test failed to run (ENOBUFS): spawnSync npm ENOBUFS',
+  );
+  assert.equal(
+    formatChildFailure('test', { status: null, signal: null, error: undefined }),
+    'test failed with unknown exit status (null)',
+  );
 });
