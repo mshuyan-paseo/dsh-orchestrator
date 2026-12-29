@@ -91,6 +91,16 @@ function fixture(t, options = {}) {
   if (options.logGate !== undefined) {
     writeText('scripts/check-log-sanitize.mjs', `process.exit(${options.logGate});\n`);
   }
+  // R232 D-C10: runtime-contract static gate is part of the mandatory pre-release chain. The
+  // stub records 'R' when invoked so positive/negative cases prove it ran exactly once.
+  if (options.runtimeContractsGate !== undefined) {
+    writeText('scripts/check-paseo-runtime-contracts.mjs', [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync('.git/gate-runs', 'R');",
+      `process.exit(${options.runtimeContractsGate});`,
+      '',
+    ].join('\n'));
+  }
   // G1-11: stub host-compile gate. Records 'H' when invoked WITH --managed-install ('h' otherwise)
   // and exits with the test-controlled code ONLY for the managed-install invocation, so the negative
   // case proves release.mjs both passes the flag and blocks on its failure.
@@ -622,6 +632,33 @@ test('completes release when check-docs and check-log-sanitize gates pass', (t) 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(read('package.json').version, '0.2.4');
   assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+// --- R232 D-C10: Paseo runtime-contract static gate wired into the mandatory release chain ----
+
+test('blocks release when check-paseo-runtime-contracts fails and leaves dev/main/tag untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    mainBranch: true,
+    runtimeContractsGate: 1,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-paseo-runtime-contracts\.mjs failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when check-paseo-runtime-contracts passes, running it exactly once', (t) => {
+  const { cwd, read, run, git } = fixture(t, {
+    runtimeContractsGate: 0,
+    scripts: { typecheck: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+  assert.equal(readFileSync(join(cwd, '.git', 'gate-runs'), 'utf8'), 'R', 'runtime-contract gate ran exactly once');
 });
 
 // --- G1-11: check-host-compile --managed-install gate wired into release ----------------------

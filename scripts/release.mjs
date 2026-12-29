@@ -112,9 +112,10 @@ function runWorkspaceChecks(workdir) {
   if (existsSync(reqGate)) {
     runGateCommand('check-requirements.mjs', process.execPath, [reqGate, workdir], workdir);
   }
-  // Dispatch 65-E (C1/C2): the deterministic docs/version-drift and error-log hygiene gates are
-  // mandatory pre-release checks whenever synced into the repo (same contract as check-requirements).
-  for (const gate of ['check-docs.mjs', 'check-log-sanitize.mjs']) {
+  // Dispatch 65-E (C1/C2) + R232 D-C10: the deterministic docs/version-drift, error-log hygiene
+  // and Paseo runtime-contract gates are mandatory pre-release checks whenever synced into the
+  // repo (same contract as check-requirements; no bypass flag).
+  for (const gate of ['check-docs.mjs', 'check-log-sanitize.mjs', 'check-paseo-runtime-contracts.mjs']) {
     const gatePath = join(workdir, 'scripts', gate);
     if (!existsSync(gatePath)) continue;
     runGateCommand(gate, process.execPath, [gatePath, workdir], workdir);
