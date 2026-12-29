@@ -99,6 +99,11 @@ export type JobPhase =
       runtime: RuntimeBinding;
       activeAttempt: AttemptSpec;
       resumeMessageId: string | null;
+      /**
+       * R224 r3: true while a persisted resume prompt (resumeMessageId) has been written ahead but
+       * its delivery is not yet confirmed. Missing/absent on old snapshots means false.
+       */
+      resumeSendUnconfirmed?: boolean;
       afterSeq: number | null;
       priorTurnIds: string[];
       pendingTimelineCheck: boolean;
@@ -346,6 +351,7 @@ function asPhase(raw: unknown, updatedAt: number): JobPhase | null {
     return {
       kind: "running", runtime, activeAttempt,
       resumeMessageId: asOptionalString(record.resumeMessageId), afterSeq: asOptionalNumber(record.afterSeq),
+      resumeSendUnconfirmed: record.resumeSendUnconfirmed === true,
       priorTurnIds: asStringArray(record.priorTurnIds),
       pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
       truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),
@@ -442,6 +448,7 @@ function legacyPhase(record: RawRecord, updatedAt: number): JobPhase | null {
     return {
       kind: "running", runtime, activeAttempt: attempt, resumeMessageId: asString(resume.messageId) || null,
       afterSeq: asOptionalNumber(resume.preSwitchSeq), priorTurnIds,
+      resumeSendUnconfirmed: record.resumeSendUnconfirmed === true,
       pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
       truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),
       truncatedRunningRechecks: Math.max(0, Math.floor(asNumber(record.truncatedRunningRechecks, 0))),
@@ -452,6 +459,7 @@ function legacyPhase(record: RawRecord, updatedAt: number): JobPhase | null {
   return {
     kind: "running", runtime, activeAttempt: legacyAttempt(record, asString(record.promptMessageId)),
     resumeMessageId: asOptionalString(record.resumeMessageId), afterSeq: asOptionalNumber(record.resumeAfterSeq),
+    resumeSendUnconfirmed: record.resumeSendUnconfirmed === true,
     priorTurnIds: asStringArray(record.resumeFailedTurnIds),
     pendingTimelineCheck: record.pendingTimelineCheck === true, recheckAt: asOptionalNumber(record.recheckAt),
     truncatedRunningSince: asOptionalNumber(record.truncatedRunningSince),

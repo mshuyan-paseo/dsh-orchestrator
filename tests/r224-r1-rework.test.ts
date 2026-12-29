@@ -290,7 +290,7 @@ test("R224 r2 mandatory-1: an aborted half-open probe in #resumeInPlace releases
   }
 });
 
-test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memory and disk atomically consistent without ghost tp2 state", async () => {
+test("R224 r2 mandatory-2 / r3 mandatory-1 pre-send abort: a lock-exit abort rolls the unsent tp2 write-ahead back to disk and the next recovery switches to tp2 with a real send", async () => {
   const now = 1_795_844_000_000;
   const tp1Id = targetModelId("tp1");
   const tp2Id = targetModelId("tp2");
@@ -318,16 +318,24 @@ test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memo
     const jobId = dispatched.jobId;
     const before = harness.store.getJob(jobId)!;
     assert.equal(before.phase.kind, "running");
+    const beforeAttempts = before.attempts;
     const childId = before.phase.runtime.childAgentId;
+    const oldPromptId = before.phase.activeAttempt.promptMessageId;
     const child = harness.paseo.agents.get(childId)!;
     child.status = "error";
     child.activeTurn = null;
     child.lastError = "429 rate limit exceeded";
     child.updatedAt = new Date(now - 60_000).toISOString();
+    // Realistic old failed turn: it stays on the child timeline throughout the abort/rollback and
+    // the next recovery; no fabricated resumeMessageId assistant answer is ever injected.
+    child.timeline = [
+      { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: oldPromptId, clientMessageId: oldPromptId, text: "task" } },
+      { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+    ];
     harness.store.current.breakers[tp2Id] = openHalfOpenBreaker("tp2", now);
 
     // Fire the recovery-budget abort synchronously when the resume commit critical section
-    // leaves the escalation-chain lock (the exact commit boundary old code left a ghost state on).
+    // leaves the escalation-chain lock: store.save() completed but send() has not been initiated.
     armed = true;
     await harness.engine.reconcile(harness.api, harness.settings, {
       force: true,
@@ -350,7 +358,7 @@ test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memo
     const savedBreakers = persisted.breakers ?? persisted.state?.breakers;
     const saved = savedJobs?.[jobId] as
       | {
-          phase?: { kind?: string; runtime?: { supplier?: string; modelId?: string; childAgentId?: string }; activeAttempt?: { attempt?: number; isProbe?: boolean }; resumeMessageId?: string | null; pendingTimelineCheck?: boolean; recheckAt?: number | null };
+          phase?: { kind?: string; runtime?: { supplier?: string; modelId?: string; childAgentId?: string }; activeAttempt?: { attempt?: number; isProbe?: boolean }; resumeMessageId?: string | null; pendingTimelineCheck?: boolean; recheckAt?: number | null; resumeSendUnconfirmed?: boolean };
           attempts?: number;
           triedModelIds?: string[];
           triedSuppliers?: string[];
@@ -362,18 +370,34 @@ test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memo
       | undefined;
     assert.ok(saved, "the job must be durably persisted");
 
-    // Memory and disk must agree on every state-bearing field: no half-written ghost tp2 state.
-    const afterPhase = after.phase;
-    assert.equal(afterPhase.kind, "running");
+    // Scenario 1: zero send happened, so the unsent write-ahead MUST be rolled back to the
+    // pre-attempt tp1 snapshot in both memory and disk, with the probe lease released.
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0, "pre-send abort must have sent nothing");
+    assert.equal(after.phase.kind, "running");
+    if (after.phase.kind === "running") {
+      assert.equal(after.phase.runtime.supplier, "tp1", "unsent tp2 running/resume state must be rolled back");
+      assert.equal(after.phase.runtime.modelId, tp1Id);
+      assert.equal(after.phase.runtime.childAgentId, childId);
+      assert.equal(after.phase.resumeMessageId, null);
+      assert.equal(after.phase.pendingTimelineCheck, false);
+      assert.equal(after.phase.recheckAt, null);
+      assert.notEqual(after.phase.resumeSendUnconfirmed, true, "rolled back snapshot must not keep a pending resume-send marker");
+      assert.equal(after.phase.activeAttempt.attempt, beforeAttempts);
+      assert.equal(after.phase.activeAttempt.isProbe, false);
+    }
+    assert.equal(after.attempts, beforeAttempts);
+    assert.deepEqual(after.triedModelIds, [tp1Id]);
+    assert.deepEqual(after.triedSuppliers, ["tp1"]);
+    assert.equal(after.lastError, null);
     const memoryProjection = {
-      phaseKind: afterPhase.kind,
-      supplier: afterPhase.kind === "running" ? afterPhase.runtime.supplier : null,
-      modelId: afterPhase.kind === "running" ? afterPhase.runtime.modelId : null,
-      childAgentId: afterPhase.kind === "running" ? afterPhase.runtime.childAgentId : null,
-      resumeMessageId: afterPhase.kind === "running" ? afterPhase.resumeMessageId : null,
-      pendingTimelineCheck: afterPhase.kind === "running" ? afterPhase.pendingTimelineCheck : null,
-      recheckAt: afterPhase.kind === "running" ? afterPhase.recheckAt : null,
-      attempt: afterPhase.kind === "running" ? afterPhase.activeAttempt.attempt : null,
+      phaseKind: after.phase.kind,
+      supplier: after.phase.kind === "running" ? after.phase.runtime.supplier : null,
+      modelId: after.phase.kind === "running" ? after.phase.runtime.modelId : null,
+      childAgentId: after.phase.kind === "running" ? after.phase.runtime.childAgentId : null,
+      resumeMessageId: after.phase.kind === "running" ? after.phase.resumeMessageId : null,
+      pendingTimelineCheck: after.phase.kind === "running" ? after.phase.pendingTimelineCheck : null,
+      recheckAt: after.phase.kind === "running" ? after.phase.recheckAt : null,
+      attempt: after.phase.kind === "running" ? after.phase.activeAttempt.attempt : null,
       attempts: after.attempts,
       triedModelIds: after.triedModelIds,
       triedSuppliers: after.triedSuppliers,
@@ -400,38 +424,47 @@ test("R224 r2 mandatory-2: a synchronous abort on the commit boundary keeps memo
       followupCount: saved!.followupCount ?? null,
     };
     assert.deepEqual(memoryProjection, diskProjection, "memory and persisted disk state must stay atomically identical");
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, null, "rolled-back attempt must release the half-open probe lease");
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt, null);
+    assert.equal(savedBreakers?.[tp2Id]?.probeInFlightJobId ?? null, null, "persisted breaker state must not keep the rolled-back lease");
 
-    // The save already succeeded inside the lock before the exit observer aborted: the committed
-    // write-ahead must be returned as resumed (never rolled back to a tp1 ghost with stale attempts).
-    if (after.phase.kind === "running") {
-      assert.equal(after.phase.runtime.supplier, "tp2");
-      assert.equal(after.phase.runtime.modelId, tp2Id);
-      assert.equal(after.phase.runtime.childAgentId, childId);
-      assert.equal(after.phase.resumeMessageId, `dsh-orch:resume:${jobId}:2`);
-      assert.equal(after.phase.pendingTimelineCheck, true);
-      assert.ok(typeof after.phase.recheckAt === "number");
-      assert.equal(after.phase.activeAttempt.attempt, 2);
-      assert.equal(after.phase.activeAttempt.isProbe, true);
-    }
-    assert.equal(after.attempts, 2);
-    assert.deepEqual(after.triedModelIds, [tp1Id, tp2Id]);
-    assert.deepEqual(after.triedSuppliers, ["tp1", "tp2"]);
-    assert.equal(after.lastError, null);
-    // The committed probe lease belongs to the active running probe, both in memory and on disk.
-    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, jobId);
-    assert.ok(typeof harness.store.current.breakers[tp2Id]?.probeLeaseExpiresAt === "number");
-    assert.equal(savedBreakers?.[tp2Id]?.probeInFlightJobId, jobId);
-    // Save -> send boundary: the aborted round sends nothing, and the next recovery settles the
-    // durable write-ahead normally instead of reporting a creation failure.
-    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0);
-    child.status = "idle";
-    child.activeTurn = null;
-    child.lastError = "";
-    child.timeline = assistantTimeline(after.phase.kind === "running" ? after.phase.resumeMessageId! : "", "recovered after commit-boundary abort");
+    // Real next recovery against the still-undelivered old 429 timeline (no resume M user message):
+    // it must reclaim tp2, deliver exactly one resume prompt, and persist the confirmed state.
     await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
-    const settled = harness.store.getJob(jobId)!;
-    assert.equal(settled.phase.kind, "terminal");
-    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+    const resumed = harness.store.getJob(jobId)!;
+    assert.equal(resumed.phase.kind, "running", `next recovery must resume on tp2 cleanly; lastError=${resumed.lastError}`);
+    const resumeMessageId = `dsh-orch:resume:${jobId}:${beforeAttempts + 1}`;
+    if (resumed.phase.kind === "running") {
+      assert.equal(resumed.phase.runtime.supplier, "tp2");
+      assert.equal(resumed.phase.runtime.modelId, tp2Id);
+      assert.equal(resumed.phase.runtime.childAgentId, childId);
+      assert.equal(resumed.phase.resumeMessageId, resumeMessageId);
+      assert.equal(resumed.phase.resumeSendUnconfirmed, false, "an explicit send success must clear the unconfirmed flag");
+      assert.equal(resumed.phase.pendingTimelineCheck, true);
+      assert.ok(typeof resumed.phase.recheckAt === "number");
+      assert.equal(resumed.phase.activeAttempt.attempt, beforeAttempts + 1);
+      assert.equal(resumed.phase.activeAttempt.isProbe, true);
+    }
+    assert.equal(resumed.attempts, beforeAttempts + 1);
+    assert.deepEqual(resumed.triedModelIds, [tp1Id, tp2Id]);
+    assert.deepEqual(resumed.triedSuppliers, ["tp1", "tp2"]);
+    assert.equal(resumed.lastError, null);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 1);
+    assert.equal(harness.paseo.sends.find((send) => send.agentId === childId)?.options?.messageId, resumeMessageId);
+    assert.equal(harness.store.current.breakers[tp2Id]?.probeInFlightJobId, jobId);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0);
+    const persistedResumed = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { resumeSendUnconfirmed?: boolean; resumeMessageId?: string | null; runtime?: { supplier?: string } } }>;
+    };
+    assert.equal(persistedResumed.jobs?.[jobId]?.phase?.runtime?.supplier, "tp2");
+    assert.equal(persistedResumed.jobs?.[jobId]?.phase?.resumeSendUnconfirmed, false);
+    assert.equal(persistedResumed.jobs?.[jobId]?.phase?.resumeMessageId, resumeMessageId);
+    // The old failed timeline was never rewritten into a fake answer: no fabricated M assistant exists.
+    assert.equal(
+      child.timeline.some((entry) => entry.item?.messageId === resumeMessageId || entry.item?.clientMessageId === resumeMessageId),
+      false,
+      "the test must not inject a fabricated resumeMessageId timeline answer after a zero-send abort",
+    );
   } finally {
     armed = false;
     await harness.cleanup();
@@ -515,6 +548,306 @@ test("R224 r2 mandatory-3: foreground user abort during #spawnReplacement persis
       "a user-canceled replacement must never emit the creation-failure notification",
     );
     assert.equal(parentSends.length, 0);
+  } finally {
+    harness.paseo.spawnGate = null;
+    await harness.cleanup();
+  }
+});
+
+test("R224 r3 mandatory-1 in-flight abort: resumeSendUnconfirmed survives a mid-send abort and the next reconcile redelivers the undelivered tp2 resume instead of blaming the old 429 on tp2", async () => {
+  const now = 1_795_844_000_000;
+  const tp1Id = targetModelId("tp1");
+  const tp2Id = targetModelId("tp2");
+  const harness = await createEngineHarness({ now: () => now });
+  const controller = new AbortController();
+  try {
+    const dispatched = await harness.engine.dispatchJob(
+      { title: "inflight-resume-abort", prompt: "task" },
+      toolContext(harness.paseo),
+      harness.settings,
+    );
+    assert.equal(dispatched.status, "dispatched");
+    const jobId = dispatched.jobId;
+    const before = harness.store.getJob(jobId)!;
+    assert.equal(before.phase.kind, "running");
+    const beforeAttempts = before.attempts;
+    const childId = before.phase.runtime.childAgentId;
+    const oldPromptId = before.phase.activeAttempt.promptMessageId;
+    const child = harness.paseo.agents.get(childId)!;
+    child.status = "error";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+    child.timeline = [
+      { turnId: "turn-old-429", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: oldPromptId, clientMessageId: oldPromptId, text: "task" } },
+      { turnId: "turn-old-429", seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: "[System Error] 429 rate limit exceeded" } },
+    ];
+
+    let sendCalls = 0;
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === childId) {
+        const originalSend = handle.send;
+        handle.send = async (text: string, options?: Record<string, unknown>) => {
+          sendCalls += 1;
+          if (sendCalls === 1) {
+            // First resume send is genuinely in flight when the background recovery budget aborts.
+            await new Promise<void>((_resolve, reject) => {
+              controller.signal.addEventListener(
+                "abort",
+                () => reject(Object.assign(new Error("recovery budget expired"), { name: "AbortError", code: "ABORT_ERR" })),
+                { once: true },
+              );
+            });
+          }
+          return originalSend(text, options);
+        };
+      }
+      return handle;
+    };
+
+    const first = harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+      signal: controller.signal,
+    });
+    await waitFor(() => sendCalls >= 1);
+    const resumeMessageId = `dsh-orch:resume:${jobId}:${beforeAttempts + 1}`;
+    // The durable write-ahead must mark the send as unconfirmed while the send is in flight.
+    const inFlight = harness.store.getJob(jobId)!;
+    assert.equal(inFlight.phase.kind, "running");
+    if (inFlight.phase.kind === "running") {
+      assert.equal(inFlight.phase.runtime.supplier, "tp2");
+      assert.equal(inFlight.phase.resumeMessageId, resumeMessageId);
+      assert.equal(inFlight.phase.pendingTimelineCheck, true);
+      assert.ok(typeof inFlight.phase.recheckAt === "number");
+    }
+    controller.abort();
+    await first;
+
+    const afterAbort = harness.store.getJob(jobId)!;
+    assert.equal(afterAbort.phase.kind, "running");
+    if (afterAbort.phase.kind === "running") {
+      assert.equal(afterAbort.phase.runtime.supplier, "tp2");
+      assert.equal(afterAbort.phase.resumeMessageId, resumeMessageId);
+      assert.equal(afterAbort.phase.resumeSendUnconfirmed, true, "in-flight abort must retain the unconfirmed delivery marker");
+      assert.equal(afterAbort.phase.pendingTimelineCheck, true);
+      assert.ok(typeof afterAbort.phase.recheckAt === "number");
+    }
+    assert.equal(afterAbort.lastError, null, "in-flight abort must not commit a stale lastError");
+    assert.equal(afterAbort.attempts, beforeAttempts + 1);
+    assert.deepEqual(afterAbort.triedSuppliers, ["tp1", "tp2"]);
+    // Real undelivered state: zero recorded sends, timeline still carries only the old 429 turn and
+    // contains no resumeMessageId user message.
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === childId).length, 0);
+    assert.equal(
+      child.timeline.some((entry) => entry.item?.messageId === resumeMessageId || entry.item?.clientMessageId === resumeMessageId),
+      false,
+    );
+    const persistedAbort = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { resumeSendUnconfirmed?: boolean; resumeMessageId?: string | null } }>;
+    };
+    assert.equal(persistedAbort.jobs?.[jobId]?.phase?.resumeSendUnconfirmed, true);
+    assert.equal(persistedAbort.jobs?.[jobId]?.phase?.resumeMessageId, resumeMessageId);
+
+    // Next real reconcile: child is idle with the stale 429 still on its timeline and no M user
+    // message. It must re-send the same idempotent resumeMessageId and never attribute old 429 to
+    // tp2 or terminate as all_exhausted.
+    child.status = "idle";
+    child.activeTurn = null;
+    child.lastError = "429 rate limit exceeded";
+    child.updatedAt = new Date(now - 60_000).toISOString();
+    const changed = await harness.engine.reconcile(harness.api, harness.settings, {
+      force: true,
+      jobId,
+      reconcileFresh: true,
+    });
+    assert.equal(changed, 1);
+    const afterRedelivery = harness.store.getJob(jobId)!;
+    assert.equal(
+      afterRedelivery.phase.kind,
+      "running",
+      `old 429 must not be attributed to tp2 or settle the job; phase=${afterRedelivery.phase.kind} lastError=${afterRedelivery.lastError}`,
+    );
+    if (afterRedelivery.phase.kind === "running") {
+      assert.equal(afterRedelivery.phase.runtime.supplier, "tp2");
+      assert.equal(afterRedelivery.phase.resumeMessageId, resumeMessageId);
+      assert.equal(afterRedelivery.phase.resumeSendUnconfirmed, false, "confirmed compensating resend must clear the unconfirmed flag");
+      assert.equal(afterRedelivery.phase.pendingTimelineCheck, true);
+    }
+    assert.equal(afterRedelivery.lastError, null);
+    assert.equal(afterRedelivery.attempts, beforeAttempts + 1);
+    const redelivered = harness.paseo.sends.filter((send) => send.agentId === childId);
+    assert.equal(redelivered.length, 1, "exactly one compensating resend must be recorded");
+    assert.equal(redelivered[0]?.options?.messageId, resumeMessageId, "redelivery must reuse the same idempotent resumeMessageId");
+    assert.ok(redelivered[0]?.text.includes("备用供应商（tp2）"));
+    assert.equal(harness.store.current.breakers[tp2Id]?.state ?? "closed", "closed", "old 429 must not trip the current tp2 breaker");
+    assert.equal(afterRedelivery.triedModelIds.includes(tp1Id), true);
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0, "no all_exhausted/failed notification may be sent");
+    const persistedAfter = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { resumeSendUnconfirmed?: boolean } }>;
+    };
+    assert.equal(persistedAfter.jobs?.[jobId]?.phase?.resumeSendUnconfirmed, false);
+
+    // Only after the real redelivery does the child produce its new turn; the normal reconcile then
+    // converges completed from the timeline that now carries the resumeMessageId anchor.
+    child.lastError = "";
+    child.updatedAt = new Date(now).toISOString();
+    child.timeline = [
+      ...child.timeline,
+      { turnId: "turn-resume", seqStart: 3, seqEnd: 3, item: { type: "user_message", messageId: resumeMessageId, clientMessageId: resumeMessageId, text: "resume" } },
+      { turnId: "turn-resume", seqStart: 4, seqEnd: 4, item: { type: "assistant_message", text: "redelivered tp2 final answer" } },
+    ];
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId, reconcileFresh: true });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") assert.equal(settled.phase.status, "completed");
+  } finally {
+    if (!controller.signal.aborted) controller.abort();
+    await harness.cleanup();
+  }
+});
+
+test("R224 r3 mandatory-2 foreground cancel: a userAborted during an in-flight in-place resume send returns canceled, persists canceling and settles canceled without any failure notice", async () => {
+  const now = 1_795_844_000_000;
+  let currentNow = now;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  const controller = new AbortController();
+  try {
+    const jobId = "r3-foreground-inplace-cancel";
+    const seed = makeTerminalJob(jobId);
+    const seedAttempts = seed.attempts;
+    harness.store.upsertJob(seed);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle" });
+    let sendCalls = 0;
+    const baseRef = harness.paseo.ref.bind(harness.paseo);
+    harness.paseo.ref = (id: string) => {
+      const handle = baseRef(id);
+      if (id === "child-terminal") {
+        const originalSend = handle.send;
+        handle.send = async (text: string, options?: Record<string, unknown>) => {
+          sendCalls += 1;
+          await new Promise<void>((_resolve, reject) => {
+            controller.signal.addEventListener(
+              "abort",
+              () => reject(Object.assign(new Error("user aborted"), { name: "AbortError", code: "ABORT_ERR" })),
+              { once: true },
+            );
+          });
+          return originalSend(text, options);
+        };
+      }
+      return handle;
+    };
+
+    const following = harness.engine.followupJob(
+      { jobId, prompt: "cancel in-place resume" },
+      toolContext(harness.paseo, {}, controller.signal),
+      harness.settings,
+    );
+    await waitFor(() => sendCalls >= 1);
+    const inFlight = harness.store.getJob(jobId)!;
+    assert.equal(inFlight.phase.kind, "running");
+    if (inFlight.phase.kind === "running") {
+      assert.equal(inFlight.phase.runtime.childAgentId, "child-terminal");
+      assert.ok(inFlight.phase.resumeMessageId?.startsWith(`dsh-orch:followup:${jobId}:1:`));
+    }
+    assert.equal(harness.paseo.sends.length, 0, "the in-flight send has not actually delivered anything yet");
+    controller.abort();
+    const result = await following;
+    assert.equal(result.status, "canceled", `foreground abort during in-place send must not report ${result.status}`);
+
+    const afterCancel = harness.store.getJob(jobId)!;
+    assert.equal(afterCancel.phase.kind, "canceling", "foreground in-place abort must persist canceling, not stay running");
+    if (afterCancel.phase.kind === "canceling") {
+      assert.equal(afterCancel.phase.childAgentId, "child-terminal");
+      assert.ok(typeof afterCancel.phase.recheckAt === "number" && afterCancel.phase.recheckAt > currentNow);
+    }
+    assert.equal(afterCancel.followupCount, 0, "cancel must restore follow-up counters/prompt/history");
+    assert.equal(afterCancel.prompt, "original prompt");
+    assert.equal(afterCancel.followupHistory.length, 0);
+    assert.equal(afterCancel.attempts, seedAttempts);
+    assert.ok(typeof afterCancel.lastError === "string" && afterCancel.lastError.length > 0);
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { kind?: string; childAgentId?: string | null } }>;
+      breakers?: Record<string, { probeInFlightJobId?: string | null }>;
+    };
+    assert.equal(persisted.jobs?.[jobId]?.phase?.kind, "canceling");
+    assert.equal(persisted.jobs?.[jobId]?.phase?.childAgentId, "child-terminal");
+
+    currentNow += 6_000;
+    await harness.engine.reconcile(harness.api, harness.settings, { force: true, jobId });
+    const settled = harness.store.getJob(jobId)!;
+    assert.equal(settled.phase.kind, "terminal");
+    if (settled.phase.kind === "terminal") {
+      assert.equal(settled.phase.status, "canceled");
+      assert.equal(settled.phase.notification, null);
+    }
+    assert.ok(harness.paseo.archives.includes("child-terminal"), "the canceling reconcile must archive the child");
+    const parentSends = harness.paseo.sends.filter((send) => send.agentId === "parent-1");
+    assert.equal(parentSends.length, 0, "a user-canceled in-place resume must never notify the parent of a failure");
+    assert.equal(parentSends.some((send) => send.text.includes("DSH 子任务未产出最终结果")), false);
+  } finally {
+    if (!controller.signal.aborted) controller.abort();
+    await harness.cleanup();
+  }
+});
+
+test("R224 r3 suggestion-1: a failed cancel-state save rolls back and surfaces an explicit persistence failure instead of lying canceled", async () => {
+  const now = 1_795_844_000_000;
+  let currentNow = now;
+  const harness = await createEngineHarness({ now: () => currentNow });
+  const controller = new AbortController();
+  try {
+    const jobId = "r3-cancel-save-failure";
+    const seed = makeTerminalJob(jobId);
+    harness.store.upsertJob(seed);
+    await harness.store.save();
+    harness.paseo.addAgent({ id: "child-terminal", status: "idle", archivedAt: new Date(now - 1_000).toISOString() });
+
+    let rejectSpawn: ((error: Error) => void) | undefined;
+    const spawnGate = new Promise<void>((_resolve, reject) => {
+      rejectSpawn = reject;
+    });
+    spawnGate.catch(() => undefined);
+    harness.paseo.spawnGate = spawnGate;
+
+    const originalSave = harness.store.save.bind(harness.store);
+    let cancelSaveFailed = false;
+    (harness.store as unknown as { save: typeof harness.store.save }).save = async (...args) => {
+      if (!cancelSaveFailed && harness.store.getJob(jobId)?.phase.kind === "canceling") {
+        cancelSaveFailed = true;
+        throw new Error("disk full on canceling save");
+      }
+      return originalSave(...args);
+    };
+
+    const following = harness.engine.followupJob(
+      { jobId, prompt: "cancel but persistence fails" },
+      toolContext(harness.paseo, {}, controller.signal),
+      harness.settings,
+    );
+    await waitFor(() => harness.paseo.created.length >= 1);
+    assert.equal(harness.store.getJob(jobId)?.phase.kind, "spawning");
+    controller.abort();
+    rejectSpawn?.(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    await assert.rejects(
+      () => following,
+      /failed to persist user cancellation.*disk full on canceling save/i,
+      "a failed cancel-state save must be surfaced, never reported as a successful cancel",
+    );
+    assert.equal(cancelSaveFailed, true, "the canceling save must have been attempted and failed");
+    const after = harness.store.getJob(jobId)!;
+    assert.equal(after.phase.kind, "spawning", "failed cancel save must restore memory to the previous spawning snapshot");
+    assert.notEqual(after.phase.kind, "terminal");
+    const persisted = JSON.parse(await readFile(harness.store.filePath, "utf8")) as {
+      jobs?: Record<string, { phase?: { kind?: string } }>;
+    };
+    assert.equal(persisted.jobs?.[jobId]?.phase?.kind, "spawning", "disk must not claim a canceled state that was never persisted");
+    assert.equal(harness.paseo.sends.filter((send) => send.agentId === "parent-1").length, 0);
   } finally {
     harness.paseo.spawnGate = null;
     await harness.cleanup();

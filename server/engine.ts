@@ -1595,7 +1595,7 @@ export class DshOrchestrator {
           kind: "running",
           runtime: { childAgentId: handle.id, providerId: this.#providerId, modelId: picked.candidate.modelId, supplier: picked.candidate.supplier, ...thinkingRuntimeFields(thinkingOptionId) },
           activeAttempt: (job.phase as Extract<JobPhase, { kind: "spawning" }>).attempt,
-          resumeMessageId: null, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
+          resumeMessageId: null, resumeSendUnconfirmed: false, afterSeq: null, priorTurnIds: [], pendingTimelineCheck: false, recheckAt: null,
         };
         // 派单 166 发版前补丁：create 已返回 handle，子会话真实绑定且首个提示已交付（可靠持久证据）。
         job.firstPromptDelivered = true;
@@ -2044,6 +2044,7 @@ export class DshOrchestrator {
       runtime,
       activeAttempt: attempt,
       resumeMessageId: params.resumeMessageId,
+      resumeSendUnconfirmed: false,
       afterSeq: params.afterSeq,
       priorTurnIds: [...new Set(params.priorTurnIds)],
       pendingTimelineCheck: false,
@@ -2095,17 +2096,21 @@ export class DshOrchestrator {
     childAgentId?: string | null;
     error: string;
     expectedEpoch?: number;
-  }): Promise<{ ok: false; aborted: true; canceled: true; error: string; classificationMessage: string }> {
+  }): Promise<{ ok: false; aborted: true; canceled: boolean; error: string; classificationMessage: string }> {
     const { job, before } = params;
     const epochStale = (): boolean =>
       this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
     const errorText = errorMessage(params.error);
     const classificationMessage = rawErrorMessage(params.error);
-    if (epochStale()) return { ok: false, aborted: true, canceled: true, error: "reset", classificationMessage };
+    if (epochStale()) return { ok: false, aborted: true, canceled: false, error: "reset", classificationMessage };
     const chainRoot = job.escalation?.fromJobId ?? job.jobId;
     const childAgentId = params.childAgentId ?? null;
+    let cancelSaveFailure: string | null = null;
     const committed = await this.#withEscalationChainLock(chainRoot, async () => {
-      if (epochStale()) return false;
+      if (epochStale()) {
+        cancelSaveFailure = "reset";
+        return false;
+      }
       const previous = snapshotJob(job);
       const { ids, snapshot: beforeBreakers } = this.#breakerSnapshot(job);
       const nowMs = this.#now();
@@ -2132,19 +2137,34 @@ export class DshOrchestrator {
       this.#store.upsertJob(job);
       try {
         await this.#store.save(nowMs);
-      } catch {
-        if (epochStale()) return false;
+      } catch (error) {
+        if (epochStale()) {
+          cancelSaveFailure = "reset";
+          return false;
+        }
         restoreJob(job, previous);
         for (const modelId of ids) {
           this.#store.restoreBreakersCas(modelId, afterBreakers[modelId], beforeBreakers[modelId] ?? null);
         }
         this.#store.upsertJob(job);
+        cancelSaveFailure = errorMessage(error);
         return false;
       }
       return true;
     });
-    if (committed) this.#onChanged?.();
-    return { ok: false, aborted: true, canceled: true, error: errorText, classificationMessage };
+    if (committed) {
+      this.#onChanged?.();
+      return { ok: false, aborted: true, canceled: true, error: errorText, classificationMessage };
+    }
+    // R224 r3 suggestion-1: never report canceled:true when the durable canceling transition did
+    // not commit (store.save failed or the epoch/reset invalidated it); callers must surface this.
+    return {
+      ok: false,
+      aborted: true,
+      canceled: false,
+      error: cancelSaveFailure ?? errorText,
+      classificationMessage,
+    };
   }
 
   /** Tries the confirmed in-place path; returns false when a replacement child is required. */
@@ -2185,7 +2205,7 @@ export class DshOrchestrator {
      * record under that mutex and refuses when a concurrent retry wrote `replacedBy`.
      */
     revivalRootJobId?: string;
-  }): Promise<"resumed" | "fallback" | "replaced"> {
+  }): Promise<"resumed" | "fallback" | "replaced" | "canceled"> {
     const { job, paseo, candidate } = params;
     const epochStale = (): boolean =>
       this.#disposed || (params.expectedEpoch !== undefined && params.expectedEpoch !== this.#resetEpoch);
@@ -2268,6 +2288,9 @@ export class DshOrchestrator {
           nowMs: commitNow,
           resetTriedModelIds: params.resetTriedModelIds,
         });
+        // R224 r3: the resume prompt is not delivered yet at the write-ahead commit point. Keep the
+        // durable running/resumeMessageId state marked unconfirmed until send() explicitly succeeds.
+        if (job.phase.kind === "running") job.phase.resumeSendUnconfirmed = true;
         // The follow-up counters/prompt land in the same durable write as the running phase.
         applyFollowupUpdate(job, params.followupUpdate);
         job.updatedAt = commitNow;
@@ -2300,10 +2323,49 @@ export class DshOrchestrator {
       }
       if (commit.kind !== "committed") return "fallback";
       before = commit.before;
-      // From here on the running/resume write-ahead is durably committed. Never return "fallback"
-      // on abort/epoch signals: the outer attempt scope keeps the committed lease and attempts.
+      const foregroundCancel = params.cancelOnAbort !== false;
+      const cancelForUserAbort = async (reason: unknown): Promise<"canceled"> => {
+        const result = await this.#commitUserAbortedCancel({
+          job,
+          before,
+          childAgentId: params.childAgentId,
+          error: rawErrorMessage(reason),
+          expectedEpoch: params.expectedEpoch,
+        });
+        if (!result.canceled) {
+          throw new Error(`failed to persist user cancellation: ${result.error}`);
+        }
+        return "canceled";
+      };
       if (epochStale()) return "resumed";
-      if (params.signal?.aborted) return "resumed";
+      // R224 r3 mandatory-1 scenario 1: store.save() completed but send() has NOT been initiated
+      // yet and the signal aborted (including a synchronous lock-exit observer abort). Zero send
+      // happened, so an unsent tp2 running/resumeMessageId must never be returned as "resumed".
+      if (params.signal?.aborted) {
+        if (foregroundCancel) return cancelForUserAbort("aborted");
+        // Background recovery budget expiry in the save -> send gap: roll memory + disk back to
+        // the exact pre-attempt snapshot and release this attempt's probe lease. The next recovery
+        // retries cleanly instead of mistaking the old supplier's 429 for the current one.
+        const committedSnapshot = snapshotJob(job);
+        const { ids: breakerIds, snapshot: beforeBreakers } = this.#breakerSnapshot(job);
+        this.#store.releaseProbe(candidate.modelId, job.jobId);
+        const afterBreakers = this.#store.snapshotBreakersForModels(breakerIds);
+        restoreJob(job, before);
+        this.#store.upsertJob(job);
+        try {
+          await this.#store.save(this.#now());
+        } catch {
+          // Rollback was not durable: keep memory on the committed write-ahead so memory and disk
+          // stay consistent; resumeSendUnconfirmed=true lets the next reconcile verify/redeliver.
+          restoreJob(job, committedSnapshot);
+          for (const modelId of breakerIds) {
+            this.#store.restoreBreakersCas(modelId, afterBreakers[modelId], beforeBreakers[modelId] ?? null);
+          }
+          this.#store.upsertJob(job);
+          return "resumed";
+        }
+        return "fallback";
+      }
       // After a rollback to a terminal phase that still names the same child, keep the runtime the
       // daemon actually applied instead of resurrecting the stale pre-switch binding.
       const preserveAppliedRuntime = (): void => {
@@ -2320,15 +2382,14 @@ export class DshOrchestrator {
           }),
           this.#timeouts.send,
         );
-        if (epochStale() || params.signal?.aborted) return "resumed";
         if (sent === null) throw Object.assign(new Error("resume send timed out"), { code: "ETIMEDOUT" });
       } catch (error) {
         if (epochStale()) return "resumed";
         if (params.signal?.aborted) {
-          // R224: the recovery budget expired (or foreground user aborted) after the durable
-          // write-ahead. Do NOT mutate or commit stale state after the abort: the persisted running
-          // phase (with pendingTimelineCheck/recheckAt armed for background recovery) is left for
-          // the next recovery pass. Never roll the committed attempts back into a ghost state.
+          if (foregroundCancel) return cancelForUserAbort(error);
+          // R224 r3 mandatory-1 scenario 2: the send was genuinely in flight when the background
+          // recovery budget expired. Keep resumeSendUnconfirmed=true + resumeMessageId durable and
+          // stop this round; the next reconcile verifies the timeline or redelivers idempotently.
           return "resumed";
         }
         if (isUncertainTransportError(error)) {
@@ -2344,6 +2405,33 @@ export class DshOrchestrator {
         preserveAppliedRuntime();
         await this.#commitJob(job, "resume rejected rollback", false, params.expectedEpoch);
         return "fallback";
+      }
+      if (epochStale()) return "resumed";
+      if (foregroundCancel && params.signal?.aborted) return cancelForUserAbort("aborted");
+      if (params.signal?.aborted) {
+        // A background budget abort arrived while send() was in flight (even if the promise
+        // resolved late): keep resumeSendUnconfirmed=true and let the next reconcile confirm
+        // delivery from the timeline or redeliver idempotently.
+        return "resumed";
+      }
+      // send() explicitly succeeded: clear the unconfirmed marker and persist it. If this save
+      // fails, keep memory on the last durable (unconfirmed=true) value for the next reconcile.
+      if (job.phase.kind === "running") {
+        const confirmedAt = this.#now();
+        job.phase.resumeSendUnconfirmed = false;
+        job.updatedAt = confirmedAt;
+        this.#store.upsertJob(job);
+        try {
+          await this.#store.save(confirmedAt);
+        } catch {
+          if (epochStale()) return "resumed";
+          if (job.phase.kind === "running") {
+            job.phase.resumeSendUnconfirmed = true;
+            job.updatedAt = this.#now();
+            this.#store.upsertJob(job);
+          }
+          return "resumed";
+        }
       }
       this.#onChanged?.();
       return "resumed";
@@ -2379,6 +2467,8 @@ export class DshOrchestrator {
     ok: boolean;
     newChildAgentId?: string;
     aborted?: boolean;
+    /** R224 r3: false when a foreground-cancel transition failed to persist (never lie canceled). */
+    canceled?: boolean;
     uncertain?: boolean;
     error?: string;
     /** 240-DO-r116 F-01: set when the live record was superseded before this revival committed. */
@@ -2673,7 +2763,7 @@ export class DshOrchestrator {
     // (and its breakers) for the next recovery pass to re-observe.
     const cancelForUserAbort = async (): Promise<void> => {
       if (!foregroundCancel() || epochStale() || params.job.phase.kind === "canceling") return;
-      await this.#commitUserAbortedCancel({
+      const result = await this.#commitUserAbortedCancel({
         job: params.job,
         before: snapshotJob(params.job),
         failedChildAgentId: params.failedChildAgentId,
@@ -2681,6 +2771,7 @@ export class DshOrchestrator {
         error: "aborted",
         expectedEpoch: epoch,
       });
+      if (!result.canceled) throw new Error(`failed to persist user cancellation: ${result.error}`);
     };
     if (epochStale()) return;
     if (params.signal?.aborted) {
@@ -2811,6 +2902,7 @@ export class DshOrchestrator {
           leaseCommitted = true;
           return;
         }
+        if (resumed === "canceled") return;
         if (resumed === "replaced") return;
         if (epochStale()) return;
         if (params.signal?.aborted) {
@@ -2837,6 +2929,9 @@ export class DshOrchestrator {
         const stillSpawningThisAttempt =
           params.job.phase.kind === "spawning" && params.job.phase.attempt.attempt === attempt;
         if (replacement.aborted) {
+          if (replacement.canceled === false) {
+            throw new Error(`failed to persist user cancellation: ${replacement.error ?? "unknown persistence failure"}`);
+          }
           // A persisted spawning write-ahead (background budget abort mid-spawn) stays active and
           // owns its probe lease for reconciliation; a foreground canceling transition or a
           // pre-commit abort releases it in finally.
@@ -3175,6 +3270,9 @@ export class DshOrchestrator {
               const current = this.#store.getJob(jobId);
               return jobReplaced(current?.replacedBy ?? "");
             }
+            if (resumed === "canceled") {
+              return { status: "canceled", message: "返工任务在续跑发送过程中已被取消。" };
+            }
             if (resumed === "resumed" && !this.#disposed) {
               leaseCommitted = true;
               firstHop = false;
@@ -3222,6 +3320,9 @@ export class DshOrchestrator {
           }
           if (replacement.aborted) {
             this.#store.releaseProbe(picked.candidate.modelId, jobId);
+            if (replacement.canceled === false) {
+              throw new Error(`failed to persist user cancellation: ${replacement.error ?? "unknown persistence failure"}`);
+            }
             return { status: "canceled", message: "返工任务在创建替换子代理过程中已被取消。" };
           }
           if (replacement.uncertain) {
@@ -4123,6 +4224,111 @@ ${reason}
       const lastActivity = Math.max(Number.isFinite(Date.parse(String(agent.updatedAt))) ? Date.parse(String(agent.updatedAt)) : 0, job.updatedAt);
       const fresh = reconcileFresh || phase.pendingTimelineCheck;
       const rawAgentError = typeof agent.lastError === "string" ? agent.lastError : "";
+
+      // R224 r3 mandatory-1 scenario 2: the persisted resume prompt was written ahead but its
+      // delivery is still unconfirmed (send was in flight when the background budget aborted, or
+      // the process crashed between save and confirmation). Verify the child timeline first:
+      // - resumeMessageId user message present => delivery really happened; clear the marker and
+      //   continue with the normal reconcile judgment;
+      // - absent + idle child => the resume was never delivered; old errors on the timeline belong
+      //   to the previous supplier, so NEVER attribute them to the current tp2 / all_exhausted.
+      //   Redeliver ONE idempotent resume with the same resumeMessageId, then let a later reconcile
+      //   settle from the real new turn output.
+      if (phase.resumeSendUnconfirmed === true && phase.resumeMessageId) {
+        const resumeMessageId = phase.resumeMessageId;
+        const deliveryInspection = await withCombinedAbortSignal(this.#disposeController.signal, signal, (boundSignal) =>
+          inspectAttemptTimeline(paseo, targetChildId, job, { signal: boundSignal, timeoutMs: this.#timeouts.timeline }),
+        );
+        if (epochStale() || signal?.aborted) return false;
+        const delivered = deliveryInspection?.rawEntries?.some((entry) => {
+          const item = entry.item;
+          return item?.type === "user_message" && (item.messageId === resumeMessageId || item.clientMessageId === resumeMessageId);
+        }) ?? false;
+        if (delivered) {
+          if (job.phase.kind === "running") {
+            job.phase.resumeSendUnconfirmed = false;
+            job.updatedAt = this.#now();
+            await this.#commitJob(job, "resume send confirmed delivered", true, epoch);
+          }
+          // Fall through to the normal reconcile judgment with the flag cleared and persisted.
+        } else if (!deliveryInspection || deliveryInspection.permanentUnreadableError) {
+          // Cannot prove delivery or absence yet: defer without misattributing old timeline errors.
+          await this.#deferJob(job, this.#now() + 30_000, "deferred unconfirmed resume timeline", signal, epoch);
+          return changed;
+        } else if (agent.status === "idle" && !agent.activeTurn) {
+          const resumeText = resumeMessageId.startsWith("dsh-orch:followup:")
+            ? (() => {
+                const round = Math.max(1, job.followupCount);
+                const feedback = job.followupHistory.find((entry) => entry.round === round)?.prompt
+                  ?? job.followupHistory[job.followupHistory.length - 1]?.prompt
+                  ?? "";
+                return `[主代理验收返工 · 第 ${round} 轮]\n${feedback}`;
+              })()
+            : buildResumePrompt(currentSupplier(job), job.prompt);
+          try {
+            const resent = await raceTimeout(
+              paseo.agents.ref(targetChildId).send(resumeText, {
+                sourceAgentId: job.parentAgentId,
+                activeTurnBehavior: "queue",
+                messageId: resumeMessageId,
+              }),
+              this.#timeouts.send,
+            );
+            if (epochStale() || signal?.aborted) {
+              // Recovery budget expired during the compensating resend: keep unconfirmed durable.
+              return false;
+            }
+            if (resent === null) throw Object.assign(new Error("resume resend timed out"), { code: "ETIMEDOUT" });
+            if (job.phase.kind === "running") {
+              const resendNow = this.#now();
+              job.phase.resumeSendUnconfirmed = false;
+              job.phase.pendingTimelineCheck = true;
+              job.phase.recheckAt = Math.max(job.phase.recheckAt ?? 0, resendNow + TURN_RECHECK_MS);
+              job.updatedAt = resendNow;
+              this.#store.upsertJob(job);
+              try {
+                await this.#store.save(resendNow);
+              } catch {
+                if (epochStale()) return false;
+                if (job.phase.kind === "running") {
+                  job.phase.resumeSendUnconfirmed = true;
+                  job.updatedAt = this.#now();
+                  this.#store.upsertJob(job);
+                }
+                return changed;
+              }
+              this.#onChanged?.();
+            }
+            return true;
+          } catch (error) {
+            if (epochStale()) return false;
+            if (signal?.aborted) return false;
+            if (isUncertainTransportError(error) || isAbortError(error)) {
+              // Delivery is still uncertain: keep the unconfirmed marker and defer, never blaming
+              // the old timeline errors on the current supplier.
+              await this.#deferJob(job, this.#now() + 30_000, "deferred unconfirmed resume resend uncertain", signal, epoch);
+              return changed;
+            }
+            const message = errorMessage(error);
+            await this.#terminateJob({
+              job,
+              status: "failed",
+              nowMs: this.#now(),
+              lastError: `切源续跑补发被拒绝：${message}`,
+              notification: { sourceAgentId: targetChildId, text: `[dsh-orchestrator] DSH 子任务续跑补发被拒绝（对账补偿，任务：${job.title} | 供应商：${safeSupplier(job)}）：\n${sanitizeDisplayText(message)}\n请改由你（主 Agent）直接处理。` },
+              paseo,
+              expectedEpoch: epoch,
+              signal,
+            });
+            return !(epochStale() || signal?.aborted);
+          }
+        } else {
+          // No resumeMessageId user message yet, but the child is running/active: it may still be
+          // processing the send. Defer without attributing any stale error to the current supplier.
+          await this.#deferJob(job, this.#now() + TURN_RECHECK_MS, "deferred unconfirmed resume delivery", signal, epoch);
+          return changed;
+        }
+      }
 
       if (agent.status === "error" || agent.status === "closed") {
         if (!fresh && now - lastActivity < 30_000) {
