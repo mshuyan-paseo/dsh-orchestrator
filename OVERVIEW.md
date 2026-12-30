@@ -9,11 +9,11 @@ stderr diagnostic inside the generated launcher passes a self-contained zero-dep
 `sanitizeLogText` funnel (email/Bearer/credential params/long secrets redacted before a 200-char
 cap; dispatch 100-C DSH-2), so launcher diagnostics never leak credential material.
 
-## Provider contract (Paseo >=0.23.0; SDK pins 0.23.0)
+## Provider contract (Paseo >=0.23.0; SDK pins 0.23.1)
 
-The plugin requires Paseo `>=0.23.0` (the development/release host runs `0.23.0`;
-`@getpaseo/plugin` is pinned at `0.23.0`, with its peer `@getpaseo/client`, `@getpaseo/protocol`
-and `@getpaseo/relay` aligned at `0.23.0` in the lockfile as dev/peer-only packages — they are
+The plugin requires Paseo `>=0.23.0` (the development/release host runs `0.23.1`;
+`@getpaseo/plugin` is pinned at `0.23.1`, with its peer `@getpaseo/client`, `@getpaseo/protocol`
+and `@getpaseo/relay` aligned at `0.23.1` in the lockfile as dev/peer-only packages — they are
 not declared runtime dependencies; runtime dependencies are just `yaml`. The manifest floor was
 raised to `>=0.23.0` by R224 Wave 2B after the real 0.23.0 host source was verified) and registers `dsh-managed`
 against the official `ProviderRegistration` contract:
@@ -466,11 +466,11 @@ no pre-response replay was observed, the dispatch precondition for enabling
 (`perModelThinkingOptions` + `startupTimeoutMs` only). Re-evaluate only if a future dsh
 version starts emitting replay notifications, and re-measure the ordering first.
 
-## SDK 0.23.0 pin (R224 Wave 2B alignment; previously dispatch 207-C pinned 0.22.4)
+## SDK 0.23.1 pin (dev-only SDK alignment; previously R224 Wave 2B aligned 0.23.0, dispatch 207-C pinned 0.22.4)
 
-The repo pins `@getpaseo/plugin` (dev) at `0.23.0`, aligned with the real host
-`@getpaseo/server` 0.23.0 read directly from the installed desktop `app.asar`. Its peer packages
-`@getpaseo/client`, `@getpaseo/protocol` and `@getpaseo/relay` are lockfile-resolved at `0.23.0`
+The repo pins `@getpaseo/plugin` (dev) at `0.23.1`, aligned with the installed host
+`@getpaseo/server` 0.23.1 (previously aligned with 0.23.0 in R224 Wave 2B). Its peer packages
+`@getpaseo/client`, `@getpaseo/protocol` and `@getpaseo/relay` are lockfile-resolved at `0.23.1`
 as dev/peer-only transitive packages; the repository declares only `yaml` as a runtime dependency
 and production source no longer imports `@getpaseo/client` or `ws`. The r1 contract regression
 test imports the real installed `DaemonConnectionError` class from the SDK dev peer to verify
