@@ -690,3 +690,175 @@ test("R266 connection close during a dispatched prompt-forwarded open cleans the
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test(
+  "R266 F1 real provider entry: 24 distinct prompt-forwarded session.open calls x 10 cold rounds never fail, each gets its own overlay, and cleanup leaves only the shared plugin",
+  { timeout: 180_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-provider-"));
+    const proxy = new LocalUpstreamProxy();
+    try {
+      const store = await makeActiveStore(dir);
+      const sessionCount = 24;
+      for (let round = 0; round < 10; round += 1) {
+        const patchDir = join(dir, `round-${round}`, "patches");
+        const pluginPath = join(patchDir, PLUGIN_FILENAME);
+        const activePatchFiles = new Set<string>();
+        const fake = makeFakeInner();
+        let baseConnectCalls = 0;
+        const provider = createManagedDshProvider({
+          proxy,
+          supplierStore: store,
+          patchDir,
+          launcherPath: join(dir, `round-${round}`, "unused-launcher.mjs"),
+          activePatchFiles,
+          createBaseProvider: () => ({
+            id: "dsh-managed",
+            label: "DSH",
+            connect: async () => {
+              baseConnectCalls += 1;
+              return fake.inner;
+            },
+          }),
+        });
+        let conn: ProviderConnection | null = null;
+        try {
+          conn = await connectManaged(provider);
+          const events: ProviderEvent[] = [];
+          conn.onEvent((event) => events.push(event));
+          await waitFor(() => baseConnectCalls >= 1);
+          // Let the background prewarm settle so all 24 session.open calls race on the cold plugin.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+
+          const prompts = Array.from(
+            { length: sessionCount },
+            (_, index) => `  第${round}轮会话${index}：中文标题 {{model}} 与 {{broken 原文${index}  \n`,
+          );
+          const requestIds = prompts.map((_, index) => `open-f1-${round}-${index}`);
+          const sessionIds = prompts.map((_, index) => `sess-f1-${round}-${index}`);
+          await Promise.all(
+            requestIds.map((requestId, index) =>
+              conn!.send(
+                sessionOpen({
+                  requestId,
+                  sessionId: sessionIds[index]!,
+                  cwd: dir,
+                  model: MANAGED_MODEL,
+                  systemPrompt: prompts[index]!,
+                }),
+              ),
+            ),
+          );
+          const openRequestIds = new Set(requestIds);
+          await waitFor(
+            () =>
+              requestIds.every(
+                (requestId) =>
+                  fake.sent.some((input) => input.type === "session.open" && input.requestId === requestId) ||
+                  events.some((event) => event.type === "request.failed" && event.requestId === requestId),
+              ),
+            20_000,
+          );
+          const failedEvents = events.filter(
+            (event): event is Extract<ProviderEvent, { type: "request.failed" }> =>
+              event.type === "request.failed" && openRequestIds.has(event.requestId),
+          );
+          assert.equal(
+            failedEvents.length,
+            0,
+            `round ${round}: ${failedEvents.length}/${sessionCount} concurrent opens failed: ${failedEvents
+              .slice(0, 4)
+              .map((event) => event.error.message)
+              .join(" | ")}`,
+          );
+
+          const opens = requestIds.map((requestId) => findOpen(fake, requestId));
+          const patchPaths = opens.map((open) => {
+            const patchPath = open.config.env.DSH_ORCH_PATCH_FILE;
+            assert.ok(patchPath && patchPath.endsWith(".yml"));
+            return patchPath;
+          });
+          assert.equal(new Set(patchPaths).size, sessionCount, `round ${round}: every session needs its own .yml`);
+          assert.equal(activePatchFiles.size, sessionCount, `round ${round}: every live overlay must stay tracked`);
+          for (let index = 0; index < sessionCount; index += 1) {
+            const open = opens[index]!;
+            assert.equal(open.config.env.DSH_ORCH_EPHEMERAL_PROBE, "0");
+            const rawOverlay = await readFile(patchPaths[index]!, "utf8");
+            const written = JSON.parse(rawOverlay) as Array<Record<string, unknown>>;
+            assert.equal(written.length, 2);
+            const rows = (written[0] as { insert: Array<{ id: string; name: string; config: { text?: string } }> }).insert;
+            assert.equal(rows.length, 2, `round ${round} session ${index}: provider row + prompt row`);
+            const promptRow = rows.find((row) => row.id === PLUGIN_ID);
+            assert.ok(promptRow, `round ${round} session ${index}: missing paseo-system-prompt row`);
+            assert.equal(promptRow.name, pluginPath);
+            assert.equal(promptRow.config.text, prompts[index]!.trim());
+            assert.equal(written[1]?.id, "acp");
+          }
+
+          assert.equal(existsSync(pluginPath), true, `round ${round}: shared plugin must exist after cold opens`);
+          const pluginText = await readFile(pluginPath, "utf8");
+          assert.match(pluginText, /export const name = "paseo-system-prompt";/);
+          assert.match(pluginText, /interpolate: false/);
+          assert.deepEqual(
+            (await readdir(patchDir)).filter((name) => name.includes(".tmp-")),
+            [],
+            `round ${round}: no temp residue beside the shared plugin`,
+          );
+
+          for (let index = 0; index < sessionCount; index += 1) {
+            fake.emit({
+              type: "session.opened",
+              requestId: requestIds[index]!,
+              sessionId: sessionIds[index]!,
+              capabilities: ["prompt.message"],
+              restoration: "core",
+              cwd: dir,
+            });
+          }
+          for (let index = 0; index < sessionCount; index += 1) {
+            fake.emit({ type: "session.ready", requestId: requestIds[index]!, sessionId: sessionIds[index]! });
+          }
+          await waitFor(
+            () => events.filter((event) => event.type === "session.ready").length === sessionCount,
+            20_000,
+          );
+
+          await Promise.all(
+            sessionIds.map((sessionId, index) =>
+              conn!.send({
+                type: "session.close",
+                requestId: `close-f1-${round}-${index}`,
+                sessionId,
+              }),
+            ),
+          );
+          await waitFor(
+            () => fake.sent.filter((input) => input.type === "session.close").length === sessionCount,
+            20_000,
+          );
+          for (const sessionId of sessionIds) fake.emit({ type: "session.closed", sessionId });
+          await Promise.all(patchPaths.map((patchPath) => waitForGone(patchPath, 15_000)));
+          await waitFor(() => activePatchFiles.size === 0, 15_000);
+          const leftovers = await readdir(patchDir);
+          assert.deepEqual(
+            leftovers.filter((name) => name.endsWith(".yml")),
+            [],
+            `round ${round}: no per-session .yml overlay may remain`,
+          );
+          assert.deepEqual(
+            leftovers.filter((name) => name.includes(".tmp-")),
+            [],
+            `round ${round}: no temporary files may remain`,
+          );
+          assert.ok(leftovers.includes(PLUGIN_FILENAME), `round ${round}: shared .mjs plugin must remain`);
+          assert.equal(await readFile(pluginPath, "utf8"), pluginText, `round ${round}: shared plugin stays intact`);
+        } finally {
+          if (conn) await conn.close().catch(() => undefined);
+        }
+      }
+    } finally {
+      await proxy.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

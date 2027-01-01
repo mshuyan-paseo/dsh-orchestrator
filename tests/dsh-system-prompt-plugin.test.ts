@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,25 @@ import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 import { patchRouteProfile } from "./helpers.ts";
 
 const isPosix = process.platform !== "win32";
+
+type EnsureStaticFileFn = (
+  filePath: string,
+  content: string,
+  options?: Record<string, unknown>,
+) => Promise<void>;
+
+/** Loaded dynamically so the pre-F1 baseline still runs the other R266 tests and fails these directly. */
+async function loadEnsureStaticFileAtomically(): Promise<EnsureStaticFileFn> {
+  const atomic = (await import("../server/atomic-fs.ts")) as unknown as {
+    ensureStaticFileAtomically?: EnsureStaticFileFn;
+  };
+  assert.equal(
+    typeof atomic.ensureStaticFileAtomically,
+    "function",
+    "server/atomic-fs.ts must export ensureStaticFileAtomically",
+  );
+  return atomic.ensureStaticFileAtomically!;
+}
 
 function managedDocument() {
   const qwenDefaults = inferModelDefaults("qwen4-max");
@@ -432,6 +451,318 @@ test("R266 cleanupStalePatchFiles sweeps stale .yml overlays and never deletes t
     await assert.rejects(() => readFile(stalePatch, "utf8"));
     assert.equal(await readFile(pluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
     assert.deepEqual(await readdir(patchDir), [PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "R266 F1 cold-start materialization: 24 concurrent writers x 20 rounds with concurrent readers all resolve with exact source and no temp residue",
+  { timeout: 180_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-cold-"));
+    try {
+      const pluginPath = join(dir, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
+      for (let round = 0; round < 20; round += 1) {
+        await rm(pluginPath, { force: true });
+        let reading = true;
+        const readerFailures: unknown[] = [];
+        const readers = Array.from({ length: 4 }, async (_, readerIndex) => {
+          while (reading) {
+            try {
+              const text = await readFile(pluginPath, "utf8");
+              if (text !== DSH_SYSTEM_PROMPT_PLUGIN_SOURCE && text.length > 0) {
+                readerFailures.push(new Error(`reader observed unexpected content of length ${text.length}`));
+              }
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (code !== "ENOENT" && code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+                readerFailures.push(error);
+              }
+            }
+            // Concurrent reader pressure with short pauses (a zero-delay spin would monopolize
+            // delete-sharing handles and is not representative of live Paseo readers).
+            await new Promise((resolve) => setTimeout(resolve, 15 + readerIndex * 5));
+          }
+        });
+        let settled: PromiseSettledResult<string>[];
+        try {
+          settled = await Promise.allSettled(
+            Array.from({ length: 24 }, () => ensureSystemPromptPluginFile(pluginPath)),
+          );
+        } finally {
+          reading = false;
+          await Promise.all(readers);
+        }
+        const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+        assert.equal(
+          rejected.length,
+          0,
+          `round ${round}: ${rejected.length}/24 writers rejected (${rejected
+            .slice(0, 4)
+            .map((result) => String((result.reason as NodeJS.ErrnoException | undefined)?.code ?? result.reason))
+            .join(", ")})`,
+        );
+        assert.equal(readerFailures.length, 0, `round ${round}: reader failures: ${readerFailures.slice(0, 2).join(" | ")}`);
+        assert.equal(await readFile(pluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        const residue = (await readdir(dir)).filter((name) => name.includes(".tmp-"));
+        assert.deepEqual(residue, [], `round ${round}: temporary files leaked: ${residue.join(", ")}`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "R266 F1 drift rewrite: 16 concurrent writers x 15 rounds with concurrent readers all repair to the latest source without temp residue",
+  { timeout: 180_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-drift-"));
+    try {
+      const pluginPath = join(dir, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
+      for (let round = 0; round < 15; round += 1) {
+        await writeFile(pluginPath, `// drifted plugin round ${round} ${"x".repeat(64)}\n`, "utf8");
+        let reading = true;
+        const readers = Array.from({ length: 4 }, async (_, readerIndex) => {
+          while (reading) {
+            try {
+              await readFile(pluginPath, "utf8");
+            } catch {
+              // A transient lock/open race is expected reader pressure; writers are the subject here.
+            }
+            await new Promise((resolve) => setTimeout(resolve, 15 + readerIndex * 5));
+          }
+        });
+        let settled: PromiseSettledResult<string>[];
+        try {
+          settled = await Promise.allSettled(
+            Array.from({ length: 16 }, () => ensureSystemPromptPluginFile(pluginPath)),
+          );
+        } finally {
+          reading = false;
+          await Promise.all(readers);
+        }
+        const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+        assert.equal(
+          rejected.length,
+          0,
+          `round ${round}: ${rejected.length}/16 writers rejected (${rejected
+            .slice(0, 4)
+            .map((result) => String((result.reason as NodeJS.ErrnoException | undefined)?.code ?? result.reason))
+            .join(", ")})`,
+        );
+        assert.equal(await readFile(pluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        const residue = (await readdir(dir)).filter((name) => name.includes(".tmp-"));
+        assert.deepEqual(residue, [], `round ${round}: temporary files leaked: ${residue.join(", ")}`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("R266 F1 conflict convergence and fail-closed retries: identical landed content converges on transient rename errors, real failures rethrow and retry cleanly", async () => {
+  const ensureStaticFileAtomically = await loadEnsureStaticFileAtomically();
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-conflict-"));
+  try {
+    // Transient rename failures after another writer already landed identical bytes converge as success.
+    for (const code of ["EPERM", "EBUSY", "EACCES"] as const) {
+      const target = join(dir, `converge-${code}.txt`);
+      const content = `converged ${code}\n`;
+      const simulated = Object.assign(new Error(`${code}: simulated concurrent winner rename`), { code });
+      await ensureStaticFileAtomically(target, content, {
+        mode: 0o600,
+        dirMode: 0o700,
+        retryDelaysMs: [1],
+        beforeRename: () => {
+          writeFileSync(target, content, "utf8");
+          throw simulated;
+        },
+      });
+      assert.equal(await readFile(target, "utf8"), content);
+    }
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.includes(".tmp-")),
+      [],
+      "converged attempts must still clean their temp files",
+    );
+
+    // A retryable error whose target is missing or still differs from the desired content is rethrown
+    // untouched; the failed promise is not cached and the next call succeeds.
+    for (const [label, initialContent] of [
+      ["missing", undefined],
+      ["stale", "stale content that must not be accepted\n"],
+    ] as const) {
+      const target = join(dir, `failclosed-${label}.txt`);
+      if (initialContent !== undefined) await writeFile(target, initialContent, "utf8");
+      const desired = `desired ${label}\n`;
+      const originalError = Object.assign(new Error(`EPERM: simulated real failure for ${label}`), {
+        code: "EPERM",
+      });
+      let injected = false;
+      const options = {
+        mode: 0o600,
+        dirMode: 0o700,
+        retryDelaysMs: [1],
+        beforeRename: () => {
+          if (!injected) {
+            injected = true;
+            throw originalError;
+          }
+        },
+      };
+      await assert.rejects(
+        () => ensureStaticFileAtomically(target, desired, options),
+        (error: unknown) => error === originalError,
+      );
+      if (initialContent === undefined) {
+        await assert.rejects(
+          () => readFile(target, "utf8"),
+          (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+        );
+      } else {
+        assert.equal(await readFile(target, "utf8"), initialContent);
+      }
+      assert.deepEqual(
+        (await readdir(dir)).filter((name) => name.includes(".tmp-")),
+        [],
+        `${label}: failed atomic write must clean its temp file`,
+      );
+      // Same path and options, fresh call: because the rejection was evicted from the in-flight map,
+      // the next call retries and writes the desired content.
+      await ensureStaticFileAtomically(target, desired, options);
+      assert.equal(await readFile(target, "utf8"), desired);
+    }
+
+    // Parent path is a regular file: the filesystem error (EEXIST/ENOTDIR) is honest, not swallowed,
+    // and the next call succeeds once the parent becomes a real directory.
+    const parentFile = join(dir, "parent-is-a-file");
+    await writeFile(parentFile, "blocker", "utf8");
+    const child = join(parentFile, "child.txt");
+    const childContent = "child content after parent fix\n";
+    await assert.rejects(
+      () => ensureStaticFileAtomically(child, childContent, { mode: 0o600, dirMode: 0o700, retryDelaysMs: [1] }),
+      (error: unknown) => {
+        const code = (error as NodeJS.ErrnoException).code;
+        assert.ok(code === "EEXIST" || code === "ENOTDIR", `expected EEXIST/ENOTDIR but got ${code}`);
+        return true;
+      },
+    );
+    await rm(parentFile, { force: true });
+    await mkdir(parentFile, { recursive: true });
+    await ensureStaticFileAtomically(child, childContent, { mode: 0o600, dirMode: 0o700, retryDelaysMs: [1] });
+    assert.equal(await readFile(child, "utf8"), childContent);
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.includes(".tmp-")),
+      [],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R266 F1 ensureStaticFileAtomically shares same-content single-flight and serializes different content on one canonical path", async () => {
+  const ensureStaticFileAtomically = await loadEnsureStaticFileAtomically();
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-queue-"));
+  try {
+    const target = join(dir, "static.txt");
+    const events: string[] = [];
+    let activeWrites = 0;
+    let maxActiveWrites = 0;
+    let resolveFirstGate!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      resolveFirstGate = resolve;
+    });
+    let notifyFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      notifyFirstStarted = resolve;
+    });
+    const makeWriter =
+      (label: string, gate?: Promise<void>, onStart?: () => void) =>
+      async (path: string, data: string, encoding: BufferEncoding): Promise<void> => {
+        activeWrites += 1;
+        maxActiveWrites = Math.max(maxActiveWrites, activeWrites);
+        events.push(`start:${label}:${data}`);
+        if (gate) {
+          onStart?.();
+          await gate;
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        await writeFile(path, data, encoding);
+        events.push(`end:${label}`);
+        activeWrites -= 1;
+      };
+
+    const contentA = "content-A\n";
+    const contentB = "content-B\n";
+    const optionsA = {
+      mode: 0o600,
+      dirMode: 0o700,
+      retryDelaysMs: [1],
+      writeFileImpl: makeWriter("A", firstGate, notifyFirstStarted),
+    };
+    const first = ensureStaticFileAtomically(target, contentA, optionsA);
+    await firstStarted;
+    const sameContent = ensureStaticFileAtomically(target, contentA, optionsA);
+    assert.equal(sameContent, first, "same canonical key + same content must reuse the exact in-flight promise");
+
+    const second = ensureStaticFileAtomically(target, contentB, {
+      mode: 0o600,
+      dirMode: 0o700,
+      retryDelaysMs: [1],
+      writeFileImpl: makeWriter("B"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(events, [`start:A:${contentA}`], "different content must wait for the predecessor to settle");
+    assert.equal(maxActiveWrites, 1);
+
+    resolveFirstGate();
+    await Promise.all([first, sameContent, second]);
+    assert.equal(maxActiveWrites, 1, "writes to one canonical path never overlap");
+    assert.deepEqual(events, [`start:A:${contentA}`, "end:A", `start:B:${contentB}`, "end:B"]);
+    assert.equal(await readFile(target, "utf8"), contentB);
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.includes(".tmp-")),
+      [],
+    );
+
+    // The in-flight entry is evicted after settlement: a fresh call for older content runs and wins.
+    await ensureStaticFileAtomically(target, contentA, { mode: 0o600, dirMode: 0o700, retryDelaysMs: [1] });
+    assert.equal(await readFile(target, "utf8"), contentA);
+
+    // Canonical-path key equivalence: Windows folds case, POSIX resolves dot segments.
+    let resolveCanonicalGate!: () => void;
+    const canonicalGate = new Promise<void>((resolve) => {
+      resolveCanonicalGate = resolve;
+    });
+    let notifyCanonicalStarted!: () => void;
+    const canonicalStarted = new Promise<void>((resolve) => {
+      notifyCanonicalStarted = resolve;
+    });
+    const contentC = "content-C\n";
+    const canonicalFirst = ensureStaticFileAtomically(target, contentC, {
+      mode: 0o600,
+      dirMode: 0o700,
+      retryDelaysMs: [1],
+      writeFileImpl: makeWriter("C", canonicalGate, notifyCanonicalStarted),
+    });
+    await canonicalStarted;
+    const alternatePath = process.platform === "win32" ? target.toUpperCase() : join(dir, ".", "static.txt");
+    const canonicalSecond = ensureStaticFileAtomically(alternatePath, contentC, {
+      mode: 0o600,
+      dirMode: 0o700,
+      retryDelaysMs: [1],
+    });
+    assert.equal(
+      canonicalSecond,
+      canonicalFirst,
+      "canonical key must resolve spelling differences to the same in-flight entry",
+    );
+    resolveCanonicalGate();
+    await Promise.all([canonicalFirst, canonicalSecond]);
+    assert.equal(await readFile(target, "utf8"), contentC);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

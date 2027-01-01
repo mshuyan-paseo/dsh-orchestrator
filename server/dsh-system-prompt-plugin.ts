@@ -1,5 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
+import { ensureStaticFileAtomically } from "./atomic-fs.ts";
 
 /**
  * R266: Paseo's ACP runtime hands `input.config.systemPrompt` only to `transformer.sessionOpen`,
@@ -40,17 +39,12 @@ export const DSH_SYSTEM_PROMPT_PLUGIN_SOURCE = `${PLUGIN_LINES.join("\n")}\n`;
 
 /**
  * Ensures the generated system-prompt plugin exists with the exact current source, reusing an
- * unchanged file (no rewrite) and atomically replacing drift with restricted `0o600` / `0o700`
- * permissions aligned with `ensureLauncherFile`. Returns the plugin path for patch-row assembly.
+ * unchanged file (no rewrite), atomically replacing drift with restricted `0o600` / `0o700`
+ * permissions, and converging concurrent session opens through the shared static-file single-flight
+ * helper. Returns the plugin path for patch-row assembly.
  */
 export async function ensureSystemPromptPluginFile(filePath: string): Promise<string> {
-  try {
-    const existing = await readFile(filePath, "utf8");
-    if (existing === DSH_SYSTEM_PROMPT_PLUGIN_SOURCE) return filePath;
-  } catch {
-    // Missing or unreadable file will be written below.
-  }
-  await atomicWriteFileWithRetry(filePath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });
+  await ensureStaticFileAtomically(filePath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });
   return filePath;
 }
 

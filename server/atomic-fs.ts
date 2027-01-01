@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+// Namespace import keeps the existing in-memory `node:fs/promises` test mock (which enumerates only
+// the original atomic-write named exports) loadable; readFile is resolved from the namespace only
+// when ensureStaticFileAtomically actually runs.
+import * as fsPromises from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 export const DEFAULT_FS_RETRY_DELAYS_MS: readonly number[] = [40, 100, 200];
 
@@ -107,4 +111,97 @@ export async function atomicWriteFileWithRetry(
     await unlink(tmpPath).catch(() => undefined);
     throw error;
   }
+}
+
+interface InFlightStaticFile {
+  content: string;
+  promise: Promise<void>;
+}
+
+/**
+ * R266 F1: process-local in-flight operations keyed by canonical target path. A static helper
+ * written by many concurrent session opens must converge to ONE disk write per process; different
+ * content for the same path queues behind the current operation instead of racing it.
+ */
+const inFlightStaticFiles = new Map<string, InFlightStaticFile>();
+
+function canonicalStaticFilePathKey(filePath: string): string {
+  const resolved = resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function writeStaticFileIfNeeded(
+  filePath: string,
+  content: string,
+  options?: AtomicWriteOptions,
+): Promise<void> {
+  try {
+    const existing = await fsPromises.readFile(filePath, "utf8");
+    if (existing === content) return;
+  } catch {
+    // Missing or unreadable file will be written below.
+  }
+  try {
+    await atomicWriteFileWithRetry(filePath, content, options);
+  } catch (error) {
+    // Cross-process / external-reader convergence: when another writer already landed the exact
+    // same static bytes while our rename hit a transient Windows lock, the goal state is reached.
+    // Any other failure (missing/unreadable target or different content) rethrows the original error.
+    if (!isRetryableFsError(error)) throw error;
+    try {
+      const landed = await fsPromises.readFile(filePath, "utf8");
+      if (landed === content) return;
+    } catch {
+      // Re-read failed or the target disappeared; surface the original write error untouched.
+    }
+    throw error;
+  }
+}
+
+function enqueueStaticFileWrite(
+  key: string,
+  previous: InFlightStaticFile | undefined,
+  filePath: string,
+  content: string,
+  options?: AtomicWriteOptions,
+): Promise<void> {
+  const entry: InFlightStaticFile = { content, promise: Promise.resolve() };
+  const predecessor = previous
+    ? previous.promise.then(
+        () => undefined,
+        () => undefined,
+      )
+    : Promise.resolve();
+  const run = predecessor.then(() => writeStaticFileIfNeeded(filePath, content, options));
+  const tracked = run.finally(() => {
+    // Never cache settled/failed promises: only the latest entry for this key may remove itself.
+    if (inFlightStaticFiles.get(key) === entry) inFlightStaticFiles.delete(key);
+  });
+  entry.promise = tracked;
+  inFlightStaticFiles.set(key, entry);
+  return tracked;
+}
+
+/**
+ * Ensures a static helper file exists with exactly `content`.
+ *
+ * Within one process, callers for the same canonical path and identical content share one
+ * in-flight promise (single-flight). Different content for the same path waits for the previous
+ * operation to settle before running (serialized, never concurrent writes to one target). On
+ * transient rename locks (EPERM/EBUSY/EACCES) a re-read confirms whether another writer already
+ * landed identical bytes; otherwise the original error is rethrown and the next call retries.
+ * An already-exact file is returned without touching disk, preserving its mtime.
+ */
+export function ensureStaticFileAtomically(
+  filePath: string,
+  content: string,
+  options?: AtomicWriteOptions,
+): Promise<void> {
+  const key = canonicalStaticFilePathKey(filePath);
+  const existing = inFlightStaticFiles.get(key);
+  if (existing) {
+    if (existing.content === content) return existing.promise;
+    return enqueueStaticFileWrite(key, existing, filePath, content, options);
+  }
+  return enqueueStaticFileWrite(key, undefined, filePath, content, options);
 }

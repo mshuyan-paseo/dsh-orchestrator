@@ -76,10 +76,9 @@
  * restores exactly once inside double quotes without re-expansion.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { atomicWriteFileWithRetry } from "./atomic-fs.ts";
+import { ensureStaticFileAtomically } from "./atomic-fs.ts";
 import { isSafeDshSessionId } from "./dsh-ephemeral-cleanup.ts";
 
 function hasPathSeparator(value: string): boolean {
@@ -1461,12 +1460,7 @@ const LAUNCHER_LINES: readonly string[] = LAUNCHER_BODY.split("\n");
 export const DSH_LAUNCHER_SOURCE = `${LAUNCHER_LINES.join("\n")}\n`;
 
 export async function ensureLauncherFile(launcherPath: string): Promise<void> {
-  try {
-    const existing = await readFile(launcherPath, "utf8");
-    if (existing === DSH_LAUNCHER_SOURCE) return;
-  } catch {
-    // Missing or unreadable file will be written below.
-  }
-  // Atomic temp-file + rename so concurrent workspace upgrades never observe a half-written launcher.
-  await atomicWriteFileWithRetry(launcherPath, DSH_LAUNCHER_SOURCE, { mode: 0o600, dirMode: 0o700 });
+  // Atomic temp-file + rename with process-local single-flight so concurrent workspace upgrades
+  // or session opens never observe a half-written launcher and never race each other's rename.
+  await ensureStaticFileAtomically(launcherPath, DSH_LAUNCHER_SOURCE, { mode: 0o600, dirMode: 0o700 });
 }

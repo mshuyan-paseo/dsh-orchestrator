@@ -70,12 +70,17 @@ touching the user's `~/.dsh` configuration:
 
 - `server/dsh-system-prompt-plugin.ts` generates a zero-dependency ESM Cordis plugin
   (`paseo-system-prompt-plugin.mjs`, written atomically with `0o600`/`0o700` via `atomic-fs.ts` and
-  reused unchanged like `dsh-launcher.mjs`). Its `apply(ctx, config)` trims `config.text`, ignores
-  blank text, and registers `ctx.systemPrompt.section({ name: "paseo:append-system-prompt", order:
-  getSectionOrder("DEPLOYMENT_PERSONA_SUFFIX") + 1 (fallback 10201), text, interpolate: false })`.
-  `interpolate: false` keeps `{{model}}`, `{{broken` and any other template-like text literal; no
-  `system-prompt` config row is patched, so `personaPrefix`, `personaSuffix`, `AGENTS.md` and
-  `CLAUDE.md` are untouched.
+  reused unchanged like `dsh-launcher.mjs`). Both this generated plugin file and the launcher
+  materialize through `ensureStaticFileAtomically` (R266 F1): per-process single-flight on the
+  canonical path for identical content, a serialized queue for differing content on the same path,
+  already-exact files returned without disk writes, and transient `EPERM`/`EBUSY`/`EACCES` rename
+  errors converged only after a re-read proves the exact bytes landed (otherwise the original error
+  is rethrown and the failed promise is never cached). Its `apply(ctx, config)` trims `config.text`,
+  ignores blank text, and registers `ctx.systemPrompt.section({ name: "paseo:append-system-prompt",
+  order: getSectionOrder("DEPLOYMENT_PERSONA_SUFFIX") + 1 (fallback 10201), text, interpolate:
+  false })`. `interpolate: false` keeps `{{model}}`, `{{broken` and any other template-like text
+  literal; no `system-prompt` config row is patched, so `personaPrefix`, `personaSuffix`, `AGENTS.md`
+  and `CLAUDE.md` are untouched.
 - `server/dsh-patch.ts` appends the plugin row `{ id: "paseo-system-prompt", name: <absolute .mjs
   path>, config: { text } }` after managed provider rows (the `{ id: "acp", ... }` row stays intact),
   or as an extra `{ insert: [...] }` entry after proxied user-provider rows. When no proxy routes are
@@ -515,6 +520,7 @@ remains removed.
 ### Unreleased
 
 - **R266（目标 v0.10.1）— `dsh-managed` 透传 Paseo `input.config.systemPrompt` 至 DSH 运行态**（2027-01-01，公司-笔记本隔离克隆 `D:\ai-workspace\杂项\artifacts\work-dsh-0101\dsh-orchestrator`，分支 `feat/r266-system-prompt-forwarding` 最终基于派单声明基线 `035b137`（`origin/dev`，即 `chore(deps): align dev @getpaseo/plugin SDK to 0.23.1`；初次克隆实测 `origin/main`/`v0.10.0` 为 `362cbbd`，按字面基于 main 验证时原始 `npm run build:check` 因本机 Paseo 0.23.1 与 main 的 `@getpaseo/plugin=0.23.0` 不匹配而失败，故按声明基线哈希校正到 `origin/dev` `035b137`，不改受保护文件、不绕过门禁）；版本保持 `0.10.0`，不发版、不打 tag、不推 `main`/`dev`、不安装或重载本机插件、不读取 `secrets/`、不派生子会话）：① 根因与方案：Paseo ACP 运行时仅将 `input.config.systemPrompt` 交给 `transformer.sessionOpen`，`@deepseek-ai/dsh-acp` 的 `newSession` 不读 ACP `_meta`，`dsh-managed` 上报 `supportsAppendSystemPrompt: true` 却静默丢弃 Paseo 需求/问答/确认卡/目标等规则；`dsh-app-boot` 对同 `id` 补丁采用整字段替换 `target[key] = value`，故不改 `system-prompt` 配置行，改用可被 `cordis-plugin-loader` 按绝对路径加载的独立零依赖 ESM 插件。新增 `server/dsh-system-prompt-plugin.ts`（常量 `PASEO_SYSTEM_PROMPT_PLUGIN_ID/SECTION_NAME/FILENAME`、`DSH_SYSTEM_PROMPT_PLUGIN_SOURCE`、`ensureSystemPromptPluginFile` 原子落盘+内容未变不重写+`0o600`/`0o700`、`normalizeForwardedSystemPrompt`、`buildSystemPromptPatchRow`）；生成插件在 `DEPLOYMENT_PERSONA_SUFFIX` 后 `order+1`（回退 `10201`）注册 `paseo:append-system-prompt`，`interpolate:false` 逐字保留 `{{model}}`/`{{broken` 等模板字面量，空/空白不注册。② `server/dsh-patch.ts`：`buildManagedSessionPatchOverlay` 在托管 provider 行之后追加系统提示词行且保持 `{id:"acp",...}` 原样、无提示词时与旧输出逐字节一致；`buildSessionPatchOverlay` 有代理路由时追加 `{insert:[promptRow]}`，无路由（含无用户 provider/全部为回环地址跳过）时仍写仅含该行的 `0o600` 补丁并返回路径，空提示词维持 `null`；新增 `buildSystemPromptOnlyPatchOverlay` 为代理不可用的非托管直连降级写单条目 `0o600` 补丁、空值返回 `null` 且不建目录；`cleanupStalePatchFiles` 仅清 `.yml` 不误删 `.mjs`；系统提示词正文不写日志。③ `server/managed-provider.ts`：真实 `session.open` 提取 `normalizeForwardedSystemPrompt(input.config.systemPrompt)`，非空时才 `ensureSystemPromptPluginFile`，并将两字段传入托管/非托管补丁构建；非托管分支将 `routes.size>0` 的代理注册与 `patchFilePath` 的 `record.patchFilePath`/`DSH_ORCH_PATCH_FILE` 交接解耦；`proxyBaseUrl===null` 的非托管直连降级调用 `buildSystemPromptOnlyPatchOverlay`，保留 `reservedPatchKey` 直至关闭/取消/open 失败/abort 清理；探针/目录会话与空/空白提示词不写 `paseo-system-prompt` 行或 `.mjs`。④ 先红后绿：未改生产码时 `tests/dsh-system-prompt-plugin.test.ts` 因新模块缺失红 0 pass/1 fail，`tests/r266-system-prompt-forwarding.test.ts` 8 tests / 2 pass / 6 fail（2 条旧行为回归锁在基线即绿）；实现后新增 15/15 全绿，既有 `tests/dsh-patch.test.ts` 6/6、`tests/managed-provider.test.ts` 52/52 保持全绿。⑤ 真实 DSH 实测：`dsh 0.3.0-rc.4` 经真实 `dsh --profile acp --patch <per-session .yml>` 启动并加载生成的 `paseo-system-prompt-plugin.mjs`（本地假上游捕获唯一 `/chat/completions` 请求，`session.ready` 6.7s、回合 completed）；实际 system-role 消息逐字包含中文提示词及 `{{model}}`、`{{broken`、`{{broken}}`、`{{unknown_var}}`，无模块解析或插值报错，临时 DSH_HOME/补丁目录已删除。⑥ 文档：本仓无根 `CHANGELOG.md`，`scripts/check-docs.mjs` 明确禁止创建（唯一版本历史源为 `OVERVIEW.md` `## Version notes`），故未新建 `CHANGELOG.md`，在 `OVERVIEW.md` 新增本 `### Unreleased` 与 `Forwarded system prompt (R266)` 现时态说明并登记 `REQUIREMENTS.md` REQ-28。
+- **R266 F1 并发 single-flight 收口（2027-01-01，跨机独立只读终审 R1 必修，普通追加提交）**：多个并发 `session.open` 在共享 `paseo-system-prompt-plugin.mjs` 首次落盘或漂移重写时各自 `atomicWriteFileWithRetry` 并同时 `rename` 到同一目标；Windows 固定退避同步碰撞叠加并发读句柄触发 `EPERM rename`。在 `server/atomic-fs.ts` 新增导出 `ensureStaticFileAtomically(filePath, content, options?)`（既有 `atomicWriteFileWithRetry` 签名/行为不变）：进程内按规范路径（Windows `resolve().toLowerCase()`、POSIX `resolve()`）single-flight，同内容直接复用同一 `entry.promise`，不同内容排在前一个 promise settle 后串行执行；`finally` 仅当 `inFlight.get(key) === entry` 时删除且绝不缓存失败 Promise；执行体先 `readFile` 严格相等即返回（不触盘保 mtime），否则原子写；遇 `EPERM`/`EBUSY`/`EACCES` 抛出前再读复核，内容已严格等于 `content` 才收敛成功，否则原样重抛原始错误（父目录为文件 `EEXIST` 等真实失败不吞、下次调用正常重试、临时文件清理）。`ensureSystemPromptPluginFile` 与 `dsh-launcher.ts` 的 `ensureLauncherFile` 统一委托该 helper。旧码 `7427aad` 红基线实测：插件 F1 4 例 0 pass/4 fail（冷启动首轮 18/24 writer `EPERM`、漂移首轮 10/16 writer `EPERM`、helper 尚不存在 2 例红）；真实 `createManagedDshProvider` 入口 F1 压测首轮 1/24 会话 `request.failed`（`EPERM rename`）。修复后 F1 5/5 全绿（冷启动 24 并发×20 轮含 4 并发读者、漂移重写 16 并发×15 轮含 4 并发读者、冲突收敛与 fail-closed 重试、同路径不同内容串行与 canonical key 等价、真实 provider 入口 24 会话×10 冷轮=240 会话 0 `request.failed`、各有独立含对应提示词的 `.yml`、关闭后无 `.yml`/`.tmp-*` 残留且共享 `.mjs` 完整）；两 R266 测试文件合计 20/20 全绿，漂移压测复跑 5/5 稳定，全套门禁随后重跑通过。
 
 ### v0.10.0（2026-12-30）
 
