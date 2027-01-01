@@ -11,6 +11,11 @@ import type {
 } from "../shared/suppliers.ts";
 import { defaultStateFilePath } from "./state-store.ts";
 import {
+  buildSystemPromptPatchRow,
+  normalizeForwardedSystemPrompt,
+  type SystemPromptPatchRow,
+} from "./dsh-system-prompt-plugin.ts";
+import {
   buildManagedProviderRows,
   PROXIED_PROVIDER_ROW_PREFIX,
   resolveEffectiveRoutes,
@@ -26,6 +31,10 @@ export interface SessionPatchOverlayOptions {
   patchDir?: string;
   /** Effective launch env used only for read-only native apiKeyEnv resolution (refs win over env). */
   env?: Readonly<Record<string, string | undefined>>;
+  /** R266: raw Paseo `input.config.systemPrompt`; normalized and appended via the generated plugin row. */
+  systemPrompt?: string;
+  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  systemPromptPluginPath?: string;
 }
 
 export interface SessionPatchOverlayResult {
@@ -43,6 +52,10 @@ export interface ManagedSessionPatchOverlayOptions {
   patchDir?: string;
   dshHome?: string;
   env?: Readonly<Record<string, string | undefined>>;
+  /** R266: raw Paseo `input.config.systemPrompt`; normalized and appended via the generated plugin row. */
+  systemPrompt?: string;
+  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  systemPromptPluginPath?: string;
 }
 
 export interface ManagedSessionPatchOverlayResult {
@@ -110,6 +123,36 @@ export function resolveSessionPatchFilePath(patchDir: string, routeToken: string
 export function normalizePatchPathKey(filePath: string): string {
   const resolved = resolve(filePath);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * R266: resolves the optional `paseo-system-prompt` insert row. Both a non-blank prompt AND a
+ * non-blank plugin path are required; otherwise the overlay stays byte-for-byte on its old shape.
+ */
+function resolveSystemPromptPatchRow(
+  systemPrompt: unknown,
+  systemPromptPluginPath: unknown,
+): SystemPromptPatchRow | null {
+  const normalized = normalizeForwardedSystemPrompt(systemPrompt);
+  if (!normalized) return null;
+  if (typeof systemPromptPluginPath !== "string" || systemPromptPluginPath.trim().length === 0) return null;
+  return buildSystemPromptPatchRow(systemPromptPluginPath, normalized);
+}
+
+/**
+ * R266: writes a single-entry prompt-only overlay used when there are no proxy route rows to carry
+ * it (non-managed with no rewritable user routes, or direct fallback when the local proxy is down).
+ */
+async function writeSystemPromptOnlyPatchFile(
+  patchDir: string,
+  routeToken: string,
+  systemPromptRow: SystemPromptPatchRow,
+): Promise<string> {
+  const patchFilePath = resolveSessionPatchFilePath(patchDir, routeToken);
+  const overlayContent = JSON.stringify([{ insert: [systemPromptRow] }], null, 2);
+  await mkdir(patchDir, { recursive: true, mode: 0o700 });
+  await writeFile(patchFilePath, overlayContent, { encoding: "utf8", mode: 0o600 });
+  return patchFilePath;
 }
 
 function effectiveHttpPort(url: URL): string {
@@ -263,15 +306,22 @@ export async function buildSessionPatchOverlay(
   options: SessionPatchOverlayOptions,
 ): Promise<SessionPatchOverlayResult> {
   const routes = new Map<string, UpstreamRouteConfig>();
+  const systemPromptRow = resolveSystemPromptPatchRow(options.systemPrompt, options.systemPromptPluginPath);
+  const promptOnlyFallback = async (skippedReason: string): Promise<SessionPatchOverlayResult> => {
+    if (!systemPromptRow) return { patchFilePath: null, routes, skippedReason };
+    const patchDir = options.patchDir ?? defaultPatchDir();
+    const patchFilePath = await writeSystemPromptOnlyPatchFile(patchDir, options.routeToken, systemPromptRow);
+    return { patchFilePath, routes, skippedReason };
+  };
   let proxyUrl: URL;
   try {
     proxyUrl = new URL(options.proxyBaseUrl);
   } catch {
-    return { patchFilePath: null, routes, skippedReason: "invalid_proxy_url" };
+    return promptOnlyFallback("invalid_proxy_url");
   }
 
   const resolved = await resolveLocalSessionRoutes({ dshHome: options.dshHome, env: options.env });
-  if (!resolved.ok) return { patchFilePath: null, routes, skippedReason: resolved.skippedReason };
+  if (!resolved.ok) return promptOnlyFallback(resolved.skippedReason ?? "local_routes_unavailable");
 
   const baseNormalized = options.proxyBaseUrl.replace(/\/+$/, "");
   const rows: ProviderRow[] = [];
@@ -301,17 +351,43 @@ export async function buildSessionPatchOverlay(
   }
 
   if (routes.size === 0) {
-    return { patchFilePath: null, routes, skippedReason: "no_rewritable_base_urls" };
+    return promptOnlyFallback("no_rewritable_base_urls");
   }
 
   const patchDir = options.patchDir ?? defaultPatchDir();
   const patchFilePath = resolveSessionPatchFilePath(patchDir, options.routeToken);
-  const overlayContent = JSON.stringify([{ insert: rows }], null, 2);
+  // R266: the prompt row rides in its own insert entry after the proxied provider rows; without a
+  // prompt the serialized array stays exactly `[{ insert: rows }]` as before.
+  const patchEntries = systemPromptRow ? [{ insert: rows }, { insert: [systemPromptRow] }] : [{ insert: rows }];
+  const overlayContent = JSON.stringify(patchEntries, null, 2);
 
   await mkdir(patchDir, { recursive: true, mode: 0o700 });
   await writeFile(patchFilePath, overlayContent, { encoding: "utf8", mode: 0o600 });
 
   return { patchFilePath, routes };
+}
+
+export interface SystemPromptOnlyPatchOverlayOptions {
+  routeToken: string;
+  patchDir?: string;
+  /** R266: raw Paseo `input.config.systemPrompt`; blank or non-string values produce no file. */
+  systemPrompt?: string;
+  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  systemPromptPluginPath?: string;
+}
+
+/**
+ * R266: builds the minimal prompt-only per-session overlay for the non-managed direct fallback
+ * (`proxyBaseUrl === null`). Returns the written `.yml` path, or null when there is nothing to
+ * forward (no directory or file is created in that case).
+ */
+export async function buildSystemPromptOnlyPatchOverlay(
+  options: SystemPromptOnlyPatchOverlayOptions,
+): Promise<string | null> {
+  const systemPromptRow = resolveSystemPromptPatchRow(options.systemPrompt, options.systemPromptPluginPath);
+  if (!systemPromptRow) return null;
+  const patchDir = options.patchDir ?? defaultPatchDir();
+  return writeSystemPromptOnlyPatchFile(patchDir, options.routeToken, systemPromptRow);
 }
 
 export interface EnabledManagedModelMatch {
@@ -507,8 +583,10 @@ export async function buildManagedSessionPatchOverlay(
   // dsh >= 0.3.0: inserted provider rows come last in the composed entry list, so they win over
   // the user's dictionary entries AND any user provider row of the same route key; the user's
   // `llm-pi-ai` adapter config itself is left untouched.
+  const systemPromptRow = resolveSystemPromptPatchRow(options.systemPrompt, options.systemPromptPluginPath);
+  const insertedRows = systemPromptRow ? [...rows, systemPromptRow] : rows;
   const patchEntries = [
-    { insert: rows },
+    { insert: insertedRows },
     { id: "acp", config: { provider: acpDefault.provider, model: acpDefault.model } },
   ];
 
@@ -560,6 +638,8 @@ export async function cleanupStalePatchFiles(
 
   await Promise.all(
     entries
+      // Only per-session `.yml` overlays are ephemeral; generated shared `.mjs` helpers (launcher,
+      // system-prompt plugin) are deliberately retained and must never be swept here.
       .filter((name) => name.endsWith(".yml"))
       .map(async (name) => {
         const fullPath = join(patchDir, name);

@@ -19,6 +19,11 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { DSH_LAUNCHER_SOURCE, ensureLauncherFile } from "./dsh-launcher.ts";
+import {
+  PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME,
+  ensureSystemPromptPluginFile,
+  normalizeForwardedSystemPrompt,
+} from "./dsh-system-prompt-plugin.ts";
 import { createEphemeralDshCleaner, extractDshNativeSessionId } from "./dsh-ephemeral-cleanup.ts";
 import { DSH_NPM_PACKAGE_URL, checkDshUpdates, execVersionWithTreeKill, inspectDshInstallation } from "./dsh-installation.ts";
 import { createFailureThrottle, preserveDiagnosticCodes, redactAbsolutePaths, redactHomePath, sanitizeLogText } from "./log-sanitize.ts";
@@ -33,6 +38,7 @@ import {
 import {
   buildManagedSessionPatchOverlay,
   buildSessionPatchOverlay,
+  buildSystemPromptOnlyPatchOverlay,
   cleanupPatchFile,
   defaultPatchDir,
   checkManagedModelSelection,
@@ -106,6 +112,11 @@ export interface ManagedDshProviderOptions {
   dshHome?: string;
   patchDir?: string;
   launcherPath?: string;
+  /**
+   * R266: optional override for the generated `paseo-system-prompt-plugin.mjs` path. Production
+   * uses `<patchDir>/paseo-system-prompt-plugin.mjs`; tests may inject a dedicated location.
+   */
+  systemPromptPluginPath?: string;
   activePatchFiles?: Set<string>;
   createBaseProvider?: (opts: RunAcpProviderOptions) => ProviderRegistration;
   onProcessFinished?: () => void;
@@ -779,6 +790,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
   const resolvedPatchDir = options.patchDir ?? defaultPatchDir();
   const useManagedLauncherFile = !options.launcherPath;
   const launcherPath = options.launcherPath ?? join(resolvedPatchDir, "dsh-launcher.mjs");
+  const systemPromptPluginPath =
+    options.systemPromptPluginPath ?? join(resolvedPatchDir, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
   const activePatchFiles = options.activePatchFiles ?? new Set<string>();
   const createBase = options.createBaseProvider ?? runAcpProvider;
   const connectGraceMs =
@@ -3362,6 +3375,19 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
             record.ephemeralDshHome = effectiveDshHome ?? null;
           }
 
+          // R266: Paseo passes input.config.systemPrompt as a per-session config field, while
+          // dsh-acp ignores ACP `_meta` and never reads it. Forward the non-blank prompt through
+          // the generated system-prompt plugin row in this session's --patch overlay only; probe
+          // and catalog launches never reach openSetup, and blank prompts never materialize files.
+          const forwardedSystemPrompt = normalizeForwardedSystemPrompt(input.config.systemPrompt);
+          if (forwardedSystemPrompt) {
+            await ensureSystemPromptPluginFile(systemPromptPluginPath);
+            if (closed || record.phase !== "opening") {
+              await abortClosedOpen(record);
+              return;
+            }
+          }
+
           if (proxyBaseUrl !== null) {
             useManagedStore = Boolean(options.supplierStore?.hasActiveManagedSuppliers());
             try {
@@ -3375,6 +3401,8 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   dshHome: effectiveDshHome,
                   env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
+                  systemPrompt: forwardedSystemPrompt,
+                  systemPromptPluginPath,
                 });
                 if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
@@ -3403,14 +3431,21 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   dshHome: effectiveDshHome,
                   env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
+                  systemPrompt: forwardedSystemPrompt,
+                  systemPromptPluginPath,
                 });
                 if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
                   return;
                 }
-                if (overlay.patchFilePath && overlay.routes.size > 0) {
+                // R266: decouple patch-file handoff/cleanup tracking from proxy-route registration.
+                // A prompt-only overlay (routes.size === 0) still needs DSH_ORCH_PATCH_FILE and
+                // record.patchFilePath so --patch reaches DSH and close()/failure removes the .yml.
+                if (overlay.patchFilePath) {
                   record.patchFilePath = overlay.patchFilePath;
-                  options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
+                  if (overlay.routes.size > 0) {
+                    options.proxy.registerSessionRoutes(record.routeToken, record.sessionId, overlay.routes);
+                  }
                   nextEnv.DSH_ORCH_PATCH_FILE = overlay.patchFilePath;
                 }
               }
@@ -3428,9 +3463,32 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               `[dsh-orchestrator] Failed to build proxy patch overlay; falling back to direct connection for session ${record.sessionId}: ${sanitizeLogText(redactHomePath(errorMessage(err)))}`,
             );
             }
+          } else if (!useManagedStore && forwardedSystemPrompt) {
+            // R266: non-managed direct fallback (local proxy unavailable) still forwards the
+            // prompt through a prompt-only overlay. When a supplier store pre-reserved this
+            // session's patch path, keep that reservation: it tracks the live .yml until the
+            // generation is released (close/cancel/open failure/abort).
+            const promptOnlyPatchPath = await buildSystemPromptOnlyPatchOverlay({
+              routeToken: record.routeToken,
+              patchDir: resolvedPatchDir,
+              systemPrompt: forwardedSystemPrompt,
+              systemPromptPluginPath,
+            });
+            if (closed || record.phase !== "opening") {
+              await abortClosedOpen(record, promptOnlyPatchPath);
+              return;
+            }
+            if (promptOnlyPatchPath) {
+              record.patchFilePath = promptOnlyPatchPath;
+              nextEnv.DSH_ORCH_PATCH_FILE = promptOnlyPatchPath;
+            } else if (record.reservedPatchKey !== null) {
+              activePatchFiles.delete(record.reservedPatchKey);
+              record.reservedPatchKey = null;
+              record.reservedPatchPath = null;
+            }
           } else if (record.reservedPatchKey !== null) {
-            // Non-managed direct fallback: no patch file will be created, so release the
-            // pre-reserved key instead of leaking it into activePatchFiles.
+            // Non-managed direct fallback without a forwardable prompt: no patch file will be
+            // created, so release the pre-reserved key instead of leaking it into activePatchFiles.
             activePatchFiles.delete(record.reservedPatchKey);
             record.reservedPatchKey = null;
             record.reservedPatchPath = null;
