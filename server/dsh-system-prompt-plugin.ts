@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ensureStaticFileAtomically } from "./atomic-fs.ts";
 
 /**
@@ -8,11 +9,12 @@ import { ensureStaticFileAtomically } from "./atomic-fs.ts";
  * prompt is delivered through this generated zero-dependency Cordis plugin. The plugin is loaded by
  * absolute path from the per-session `--patch` overlay and registers one literal section right
  * after `DEPLOYMENT_PERSONA_SUFFIX` with `interpolate: false`, leaving `personaPrefix`,
- * `personaSuffix`, `AGENTS.md` and `CLAUDE.md` untouched.
+ * `personaSuffix`, `AGENTS.md` and `CLAUDE.md` untouched. Its default filename is content-addressed
+ * (SHA-256 prefix of the generated source), so a plugin upgrade writes a brand-new immutable file
+ * instead of renaming over a file that live sessions/scanners may still be reading.
  */
 export const PASEO_SYSTEM_PROMPT_PLUGIN_ID = "paseo-system-prompt";
 export const PASEO_SYSTEM_PROMPT_SECTION_NAME = "paseo:append-system-prompt";
-export const PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME = "paseo-system-prompt-plugin.mjs";
 
 const PLUGIN_LINES: readonly string[] = [
   `export const name = ${JSON.stringify(PASEO_SYSTEM_PROMPT_PLUGIN_ID)};`,
@@ -37,11 +39,20 @@ const PLUGIN_LINES: readonly string[] = [
  */
 export const DSH_SYSTEM_PROMPT_PLUGIN_SOURCE = `${PLUGIN_LINES.join("\n")}\n`;
 
+const PLUGIN_SOURCE_HASH = createHash("sha256").update(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE).digest("hex").slice(0, 12);
+
+/**
+ * R266 R2 F1: immutable content-addressed filename for the generated plugin. Upgrading the plugin
+ * source deterministically yields a different filename, so production upgrades never overwrite a
+ * `.mjs` that older sessions or live scanners are still reading.
+ */
+export const PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME = `paseo-system-prompt-plugin-${PLUGIN_SOURCE_HASH}.mjs`;
+
 /**
  * Ensures the generated system-prompt plugin exists with the exact current source, reusing an
  * unchanged file (no rewrite), atomically replacing drift with restricted `0o600` / `0o700`
  * permissions, and converging concurrent session opens through the shared static-file single-flight
- * helper. Returns the plugin path for patch-row assembly.
+ * helper (plus its bounded jittered outer retry). Returns the plugin path for patch-row assembly.
  */
 export async function ensureSystemPromptPluginFile(filePath: string): Promise<string> {
   await ensureStaticFileAtomically(filePath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });

@@ -5,16 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ProviderConnection, ProviderConnectRequest, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
+import {
+  PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME,
+  PASEO_SYSTEM_PROMPT_PLUGIN_ID,
+} from "../server/dsh-system-prompt-plugin.ts";
 import { createManagedDshProvider } from "../server/managed-provider.ts";
 import { SupplierStore } from "../server/supplier-store.ts";
 import { LocalUpstreamProxy } from "../server/upstream-proxy.ts";
 import { compatForPreset, inferModelDefaults } from "../shared/suppliers.ts";
 import { patchRouteProfile } from "./helpers.ts";
 
-// Kept as literals so this file also exercises the real managed-provider assembly on the red baseline
-// (where server/dsh-system-prompt-plugin.ts does not exist yet).
-const PLUGIN_FILENAME = "paseo-system-prompt-plugin.mjs";
-const PLUGIN_ID = "paseo-system-prompt";
+const PLUGIN_FILENAME = PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME;
+const PLUGIN_ID = PASEO_SYSTEM_PROMPT_PLUGIN_ID;
 const MANAGED_MODEL = '["tp-r266","deepseek-v4.1-flash-1017"]';
 const isPosix = process.platform !== "win32";
 

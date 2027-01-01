@@ -113,8 +113,8 @@ export interface ManagedDshProviderOptions {
   patchDir?: string;
   launcherPath?: string;
   /**
-   * R266: optional override for the generated `paseo-system-prompt-plugin.mjs` path. Production
-   * uses `<patchDir>/paseo-system-prompt-plugin.mjs`; tests may inject a dedicated location.
+   * R266: optional override for the generated content-addressed system-prompt plugin `.mjs` path.
+   * Production uses `<patchDir>/<PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME>`; tests may inject a dedicated location.
    */
   systemPromptPluginPath?: string;
   activePatchFiles?: Set<string>;

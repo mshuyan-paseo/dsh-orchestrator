@@ -33,7 +33,7 @@ export interface SessionPatchOverlayOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** R266: raw Paseo `input.config.systemPrompt`; normalized and appended via the generated plugin row. */
   systemPrompt?: string;
-  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  /** R266: absolute path of the written content-addressed system-prompt plugin `.mjs`; required with a non-blank prompt. */
   systemPromptPluginPath?: string;
 }
 
@@ -54,7 +54,7 @@ export interface ManagedSessionPatchOverlayOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** R266: raw Paseo `input.config.systemPrompt`; normalized and appended via the generated plugin row. */
   systemPrompt?: string;
-  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  /** R266: absolute path of the written content-addressed system-prompt plugin `.mjs`; required with a non-blank prompt. */
   systemPromptPluginPath?: string;
 }
 
@@ -372,7 +372,7 @@ export interface SystemPromptOnlyPatchOverlayOptions {
   patchDir?: string;
   /** R266: raw Paseo `input.config.systemPrompt`; blank or non-string values produce no file. */
   systemPrompt?: string;
-  /** R266: absolute path of the written `paseo-system-prompt-plugin.mjs`; required with a non-blank prompt. */
+  /** R266: absolute path of the written content-addressed system-prompt plugin `.mjs`; required with a non-blank prompt. */
   systemPromptPluginPath?: string;
 }
 

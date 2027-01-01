@@ -130,31 +130,48 @@ function canonicalStaticFilePathKey(filePath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+/**
+ * R266 R2 F1: outer retry rounds around `atomicWriteFileWithRetry`'s own bounded schedule. Each
+ * round already performs 4 rename attempts (initial + [40, 100, 200]ms), so 5 rounds = at most 20
+ * rename attempts (~1.9s worst case with jitter). Base delays are multiplied by [0.6, 1.4) random
+ * jitter to break phase-lock with concurrent reader handles on Windows.
+ */
+const STATIC_FILE_OUTER_RETRY_DELAYS_MS: readonly number[] = [15, 35, 65, 110];
+
+function staticFileOuterRetryDelayMs(round: number): number {
+  return STATIC_FILE_OUTER_RETRY_DELAYS_MS[round]! * (0.6 + Math.random() * 0.8);
+}
+
+async function staticFileMatches(filePath: string, content: string): Promise<boolean> {
+  try {
+    return (await fsPromises.readFile(filePath, "utf8")) === content;
+  } catch {
+    return false;
+  }
+}
+
 async function writeStaticFileIfNeeded(
   filePath: string,
   content: string,
   options?: AtomicWriteOptions,
 ): Promise<void> {
-  try {
-    const existing = await fsPromises.readFile(filePath, "utf8");
-    if (existing === content) return;
-  } catch {
-    // Missing or unreadable file will be written below.
-  }
-  try {
-    await atomicWriteFileWithRetry(filePath, content, options);
-  } catch (error) {
-    // Cross-process / external-reader convergence: when another writer already landed the exact
-    // same static bytes while our rename hit a transient Windows lock, the goal state is reached.
-    // Any other failure (missing/unreadable target or different content) rethrows the original error.
-    if (!isRetryableFsError(error)) throw error;
+  const maxRounds = STATIC_FILE_OUTER_RETRY_DELAYS_MS.length + 1;
+  for (let round = 0; round < maxRounds; round += 1) {
+    // Every round (and every failed atomic attempt below) checks whether the goal bytes already
+    // exist: an unchanged/externally-landed static file returns without touching disk.
+    if (await staticFileMatches(filePath, content)) return;
     try {
-      const landed = await fsPromises.readFile(filePath, "utf8");
-      if (landed === content) return;
-    } catch {
-      // Re-read failed or the target disappeared; surface the original write error untouched.
+      await atomicWriteFileWithRetry(filePath, content, options);
+      return;
+    } catch (error) {
+      // Real failures (EEXIST/ENOTDIR parent-is-file, ENOSPC, ...) are never retried or swallowed.
+      if (!isRetryableFsError(error)) throw error;
+      // Cross-process / external-reader convergence: another writer may have landed identical bytes
+      // while our rename hit a transient Windows lock. Re-read immediately after the failure.
+      if (await staticFileMatches(filePath, content)) return;
+      if (round >= STATIC_FILE_OUTER_RETRY_DELAYS_MS.length) throw error;
+      await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, staticFileOuterRetryDelayMs(round)));
     }
-    throw error;
   }
 }
 
@@ -188,8 +205,9 @@ function enqueueStaticFileWrite(
  * Within one process, callers for the same canonical path and identical content share one
  * in-flight promise (single-flight). Different content for the same path waits for the previous
  * operation to settle before running (serialized, never concurrent writes to one target). On
- * transient rename locks (EPERM/EBUSY/EACCES) a re-read confirms whether another writer already
- * landed identical bytes; otherwise the original error is rethrown and the next call retries.
+ * transient rename locks (EPERM/EBUSY/EACCES), each failed round immediately re-reads the target:
+ * identical landed bytes converge as success; otherwise up to 4 bounded, jittered outer retries run
+ * before the final original error is rethrown (fail-closed, never caching the failed promise).
  * An already-exact file is returned without touching disk, preserving its mtime.
  */
 export function ensureStaticFileAtomically(

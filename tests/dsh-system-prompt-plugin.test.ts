@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -78,7 +79,13 @@ function managedDocument() {
 test("R266 plugin source: constants are exact, source is zero-import ESM, and normalize/row helpers are strict", () => {
   assert.equal(PASEO_SYSTEM_PROMPT_PLUGIN_ID, "paseo-system-prompt");
   assert.equal(PASEO_SYSTEM_PROMPT_SECTION_NAME, "paseo:append-system-prompt");
-  assert.equal(PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME, "paseo-system-prompt-plugin.mjs");
+  assert.match(PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME, /^paseo-system-prompt-plugin-[0-9a-f]{12}\.mjs$/);
+  const expectedPluginHash = createHash("sha256").update(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE).digest("hex").slice(0, 12);
+  assert.equal(
+    PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME,
+    `paseo-system-prompt-plugin-${expectedPluginHash}.mjs`,
+    "default plugin filename embeds the exact first 12 hex chars of the generated source SHA-256",
+  );
   assert.equal(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE.startsWith('export const name = "paseo-system-prompt";\n'), true);
   assert.match(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, /export const inject = \["systemPrompt"\];/);
   assert.match(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, /interpolate: false/);
@@ -92,10 +99,13 @@ test("R266 plugin source: constants are exact, source is zero-import ESM, and no
     assert.equal(normalizeForwardedSystemPrompt(raw), undefined);
   }
 
-  const row = buildSystemPromptPatchRow("/tmp/patches/paseo-system-prompt-plugin.mjs", "  字面 {{model}} 和 {{broken  ");
+  const row = buildSystemPromptPatchRow(
+    `/tmp/patches/${PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME}`,
+    "  字面 {{model}} 和 {{broken  ",
+  );
   assert.deepEqual(row, {
     id: "paseo-system-prompt",
-    name: "/tmp/patches/paseo-system-prompt-plugin.mjs",
+    name: `/tmp/patches/${PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME}`,
     config: { text: "  字面 {{model}} 和 {{broken  " },
   });
 });
@@ -588,8 +598,29 @@ test("R266 F1 conflict convergence and fail-closed retries: identical landed con
       "converged attempts must still clean their temp files",
     );
 
-    // A retryable error whose target is missing or still differs from the desired content is rethrown
-    // untouched; the failed promise is not cached and the next call succeeds.
+    // R266 R2: transient retryable locks that leave the target at its old state are retried by the
+    // bounded outer jittered loop; a later round succeeds without any caller-level retry.
+    const outerTarget = join(dir, "outer-retry-success.txt");
+    const outerDesired = "outer jittered retry succeeds\n";
+    const transientLock = Object.assign(new Error("EPERM: simulated transient lock for first two outer rounds"), {
+      code: "EPERM",
+    });
+    let outerRounds = 0;
+    await ensureStaticFileAtomically(outerTarget, outerDesired, {
+      mode: 0o600,
+      dirMode: 0o700,
+      retryDelaysMs: [1],
+      beforeRename: () => {
+        outerRounds += 1;
+        if (outerRounds <= 2) throw transientLock;
+      },
+    });
+    assert.equal(outerRounds, 3, "first two outer rounds retry, the third rename succeeds");
+    assert.equal(await readFile(outerTarget, "utf8"), outerDesired);
+
+    // A retryable error whose target is missing or still differs from the desired content exhausts
+    // all 5 bounded outer rounds, rethrows the original error untouched, and never caches the failed
+    // promise; once the lock clears, the next call succeeds.
     for (const [label, initialContent] of [
       ["missing", undefined],
       ["stale", "stale content that must not be accepted\n"],
@@ -600,22 +631,22 @@ test("R266 F1 conflict convergence and fail-closed retries: identical landed con
       const originalError = Object.assign(new Error(`EPERM: simulated real failure for ${label}`), {
         code: "EPERM",
       });
-      let injected = false;
+      let rounds = 0;
+      let failRename = true;
       const options = {
         mode: 0o600,
         dirMode: 0o700,
         retryDelaysMs: [1],
         beforeRename: () => {
-          if (!injected) {
-            injected = true;
-            throw originalError;
-          }
+          rounds += 1;
+          if (failRename) throw originalError;
         },
       };
       await assert.rejects(
         () => ensureStaticFileAtomically(target, desired, options),
         (error: unknown) => error === originalError,
       );
+      assert.equal(rounds, 5, `${label}: outer loop performs exactly 1 initial + 4 jittered retry rounds`);
       if (initialContent === undefined) {
         await assert.rejects(
           () => readFile(target, "utf8"),
@@ -631,6 +662,7 @@ test("R266 F1 conflict convergence and fail-closed retries: identical landed con
       );
       // Same path and options, fresh call: because the rejection was evicted from the in-flight map,
       // the next call retries and writes the desired content.
+      failRename = false;
       await ensureStaticFileAtomically(target, desired, options);
       assert.equal(await readFile(target, "utf8"), desired);
     }
@@ -641,14 +673,24 @@ test("R266 F1 conflict convergence and fail-closed retries: identical landed con
     await writeFile(parentFile, "blocker", "utf8");
     const child = join(parentFile, "child.txt");
     const childContent = "child content after parent fix\n";
+    let parentBeforeRenameCalls = 0;
     await assert.rejects(
-      () => ensureStaticFileAtomically(child, childContent, { mode: 0o600, dirMode: 0o700, retryDelaysMs: [1] }),
+      () =>
+        ensureStaticFileAtomically(child, childContent, {
+          mode: 0o600,
+          dirMode: 0o700,
+          retryDelaysMs: [1],
+          beforeRename: () => {
+            parentBeforeRenameCalls += 1;
+          },
+        }),
       (error: unknown) => {
         const code = (error as NodeJS.ErrnoException).code;
         assert.ok(code === "EEXIST" || code === "ENOTDIR", `expected EEXIST/ENOTDIR but got ${code}`);
         return true;
       },
     );
+    assert.equal(parentBeforeRenameCalls, 0, "non-retryable EEXIST/ENOTDIR is never given an outer retry");
     await rm(parentFile, { force: true });
     await mkdir(parentFile, { recursive: true });
     await ensureStaticFileAtomically(child, childContent, { mode: 0o600, dirMode: 0o700, retryDelaysMs: [1] });
