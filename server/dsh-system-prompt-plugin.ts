@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
-import { ensureStaticFileAtomically } from "./atomic-fs.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { ensureStaticFileAtomically, isRetryableFsError } from "./atomic-fs.ts";
 
 /**
  * R266: Paseo's ACP runtime hands `input.config.systemPrompt` only to `transformer.sessionOpen`,
@@ -48,15 +50,96 @@ const PLUGIN_SOURCE_HASH = createHash("sha256").update(DSH_SYSTEM_PROMPT_PLUGIN_
  */
 export const PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME = `paseo-system-prompt-plugin-${PLUGIN_SOURCE_HASH}.mjs`;
 
+const fallbackPathByTarget = new Map<string, string>();
+const inFlightEnsure = new Map<string, Promise<string>>();
+
+function canonicalSystemPromptTarget(filePath: string): string {
+  const resolved = resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function readTextOrNull(filePath: string): Promise<string | null> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function ensureSystemPromptPluginFileOnce(filePath: string, canonicalTarget: string): Promise<string> {
+  const cachedFallback = fallbackPathByTarget.get(canonicalTarget);
+  if (cachedFallback) {
+    // Fast read-only cache path: when the canonical original is healthy again, leave the fallback;
+    // while the original is still readable damaged content and the cached fallback is exact, reuse
+    // it immediately instead of waiting through another full in-place retry cycle.
+    const originalNow = await readTextOrNull(filePath);
+    if (originalNow === DSH_SYSTEM_PROMPT_PLUGIN_SOURCE) {
+      fallbackPathByTarget.delete(canonicalTarget);
+      return filePath;
+    }
+    if (originalNow !== null && (await readTextOrNull(cachedFallback)) === DSH_SYSTEM_PROMPT_PLUGIN_SOURCE) {
+      return cachedFallback;
+    }
+    fallbackPathByTarget.delete(canonicalTarget);
+  }
+
+  try {
+    await ensureStaticFileAtomically(filePath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });
+    fallbackPathByTarget.delete(canonicalTarget);
+    return filePath;
+  } catch (err) {
+    // R3 F1: Windows NTFS cannot rename over an inode held by a continuous reader. Fall back to a
+    // brand-new immutable sibling ONLY when the error is a retryable lock AND the canonical target
+    // is proven to be readable existing damaged/stale content. All real path/directory/permission
+    // failures (missing/unreadable original, EEXIST/ENOTDIR parents, ...) rethrow the original error.
+    if (!isRetryableFsError(err)) throw err;
+    let originalContent: string;
+    try {
+      originalContent = await readFile(filePath, "utf8");
+    } catch {
+      throw err;
+    }
+    if (originalContent === DSH_SYSTEM_PROMPT_PLUGIN_SOURCE) throw err;
+
+    const existingFallback = fallbackPathByTarget.get(canonicalTarget);
+    if (existingFallback && (await readTextOrNull(existingFallback)) === DSH_SYSTEM_PROMPT_PLUGIN_SOURCE) {
+      return existingFallback;
+    }
+
+    const fallbackPath = join(
+      dirname(filePath),
+      `${basename(filePath, ".mjs")}-fallback-${process.pid}-${randomUUID().slice(0, 8)}.mjs`,
+    );
+    await ensureStaticFileAtomically(fallbackPath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });
+    fallbackPathByTarget.set(canonicalTarget, fallbackPath);
+    return fallbackPath;
+  }
+}
+
 /**
- * Ensures the generated system-prompt plugin exists with the exact current source, reusing an
- * unchanged file (no rewrite), atomically replacing drift with restricted `0o600` / `0o700`
- * permissions, and converging concurrent session opens through the shared static-file single-flight
- * helper (plus its bounded jittered outer retry). Returns the plugin path for patch-row assembly.
+ * Ensures the generated system-prompt plugin is usable and returns the actual path to reference.
+ * Normal cold start / unchanged content / transient locks / content-addressed upgrades in-Place
+ * return `filePath`. Only a retryable lock over readable existing damaged content falls back to ONE
+ * shared immutable sibling (`<name>-fallback-<pid>-<uuid>.mjs`) in the same directory. Concurrent
+ * callers for one canonical target share the same in-flight Promise (success or failure, failures
+ * are never cached) so at most one fallback file is produced. If the canonical original is restored
+ * to exact expected source, a later call clears the fallback cache and returns `filePath` again.
  */
-export async function ensureSystemPromptPluginFile(filePath: string): Promise<string> {
-  await ensureStaticFileAtomically(filePath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, { mode: 0o600, dirMode: 0o700 });
-  return filePath;
+export function ensureSystemPromptPluginFile(filePath: string): Promise<string> {
+  const canonicalTarget = canonicalSystemPromptTarget(filePath);
+  const existing = inFlightEnsure.get(canonicalTarget);
+  if (existing) return existing;
+
+  let execution!: Promise<string>;
+  execution = (async () => {
+    try {
+      return await ensureSystemPromptPluginFileOnce(filePath, canonicalTarget);
+    } finally {
+      if (inFlightEnsure.get(canonicalTarget) === execution) inFlightEnsure.delete(canonicalTarget);
+    }
+  })();
+  inFlightEnsure.set(canonicalTarget, execution);
+  return execution;
 }
 
 /** Only a non-blank string is a forwardable Paseo system prompt; everything else is ignored. */

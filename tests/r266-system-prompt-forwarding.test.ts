@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import type { ProviderConnection, ProviderConnectRequest, ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import {
+  DSH_SYSTEM_PROMPT_PLUGIN_SOURCE,
   PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME,
   PASEO_SYSTEM_PROMPT_PLUGIN_ID,
 } from "../server/dsh-system-prompt-plugin.ts";
@@ -857,6 +858,205 @@ test(
         } finally {
           if (conn) await conn.close().catch(() => undefined);
         }
+      }
+    } finally {
+      await proxy.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "R266 R3 F1 real provider entry: readers pin a damaged canonical plugin, 16 concurrent prompt sessions all dispatch on one shared fallback path with zero request.failed, and close removes every .yml overlay",
+  { timeout: 60_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-r266-r3-provider-"));
+    const proxy = new LocalUpstreamProxy();
+    try {
+      const store = await makeActiveStore(dir);
+      const patchDir = join(dir, "patches");
+      await mkdir(patchDir, { recursive: true });
+      const canonicalPluginPath = join(patchDir, PLUGIN_FILENAME);
+      const damaged = `// corrupted canonical plugin for R3 provider ${"x".repeat(64)}\n`;
+      await writeFile(canonicalPluginPath, damaged, "utf8");
+      // Windows NTFS pins the damaged inode with an open read handle; the 0ms reader loops add
+      // live concurrent pressure on top, making the immutable fallback deterministic on win32.
+      const pinnedReadHandle = process.platform === "win32" ? await open(canonicalPluginPath, "r") : null;
+      const activePatchFiles = new Set<string>();
+      const fake = makeFakeInner();
+      let baseConnectCalls = 0;
+      const provider = createManagedDshProvider({
+        proxy,
+        supplierStore: store,
+        patchDir,
+        launcherPath: join(dir, "unused-launcher.mjs"),
+        activePatchFiles,
+        createBaseProvider: () => ({
+          id: "dsh-managed",
+          label: "DSH",
+          connect: async () => {
+            baseConnectCalls += 1;
+            return fake.inner;
+          },
+        }),
+      });
+      let conn: ProviderConnection | null = null;
+      let reading = true;
+      const readers = Array.from({ length: 4 }, async () => {
+        while (reading) {
+          try {
+            await readFile(canonicalPluginPath, "utf8");
+          } catch {
+            // Reader pressure only; the pinned damaged inode is the subject of this test.
+          }
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      });
+      try {
+        conn = await connectManaged(provider);
+        const events: ProviderEvent[] = [];
+        conn.onEvent((event) => events.push(event));
+        await waitFor(() => baseConnectCalls >= 1);
+        // Let the background prewarm settle and the zero-delay readers pin the damaged canonical inode.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        const sessionCount = 16;
+        const prompts = Array.from(
+          { length: sessionCount },
+          (_, index) => `  R3 会话${index}：中文标题 {{model}} 与 {{broken 原文${index}  \n`,
+        );
+        const requestIds = prompts.map((_, index) => `open-r3-${index}`);
+        const sessionIds = prompts.map((_, index) => `sess-r3-${index}`);
+        await Promise.all(
+          requestIds.map((requestId, index) =>
+            conn!.send(
+              sessionOpen({
+                requestId,
+                sessionId: sessionIds[index]!,
+                cwd: dir,
+                model: MANAGED_MODEL,
+                systemPrompt: prompts[index]!,
+              }),
+            ),
+          ),
+        );
+        const openRequestIds = new Set(requestIds);
+        await waitFor(
+          () =>
+            requestIds.every(
+              (requestId) =>
+                fake.sent.some((input) => input.type === "session.open" && input.requestId === requestId) ||
+                events.some((event) => event.type === "request.failed" && event.requestId === requestId),
+            ),
+          30_000,
+        );
+        const failedEvents = events.filter(
+          (event): event is Extract<ProviderEvent, { type: "request.failed" }> =>
+            event.type === "request.failed" && openRequestIds.has(event.requestId),
+        );
+        assert.equal(
+          failedEvents.length,
+          0,
+          `${failedEvents.length}/${sessionCount} prompt sessions failed under pinned damaged canonical plugin: ${failedEvents
+            .slice(0, 4)
+            .map((event) => event.error.message)
+            .join(" | ")}`,
+        );
+        const opens = requestIds.map((requestId) => findOpen(fake, requestId));
+        const patchPaths: string[] = [];
+        const referencedPluginPaths = new Set<string>();
+        for (let index = 0; index < sessionCount; index += 1) {
+          const open = opens[index]!;
+          const patchPath = open.config.env.DSH_ORCH_PATCH_FILE;
+          assert.ok(patchPath && patchPath.endsWith(".yml"));
+          patchPaths.push(patchPath);
+          const written = JSON.parse(await readFile(patchPath, "utf8")) as Array<Record<string, unknown>>;
+          const rows = (written[0] as { insert: Array<{ id: string; name: string; config: { text?: string } }> }).insert;
+          const promptRow = rows.find((row) => row.id === PLUGIN_ID);
+          assert.ok(promptRow, `session ${index}: missing paseo-system-prompt row`);
+          assert.equal(promptRow.config.text, prompts[index]!.trim());
+          referencedPluginPaths.add(promptRow.name);
+        }
+        assert.equal(new Set(patchPaths).size, sessionCount, "each session needs its own .yml overlay");
+        assert.equal(
+          referencedPluginPaths.size,
+          1,
+          `all ${sessionCount} overlays must reference one shared effective plugin path, got ${[...referencedPluginPaths].join(", ")}`,
+        );
+        const effectivePluginPath = [...referencedPluginPaths][0]!;
+        assert.equal(await readFile(effectivePluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        const entriesAfterOpen = await readdir(patchDir);
+        if (process.platform === "win32") {
+          assert.notEqual(
+            effectivePluginPath,
+            canonicalPluginPath,
+            "a damaged canonical plugin pinned by readers must be bypassed by the returned fallback path",
+          );
+          assert.equal(dirname(effectivePluginPath), patchDir);
+          assert.match(
+            basename(effectivePluginPath),
+            new RegExp(`^paseo-system-prompt-plugin-[0-9a-f]{12}-fallback-${process.pid}-[0-9a-f]{8}\\.mjs$`),
+          );
+          assert.equal(await readFile(canonicalPluginPath, "utf8"), damaged);
+          assert.equal(
+            entriesAfterOpen.filter((name) => name.includes("-fallback-")).length,
+            1,
+            "16 concurrent sessions must share exactly one fallback file",
+          );
+        } else {
+          assert.equal(effectivePluginPath, canonicalPluginPath);
+          assert.equal(await readFile(canonicalPluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        }
+        assert.deepEqual(entriesAfterOpen.filter((name) => name.includes(".tmp-")), []);
+        assert.equal(activePatchFiles.size, sessionCount);
+
+        // Writers have settled on the fallback; stop reader pressure before lifecycle cleanup checks.
+        reading = false;
+        await Promise.all(readers);
+
+        for (let index = 0; index < sessionCount; index += 1) {
+          fake.emit({
+            type: "session.opened",
+            requestId: requestIds[index]!,
+            sessionId: sessionIds[index]!,
+            capabilities: ["prompt.message"],
+            restoration: "core",
+            cwd: dir,
+          });
+        }
+        for (let index = 0; index < sessionCount; index += 1) {
+          fake.emit({ type: "session.ready", requestId: requestIds[index]!, sessionId: sessionIds[index]! });
+        }
+        await waitFor(() => events.filter((event) => event.type === "session.ready").length === sessionCount, 20_000);
+        await Promise.all(
+          sessionIds.map((sessionId, index) =>
+            conn!.send({ type: "session.close", requestId: `close-r3-${index}`, sessionId }),
+          ),
+        );
+        await waitFor(
+          () => fake.sent.filter((input) => input.type === "session.close").length === sessionCount,
+          20_000,
+        );
+        for (const sessionId of sessionIds) fake.emit({ type: "session.closed", sessionId });
+        await Promise.all(patchPaths.map((patchPath) => waitForGone(patchPath, 15_000)));
+        await waitFor(() => activePatchFiles.size === 0, 15_000);
+        const leftovers = await readdir(patchDir);
+        assert.deepEqual(leftovers.filter((name) => name.endsWith(".yml")), [], "all per-session .yml must be removed");
+        assert.deepEqual(leftovers.filter((name) => name.includes(".tmp-")), []);
+        assert.ok(leftovers.includes(PLUGIN_FILENAME), "damaged canonical filename remains untouched");
+        assert.equal(await readFile(effectivePluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        if (process.platform === "win32") {
+          assert.equal(leftovers.filter((name) => name.includes("-fallback-")).length, 1, "shared fallback persists");
+          assert.equal(await readFile(canonicalPluginPath, "utf8"), damaged);
+        } else {
+          assert.equal(leftovers.filter((name) => name.includes("-fallback-")).length, 0);
+          assert.equal(await readFile(canonicalPluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+        }
+      } finally {
+        reading = false;
+        await Promise.all(readers).catch(() => undefined);
+        if (pinnedReadHandle) await pinnedReadHandle.close().catch(() => undefined);
+        if (conn) await conn.close().catch(() => undefined);
       }
     } finally {
       await proxy.close().catch(() => undefined);

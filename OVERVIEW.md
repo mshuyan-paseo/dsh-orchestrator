@@ -83,7 +83,20 @@ touching the user's `~/.dsh` configuration:
   + 4 retries with base `[15, 35, 65, 110]ms × [0.6, 1.4)`), each round carrying the unchanged
   atomic write's 4 rename attempts (max 20, ~1.9s worst case). Non-retryable failures such as
   parent-is-file `EEXIST`/`ENOTDIR` throw immediately with zero outer retries; exhausted retryable
-  rounds rethrow the original error fail-closed and the failed promise is never cached. Its
+  rounds rethrow the original error fail-closed and the failed promise is never cached. R266 R3
+  adds an immutable sibling fallback in `ensureSystemPromptPluginFile`: process-local
+  `inFlightEnsure` coalesces all concurrent callers for one canonical target onto the same Promise
+  (exact-reference cleanup in `finally`, failures never cached) and `fallbackPathByTarget` remembers
+  the chosen sibling. Normal cold start, already-identical content, released transient locks and
+  content-addressed upgrades keep returning the canonical `filePath`. Only when the in-place attempt
+  still fails with retryable `EPERM`/`EBUSY`/`EACCES` AND the canonical path is proven to be
+  existing readable content that differs from the expected source (Windows NTFS cannot rename over
+  an inode held by continuous readers), it writes ONE shared same-directory immutable sibling
+  `<name>-fallback-<pid>-<uuid8>.mjs` and returns that path; true missing/unreadable targets and
+  parent/directory errors such as `EEXIST`/`ENOTDIR` rethrow the original error with zero fallback
+  files. While the canonical file is still damaged and the cached sibling matches the source, later
+  calls reuse it immediately; once the canonical is healthy again the cache clears and `filePath`
+  is returned. Its
   `apply(ctx, config)` trims `config.text`,
   ignores blank text, and registers `ctx.systemPrompt.section({ name: "paseo:append-system-prompt",
   order: getSectionOrder("DEPLOYMENT_PERSONA_SUFFIX") + 1 (fallback 10201), text, interpolate:
@@ -99,9 +112,12 @@ touching the user's `~/.dsh` configuration:
   swept or deleted on close/cancel/open failure/abort, while generated `.mjs` helpers persist. Prompt
   bodies are never logged.
 - `server/managed-provider.ts` normalizes `input.config.systemPrompt` during real `session.open`,
-  materializes the shared plugin only for non-blank prompts, passes both values to the managed and
-  non-managed overlays, decouples non-managed patch handoff from proxy-route registration, and keeps
-  a pre-reserved patch key alive for direct prompt-only overlays until generation cleanup.
+  materializes the shared plugin only for non-blank prompts, captures the actual usable path returned
+  by `ensureSystemPromptPluginFile` as `activeSystemPromptPluginPath`, and passes it as
+  `systemPromptPluginPath` to the managed overlay, non-managed overlay and direct prompt-only overlay
+  so every `paseo-system-prompt` row points at the usable canonical or immutable fallback `.mjs`.
+  It also decouples non-managed patch handoff from proxy-route registration and keeps a pre-reserved
+  patch key alive for direct prompt-only overlays until generation cleanup.
 
 ## Native usage panel pool source (B-DSH-2, default OFF)
 
@@ -532,6 +548,8 @@ remains removed.
 - **R266 F1 并发 single-flight 收口（2027-01-01，跨机独立只读终审 R1 必修，普通追加提交）**：多个并发 `session.open` 在共享 `paseo-system-prompt-plugin-445bba7a6dfa.mjs` 首次落盘或漂移重写时各自 `atomicWriteFileWithRetry` 并同时 `rename` 到同一目标；Windows 固定退避同步碰撞叠加并发读句柄触发 `EPERM rename`。在 `server/atomic-fs.ts` 新增导出 `ensureStaticFileAtomically(filePath, content, options?)`（既有 `atomicWriteFileWithRetry` 签名/行为不变）：进程内按规范路径（Windows `resolve().toLowerCase()`、POSIX `resolve()`）single-flight，同内容直接复用同一 `entry.promise`，不同内容排在前一个 promise settle 后串行执行；`finally` 仅当 `inFlight.get(key) === entry` 时删除且绝不缓存失败 Promise；执行体先 `readFile` 严格相等即返回（不触盘保 mtime），否则原子写；遇 `EPERM`/`EBUSY`/`EACCES` 抛出前再读复核，内容已严格等于 `content` 才收敛成功，否则原样重抛原始错误（父目录为文件 `EEXIST` 等真实失败不吞、下次调用正常重试、临时文件清理）。`ensureSystemPromptPluginFile` 与 `dsh-launcher.ts` 的 `ensureLauncherFile` 统一委托该 helper。旧码 `7427aad` 红基线实测：插件 F1 4 例 0 pass/4 fail（冷启动首轮 18/24 writer `EPERM`、漂移首轮 10/16 writer `EPERM`、helper 尚不存在 2 例红）；真实 `createManagedDshProvider` 入口 F1 压测首轮 1/24 会话 `request.failed`（`EPERM rename`）。修复后 F1 5/5 全绿（冷启动 24 并发×20 轮含 4 并发读者、漂移重写 16 并发×15 轮含 4 并发读者、冲突收敛与 fail-closed 重试、同路径不同内容串行与 canonical key 等价、真实 provider 入口 24 会话×10 冷轮=240 会话 0 `request.failed`、各有独立含对应提示词的 `.yml`、关闭后无 `.yml`/`.tmp-*` 残留且共享 `.mjs` 完整）；两 R266 测试文件合计 20/20 全绿，漂移压测复跑 5/5 稳定，全套门禁随后重跑通过。
 
 - **R266 F1 R2 残留闭合（2027-01-01，跨机 R2 复审唯一必修，普通追加提交）**：R1 后冷启动全规格与真实 provider 24×20=480 并发 `session.open` 已全部 0 失败，残留仅“漂移覆写 + 并发读句柄撞锁”（单写者 4 次固定 `[40,100,200]ms` rename 全撞读句柄概率约 2%，600 轮中 13 轮失败）。架构层将 `server/dsh-system-prompt-plugin.ts` 默认文件名升级为确定性内容寻址不可变文件名 `paseo-system-prompt-plugin-${sha256(DSH_SYSTEM_PROMPT_PLUGIN_SOURCE).slice(0,12)}.mjs`（当前 `paseo-system-prompt-plugin-445bba7a6dfa.mjs`），源码升级天然换新文件名，与旧会话/实时扫描读取的旧 `.mjs` 零冲突，`managed-provider.ts` 继续通过导出常量零侵入使用，原有导出与语义保留。底层在 `ensureStaticFileAtomically` 的写执行体内增加有界抖动退避外层循环（不改 `atomicWriteFileWithRetry` 签名/默认常量/行为）：仅对 `EPERM`/`EBUSY`/`EACCES` 最多 5 轮（首轮+4 次外层重试，基准 `[15,35,65,110]ms × (0.6 + Math.random()*0.8)` 抖动，每轮 4 次 rename 共最多 20 次、约 ~1.9s 有界），每轮开头及每次失败后立即 `readFile` 严格匹配即早退，非可重试 `EEXIST`/`ENOTDIR` 等零额外重试立即抛出，耗尽仍不等则原样重抛原始错误且不缓存失败 Promise。测试同步更新文件名 regex/哈希断言与冲突用例（前两轮瞬态重试第三轮成功；恒失败精确 5 轮后原样重抛同错、解除故障下次成功；父目录为文件零钩子调用），其余 19+ 断言保留不削弱，`r266-system-prompt-forwarding` 改用导出常量；当前机器 drift 压测连续 12/12 全绿，仓外 `drift 16 writers + 4 读循环 × 200 轮` 实测 0/3200 拒绝、200/200 内容正确、无 `.tmp-*` 残留、最慢轮次 202ms，临时脚本已删除。详见 `REQUIREMENTS.md` REQ-28 第 6 条与变更记录。
+
+- **R266 R3 F1 不可变旁路文件回退（2027-01-01，普通追加提交）**：R3 复审确认有限紧贴读循环 1000 轮/16000 次 0 拒绝、真实 provider 240/240 派发 0 失败、内容寻址与保护面通过，但暴露 Windows NTFS 物理限制——持续到 writer settle 的并发读句柄占用旧 inode 时 `MoveFileExW` 无法覆盖，拉长外层重试不能对抗无限读者。`server/dsh-system-prompt-plugin.ts` 在 `ensureSystemPromptPluginFile` 中加入进程内 `inFlightEnsure`（同规范路径共享同一 Promise，`finally` 按引用清理、不缓存失败）与 `fallbackPathByTarget`：先尝试原位 `ensureStaticFileAtomically`，成功则清缓存返回 `filePath`；仅当原位失败且错误为 `EPERM`/`EBUSY`/`EACCES` 且 `readFile` 证实原位存在、可读、内容严格不等于期望源码时，才在同一父目录写入一个全新不可变旁路 `<name>-fallback-<pid>-<uuid8>.mjs` 并缓存返回；原位有效缓存存在时先快速只读检查，原位健康则清缓存回原位，原位仍损坏且旁路匹配则直接快速复用，避免每次再等一轮原位重试；原位不存在/不可读或 `EEXIST`/`ENOTDIR` 等真故障原样重抛且零旁路。`server/managed-provider.ts` 接收返回的 `activeSystemPromptPluginPath` 并传给 `buildManagedSessionPatchOverlay`/`buildSessionPatchOverlay`/`buildSystemPromptOnlyPatchOverlay`，使每会话 `.yml` 的 `paseo-system-prompt` 行指向真实可用旁路。仅改这 2 个生产文件；`atomic-fs.ts`、`dsh-launcher.ts`、`dsh-patch.ts`（`cleanupStalePatchFiles` 仅清 `.yml`）及受保护文件零改动。测试：drift 更新为断言 16 并发返回同一有效路径（原位或同目录 `-fallback-*.mjs`）、内容精确、真实 `import()`/`apply()` 可执行、无临时残留且至多一个旁路；新增 0ms 紧贴持续读者（win32 另持只读句柄确定性钉住旧 inode）测试 16 并发 0 拒绝、共享恰好一个旁路、二次调用 <1s 快速复用不泛滥、原位恢复健康后回规范路径，以及目标为目录 `EPERM`、父目录为文件 `EEXIST` 等真故障原样 reject 且零旁路；新增真实 `createManagedDshProvider` 入口测试：损坏原位被紧贴读者钉住时并发 16 带非空提示词 `session.open` 全 0 `request.failed`、每个 `.yml` 的提示词行 `name` 均指向同一有效旁路且内容精确、关闭后 `.yml` 全清。R266 两文件 23/23 全绿，`tests/dsh-system-prompt-plugin.test.ts` 完整文件连续 10/10 全绿（13/13 每次）。详见 `REQUIREMENTS.md` REQ-28 第 7 条与变更记录。
 
 ### v0.10.0（2026-12-30）
 

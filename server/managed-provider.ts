@@ -3380,8 +3380,12 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
           // the generated system-prompt plugin row in this session's --patch overlay only; probe
           // and catalog launches never reach openSetup, and blank prompts never materialize files.
           const forwardedSystemPrompt = normalizeForwardedSystemPrompt(input.config.systemPrompt);
+          let activeSystemPromptPluginPath = systemPromptPluginPath;
           if (forwardedSystemPrompt) {
-            await ensureSystemPromptPluginFile(systemPromptPluginPath);
+            // R266 R3 F1: use the actual usable path returned by the ensure helper (the canonical
+            // content-addressed `.mjs`, or its shared immutable fallback when an in-place damaged
+            // file is pinned by continuous reader handles), never blindly the requested path.
+            activeSystemPromptPluginPath = await ensureSystemPromptPluginFile(systemPromptPluginPath);
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record);
               return;
@@ -3402,7 +3406,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
                   systemPrompt: forwardedSystemPrompt,
-                  systemPromptPluginPath,
+                  systemPromptPluginPath: activeSystemPromptPluginPath,
                 });
                 if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
@@ -3432,7 +3436,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
                   env: { ...baseEnv, ...input.config.env },
                   patchDir: resolvedPatchDir,
                   systemPrompt: forwardedSystemPrompt,
-                  systemPromptPluginPath,
+                  systemPromptPluginPath: activeSystemPromptPluginPath,
                 });
                 if (closed || record.phase !== "opening") {
                   await abortClosedOpen(record, overlay.patchFilePath);
@@ -3472,7 +3476,7 @@ export function createManagedDshProvider(options: ManagedDshProviderOptions): Pr
               routeToken: record.routeToken,
               patchDir: resolvedPatchDir,
               systemPrompt: forwardedSystemPrompt,
-              systemPromptPluginPath,
+              systemPromptPluginPath: activeSystemPromptPluginPath,
             });
             if (closed || record.phase !== "opening") {
               await abortClosedOpen(record, promptOnlyPatchPath);

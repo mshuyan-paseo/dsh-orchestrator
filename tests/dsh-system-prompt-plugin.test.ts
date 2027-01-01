@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import {
@@ -525,12 +525,21 @@ test(
 );
 
 test(
-  "R266 F1 drift rewrite: 16 concurrent writers x 15 rounds with concurrent readers all repair to the latest source without temp residue",
+  "R266 F1 drift rewrite: 16 concurrent writers x 15 rounds with concurrent readers all converge on one effective latest-source path without temp residue",
   { timeout: 180_000 },
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-r266-f1-drift-"));
     try {
       const pluginPath = join(dir, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
+      const fallbackPattern = new RegExp(
+        `^paseo-system-prompt-plugin-[0-9a-f]{12}-fallback-${process.pid}-[0-9a-f]{8}\\.mjs$`,
+      );
+      const importPlugin = async (effectivePath: string, query: string) =>
+        (await import(`${pathToFileURL(effectivePath).href}?${query}`)) as {
+          name: string;
+          inject: string[];
+          apply: (ctx: unknown, config: unknown) => void;
+        };
       for (let round = 0; round < 15; round += 1) {
         await writeFile(pluginPath, `// drifted plugin round ${round} ${"x".repeat(64)}\n`, "utf8");
         let reading = true;
@@ -562,8 +571,49 @@ test(
             .map((result) => String((result.reason as NodeJS.ErrnoException | undefined)?.code ?? result.reason))
             .join(", ")})`,
         );
-        assert.equal(await readFile(pluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
-        const residue = (await readdir(dir)).filter((name) => name.includes(".tmp-"));
+        const effectivePaths = settled.map((result) => (result as PromiseFulfilledResult<string>).value);
+        const effectivePath = effectivePaths[0]!;
+        assert.equal(
+          new Set(effectivePaths).size,
+          1,
+          `round ${round}: all 16 concurrent callers must resolve to one effective path`,
+        );
+        if (effectivePath !== pluginPath) {
+          assert.equal(dirname(effectivePath), dirname(pluginPath), `round ${round}: fallback must be a same-directory sibling`);
+          assert.match(basename(effectivePath), fallbackPattern);
+        }
+        assert.equal(
+          await readFile(effectivePath, "utf8"),
+          DSH_SYSTEM_PROMPT_PLUGIN_SOURCE,
+          `round ${round}: effective path must contain the exact latest source`,
+        );
+        const imported = await importPlugin(effectivePath, `drift=${round}`);
+        assert.equal(imported.name, PASEO_SYSTEM_PROMPT_PLUGIN_ID);
+        assert.deepEqual(imported.inject, ["systemPrompt"]);
+        assert.equal(typeof imported.apply, "function");
+        const capturedSections: Array<Record<string, unknown>> = [];
+        imported.apply(
+          {
+            systemPrompt: {
+              getSectionOrder: () => 10200,
+              section: (section: Record<string, unknown>) => {
+                capturedSections.push(section);
+                return () => undefined;
+              },
+            },
+          },
+          { text: `R266 drift ${round}: {{model}} {{broken 中文` },
+        );
+        assert.equal(capturedSections.length, 1);
+        assert.equal(capturedSections[0]?.name, PASEO_SYSTEM_PROMPT_SECTION_NAME);
+        assert.equal(capturedSections[0]?.interpolate, false);
+        const entries = await readdir(dir);
+        const fallbackFiles = entries.filter((name) => name.includes("-fallback-"));
+        assert.ok(
+          fallbackFiles.length <= 1,
+          `round ${round}: at most one shared fallback file may exist, got ${fallbackFiles.join(", ")}`,
+        );
+        const residue = entries.filter((name) => name.includes(".tmp-"));
         assert.deepEqual(residue, [], `round ${round}: temporary files leaked: ${residue.join(", ")}`);
       }
     } finally {
@@ -571,6 +621,170 @@ test(
     }
   },
 );
+
+test(
+  "R266 R3 F1 tight 0ms readers pin a damaged canonical plugin: 16 concurrent calls share one immutable fallback, reuse it fast, and return to canonical once restored",
+  { timeout: 60_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-r266-r3-fallback-"));
+    const pluginPath = join(dir, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
+    const damaged = `// corrupted canonical plugin ${"x".repeat(64)}\n`;
+    await writeFile(pluginPath, damaged, "utf8");
+    // On Windows NTFS an open read handle pins the old inode; pair one held handle with the 0ms
+    // reader loops so the fallback branch is deterministically exercised on this platform.
+    const pinnedReadHandle = process.platform === "win32" ? await open(pluginPath, "r") : null;
+    let reading = true;
+    const readerFailures: unknown[] = [];
+    const readers = Array.from({ length: 4 }, async () => {
+      while (reading) {
+        try {
+          await readFile(pluginPath, "utf8");
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+            readerFailures.push(error);
+          }
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    });
+    try {
+      // Let the zero-delay readers acquire the damaged canonical inode before writers start.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const startedAt = Date.now();
+      const settled = await Promise.allSettled(
+        Array.from({ length: 16 }, () => ensureSystemPromptPluginFile(pluginPath)),
+      );
+      const elapsedMs = Date.now() - startedAt;
+      const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      assert.equal(
+        rejected.length,
+        0,
+        `0/16 callers may reject under pinned inode: ${rejected
+          .slice(0, 4)
+          .map((result) => String((result.reason as NodeJS.ErrnoException | undefined)?.code ?? result.reason))
+          .join(", ")}`,
+      );
+      const paths = settled.map((result) => (result as PromiseFulfilledResult<string>).value);
+      const effectivePath = paths[0]!;
+      assert.equal(new Set(paths).size, 1, "all 16 concurrent callers must share one effective path");
+      assert.equal(await readFile(effectivePath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+      if (process.platform !== "win32") {
+        // POSIX rename replaces open inodes, so the physical pin only exists on Windows NTFS.
+        assert.equal(effectivePath, pluginPath);
+        return;
+      }
+      assert.notEqual(effectivePath, pluginPath, "pinned NTFS inode must force the immutable fallback sibling");
+      assert.equal(dirname(effectivePath), dirname(pluginPath));
+      assert.match(
+        basename(effectivePath),
+        new RegExp(`^paseo-system-prompt-plugin-[0-9a-f]{12}-fallback-${process.pid}-[0-9a-f]{8}\\.mjs$`),
+      );
+      assert.equal(await readFile(pluginPath, "utf8"), damaged, "locked canonical file stays untouched");
+
+      // The immutable fallback is a real executable zero-dependency ESM plugin.
+      const imported = (await import(`${pathToFileURL(effectivePath).href}?r3=${elapsedMs}`)) as {
+        name: string;
+        inject: string[];
+        apply: (ctx: unknown, config: unknown) => void;
+      };
+      assert.equal(imported.name, PASEO_SYSTEM_PROMPT_PLUGIN_ID);
+      assert.deepEqual(imported.inject, ["systemPrompt"]);
+      const capturedSections: Array<Record<string, unknown>> = [];
+      imported.apply(
+        {
+          systemPrompt: {
+            getSectionOrder: () => 10200,
+            section: (section: Record<string, unknown>) => {
+              capturedSections.push(section);
+              return () => undefined;
+            },
+          },
+        },
+        { text: "R266 R3 旁路规则 {{model}} {{broken 中文" },
+      );
+      assert.equal(capturedSections.length, 1);
+      assert.equal(capturedSections[0]?.name, PASEO_SYSTEM_PROMPT_SECTION_NAME);
+      assert.equal(capturedSections[0]?.order, 10201);
+      assert.equal(capturedSections[0]?.interpolate, false);
+      assert.equal(capturedSections[0]?.text, "R266 R3 旁路规则 {{model}} {{broken 中文");
+
+      const entriesAfterFirst = await readdir(dir);
+      const fallbackFilesAfterFirst = entriesAfterFirst.filter((name) => name.includes("-fallback-"));
+      assert.equal(fallbackFilesAfterFirst.length, 1, "16 concurrent callers must produce exactly one fallback file");
+      assert.deepEqual(entriesAfterFirst.filter((name) => name.includes(".tmp-")), []);
+
+      // A second call while the canonical inode is still pinned reuses the cached fallback quickly.
+      const secondStartedAt = Date.now();
+      const secondPath = await ensureSystemPromptPluginFile(pluginPath);
+      const secondElapsedMs = Date.now() - secondStartedAt;
+      assert.equal(secondPath, effectivePath, "cached fallback must be reused without writing another sibling");
+      assert.equal(
+        (await readdir(dir)).filter((name) => name.includes("-fallback-")).length,
+        1,
+        "fallback reuse must not proliferate files",
+      );
+      assert.ok(
+        secondElapsedMs < 1000,
+        `cached fallback reuse must skip the full in-place retry cycle, took ${secondElapsedMs}ms`,
+      );
+      assert.equal(readerFailures.length, 0, `reader loop failures: ${readerFailures.slice(0, 2).join(" | ")}`);
+
+      // Once readers stop and the canonical original is healthy again, the next call returns canonical.
+      reading = false;
+      await Promise.all(readers);
+      await writeFile(pluginPath, DSH_SYSTEM_PROMPT_PLUGIN_SOURCE, "utf8");
+      const restoredPath = await ensureSystemPromptPluginFile(pluginPath);
+      assert.equal(restoredPath, pluginPath, "healthy canonical original must win and clear the fallback cache");
+      assert.equal(await ensureSystemPromptPluginFile(pluginPath), pluginPath);
+      assert.equal(await readFile(pluginPath, "utf8"), DSH_SYSTEM_PROMPT_PLUGIN_SOURCE);
+    } finally {
+      reading = false;
+      await Promise.all(readers).catch(() => undefined);
+      if (pinnedReadHandle) await pinnedReadHandle.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("R266 R3 F1 true path failures never create a fallback sibling: missing/unreadable EPERM target and parent-is-file EEXIST reject original errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-r266-r3-no-fallback-"));
+  try {
+    // Retryable EPERM from an existing *directory* at the target path: the path is readable as a
+    // file? No — readFile fails EISDIR, so this is a true path fault and must rethrow EPERM as-is.
+    const targetIsDirectory = join(dir, "target-is-a-directory.mjs");
+    await mkdir(targetIsDirectory);
+    await assert.rejects(
+      () => ensureSystemPromptPluginFile(targetIsDirectory),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === "EPERM",
+    );
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.includes("-fallback-") || name.includes(".tmp-")),
+      [],
+      "unreadable/non-file target must never produce a fallback or temp residue",
+    );
+
+    // Non-retryable parent-is-file error is rethrown untouched with zero fallback generation.
+    const parentFile = join(dir, "parent-is-a-file");
+    await writeFile(parentFile, "blocker", "utf8");
+    const underFile = join(parentFile, PASEO_SYSTEM_PROMPT_PLUGIN_FILENAME);
+    await assert.rejects(
+      () => ensureSystemPromptPluginFile(underFile),
+      (error: unknown) => {
+        const code = (error as NodeJS.ErrnoException).code;
+        assert.ok(code === "EEXIST" || code === "ENOTDIR", `expected EEXIST/ENOTDIR but got ${code}`);
+        return true;
+      },
+    );
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      ["parent-is-a-file", "target-is-a-directory.mjs"].sort(),
+      "no fallback sibling may be created for a true parent-path failure",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("R266 F1 conflict convergence and fail-closed retries: identical landed content converges on transient rename errors, real failures rethrow and retry cleanly", async () => {
   const ensureStaticFileAtomically = await loadEnsureStaticFileAtomically();
